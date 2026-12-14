@@ -32,8 +32,8 @@ test(
       second?.close()
       ui?.close()
       await browser?.close()
-      await stop()
       site.close()
+      await stop?.()
       rmSync(dir, { recursive: true, force: true })
     })
     stop = await serve(dir)
@@ -204,20 +204,21 @@ test(
       executablePath: chromium.executablePath(),
       driver: join(process.cwd(), 'examples/puppeteer.js'),
     })
-    const c = await client(join(dir, 'agent.sock'))
-    const ui = await viewer(join(dir, 'viewer.sock'))
-    const browser = await chromium.launch({ chromiumSandbox: true })
-    const site = createServer((_, res) =>
-      res.end('<button>Continue</button>'),
-    ).listen(0, '127.0.0.1')
+    let c, ui, browser
     t.after(async () => {
-      site.close()
-      c.close()
-      ui.close()
-      await browser.close()
+      c?.close()
+      ui?.close()
+      await browser?.close()
       await stop()
       rmSync(dir, { recursive: true, force: true })
     })
+    c = await client(join(dir, 'agent.sock'))
+    ui = await viewer(join(dir, 'viewer.sock'))
+    browser = await chromium.launch({ chromiumSandbox: true })
+    const site = createServer((_, res) =>
+      res.end('<button>Continue</button>'),
+    ).listen(0, '127.0.0.1')
+    t.after(() => site.close())
     const { epoch, operations } = await c.call({ op: 'status' })
     assert.ok(!operations.includes('upload'))
     const first = await c.call({ op: 'inspect', epoch })
@@ -260,14 +261,15 @@ test('paired device must present a one-use invitation and loses control on revoc
   const port = server.address().port
   await new Promise((r) => server.close(r))
   const origin = 'https://viewer.invalid'
-  const ui = await viewer(join(dir, 'viewer.sock'), undefined, { origin, port })
-  const b = await chromium.launch({ chromiumSandbox: true })
+  let ui, b
   t.after(async () => {
-    ui.close()
-    await b.close()
+    ui?.close()
+    await b?.close()
     await stop()
     rmSync(dir, { recursive: true, force: true })
   })
+  ui = await viewer(join(dir, 'viewer.sock'), undefined, { origin, port })
+  b = await chromium.launch({ chromiumSandbox: true })
   const desktop = await b.newPage()
   desktop.setDefaultTimeout(6000)
   await desktop.goto('file://' + ui.file)

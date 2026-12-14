@@ -106,7 +106,8 @@ context.on('page', (p) => {
   follow(p)
   select(p)
 })
-context.on('close', () => process.exit(0))
+const closedExternally = () => process.exit(0)
+context.once('close', closedExternally)
 function tabs() {
   return context.pages().map((p) => ({
     host: new URL(p.url()).hostname || 'New tab',
@@ -241,4 +242,6 @@ for await (const line of createInterface({ input: process.stdin })) {
     })
   }
 }
+// Let Chromium finish flushing the profile before the service releases its lock.
+context.off('close', closedExternally)
 await context.close()

@@ -2,9 +2,13 @@ name: Check
 on: [pull_request, workflow_dispatch]
 permissions:
   contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -16,4 +20,34 @@ jobs:
       - run: cargo build --locked
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - run: npm test
+      # On Ubuntu 24.04 only profiled executables can create user namespaces.
+      # Limit the grant to the two pinned Playwright binaries on this disposable VM.
+      - name: Check sandboxed Chromium startup
+        timeout-minutes: 2
+        run: |
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            for binary in chrome chrome-headless-shell; do
+              exe=$(find "$HOME/.cache/ms-playwright" -type f -name "$binary" -print -quit)
+              test -x "$exe"
+              sudo apparmor_parser -r <<PROFILE
+          abi <abi/4.0>,
+          profile relay-$binary "$exe" flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            done
+          fi
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright'
+          for (const channel of [undefined, 'chromium']) {
+            const browser = await chromium.launch({channel, chromiumSandbox:true})
+            await browser.close()
+          }
+          JS
+      - run: npm test -- --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
+        timeout-minutes: 4
+      - name: Verify device approval with an isolated HTTPS site
+        timeout-minutes: 2
+        run: |
+          sudo apt-get install -y libnss3-tools
+          scripts/test-https.sh

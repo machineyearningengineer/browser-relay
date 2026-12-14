@@ -22,6 +22,7 @@ test(
           '<input id="field"><button onclick="document.querySelector(\'h1\').textContent=field.value">Next</button><h1>Ready</h1>',
         ),
     ).listen(0, '127.0.0.1')
+    t.after(() => server.close())
     await once(server, 'listening')
     const stop = await serve(dir)
     const c = await client(join(dir, 'agent.sock'))
@@ -29,7 +30,6 @@ test(
     t.after(async () => {
       h.terminate()
       c.close()
-      server.close()
       await stop()
       rmSync(home, { recursive: true, force: true })
     })
