@@ -1,6 +1,6 @@
 # Contributing
 
-Run the [quick start](README.md#quick-start) with development dependencies, then run these checks.
+Run the [quick start](docs/INSTALL.md) with development dependencies, then run these checks.
 
 ```sh
 cargo fmt --check
