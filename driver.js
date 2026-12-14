@@ -3,6 +3,7 @@ import { realpathSync, statSync } from 'node:fs'
 import { join, relative, isAbsolute } from 'node:path'
 import { createInterface } from 'node:readline'
 import { chromium } from 'playwright'
+import { discoverApproval } from './auth/approval.js'
 import { media } from './media.js'
 
 function requireThat(ok, message) {
@@ -95,29 +96,7 @@ async function operate(a, human) {
       eligible()
     return { canResume, final: a.final === true }
   }
-  if (human && a.op === 'device_approval') {
-    const origin = new URL(p.url())
-    const links = p.locator('head > link[rel="browser-relay-approval"]')
-    if ((await links.count()) !== 1) return { unavailable: true }
-    const href = await links.getAttribute('href')
-    const target = new URL(href, origin)
-    const secure =
-      origin.protocol === 'https:' ||
-      (origin.protocol === 'http:' &&
-        origin.hostname === 'localhost' &&
-        process.env.BROWSER_RELAY_TEST_ORIGIN === origin.origin)
-    if (
-      !secure ||
-      !href ||
-      target.origin !== origin.origin ||
-      target.username ||
-      target.password ||
-      target.href.length > 4096 ||
-      p.url() !== origin.href
-    )
-      return { unavailable: true }
-    return { approval: target.href, site: origin.origin }
-  }
+  if (human && a.op === 'device_approval') return discoverApproval(p)
   if (a.op === 'goto') {
     await p.goto(webURL(a.url), { waitUntil: 'commit', timeout: 8000 })
     return

@@ -11,8 +11,9 @@ import {
   generateRegistrationOptions,
   verifyRegistrationResponse,
   generateAuthenticationOptions,
-  verifyAuthenticationResponse,
 } from '@simplewebauthn/server'
+import { pendingSignIn } from './auth/site.js'
+import { approvalURL } from './auth/approval.js'
 import { serve } from './relay.js'
 import { client } from './client.js'
 import { viewer } from './view.js'
@@ -22,22 +23,51 @@ test(
   { timeout: 30000 },
   async (t) => {
     const dir = mkdtempSync('/tmp/br-approval-')
-    const request = randomUUID(),
-      local = '/approve/' + request
-    let approved = false,
-      expiry = Date.now() + 60000
-    const site = createServer((req, res) => {
+    const prefix = '/approve/'
+    const session = randomUUID(),
+      rpID = 'localhost'
+    let transaction,
+      signedIn = false,
+      local
+    const site = createServer(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store')
+      if (req.method === 'POST') {
+        if (
+          req.headers.origin !== origin ||
+          req.url !== local ||
+          !transaction?.available(req.url.slice(prefix.length))
+        )
+          return res.writeHead(410).end()
+        let body = ''
+        for await (const chunk of req) body += chunk
+        const ok = await transaction.verify(
+          req.url.slice(prefix.length),
+          JSON.parse(body),
+        )
+        return res.writeHead(ok ? 204 : 403).end()
+      }
+
       res.setHeader('Content-Type', 'text/html')
       if (req.url === '/bad')
         return res.end(
           '<link rel="browser-relay-approval" href="https://other.invalid/">External',
         )
       if (req.url === local) {
-        if (approved || Date.now() > expiry) return res.writeHead(410).end()
+        if (transaction && !transaction.available(req.url.slice(prefix.length)))
+          return res.writeHead(410).end()
         return res.end('<h1>Approve this sign-in</h1>')
       }
-      if (req.url === '/result')
-        return res.end(approved ? 'Approved' : 'Waiting')
+      if (req.url === '/result') {
+        if (req.headers.cookie !== 'sid=' + session)
+          return res.writeHead(403).end()
+        if (transaction?.consume(session)) signedIn = true
+        return res.end(signedIn ? 'Approved' : 'Waiting')
+      }
+      if (req.url !== '/') return res.writeHead(404).end()
+      res.setHeader(
+        'Set-Cookie',
+        'sid=' + session + '; HttpOnly; SameSite=Strict; Path=/',
+      )
       res.end(
         '<link rel="browser-relay-approval" href="' +
           local +
@@ -81,8 +111,19 @@ test(
     await owner.getByText(/no compatible approval/).waitFor()
     await owner.locator('#control').click()
     await owner.getByText('Agent control', { exact: true }).waitFor()
+    const options = await generateAuthenticationOptions({
+      rpID,
+      userVerification: 'required',
+    })
+    const binding = { session, origin, rpID, challenge: options.challenge }
+    const id = randomUUID()
+    local = prefix + id
     await go(origin)
     await owner.locator('#control').click()
+    await owner.locator('#device').click()
+    await owner.locator('#approval a').waitFor()
+    await owner.keyboard.press('Escape')
+    assert.equal(await owner.locator('#approval a').getAttribute('href'), null)
     await owner.locator('#device').click()
     await owner.locator('#approval a').waitFor()
     await other.getByText('Another viewer has control').waitFor()
@@ -111,7 +152,6 @@ test(
         automaticPresenceSimulation: true,
       },
     })
-    const rpID = 'localhost'
     const reg = await generateRegistrationOptions({
       rpID,
       rpName: 'Synthetic portal',
@@ -139,10 +179,8 @@ test(
       requireUserVerification: true,
     })
     assert(result.verified)
-    const options = await generateAuthenticationOptions({
-      rpID,
-      userVerification: 'required',
-    })
+    binding.credential = result.registrationInfo.credential
+    transaction = pendingSignIn({ ...binding, id })
     const response = await device.evaluate(
       async (options) =>
         (
@@ -152,24 +190,64 @@ test(
         ).toJSON(),
       options,
     )
-    const proof = await verifyAuthenticationResponse({
-      response,
-      expectedChallenge: options.challenge,
-      expectedOrigin: origin,
-      expectedRPID: rpID,
-      credential: result.registrationInfo.credential,
-      requireUserVerification: true,
-    })
-    assert(proof.verified)
-    assert(Date.now() < expiry)
-    approved = true
+    const post = () =>
+      device.evaluate(
+        async (response) =>
+          (
+            await fetch(location.pathname, {
+              method: 'POST',
+              body: JSON.stringify(response),
+            })
+          ).status,
+        response,
+      )
+    assert.equal(await post(), 204)
+    assert.equal(await post(), 410)
+    assert.equal((await device.request.get(origin + '/result')).status(), 403)
     assert.equal((await device.request.get(origin + local)).status(), 410)
     await owner.waitForTimeout(300)
     await owner.locator('#control').click()
     await owner.getByText('Agent control', { exact: true }).waitFor()
     assert.match((await inspect()).tree, /Approved/)
-    approved = false
-    expiry = 0
-    assert.equal((await device.request.get(origin + local)).status(), 410)
+    assert.equal(transaction.consume(session), false)
+    const race = pendingSignIn(binding)
+    assert.deepEqual(
+      await Promise.all([
+        race.verify(race.id, response),
+        race.verify(race.id, response),
+      ]),
+      [true, false],
+    )
+    assert.equal(race.consume(randomUUID()), false)
+    assert.equal(race.consume(session), true)
+    assert.equal(race.consume(session), false)
+    const cancelled = pendingSignIn(binding)
+    const verifying = cancelled.verify(cancelled.id, response)
+    cancelled.cancel()
+    assert.equal(await verifying, false)
+    assert.equal(cancelled.consume(session), false)
+    let now = 0
+    const expired = pendingSignIn({ ...binding, clock: () => now })
+    now = 60000
+    assert.equal(await expired.verify(expired.id, response), false)
+    const invalid = pendingSignIn({ ...binding, challenge: randomUUID() })
+    assert.equal(await invalid.verify(invalid.id, response), false)
   },
 )
+
+test('rejects insecure, ambiguous or cross-site invitations', () => {
+  for (const link of [
+    '//other.invalid',
+    'https://site.invalid:444',
+    'https://user@site.invalid/',
+    'blob:https://site.invalid/id',
+    'javascript:void(0)',
+    'http://site.invalid',
+    '',
+    null,
+    'https://[',
+  ]) {
+    assert.equal(approvalURL('https://site.invalid/login', link), undefined)
+  }
+  assert.equal(approvalURL('http://localhost/', '/approve'), undefined)
+})

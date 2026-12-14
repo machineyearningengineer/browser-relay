@@ -57,6 +57,16 @@ try {
 }
 ```
 
+For a short workflow, use `run` in a trusted caller. The callback stays on the caller's machine. The browser receives individual commands over one connection. Each run permits at most 32 steps and ends on an ownership change. Start another run with a fresh inspection after a handoff.
+
+```js
+import { run } from './sdk.js'
+const title = await run('demo', async call => {
+  const page = await call('inspect')
+  return page.tree.split('\n')[0]
+}, { maxSteps: 1, signal: AbortSignal.timeout(5000) })
+```
+
 ## Where the browser runs
 
 | Goal | Command |

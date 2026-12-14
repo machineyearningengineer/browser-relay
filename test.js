@@ -317,8 +317,10 @@ test(
   { timeout: 30000 },
   async (t) => {
     const dir = mkdtempSync('/tmp/relay-modes-')
-    let sensitive = false
-    const site = createServer((req, res) => {
+    let sensitive = false,
+      hold
+    const site = createServer(async (req, res) => {
+      if (hold) await hold.promise
       res.setHeader('Content-Type', 'text/html; charset=utf-8')
       res.end(
         sensitive
@@ -395,10 +397,28 @@ test(
     }
     await ready()
     await show()
+    hold = Promise.withResolvers()
+    const loading = navigate()
+    try {
+      await p.locator('#stage[data-agent=busy]').waitFor()
+      assert.equal(
+        await p
+          .locator('#stage')
+          .evaluate((el) => getComputedStyle(el, '::after').opacity),
+        '1',
+      )
+      await show()
+    } finally {
+      hold.resolve()
+      await loading
+    }
+    await p.locator('#stage[data-agent=idle]').waitFor()
+    await show()
     await mode('manual')
     await p.locator('canvas').click()
     await p.locator('#control').click()
     await p.getByText('You have control', { exact: true }).waitFor()
+    assert.equal(await p.locator('#stage').getAttribute('data-agent'), null)
     await p.clock.fastForward(50000)
     assert.equal(await p.locator('#idle').isVisible(), false)
     await p.locator('#control').click()
