@@ -2,7 +2,7 @@
 
 ## Agent clients
 
-For JavaScript use [sdk.js](../sdk.js). Call connect with the session name. Hold the connection for the task. Inspect claims the agent slot, status reads metadata, act takes a snapshot plus an operation and arguments, handoff pauses, close relinquishes the agent slot. The stdio MCP adapter exposes browser_status, browser_inspect, browser_handoff and supported driver methods. Tool schemas come from tools/list.
+For JavaScript use [sdk.ts](../sdk.ts). Call connect with the session name. Hold the connection for the task. Inspect claims the agent slot, status reads metadata, act takes a snapshot plus an operation and arguments, handoff pauses, close relinquishes the agent slot. The stdio MCP adapter exposes browser_status, browser_inspect, browser_handoff and supported driver methods. Tool schemas come from tools/list.
 
 A native agent can speak WebSocket over the private Unix socket ~/.browser-relay/NAME/agent.sock. Send JSON text messages. Each request carries an id. Replies echo id and contain result or error. Use status to obtain the current epoch. A fresh inspect with the current epoch is mandatory before actions. An agent disconnect rotates the epoch and releases its claim.
 
@@ -68,4 +68,4 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
 5. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
 
-Try the [Puppeteer example](../examples/puppeteer.js) with development dependencies installed, BROWSER_RELAY_CHROMIUM set to a Chromium executable and BROWSER_RELAY_DRIVER set to the absolute example path. This smaller adapter uses one tab and CSS selectors. It does not implement uploads, device approval or Playwright references.
+Try the [Puppeteer example](../examples/puppeteer.ts) with development dependencies installed, BROWSER_RELAY_CHROMIUM set to a Chromium executable and BROWSER_RELAY_DRIVER set to the absolute path of dist/examples/puppeteer.js. This smaller adapter uses one tab and CSS selectors. It does not implement uploads, device approval or Playwright references.

@@ -1,5 +1,9 @@
 // The driver only discovers an invitation. Authentication belongs to the site.
-export function approvalURL(documentURL, href, testOrigin) {
+export function approvalURL(
+  documentURL: string,
+  href: unknown,
+  testOrigin?: string,
+) {
   if (typeof href !== 'string' || !href.trim() || href.length > 4096) return
   try {
     const site = new URL(documentURL)
@@ -28,7 +32,7 @@ export function approvalURL(documentURL, href, testOrigin) {
   }
 }
 
-export async function discoverApproval(page) {
+export async function discoverApproval(page: import('playwright').Page) {
   const before = page.url()
   const links = page.locator('head > link[rel="browser-relay-approval"]')
   const href = await links.evaluateAll((nodes) =>

@@ -1,0 +1,52 @@
+export type Mode = 'agent' | 'paused' | 'human'
+export type Purpose = 'authentication' | 'verification' | 'question'
+export type Transition = {
+  eventId: string
+  time: number
+  data: {
+    mode: Mode
+    purpose?: Purpose
+    reason: 'handoff' | 'takeover' | 'handback' | 'disconnect' | 'approval'
+  }
+}
+export type Tab = { host: string; active: boolean }
+export interface Status {
+  mode: Mode
+  purpose?: Purpose | null
+  busy: boolean
+  epoch: string
+  engine: string
+  operations: string[]
+  slot?: number | null
+  last: {
+    next?: string
+    ticket?: string
+    state?: 'unknown' | 'completed' | 'pending'
+  } | null
+}
+export interface Result extends Status {
+  tabs?: Tab[]
+  tree?: string
+  image?: string
+  site?: string
+  approval?: string
+}
+export type Action = {
+  op: string
+  epoch?: string
+  ticket?: string
+  [key: string]: unknown
+}
+export type DriverAction =
+  | { op: 'inspect' | 'screenshot' | 'back' | 'device_approval' }
+  | { op: 'check_resume'; final?: boolean }
+  | { op: 'tab'; index: number }
+  | { op: 'goto'; url: string }
+  | { op: 'key'; key: string }
+  | { op: 'text'; text: string }
+  | { op: 'scroll'; dx?: number; dy: number }
+  | { op: 'point'; x: number; y: number }
+  | { op: 'click'; selector: string }
+  | { op: 'select' | 'fill'; selector: string; text: string }
+  | { op: 'upload'; selector: string; file: string }
+export type Id = string | number

@@ -24,23 +24,34 @@ const descriptor = {
 }
 const supported = ['2026-07-28']
 const cache = { cacheScope: 'private', ttlMs: 0 }
-const meta = (id) => ({ 'io.modelcontextprotocol/subscriptionId': id })
-const item = ({ eventId, time, data }) => ({
+const meta = (id: Id) => ({ 'io.modelcontextprotocol/subscriptionId': id })
+const item = ({ eventId, time, data }: Transition) => ({
   eventId,
   name: descriptor.name,
   timestamp: new Date(time).toISOString(),
   data,
 })
 
-export function eventChannel(out) {
-  let history
-  const streams = new Map()
-  const cursor = () => history.at(-1).eventId
-  function cancel(id) {
+import type { Id, Transition } from './protocol.js'
+interface Parameters {
+  name?: string
+  cursor?: string | null
+  arguments?: unknown
+  heartbeatMs?: number
+  maxAgeMs?: number
+  maxEvents?: number
+  _meta?: Record<string, string>
+}
+export function eventChannel(out: (message: object) => void) {
+  let history: Transition[] | undefined
+  const streams = new Map<Id, { ms: number; timer?: NodeJS.Timeout }>()
+  let base: string
+  const cursor = () => history?.at(-1)?.eventId ?? base
+  function cancel(id: Id) {
     clearTimeout(streams.get(id)?.timer)
     streams.delete(id)
   }
-  function send(id, kind, params) {
+  function send(id: Id, kind: string, params: object) {
     const stream = streams.get(id)
     if (!stream) return
     out({
@@ -53,13 +64,21 @@ export function eventChannel(out) {
       stream.ms,
     )
   }
-  function deliver(id, record) {
+  function deliver(id: Id, record: Transition) {
     send(id, 'event', { ...item(record), cursor: record.eventId })
   }
-  function handle({ id, method, params: p = {} }) {
-    const done = (result) =>
+  function handle({
+    id,
+    method,
+    params: p = {},
+  }: {
+    id: Id
+    method: string
+    params?: Parameters
+  }) {
+    const done = (result: object) =>
       out({ id, result: { resultType: 'complete', ...result } })
-    const fail = (code, message, data) =>
+    const fail = (code: number, message: string, data?: object) =>
       out({ id, error: { code, message, data } })
     const requested = p?._meta?.['io.modelcontextprotocol/protocolVersion']
     if (requested !== undefined && !supported.includes(requested))
@@ -68,7 +87,7 @@ export function eventChannel(out) {
         requested,
       })
     if (method === 'server/discover') {
-      const capabilities = { tools: {} }
+      const capabilities: Record<string, object> = { tools: {} }
       if (history)
         capabilities.extensions = { 'io.modelcontextprotocol/events': {} }
       return done({ ...cache, supportedVersions: supported, capabilities })
@@ -91,7 +110,7 @@ export function eventChannel(out) {
           Array.isArray(p.arguments) ||
           Object.keys(p.arguments).length)) ||
       (p.cursor != null && typeof p.cursor !== 'string') ||
-      ['maxEvents', 'heartbeatMs', 'maxAgeMs'].some(
+      (['maxEvents', 'heartbeatMs', 'maxAgeMs'] as const).some(
         (k) =>
           p[k] !== undefined &&
           (!Number.isSafeInteger(p[k]) || p[k] < (k === 'maxAgeMs' ? 0 : 1)),
@@ -100,18 +119,20 @@ export function eventChannel(out) {
       return fail(-32602, 'Invalid event parameters')
     let start =
       p.cursor == null
-        ? history.length - 1
-        : history.findIndex((e) => e.eventId === p.cursor)
-    let truncated = start < 0
-    if (truncated) start = history.length - 1
+        ? history.length
+        : p.cursor === base
+          ? 0
+          : history.findIndex((e) => e.eventId === p.cursor) + 1
+    let truncated = start === 0 && p.cursor != null && p.cursor !== base
+    if (truncated) start = history.length
     if (p.maxAgeMs !== undefined) {
       const floor = Date.now() - p.maxAgeMs
-      while (start + 1 < history.length && history[start + 1].time < floor) {
+      while (start < history.length && history[start].time < floor) {
         start++
         truncated = true
       }
     }
-    const replay = history.slice(start + 1)
+    const replay = history.slice(start)
     if (method === 'events/poll') {
       const batch = replay.slice(0, p.maxEvents ?? 64)
       return done({
@@ -128,7 +149,7 @@ export function eventChannel(out) {
     const ms = Math.min(60000, Math.max(1000, p.heartbeatMs ?? 30000))
     streams.set(id, { ms })
     send(id, 'active', {
-      cursor: history[start].eventId,
+      cursor: history[start - 1]?.eventId ?? base,
       truncated,
       heartbeatMs: ms,
     })
@@ -137,19 +158,21 @@ export function eventChannel(out) {
   return {
     handle,
     cancel,
-    seed(records) {
+    seed([start, ...records]: [Pick<Transition, 'eventId'>, ...Transition[]]) {
+      base = start.eventId
       history = records
     },
-    transition(record) {
+    transition(record: Transition) {
       if (!history) return
       history.push(record)
-      if (history.length > 65) history.shift()
+      if (history.length > 64) base = history.shift()!.eventId
       for (const id of streams.keys()) deliver(id, record)
     },
-    close() {
+    close(reply = true) {
       for (const id of streams.keys()) {
         cancel(id)
-        out({ id, result: { resultType: 'complete', _meta: meta(id) } })
+        if (reply)
+          out({ id, result: { resultType: 'complete', _meta: meta(id) } })
       }
       history = undefined
     },

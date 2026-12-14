@@ -1,0 +1,399 @@
+import type { Status, Tab } from './protocol.js'
+type ElementFor<S extends string> = S extends keyof HTMLElementTagNameMap
+  ? HTMLElementTagNameMap[S]
+  : S extends '#typing' | '#tools'
+    ? HTMLFormElement
+    : S extends `${string} input${string}`
+      ? HTMLInputElement
+      : S extends '#approval a'
+        ? HTMLAnchorElement
+        : S extends 'dialog img'
+          ? HTMLImageElement
+          : S extends '#control' | '#site'
+            ? HTMLButtonElement
+            : HTMLElement
+const $ = <S extends string>(s: S) =>
+    document.querySelector(s) as ElementFor<S>,
+  canvas = $('canvas'),
+  ctx = canvas.getContext('2d')!
+let secret = location.hash.slice(1) || sessionStorage.relay
+if (secret) sessionStorage.relay = secret
+history.replaceState(null, '', '/')
+let ws: WebSocket,
+  session: Partial<import('./protocol.js').Status> & { mine?: boolean } = {},
+  frame = 0,
+  previous = '',
+  active = false,
+  seen = false
+const approval = $('#approval'),
+  link = $('#approval a')
+let expiry: ReturnType<typeof setTimeout> | undefined,
+  invitation: string | undefined,
+  expiresAt = 0
+function forget() {
+  clearTimeout(expiry)
+  invitation = undefined
+  $('#device').setAttribute('aria-pressed', 'false')
+  approval.hidden = true
+  link.removeAttribute('href')
+  link.textContent = ''
+}
+let timer: ReturnType<typeof setTimeout> | undefined,
+  generation = 0,
+  touched = false,
+  automatic = false
+const mode = () => $('#modes input:checked').value
+function cancelReminder() {
+  generation++
+  clearTimeout(timer)
+  $('#idle').hidden = true
+}
+function activity() {
+  cancelReminder()
+  if (!active || mode() === 'manual' || document.hidden || !document.hasFocus())
+    return
+  timer = setTimeout(() => {
+    if (document.hidden || !active || $('dialog[open],:popover-open')) return
+    $('#idle').hidden = false
+    $('#notice').textContent = 'Still working?'
+    if (mode() === 'automatic' && !touched && automatic && seen) {
+      send('check_resume', { id: generation })
+    }
+  }, 30000)
+}
+function countdown() {
+  let remaining = 10
+  const tick = () => {
+    if (document.hidden || !document.hasFocus() || !active)
+      return cancelReminder()
+    if (!remaining) {
+      $('#notice').textContent = 'Checking page…'
+      send('check_resume', { id: generation, final: true })
+      return
+    }
+    $('#notice').textContent = 'Handing back in ' + remaining-- + 's'
+    timer = setTimeout(tick, 1000)
+  }
+  tick()
+}
+for (const type of [
+  'pointerdown',
+  'keydown',
+  'wheel',
+  'input',
+  'touchstart',
+  'visibilitychange',
+  'toggle',
+])
+  document.addEventListener(
+    type,
+    (e) => {
+      if (!$('#idle').contains(e.target as Node)) activity()
+    },
+    true,
+  )
+window.addEventListener('blur', cancelReminder)
+window.addEventListener('focus', activity)
+$('#modes').onchange = () => {
+  $('#modes').hidePopover()
+  canvas.classList.toggle(
+    'ready',
+    session.mode === 'agent' && mode() !== 'manual',
+  )
+  activity()
+}
+$('#stay').onclick = () => {
+  touched = true
+  activity()
+}
+$('#resume').onclick = () => {
+  cancelReminder()
+  send('release')
+}
+function clear() {
+  cancelReminder()
+  $('#modes').hidePopover()
+  canvas.classList.remove('ready')
+  delete $('#stage').dataset.agent
+  forget()
+  frame++
+  seen = false
+  ctx.clearRect(0, 0, 1280, 800)
+  $('#shade').hidden = false
+  $('#navigation').hidePopover()
+  $('#typing').hidePopover()
+  $('#host').textContent = 'Browser'
+  $('#feedback').textContent = ''
+  $('#typing').reset()
+  $('#tools').reset()
+  $('nav').replaceChildren()
+  previous = ''
+}
+function send(op: string, params = {}) {
+  if (active && !['scroll', 'check_resume'].includes(op)) touched = true
+  if (invitation && !['device_approval', 'scroll'].includes(op)) forget()
+  if (ws.readyState === 1 && (active || op === 'take'))
+    ws.send(JSON.stringify({ op, epoch: session.epoch, ...params }))
+}
+function render(s: Status & { mine: boolean }) {
+  const changed = session.epoch !== s.epoch
+  if (changed) {
+    clear()
+    touched = !(s.mine && session.mode === 'agent' && !s.busy)
+  }
+  const wasActive = active
+  session = s
+  if (s.mode === 'agent') $('#stage').dataset.agent = s.busy ? 'busy' : 'idle'
+  else delete $('#stage').dataset.agent
+  active = s.mine && !s.busy
+  automatic = s.operations.includes('check_resume')
+  $('#modes input[value=automatic]').disabled = !automatic
+  if (!automatic && mode() === 'automatic')
+    $('#modes input[value=assisted]').checked = true
+  $('#autoHelp').textContent = automatic
+    ? 'Countdown after 30s idle.'
+    : 'Requires host approval.'
+  canvas.classList.toggle('ready', s.mode === 'agent' && mode() !== 'manual')
+  if (changed || wasActive !== active) activity()
+  $('#device').hidden = !active || !s.operations.includes('device_approval')
+  $('#control').textContent = s.mine ? 'Hand back' : 'Take control'
+  $('#control').disabled = !!(
+    (s.mine && s.busy) ||
+    (!s.mine && s.mode === 'human')
+  )
+  $('#site').disabled = $('#keyboard').hidden = !active
+  $('#state').textContent = s.mine
+    ? s.busy
+      ? 'Finishing action'
+      : 'You have control'
+    : s.mode === 'agent'
+      ? 'Agent control'
+      : s.mode === 'paused'
+        ? 'Paused'
+        : 'Private session'
+  $('#state').classList.toggle('live', active || s.mode === 'agent')
+  $('#state').title = $('#state').textContent
+  $('#shade').textContent =
+    !s.mine && s.mode === 'human'
+      ? 'Another viewer has control'
+      : s.mode === 'paused'
+        ? 'Take control to resume'
+        : 'Waiting for a frame…'
+  if (!s.mine && s.mode === 'human') clear()
+}
+function connect() {
+  ws = new WebSocket(
+    (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/',
+  )
+  ws.onopen = () => ws.send(secret || '')
+  ws.onclose = (event) => {
+    clear()
+    active = false
+    session = {}
+    $('#state').textContent = 'Disconnected'
+    $('#control').disabled = true
+    $('#state').classList.remove('live')
+    $('#state').title = 'Disconnected'
+    $('#pair').hidden =
+      $('#site').disabled =
+      $('#device').hidden =
+      $('#keyboard').hidden =
+        true
+    $('#shade').textContent = 'Connection lost. Reconnecting…'
+
+    if (event.code === 4003) {
+      $('#shade').textContent =
+        'Invite expired or revoked. Pair this device again.'
+      return
+    }
+    setTimeout(connect, 1800)
+  }
+  ws.onmessage = async ({ data }) => {
+    if (typeof data !== 'string') {
+      const n = ++frame,
+        image = await createImageBitmap(data)
+      if (n === frame) {
+        ctx.drawImage(image, 0, 0)
+        $('#shade').hidden = true
+        seen = true
+      }
+      image.close()
+      if (ws.readyState === 1) ws.send(JSON.stringify({ op: 'ack' }))
+      return
+    }
+    const msg = JSON.parse(data.toString())
+    if (msg.pairing) $('#pair').hidden = false
+    if (msg.paired) sessionStorage.relay = secret = msg.paired
+    if (msg.qr) {
+      $('dialog img').src = msg.qr
+      $('dialog').showModal()
+      setTimeout(() => {
+        if ($('dialog img').src === msg.qr) $('dialog').close()
+      }, 60000)
+    }
+    if (
+      invitation &&
+      msg.id === invitation &&
+      active &&
+      msg.result?.epoch === session.epoch &&
+      Date.now() < expiresAt
+    ) {
+      const target = URL.parse(msg.result.approval)
+      if (
+        target &&
+        !target.username &&
+        !target.password &&
+        target.origin === msg.result.site &&
+        (target.protocol === 'https:' ||
+          (target.protocol === 'http:' && target.hostname === 'localhost'))
+      ) {
+        link.href = target.href
+        link.textContent = 'Continue to ' + target.origin
+        approval.hidden = false
+      } else {
+        forget()
+        $('#feedback').textContent =
+          'This site has no compatible approval link. Use its own sign-in options.'
+      }
+    }
+    if (
+      msg.result?.canResume !== undefined &&
+      active &&
+      msg.id === generation &&
+      msg.result.epoch === session.epoch
+    ) {
+      if (
+        msg.result.canResume &&
+        !touched &&
+        mode() === 'automatic' &&
+        !document.hidden &&
+        document.hasFocus()
+      ) {
+        if (msg.result.final) send('release')
+        else countdown()
+      } else $('#notice').textContent = 'Hand back manually when ready.'
+    }
+    if (msg.error) {
+      forget()
+      cancelReminder()
+      touched = true
+      $('#feedback').textContent = msg.error
+    }
+    if (msg.mode) render(msg)
+    if (msg.tabs && msg.epoch === session.epoch) {
+      const key = JSON.stringify(msg.tabs)
+      if (previous === key) return
+      previous = key
+      $('#host').textContent =
+        msg.tabs.find((t: Tab) => t.active)?.host || 'Browser'
+      $('nav').replaceChildren(
+        ...(msg.tabs.length > 1 ? msg.tabs : []).map(
+          (tab: Tab, index: number) => {
+            const b = document.createElement('button')
+            b.textContent = tab.host
+            b.disabled = !session.mine
+            b.setAttribute('aria-current', String(tab.active))
+            b.onclick = () => {
+              send('tab', { index })
+              $('#navigation').hidePopover()
+            }
+            return b
+          },
+        ),
+      )
+    }
+  }
+}
+$('#pair').onclick = () => ws.send('pair')
+$('#revoke').onclick = () => {
+  ws.send('revoke')
+  $('dialog').close()
+}
+$('#dismiss').onclick = () => $('dialog').close()
+$('dialog').onclose = () => $('dialog img').removeAttribute('src')
+$('#control').onclick = () => {
+  $('#feedback').textContent = ''
+  send(session.mine ? 'release' : 'take')
+}
+$('#device').onclick = () => {
+  if (invitation) return forget()
+  $('#feedback').textContent = ''
+  invitation = crypto.randomUUID()
+  expiresAt = Date.now() + 60000
+  expiry = setTimeout(forget, 60000)
+  $('#device').setAttribute('aria-pressed', 'true')
+  send('device_approval', { id: invitation })
+}
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (e.key === 'Escape' && invitation) {
+      e.preventDefault()
+      e.stopPropagation()
+      forget()
+    }
+  },
+  true,
+)
+link.onclick = (event) => {
+  if (!active || !invitation || Date.now() >= expiresAt) event.preventDefault()
+  invitation = undefined
+  setTimeout(forget, 0)
+}
+$('#back').onclick = () => {
+  send('back')
+  $('#navigation').hidePopover()
+}
+$('#tools').onsubmit = function (e) {
+  e.preventDefault()
+  send('goto', { url: $('#tools input').value })
+  $('#tools').reset()
+  $('#navigation').hidePopover()
+}
+$('#typing').onsubmit = function (e) {
+  e.preventDefault()
+  send('text', { text: $('#typing input').value })
+  $('#typing').reset()
+}
+$('#typing').ontoggle = (e) => {
+  if (e.newState === 'closed') $('#typing').reset()
+}
+$('#enter').onclick = () => send('key', { key: 'Enter' })
+let acquiring = false
+canvas.onclick = (e) => {
+  if (!seen) return
+  if (!active) {
+    if (mode() !== 'manual' && session.mode === 'agent') {
+      acquiring = true
+      send('take')
+    }
+    return
+  }
+  if (acquiring && e.detail > 1) return
+  acquiring = false
+  canvas.focus()
+  const r = canvas.getBoundingClientRect()
+  send('point', {
+    x: Math.floor(((e.clientX - r.left) * 1280) / r.width),
+    y: Math.floor(((e.clientY - r.top) * 800) / r.height),
+  })
+}
+canvas.onwheel = (e) => {
+  if (active) {
+    e.preventDefault()
+    send('scroll', { dx: e.deltaX, dy: e.deltaY })
+  }
+}
+canvas.onkeydown = (e) => {
+  if (!active || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return
+  e.preventDefault()
+  if (e.key.length === 1) send('text', { text: e.key })
+  else if (!['Shift', 'CapsLock'].includes(e.key)) send('key', { key: e.key })
+}
+canvas.onpaste = (e) => {
+  if (active) {
+    e.preventDefault()
+    send('text', { text: e.clipboardData?.getData('text') ?? '' })
+  }
+}
+connect()

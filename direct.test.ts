@@ -30,7 +30,7 @@ test(
     const host = '127.0.0.1'
     const probe = createServer().listen(0, host)
     await once(probe, 'listening')
-    const port = probe.address().port
+    const port = (probe.address() as import('node:net').AddressInfo).port
     await new Promise((resolve) => probe.close(resolve))
     const server = identity(base, 'server'),
       device = identity(base, 'device'),
@@ -43,7 +43,7 @@ test(
     pin(server, device)
     pin(device, server)
     pin(other, server)
-    const cleanup = []
+    const cleanup: Array<() => unknown> = []
     t.after(async () => {
       for (const f of cleanup.reverse()) await f()
       rmSync(base, { recursive: true, force: true })
@@ -70,7 +70,7 @@ test(
     const s = await c.call({ op: 'status' })
     assert.equal(s.engine, 'shell')
     assert.equal(
-      (await c.call({ op: 'inspect', epoch: s.epoch })).tabs.length,
+      (await c.call({ op: 'inspect', epoch: s.epoch })).tabs!.length,
       1,
     )
     stopShare()
@@ -118,7 +118,7 @@ test(
       site.close()
       rmSync(home, { recursive: true, force: true })
     })
-    async function run(dir, engine, expected, first) {
+    async function run(dir, engine, expected, first = false) {
       const stop = await serve(dir, { engine })
       let c
       try {
@@ -142,7 +142,11 @@ test(
             ...args,
           }))
         await call('inspect')
-        await call('goto', { url: 'http://127.0.0.1:' + site.address().port })
+        await call('goto', {
+          url:
+            'http://127.0.0.1:' +
+            (site.address() as import('node:net').AddressInfo).port,
+        })
         const { tree } = await call('inspect')
         assert.match(tree, first ? /Fresh document/ : /Stored preference/)
         assert.match(tree, first ? /No cookie/ : /Cookie retained/)

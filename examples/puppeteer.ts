@@ -14,12 +14,29 @@ const browser = await puppeteer.launch({
   headless: true,
 })
 const [page] = await browser.pages()
-const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n')
+const emit = (value: object) =>
+  process.stdout.write(JSON.stringify(value) + '\n')
 const tabs = () => [
   { host: new URL(page.url()).hostname || 'New tab', active: true },
 ]
-const stream = media({ newCDPSession: (p) => p.createCDPSession() }, tabs, emit)
-const ops = {
+const stream = media<import('puppeteer-core').Page>(
+  { newCDPSession: (p) => p.createCDPSession() },
+  tabs,
+  emit,
+)
+const ops: Record<
+  string,
+  (a: {
+    url: string
+    selector: string
+    text: string
+    key: import('puppeteer-core').KeyInput
+    x: number
+    y: number
+    dx: number
+    dy: number
+  }) => Promise<unknown>
+> = {
   inspect: async () => ({
     tabs: tabs(),
     tree: JSON.stringify(await page.accessibility.snapshot()).slice(0, 30000),

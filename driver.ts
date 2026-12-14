@@ -8,21 +8,21 @@ import {
 } from 'node:fs'
 import { join, relative, isAbsolute, basename } from 'node:path'
 import { createInterface } from 'node:readline'
-import { chromium } from 'playwright'
+import { chromium, type Page } from 'playwright'
 import { discoverApproval } from './auth/approval.js'
 import { media } from './media.js'
 
-function requireThat(ok, message) {
+function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
 }
-function webURL(url) {
+function webURL(url: string) {
   requireThat(
     ['http:', 'https:'].includes(new URL(url).protocol),
     'Use HTTP or HTTPS',
   )
   return url
 }
-const emit = (msg) => process.stdout.write(JSON.stringify(msg) + '\n')
+const emit = (msg: object) => process.stdout.write(JSON.stringify(msg) + '\n')
 const [dir, uploads, executablePath] = process.argv.slice(2)
 const root = uploads && realpathSync(uploads)
 // Host opt-in for one known public, read-only document. Never infer trust from the page.
@@ -57,7 +57,7 @@ else {
     previous = readFileSync(marker, 'utf8').trim()
     requireThat(['shell', 'full'].includes(previous), 'Invalid saved engine')
   } catch (e) {
-    if (e.code !== 'ENOENT') throw e
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
   if (engine === 'auto')
     engine = headed
@@ -90,13 +90,13 @@ if (engine === 'shell' || engine === 'full') {
   renameSync(marker + '.tmp', marker)
 }
 context.setDefaultTimeout(4000)
-let page = context.pages()[0] || (await context.newPage())
-const stream = media(context, tabs, emit)
-function select(p) {
+let page: Page | undefined = context.pages()[0] || (await context.newPage())
+const stream = media<Page>(context, tabs, emit)
+function select(p: Page | undefined) {
   page = p
   emit({ changed: true })
 }
-function follow(p) {
+function follow(p: Page) {
   p.on('close', () => {
     if (page === p) select(context.pages().at(-1))
   })
@@ -114,7 +114,10 @@ function tabs() {
     active: p === page,
   }))
 }
-async function operate(a, human) {
+async function operate(
+  a: import('./protocol.js').DriverAction,
+  human: boolean,
+) {
   if (a.op === 'tab') {
     const target = context.pages()[a.index]
     requireThat(target, 'Unknown tab')
@@ -126,7 +129,7 @@ async function operate(a, human) {
     requireThat(a.op === 'goto', 'No page. Navigate first.')
     await context.newPage()
   }
-  const p = page
+  const p = page!
   if (human && a.op === 'check_resume' && autoURL) {
     const eligible = () =>
       context.pages().length === 1 &&
@@ -184,6 +187,7 @@ async function operate(a, human) {
         'base64',
       ),
     }
+  requireThat('selector' in a, 'Unknown operation')
   const el = p.locator(
     a.selector.startsWith('@') ? 'aria-ref=' + a.selector.slice(1) : a.selector,
   )

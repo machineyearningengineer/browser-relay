@@ -3,7 +3,11 @@
 import { client } from '../client.js'
 import { approvalURL } from './approval.js'
 
-export async function approvalClient(path, site, signal) {
+export async function approvalClient(
+  path: string,
+  site: string,
+  signal?: AbortSignal,
+) {
   const test = process.env.BROWSER_RELAY_TEST_ORIGIN
   if (!approvalURL(site, '/', test) || new URL(site).origin !== site)
     throw Error('Choose the exact HTTPS site origin')
@@ -30,7 +34,7 @@ export async function approvalClient(path, site, signal) {
     let used = false,
       opened = false
     return {
-      async open(handler) {
+      async open(handler: (url: string) => Promise<void> | void) {
         if (used) throw Error('Invitation already used')
         used = true
         const current = await c.call({

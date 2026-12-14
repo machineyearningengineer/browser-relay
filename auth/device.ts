@@ -1,5 +1,8 @@
 // Serve on the relying party's own approval page. Call from a confirmation click.
-export async function approveSignIn(options, signal) {
+export async function approveSignIn(
+  options: PublicKeyCredentialRequestOptionsJSON,
+  signal?: AbortSignal,
+) {
   if (
     window.top !== window ||
     !window.isSecureContext ||
@@ -11,7 +14,10 @@ export async function approveSignIn(options, signal) {
   const destination = location.href
   const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options)
   const credential = await navigator.credentials.get({ publicKey, signal })
-  if (!credential || location.href !== destination)
+  if (
+    !(credential instanceof PublicKeyCredential) ||
+    location.href !== destination
+  )
     throw Error('Approval cancelled or page changed')
   const result = await fetch(destination, {
     method: 'POST',

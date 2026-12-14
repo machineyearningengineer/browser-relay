@@ -19,5 +19,5 @@ certutil -N -d "sql:$PWD/$db" --empty-password
 certutil -A -d "sql:$PWD/$db" -n "fixture" -t "C,," -i ca.crt
 done
 
-cd "$root"
+cd "$root/dist"
 node --test --test-timeout=60000 approval.test.js

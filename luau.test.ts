@@ -35,7 +35,7 @@ test(
     })
     await once(h, 'open')
     const run = (source) =>
-      new Promise((resolve, reject) => {
+      new Promise<string>((resolve, reject) => {
         const proc = execFile(
           process.execPath,
           ['cli.js', 'luau', '--session', 'demo'],
@@ -45,8 +45,8 @@ test(
             else resolve(JSON.parse(out).result)
           },
         )
-        proc.stdin.on('error', () => {})
-        proc.stdin.end(source)
+        proc.stdin!.on('error', () => {})
+        proc.stdin!.end(source)
       })
     assert.equal(
       await run(
@@ -73,14 +73,14 @@ test(
     )
     await assert.rejects(run(' '.repeat(65537)), /64 KiB/)
     const wait = (mode) =>
-      new Promise((resolve, reject) => {
+      new Promise<string>((resolve, reject) => {
         const timer = setTimeout(
           () => reject(Error('Missing state ' + mode)),
           5000,
         )
         const listen = (data, binary) => {
           if (binary) return
-          const state = JSON.parse(data)
+          const state = JSON.parse(data.toString())
           if (state.mode !== mode) return
           clearTimeout(timer)
           h.off('message', listen)
@@ -97,7 +97,7 @@ test(
     const paused = wait('paused')
     const result = run(`
     browser("inspect")
-    browser("goto","http://127.0.0.1:${server.address().port}/")
+    browser("goto","http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}/")
     assert(string.find(browser("inspect"), "Ready"))
     browser("fill","#field","human step")
     local after = browser("handoff")

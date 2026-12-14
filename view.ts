@@ -8,7 +8,11 @@ import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
 
-export async function viewer(path, onIdle, { origin, port = 0 } = {}) {
+export async function viewer(
+  path: string,
+  onIdle?: () => void,
+  { origin, port = 0 }: { origin?: string; port?: number } = {},
+) {
   if (
     origin &&
     (!origin.startsWith('https://') ||
@@ -16,19 +20,21 @@ export async function viewer(path, onIdle, { origin, port = 0 } = {}) {
       !port)
   )
     throw Error('Pairing needs an exact HTTPS origin and loopback port')
-  let invite, guest, paired
+  let invite: { value: string; expires: number } | undefined,
+    guest: string | undefined,
+    paired: import('ws').WebSocket | undefined
   function revoke() {
     invite = guest = undefined
     paired?.terminate()
     paired = undefined
   }
-  function channel(req) {
+  function channel(req: import('node:http').IncomingMessage) {
     if (req.url !== '/') return
     if (req.headers.host === host) return 'http://' + host
     if (origin && req.headers.host === new URL(origin).host) return origin
   }
-  let idle
-  function armIdle(ms) {
+  let idle: NodeJS.Timeout | undefined
+  function armIdle(ms: number) {
     if (onIdle) {
       clearTimeout(idle)
       idle = setTimeout(onIdle, ms)
@@ -36,7 +42,11 @@ export async function viewer(path, onIdle, { origin, port = 0 } = {}) {
   }
   armIdle(60000)
   const token = randomBytes(32).toString('hex')
-  const html = readFileSync(new URL('viewer.html', import.meta.url))
+  const script = readFileSync(new URL('viewer.js', import.meta.url), 'utf8')
+  const html = readFileSync(
+    new URL('viewer.html', import.meta.url),
+    'utf8',
+  ).replace('<!--viewer-->', () => script)
   const server = createServer((req, res) => {
     const address = channel(req)
     if (!address) return res.writeHead(404).end()
@@ -128,7 +138,8 @@ export async function viewer(path, onIdle, { origin, port = 0 } = {}) {
   })
   server.listen(port, '127.0.0.1')
   await once(server, 'listening')
-  const host = '127.0.0.1:' + server.address().port
+  const host =
+    '127.0.0.1:' + (server.address() as import('node:net').AddressInfo).port
   const dir = mkdtempSync(join(tmpdir(), 'browser-relay-'))
   const file = join(dir, 'open.html')
   writeFileSync(

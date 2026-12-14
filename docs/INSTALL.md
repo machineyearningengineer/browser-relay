@@ -6,10 +6,11 @@ Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install th
 git clone https://github.com/machineyearningengineer/browser-relay
 cd browser-relay
 npm ci
+npm run build
 npx playwright install chromium
 cargo build --locked --release
 mkdir -p "$HOME/.local/bin"
-ln -s "$PWD/cli.js" "$HOME/.local/bin/browser-relay"
+ln -s "$PWD/dist/cli.js" "$HOME/.local/bin/browser-relay"
 export PATH="$HOME/.local/bin:$PATH"
 browser-relay serve --session demo
 ```
@@ -29,7 +30,7 @@ For a coding agent, give it the [agent setup guide](AGENT-SETUP.md). For an appl
 Run from the checkout with Node in module mode. The SDK never retries an action.
 
 ```js
-import { connect } from './sdk.js'
+import { connect } from './dist/sdk.js'
 const browser = await connect('demo')
 try {
   const current = await browser.inspect()
@@ -45,7 +46,7 @@ try {
 For a short workflow, use `run` in a trusted caller. The callback stays on the caller's machine. The browser receives individual commands over one connection. Each run permits at most 32 steps and ends on an ownership change. Start another run with a fresh inspection after a handoff.
 
 ```js
-import { run } from './sdk.js'
+import { run } from './dist/sdk.js'
 const title = await run('demo', async call => {
   const page = await call('inspect')
   return page.tree.split('\n')[0]

@@ -65,7 +65,7 @@ test(
     let state
     viewer.on('message', (data, binary) => {
       if (!binary) {
-        const msg = JSON.parse(data)
+        const msg = JSON.parse(data.toString())
         if (msg.mode) state = msg
       }
     })
@@ -109,7 +109,7 @@ test(
       name: 'browser_handoff',
       arguments: { epoch, wait: true, purpose: 'question' },
     })
-    const records = []
+    const records: string[] = []
     async function event(mode, reason, extra = {}) {
       const e = await rpc.next()
       assert.equal(e.method, 'notifications/events/event')
@@ -163,7 +163,7 @@ test(
   },
 )
 test('stale cursors signal a gap and replay respects maxAgeMs', () => {
-  const messages = []
+  const messages: object[] = []
   const channel = eventChannel((msg) => messages.push(msg))
   channel.seed([{ eventId: 'start' }])
   for (let i = 0; i < 66; i++)
@@ -178,7 +178,9 @@ test('stale cursors signal a gap and replay respects maxAgeMs', () => {
       method: 'events/poll',
       params: { name, ...params },
     })
-    const { result } = messages.pop()
+    const { result } = messages.pop() as {
+      result: { events: unknown[]; cursor: string; truncated: boolean }
+    }
     assert.equal(result.truncated, true)
     assert.equal(result.cursor, '65')
     assert.deepEqual(result.events, [])
