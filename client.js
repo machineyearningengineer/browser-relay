@@ -5,13 +5,15 @@ import { once } from 'node:events'
 export function socket(path) {
   return new WebSocket('ws+unix:' + path + ':/')
 }
-export async function client(path) {
+export async function client(path, events) {
   const ws = socket(path)
   await once(ws, 'open')
   let id = 0
   const calls = new Map()
   ws.on('message', (raw) => {
     const msg = JSON.parse(raw)
+    if (msg.transition) return events?.transition(msg.transition)
+    if (msg.result?.history) events?.seed(msg.result.history)
     const call = calls.get(msg.id)
     if (!call) return
     calls.delete(msg.id)
@@ -20,6 +22,7 @@ export async function client(path) {
   })
   ws.on('error', () => ws.terminate())
   ws.on('close', () => {
+    events?.close()
     for (const call of calls.values())
       call.reject(Error('Disconnected. Check outcome before continuing.'))
     calls.clear()
@@ -102,13 +105,16 @@ const tools = Object.entries(fields).map(([op, params]) => {
   }
 })
 export async function mcp(path) {
-  const c = await client(path)
-  const { operations } = await c.call({ op: 'status' })
+  const { eventChannel } = await import('./events.js')
+  const out = (msg) => {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
+  }
+  const events = eventChannel(out)
+  const c = await client(path, events)
+  const { operations } = await c.call({ op: 'status', watch: true })
   const available = tools.filter((t) =>
     ['status', 'handoff', ...operations].includes(t.name.slice(8)),
   )
-  const out = (msg) =>
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
   try {
     for await (const line of createInterface({ input: process.stdin })) {
       let req
@@ -118,7 +124,12 @@ export async function mcp(path) {
         out({ id: null, error: { code: -32700, message: 'Invalid JSON' } })
         continue
       }
+      if (req?.method === 'notifications/cancelled') {
+        events.cancel(req.params?.requestId)
+        continue
+      }
       if (req?.id == null) continue
+      if (events.handle(req) !== false) continue
       const { id, method, params } = req
       if (method === 'initialize')
         out({
@@ -131,46 +142,62 @@ export async function mcp(path) {
         })
       else if (method === 'ping') out({ id, result: {} })
       else if (method === 'tools/list')
-        out({ id, result: { tools: available } })
+        out({
+          id,
+          result: {
+            resultType: 'complete',
+            cacheScope: 'private',
+            ttlMs: 0,
+            tools: available,
+          },
+        })
       else if (method === 'tools/call') {
-        try {
-          const tool = available.find((t) => t.name === params?.name)
-          const args = params?.arguments || {}
-          if (
-            !tool ||
-            (Object.hasOwn(args, 'wait') && typeof args.wait !== 'boolean') ||
-            Object.keys(args).some(
-              (k) => !Object.hasOwn(tool.inputSchema.properties, k),
-            ) ||
-            tool.inputSchema.required.some((k) =>
-              tool.inputSchema.properties[k].type === 'integer'
-                ? !Number.isInteger(args[k])
-                : typeof args[k] !== 'string',
-            )
-          )
-            throw Error('Invalid tool or arguments')
-          const op = tool.name.slice(8)
-          const epoch =
-            op === 'inspect'
-              ? (await c.call({ op: 'status' })).epoch
-              : args.epoch
-          const { image, ...data } = await c.call({ ...args, op, epoch })
-          const content = [{ type: 'text', text: JSON.stringify(data) }]
-          if (image)
-            content.push({ type: 'image', data: image, mimeType: 'image/jpeg' })
-          out({ id, result: { content } })
-        } catch (e) {
-          out({
-            id,
-            result: {
-              isError: true,
-              content: [{ type: 'text', text: e.message }],
-            },
-          })
-        }
+        const task = callTool(id, params)
+        if (
+          params?.name !== 'browser_handoff' ||
+          params?.arguments?.wait !== true
+        )
+          await task
       } else out({ id, error: { code: -32601, message: 'Method not found' } })
     }
   } finally {
+    events.close()
     c.close()
+  }
+  async function callTool(id, params) {
+    try {
+      const tool = available.find((t) => t.name === params?.name)
+      const args = params?.arguments || {}
+      if (
+        !tool ||
+        (Object.hasOwn(args, 'wait') && typeof args.wait !== 'boolean') ||
+        Object.keys(args).some(
+          (k) => !Object.hasOwn(tool.inputSchema.properties, k),
+        ) ||
+        tool.inputSchema.required.some((k) =>
+          tool.inputSchema.properties[k].type === 'integer'
+            ? !Number.isInteger(args[k])
+            : typeof args[k] !== 'string',
+        )
+      )
+        throw Error('Invalid tool or arguments')
+      const op = tool.name.slice(8)
+      const epoch =
+        op === 'inspect' ? (await c.call({ op: 'status' })).epoch : args.epoch
+      const { image, ...data } = await c.call({ ...args, op, epoch })
+      const content = [{ type: 'text', text: JSON.stringify(data) }]
+      if (image)
+        content.push({ type: 'image', data: image, mimeType: 'image/jpeg' })
+      out({ id, result: { resultType: 'complete', content } })
+    } catch (e) {
+      out({
+        id,
+        result: {
+          resultType: 'complete',
+          isError: true,
+          content: [{ type: 'text', text: e.message }],
+        },
+      })
+    }
   }
 }

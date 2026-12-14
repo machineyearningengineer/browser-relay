@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
+import { createServer as secureServer } from 'node:https'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { chromium } from 'playwright'
@@ -37,41 +38,66 @@ function checkApproval(dedicated) {
       transaction,
       signedIn = false,
       local
-    const site = createServer(async (req, res) => {
-      res.setHeader('Cache-Control', 'no-store')
-      if (req.method === 'POST') {
-        if (
-          req.headers.origin !== origin ||
-          req.headers['content-type'] !== 'application/json' ||
-          req.url !== local ||
-          !transaction?.available(req.url.slice(prefix.length))
-        )
-          return res.writeHead(410).end()
-        let body = ''
-        for await (const chunk of req) body += chunk
-        response = JSON.parse(body)
-        const ok = await transaction.verify(
-          req.url.slice(prefix.length),
-          response,
-        )
-        return res.writeHead(ok ? 204 : 403).end()
-      }
+    const hold = Promise.withResolvers()
+    const changed = Promise.withResolvers()
+    const secure = process.env.RELAY_TEST_HTTPS === '1'
+    const site = secure
+      ? secureServer({
+          key: readFileSync(join(process.env.HOME, 'site.key')),
+          cert: readFileSync(join(process.env.HOME, 'site.crt')),
+        })
+      : createServer()
+    site
+      .on('request', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method === 'POST') {
+          if (
+            req.headers.origin !== origin ||
+            req.headers['content-type'] !== 'application/json' ||
+            req.url !== local ||
+            !transaction?.available(req.url.slice(prefix.length))
+          )
+            return res.writeHead(410).end()
+          let body = ''
+          for await (const chunk of req) body += chunk
+          response = JSON.parse(body)
+          const ok = await transaction.verify(
+            req.url.slice(prefix.length),
+            response,
+          )
+          return res.writeHead(ok ? 204 : 403).end()
+        }
 
-      if (req.url === '/device.js') {
-        res.setHeader('Content-Type', 'text/javascript')
-        return res.end(
-          readFileSync(new URL('./auth/device.js', import.meta.url)),
-        )
-      }
-      res.setHeader('Content-Type', 'text/html')
-      if (req.url === '/bad')
-        return res.end(
-          '<link rel="browser-relay-approval" href="https://other.invalid/">External',
-        )
-      if (req.url === local) {
-        if (transaction && !transaction.available(req.url.slice(prefix.length)))
-          return res.writeHead(410).end()
-        return res.end(`<h1>Approve this sign-in</h1>
+        if (req.url === '/device.js') {
+          res.setHeader('Content-Type', 'text/javascript')
+          return res.end(
+            readFileSync(new URL('./auth/device.js', import.meta.url)),
+          )
+        }
+        res.setHeader('Content-Type', 'text/html')
+        if (req.url === '/hold') return hold.resolve(res)
+        if (req.url === '/changed') {
+          changed.resolve()
+          return res.end()
+        }
+        if (req.url === '/revocable')
+          return res.end(`<link rel="browser-relay-approval" href="/original"><script>
+          fetch('/hold').then(()=>{
+            document.querySelector('link').href='/replaced'
+            fetch('/changed')
+          })
+        </script>`)
+        if (req.url === '/bad')
+          return res.end(
+            '<link rel="browser-relay-approval" href="https://other.invalid/">External',
+          )
+        if (req.url === local) {
+          if (
+            transaction &&
+            !transaction.available(req.url.slice(prefix.length))
+          )
+            return res.writeHead(410).end()
+          return res.end(`<h1>Approve this sign-in</h1>
           <p>Test account on the remote test browser</p>
           <button disabled>Approve</button>
           <script type="module">
@@ -88,26 +114,28 @@ function checkApproval(dedicated) {
               }
             }
           </script>`)
-      }
-      if (req.url === '/result') {
-        if (req.headers.cookie !== 'sid=' + session)
-          return res.writeHead(403).end()
-        if (transaction?.consume(session)) signedIn = true
-        return res.end(signedIn ? 'Approved' : 'Waiting')
-      }
-      if (req.url !== '/') return res.writeHead(404).end()
-      res.setHeader(
-        'Set-Cookie',
-        'sid=' + session + '; HttpOnly; SameSite=Strict; Path=/',
-      )
-      res.end(
-        '<link rel="browser-relay-approval" href="' +
-          local +
-          '"><h1>Waiting</h1><input id="draft"><p id="instance"></p><script>document.getElementById("instance").textContent=crypto.randomUUID();setInterval(async()=>{document.querySelector("h1").textContent=await (await fetch("/result")).text()},100)</script>',
-      )
-    }).listen(0, 'localhost')
+        }
+        if (req.url === '/result') {
+          if (req.headers.cookie !== 'sid=' + session)
+            return res.writeHead(403).end()
+          if (transaction?.consume(session)) signedIn = true
+          return res.end(signedIn ? 'Approved' : 'Waiting')
+        }
+        if (req.url !== '/') return res.writeHead(404).end()
+        res.setHeader(
+          'Set-Cookie',
+          'sid=' + session + '; HttpOnly; SameSite=Strict; Path=/',
+        )
+        res.end(
+          '<link rel="browser-relay-approval" href="' +
+            local +
+            '"><h1>Waiting</h1><input id="draft"><p id="instance"></p><script>document.getElementById("instance").textContent=crypto.randomUUID();setInterval(async()=>{document.querySelector("h1").textContent=await (await fetch("/result")).text()},100)</script>',
+        )
+      })
+      .listen(0, 'localhost')
     await once(site, 'listening')
-    const origin = 'http://localhost:' + site.address().port
+    const origin =
+      (secure ? 'https' : 'http') + '://localhost:' + site.address().port
     let stop, c, ui, b
     t.after(async () => {
       delete process.env.BROWSER_RELAY_TEST_ORIGIN
@@ -116,10 +144,11 @@ function checkApproval(dedicated) {
       await b?.close()
       await stop?.()
       site.close()
+      site.closeAllConnections()
       rmSync(dir, { recursive: true, force: true })
     })
-    process.env.BROWSER_RELAY_TEST_ORIGIN = origin
-    stop = await serve(dir)
+    if (!secure) process.env.BROWSER_RELAY_TEST_ORIGIN = origin
+    stop = await serve(dir, { engine: secure ? 'full' : 'auto' })
     c = await client(join(dir, 'agent.sock'))
     ui = await viewer(join(dir, 'viewer.sock'))
     b = await chromium.launch({ chromiumSandbox: true })
@@ -269,7 +298,15 @@ function checkApproval(dedicated) {
     })
     assert(result.verified)
     binding.credential = result.registrationInfo.credential
-    transaction = pendingSignIn({ ...binding, id })
+    const saved = []
+    transaction = pendingSignIn({
+      ...binding,
+      id,
+      saveCounter: async (update) => {
+        saved.push(update)
+        return true
+      },
+    })
     assert.equal(signedIn, false)
     await device.getByRole('button', { name: 'Approve' }).click()
     await device.getByText('Signed in', { exact: true }).waitFor()
@@ -278,6 +315,16 @@ function checkApproval(dedicated) {
       data: response,
     })
     assert.equal(replay.status(), 410)
+    assert.equal(saved.length, 1)
+    assert.equal(saved[0].id, binding.credential.id)
+    assert.equal(saved[0].previous, binding.credential.counter)
+    assert.ok(saved[0].next > saved[0].previous)
+    const conflict = pendingSignIn({
+      ...binding,
+      saveCounter: async () => false,
+    })
+    assert.equal(await conflict.verify(conflict.id, response), false)
+    assert.equal(conflict.consume(session), false)
     assert.equal((await device.request.get(origin + '/result')).status(), 403)
     assert.equal((await device.request.get(origin + local)).status(), 410)
     await new Promise((resolve, reject) => {
@@ -331,6 +378,26 @@ function checkApproval(dedicated) {
     assert.equal(await expired.verify(expired.id, response), false)
     const invalid = pendingSignIn({ ...binding, challenge: randomUUID() })
     assert.equal(await invalid.verify(invalid.id, response), false)
+    if (dedicated) {
+      await go(origin + '/revocable')
+      const epoch = (await inspect()).epoch
+      const interrupted = assert.rejects(
+        c.call({ op: 'handoff', epoch, wait: true }),
+        /Controller disconnected/,
+      )
+      await owner.getByText('Paused', { exact: true }).waitFor()
+      const revoked = await approvalClient(join(dir, 'approval.sock'), origin)
+      t.after(revoked.close)
+      ;(await hold.promise).end()
+      await changed.promise
+      await assert.rejects(
+        revoked.open(() => assert.fail('Opened stale invitation')),
+        /changed or expired/,
+      )
+      revoked.close()
+      await interrupted
+      assert.equal((await c.call({ op: 'status' })).mode, 'paused')
+    }
   }
 }
 

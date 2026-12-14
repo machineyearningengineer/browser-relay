@@ -8,10 +8,12 @@ export async function approveSignIn(options, signal) {
   )
     throw Error('Invalid approval context')
 
+  const destination = location.href
   const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options)
   const credential = await navigator.credentials.get({ publicKey, signal })
-  if (!credential) throw Error('Approval cancelled')
-  const result = await fetch(location.href, {
+  if (!credential || location.href !== destination)
+    throw Error('Approval cancelled or page changed')
+  const result = await fetch(destination, {
     method: 'POST',
     mode: 'same-origin',
     redirect: 'error',

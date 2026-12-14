@@ -9,7 +9,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -35,6 +35,7 @@ struct Peer {
     tx: Sender<Message>,
     sent: u64,
     waiting: bool,
+    watch: bool,
 }
 enum Event {
     Join(Id, Peer),
@@ -59,6 +60,7 @@ async fn connection(stream: UnixStream, id: Id, role: Role, events: Sender<Event
                 tx,
                 sent: 0,
                 waiting: false,
+                watch: false,
             },
         ))
         .await?;
@@ -123,6 +125,7 @@ struct Session {
     ops: Vec<String>,
     engine: String,
     slot: Option<usize>,
+    history: VecDeque<V>,
 }
 fn fresh() -> String {
     Uuid::new_v4().to_string()
@@ -160,10 +163,18 @@ impl Session {
             ops,
             engine: "custom".into(),
             slot: None,
+            history: VecDeque::from([json!({"eventId":fresh()})]),
         })
     }
+    fn mode(&self) -> &'static str {
+        match self.control {
+            Control::Agent => "agent",
+            Control::Human(_) => "human",
+            Control::Paused => "paused",
+        }
+    }
     fn status(&self) -> V {
-        json!({"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":match self.control{Control::Agent=>"agent",Control::Human(_)=>"human",Control::Paused=>"paused"},"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
+        json!({"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
     }
     fn send(&mut self, id: Id, msg: Message) {
         if let Some(peer) = self.peers.get_mut(&id)
@@ -209,7 +220,7 @@ impl Session {
         self.notify();
         self.stream()
     }
-    fn change(&mut self, control: Control) -> Result<()> {
+    fn change(&mut self, control: Control, reason: &str) -> Result<()> {
         let marker = self.dir.join("paused");
         if control == Control::Agent {
             if self.last["state"] == "pending" {
@@ -223,7 +234,21 @@ impl Session {
         }
         self.control = control;
         self.driver = None;
-        self.rotate()
+        self.rotate()?;
+        // Retain 64 transitions plus the preceding cursor. No page data or authority.
+        let event = json!({"eventId":fresh(),"time":SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+           "data":{"mode":self.mode(),"reason":reason}});
+        if self.history.len() == 65 {
+            self.history.pop_front();
+        }
+        let message = text(json!({"transition":event}));
+        self.history.push_back(event);
+        for peer in self.peers.values_mut().filter(|p| p.watch) {
+            if peer.tx.try_send(message.clone()).is_err() {
+                peer.tx = mpsc::channel(1).0;
+            }
+        }
+        Ok(())
     }
     fn deliver(&mut self, id: Id) {
         let Some(p) = self.peers.get_mut(&id) else {
@@ -279,7 +304,15 @@ impl Session {
             return Ok(());
         }
         if op == "status" {
-            self.reply(id, key, self.status());
+            let subscribe = !human && a["watch"] == true;
+            if subscribe {
+                p.watch = true;
+            }
+            let mut status = self.status();
+            if subscribe {
+                status["history"] = json!(self.history);
+            }
+            self.reply(id, key, status);
             return Ok(());
         }
         if a["epoch"] != self.epoch {
@@ -288,7 +321,7 @@ impl Session {
         }
         // An approval endpoint has no screen or input access. Only an
         // already parked session can delegate a single invitation.
-        if approver && op == "device_approval" {
+        if approver && op == "device_approval" && self.control != Control::Human(id) {
             if self.control != Control::Paused
                 || self.pending.is_some()
                 || self.parked.is_none()
@@ -297,10 +330,10 @@ impl Session {
                 self.reject(id, key, "A waiting handoff is required");
                 return Ok(());
             }
-            self.change(Control::Human(id))?;
+            self.change(Control::Human(id), "approval")?;
         }
         if human && op == "take" && !matches!(self.control, Control::Human(_)) {
-            self.change(Control::Human(id))?;
+            self.change(Control::Human(id), "takeover")?;
             return Ok(());
         }
         if matches!(op, "device_approval" | "check_resume")
@@ -331,7 +364,7 @@ impl Session {
                 return Ok(());
             }
             if op == "release" {
-                self.change(Control::Agent)?;
+                self.change(Control::Agent, "handback")?;
                 if approver {
                     self.reply(id, key, self.status());
                 }
@@ -358,7 +391,7 @@ impl Session {
                     }
                     self.parked = Some((id, key.clone()));
                 }
-                self.change(Control::Paused)?;
+                self.change(Control::Paused, "handoff")?;
                 if self.parked.is_none() {
                     self.reply(id, key, self.status());
                 }
@@ -475,14 +508,14 @@ impl Session {
                             .get(&owner)
                             .is_some_and(|p| p.role == Role::Approver)
                     {
-                        self.change(Control::Paused)?;
+                        self.change(Control::Paused, "disconnect")?;
                     }
                 }
                 if self.control == Control::Human(id) {
                     if let Some((owner, request)) = self.parked.take() {
                         self.reject(owner, &request, "Controller disconnected. Review the page.");
                     }
-                    self.change(Control::Paused)?
+                    self.change(Control::Paused, "disconnect")?
                 } else if self.driver == Some(id) {
                     self.driver = None;
                     self.rotate()?
@@ -626,10 +659,11 @@ mod tests {
                     tx: send.clone(),
                     sent: 0,
                     waiting: false,
+                    watch: false,
                 },
             ))?;
         }
-        s.change(Control::Paused)?;
+        s.change(Control::Paused, "handoff")?;
         s.request(2, json!({"op":"device_approval","epoch":s.epoch}))?;
         assert_eq!(s.control, Control::Paused);
         s.parked = Some((1, json!(1)));
@@ -659,6 +693,7 @@ mod tests {
                     tx,
                     sent: 0,
                     waiting: false,
+                    watch: false,
                 },
             ))?;
         }
@@ -687,8 +722,8 @@ mod tests {
         s.record("pending")?;
         let mut restarted = Session::new(dir.clone(), tx, vec![])?;
         assert_eq!(restarted.control, Control::Paused);
-        restarted.change(Control::Human(2))?;
-        restarted.change(Control::Agent)?;
+        restarted.change(Control::Human(2), "takeover")?;
+        restarted.change(Control::Agent, "handback")?;
         assert_eq!(restarted.last, json!({"ticket":"unique","state":"unknown"}));
         fs::remove_dir_all(dir)?;
         Ok(())

@@ -28,6 +28,20 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. The SDK uses CSS selectors or @refs in Playwright. Alternate drivers can expose a subset. Read their selector semantics before use.
 
+## MCP Events
+
+The stdio adapter advertises [MCP Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md) through `server/discover` for 2026-07-28. Older clients can keep using `browser_handoff` with `wait: true`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"events/list"}
+{"jsonrpc":"2.0","id":2,"method":"events/stream","params":{"name":"browser.control","cursor":null}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}
+```
+
+Use `events/poll` with the same parameters for periodic checks. Save the cursor and pass it on reconnect. A null cursor starts now. The session keeps 64 changes in memory. A restart or expired cursor returns `truncated: true`. Read status and inspect again before acting.
+
+Each payload contains only `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
+
 ## Luau
 
 `browser-relay luau --session NAME` reads UTF-8 Luau source from stdin and writes one JSON object with a string `result`. Return a string. Install the same version on both ends. The Rust runner uses only the agent socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.

@@ -6,6 +6,7 @@ import { verifyAuthenticationResponse } from '@simplewebauthn/server'
 export function pendingSignIn({
   session,
   credential,
+  saveCounter,
   origin,
   rpID,
   challenge,
@@ -53,6 +54,15 @@ export function pendingSignIn({
           requireUserVerification: true,
         })
         if (!proof.verified || state !== 'checking' || !valid()) return false
+        // A durable store can atomically reject a concurrent credential update.
+        if (saveCounter) {
+          const saved = await saveCounter({
+            id: credential.id,
+            previous: credential.counter,
+            next: proof.authenticationInfo.newCounter,
+          })
+          if (saved !== true || state !== 'checking' || !valid()) return false
+        }
         state = 'approved'
         return true
       } catch {

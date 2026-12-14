@@ -33,13 +33,18 @@ export async function approvalClient(path, site, signal) {
       async open(handler) {
         if (used) throw Error('Invitation already used')
         used = true
-        const current = await c.call({ op: 'status' })
+        const current = await c.call({
+          op: 'device_approval',
+          epoch: result.epoch,
+        })
         if (
           current.mode !== 'human' ||
+          current.approval !== checked.approval ||
+          current.site !== site ||
           current.epoch !== result.epoch ||
           Date.now() >= deadline
         )
-          throw Error('Approval expired')
+          throw Error('Approval changed or expired')
         signal?.throwIfAborted()
         await handler(checked.approval)
         opened = true
