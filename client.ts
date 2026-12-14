@@ -1,18 +1,25 @@
 import { eventChannel, purpose } from './events.js'
+import type { Action, Result } from './protocol.js'
 import { WebSocket } from 'ws'
 import { createInterface } from 'node:readline'
 import { once } from 'node:events'
 
-export function socket(path) {
+export function socket(path: string) {
   return new WebSocket('ws+unix:' + path + ':/')
 }
-export async function client(path, events) {
+export async function client(
+  path: string,
+  events?: ReturnType<typeof eventChannel>,
+) {
   const ws = socket(path)
   await once(ws, 'open')
   let id = 0
-  const calls = new Map()
+  const calls = new Map<
+    number,
+    { resolve: (r: Result) => void; reject: (e: Error) => void }
+  >()
   ws.on('message', (raw) => {
-    const msg = JSON.parse(raw)
+    const msg = JSON.parse(raw.toString())
     if (msg.transition) return events?.transition(msg.transition)
     if (msg.result?.history) events?.seed(msg.result.history)
     const call = calls.get(msg.id)
@@ -30,8 +37,8 @@ export async function client(path, events) {
   })
   return {
     close: () => ws.close(),
-    call: (args) =>
-      new Promise((resolve, reject) => {
+    call: (args: Action) =>
+      new Promise<Result>((resolve, reject) => {
         if (ws.readyState !== WebSocket.OPEN)
           return reject(Error('Disconnected. Check outcome before continuing.'))
         calls.set(++id, { resolve, reject })
@@ -66,7 +73,10 @@ const tools = Object.entries(fields).map(([op, params]) => {
           ...(['handoff', 'screenshot'].includes(op) ? [] : ['ticket']),
           ...params,
         ]
-  const properties = Object.fromEntries(
+  const properties: Record<
+    string,
+    { type: string; description?: string; enum?: string[] }
+  > = Object.fromEntries(
     required.map((k) => [
       k,
       { type: ['x', 'y', 'dy', 'index'].includes(k) ? 'integer' : 'string' },
@@ -107,8 +117,8 @@ const tools = Object.entries(fields).map(([op, params]) => {
     },
   }
 })
-export async function mcp(path) {
-  const out = (msg) => {
+export async function mcp(path: string) {
+  const out = (msg: object) => {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
   }
   const events = eventChannel(out)
@@ -163,13 +173,20 @@ export async function mcp(path) {
       } else out({ id, error: { code: -32601, message: 'Method not found' } })
     }
   } finally {
-    events.close()
+    events.close(false)
     c.close()
   }
-  async function callTool(id, params) {
+  async function callTool(
+    id: import('./protocol.js').Id,
+    params: {
+      name: string
+      arguments?: Record<string, unknown> & { epoch?: string }
+    },
+  ) {
     try {
       const tool = available.find((t) => t.name === params?.name)
-      const args = params?.arguments || {}
+      const args: Record<string, unknown> & { epoch?: string } =
+        params?.arguments || {}
       if (
         !tool ||
         (Object.hasOwn(args, 'wait') && typeof args.wait !== 'boolean') ||
@@ -187,7 +204,10 @@ export async function mcp(path) {
       const epoch =
         op === 'inspect' ? (await c.call({ op: 'status' })).epoch : args.epoch
       const { image, ...data } = await c.call({ ...args, op, epoch })
-      const content = [{ type: 'text', text: JSON.stringify(data) }]
+      const content: (
+        | { type: 'text'; text: string }
+        | { type: 'image'; data: string; mimeType: string }
+      )[] = [{ type: 'text', text: JSON.stringify(data) }]
       if (image)
         content.push({ type: 'image', data: image, mimeType: 'image/jpeg' })
       out({ id, result: { resultType: 'complete', content } })
@@ -197,7 +217,12 @@ export async function mcp(path) {
         result: {
           resultType: 'complete',
           isError: true,
-          content: [{ type: 'text', text: e.message }],
+          content: [
+            {
+              type: 'text',
+              text: e instanceof Error ? e.message : 'Tool failed',
+            },
+          ],
         },
       })
     }

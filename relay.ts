@@ -3,9 +3,9 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 
-const local = (name) => fileURLToPath(new URL(name, import.meta.url))
-export function executable(name) {
-  const path = ['bin/', 'target/release/', 'target/debug/']
+const local = (name: string) => fileURLToPath(new URL(name, import.meta.url))
+export function executable(name: string) {
+  const path = ['../bin/', '../target/release/', '../target/debug/']
     .map((prefix) => local(prefix + name))
     .find(existsSync)
   if (!path)
@@ -14,7 +14,7 @@ export function executable(name) {
 }
 
 export async function serve(
-  dir,
+  dir: string,
   {
     native = false,
     engine = process.env.BROWSER_RELAY_ENGINE || 'auto',

@@ -1,10 +1,35 @@
 // There is no capture loop on idle pages. Keep one pending frame across the
 // Chromium -> driver boundary, and drop superseded frames under backpressure.
-export function media(context, tabs, emit) {
+import type { Tab } from './protocol.js'
+interface Capture {
+  detach(): Promise<void>
+  on(
+    event: 'Page.screencastFrame',
+    listener: (data: { sessionId: number; data: string }) => void,
+  ): unknown
+  send(
+    method: 'Page.screencastFrameAck',
+    params: { sessionId: number },
+  ): Promise<unknown>
+  send(
+    method: 'Page.startScreencast',
+    params: {
+      format: 'jpeg'
+      quality: number
+      maxWidth: number
+      maxHeight: number
+    },
+  ): Promise<unknown>
+}
+export function media<P extends { isClosed(): boolean }>(
+  context: { newCDPSession(page: P): Promise<Capture> },
+  tabs: () => Tab[],
+  emit: (data: object) => void,
+) {
   let version = 0,
-    session,
-    timer
-  return async function reset(page, epoch) {
+    session: Capture | undefined,
+    timer: NodeJS.Timeout | undefined
+  return async function reset(page: P | null | undefined, epoch: string) {
     const id = ++version
     const prev = session
     clearTimeout(timer)
@@ -18,7 +43,7 @@ export function media(context, tabs, emit) {
         return
       }
       session = cdp
-      let latest
+      let latest: string | undefined
       cdp.on('Page.screencastFrame', ({ sessionId, data }) => {
         cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
         if (id !== version) return

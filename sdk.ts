@@ -1,4 +1,5 @@
 // Agent SDK. No automatic reconnect, mutation retry or hidden observation.
+import type { Result, Purpose } from './protocol.js'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { client } from './client.js'
@@ -10,23 +11,31 @@ export async function connect(name = 'default') {
   return {
     status,
     close: c.close,
-    inspect: async (epoch) =>
+    inspect: async (epoch?: string) =>
       c.call({ op: 'inspect', epoch: epoch ?? (await status()).epoch }),
-    act: (snapshot, op, args = {}) =>
+    act: (snapshot: Result, op: string, args: Record<string, unknown> = {}) =>
       c.call({
         ...args,
         op,
         epoch: snapshot.epoch,
-        ticket: snapshot.last.next,
+        ticket: snapshot.last?.next,
       }),
-    handoff: (snapshot, { wait = false } = {}) =>
-      c.call({ op: 'handoff', epoch: snapshot.epoch, wait }),
+    handoff: (
+      snapshot: Result,
+      { wait = false, purpose }: { wait?: boolean; purpose?: Purpose } = {},
+    ) => c.call({ op: 'handoff', epoch: snapshot.epoch, wait, purpose }),
   }
 }
 
 // Trusted caller-side workflows. No code or closure crosses the socket.
 // All calls, including reads, stay bound to the initial control epoch.
-export async function run(name, workflow, { maxSteps = 32, signal } = {}) {
+export async function run<T>(
+  name: string,
+  workflow: (
+    call: (op: string, args?: Record<string, unknown>) => Promise<Result>,
+  ) => Promise<T>,
+  { maxSteps = 32, signal }: { maxSteps?: number; signal?: AbortSignal } = {},
+) {
   if (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > 32)
     throw Error('Expected 1–32 steps')
   signal?.throwIfAborted()
@@ -50,8 +59,8 @@ export async function run(name, workflow, { maxSteps = 32, signal } = {}) {
     allowed.delete('device_approval')
     allowed.delete('check_resume')
     allowed.add('handoff')
-    let current
-    const call = async (op, args = {}) => {
+    let current: Result
+    const call = async (op: string, args: Record<string, unknown> = {}) => {
       signal?.throwIfAborted()
       if (closed || busy || step >= maxSteps)
         throw Error('Workflow closed, busy or out of steps')

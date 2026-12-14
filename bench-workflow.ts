@@ -22,7 +22,7 @@ async function host() {
     console.log(
       'node bench-workflow.js',
       dir + '/agent.sock',
-      site.address().port,
+      (site.address() as import('node:net').AddressInfo).port,
     )
     console.log('Press Enter to stop')
     await once(process.stdin, 'data')
@@ -45,10 +45,10 @@ async function measure(socket, port) {
     const call = async (op, args = {}) =>
       (state = await c.call({ op, epoch, ticket: state?.last?.next, ...args }))
     const initial = await call('inspect')
-    assert.equal(initial.tabs.length, 1)
-    assert.equal(initial.tabs[0].host, 'New tab')
+    assert.equal(initial.tabs!.length, 1)
+    assert.equal(initial.tabs![0].host, 'New tab')
     await call('goto', { url: 'http://127.0.0.1:' + Number(port) + '/' })
-    const times = []
+    const times: number[] = []
     for (let i = -3; i < 30; i++) {
       const start = performance.now()
       await call('inspect')
@@ -56,7 +56,7 @@ async function measure(socket, port) {
       await call('inspect')
       await call('click', { selector: 'button' })
       const data = await call('inspect')
-      assert.ok(data.tree.includes('Done example' + i))
+      assert.ok(data.tree!.includes('Done example' + i))
       if (i >= 0) times.push(performance.now() - start)
     }
     times.sort((a, b) => a - b)
@@ -72,4 +72,4 @@ async function measure(socket, port) {
   }
 }
 if (process.argv.length === 2) await host()
-else await measure(...process.argv.slice(2))
+else await measure(process.argv[2], process.argv[3])

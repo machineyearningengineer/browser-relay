@@ -8,7 +8,18 @@ import { join } from 'node:path'
 import { X509Certificate } from 'node:crypto'
 import { once } from 'node:events'
 
-function checkHost(host) {
+import type { Socket, Server, ListenOptions } from 'node:net'
+import { TLSSocket } from 'node:tls'
+interface Route {
+  dir: string
+  host: string
+  port: number
+  role: string
+  session: string
+  path: string
+}
+type Accept = (s: Socket) => void
+function checkHost(host: string) {
   if (
     !isIPv4(host) ||
     !/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[789]\d|1[01]\d|12[0-7])\.)/.test(
@@ -17,7 +28,7 @@ function checkHost(host) {
   )
     throw Error('Use a private IPv4 address')
 }
-export function identity(dir, host) {
+export function identity(dir: string, host: string) {
   checkHost(host)
   mkdirSync(dir, { mode: 0o700 })
   try {
@@ -51,7 +62,13 @@ export function identity(dir, host) {
     throw Error('Could not create an identity. Use OpenSSL 3 or newer.')
   }
 }
-function settings(dir, host, port, session, role) {
+function settings(
+  dir: string,
+  host: string,
+  port: number,
+  session: string,
+  role: string,
+) {
   checkHost(host)
   if (
     !Number.isInteger(port) ||
@@ -61,7 +78,7 @@ function settings(dir, host, port, session, role) {
     !['agent', 'viewer', 'approval'].includes(role)
   )
     throw Error('Expected private IPv4, port, session and role')
-  const read = (name) => readFileSync(join(dir, name))
+  const read = (name: string) => readFileSync(join(dir, name))
   if (statSync(dir).mode & 0o077 || statSync(join(dir, 'key.pem')).mode & 0o077)
     throw Error('Direct identity requires a private directory and key')
   const ca = read('peer.pem'),
@@ -79,15 +96,16 @@ function settings(dir, host, port, session, role) {
       key: read('key.pem'),
       cert,
       ca,
-      minVersion: 'TLSv1.3',
+      minVersion: 'TLSv1.3' as const,
       rejectUnauthorized: true,
     },
-    trusted: (s) =>
+    trusted: (s: Socket) =>
+      s instanceof TLSSocket &&
       s.authorized &&
       s.getPeerX509Certificate()?.fingerprint256 === peer.fingerprint256,
   }
 }
-function bridge(a, b) {
+function bridge(a: Socket, b: Socket) {
   for (const [s, other] of [
     [a, b],
     [b, a],
@@ -100,14 +118,15 @@ function bridge(a, b) {
   }
 }
 
-async function listen(server, addr) {
-  const peers = new Set()
+async function listen(server: Server, addr: ListenOptions | string) {
+  const peers = new Set<import('node:net').Socket>()
   server.maxConnections = 16
   server.on('connection', (s) => {
     peers.add(s)
     s.once('close', () => peers.delete(s))
   })
-  server.listen(addr)
+  if (typeof addr === 'string') server.listen(addr)
+  else server.listen(addr)
   await once(server, 'listening')
   return () => {
     server.close()
@@ -116,20 +135,36 @@ async function listen(server, addr) {
 }
 
 const established = 'HTTP/1.1 200 Connection Established\r\n\r\n'
-function listener({ tls, route, trusted }, accept) {
+function listener(
+  { tls, route, trusted }: ReturnType<typeof settings>,
+  accept: Accept,
+) {
   const server = createServer(
     { ...tls, requestCert: true, handshakeTimeout: 5000, headersTimeout: 5000 },
     (_, res) => res.writeHead(404).end(),
   )
   server.on('connect', (req, s, head) => {
     s.on('error', () => s.destroy())
-    if (!trusted(s) || req.url !== route || head.length) return s.destroy()
+    if (
+      !(s instanceof TLSSocket) ||
+      !trusted(s) ||
+      req.url !== route ||
+      head.length
+    )
+      return s.destroy()
     s.pause()
     accept(s)
   })
   return server
 }
-function dial({ tls, route, trusted }, host, port, timeout, accept, failed) {
+function dial(
+  { tls, route, trusted }: ReturnType<typeof settings>,
+  host: string,
+  port: number,
+  timeout: number,
+  accept: Accept,
+  failed: () => void,
+) {
   const req = request({
     ...tls,
     host,
@@ -161,7 +196,7 @@ function dial({ tls, route, trusted }, host, port, timeout, accept, failed) {
   req.end()
   return req
 }
-function attach(path, s, respond) {
+function attach(path: string, s: Socket, respond: boolean) {
   const local = connect(path)
   local.on('error', () => s.destroy())
   s.once('close', () => local.destroy())
@@ -178,7 +213,7 @@ export async function share({
   role,
   path,
   outbound = false,
-}) {
+}: Route & { outbound?: boolean }) {
   const cfg = settings(dir, host, port, session, role)
   if (!outbound)
     return listen(
@@ -188,11 +223,11 @@ export async function share({
   // Keep one idle authenticated request. A new viewer always gets a new
   // connection. Reconnecting never replays input or resumes a lost controller.
   cfg.route = 'reverse.' + cfg.route
-  let pending,
-    timer,
+  let pending: ReturnType<typeof dial> | undefined,
+    timer: NodeJS.Timeout | undefined,
     stopped = false,
     delay = 250
-  const active = new Set()
+  const active = new Set<import('node:net').Socket>()
   function offer() {
     if (stopped || pending || active.size >= 16) return
     pending = dial(
@@ -240,7 +275,7 @@ export async function direct({
   role,
   path,
   inbound = false,
-}) {
+}: Route & { inbound?: boolean }) {
   const cfg = settings(dir, host, port, session, role)
   if (!inbound)
     return listen(
@@ -259,9 +294,9 @@ export async function direct({
       path,
     )
   cfg.route = 'reverse.' + cfg.route
-  const devices = new Set(),
-    offers = new Set()
-  function wait(set, s, ms) {
+  const devices = new Set<import('node:net').Socket>(),
+    offers = new Set<import('node:net').Socket>()
+  function wait(set: Set<Socket>, s: Socket, ms: number) {
     set.add(s)
     s.once('close', () => set.delete(s))
     s.on('error', () => s.destroy())

@@ -12,6 +12,19 @@ export function pendingSignIn({
   challenge,
   id = randomUUID(),
   clock = Date.now,
+}: {
+  session: string
+  credential: import('@simplewebauthn/server').WebAuthnCredential
+  saveCounter?: (update: {
+    id: string
+    previous: number
+    next: number
+  }) => Promise<boolean>
+  origin: string
+  rpID: string
+  challenge: string
+  id?: string
+  clock?: () => number
 }) {
   if (!session || !credential?.id || !challenge || !rpID || !origin || !id)
     throw Error('Missing sign-in binding')
@@ -28,13 +41,16 @@ export function pendingSignIn({
   const valid = () => clock() < deadline
   return {
     id,
-    available(request) {
+    available(request: string) {
       return request === id && valid() && state === 'waiting'
     },
     cancel() {
       if (state !== 'consumed') state = 'cancelled'
     },
-    async verify(request, response) {
+    async verify(
+      request: string,
+      response: import('@simplewebauthn/server').AuthenticationResponseJSON,
+    ) {
       if (
         request !== id ||
         !valid() ||
@@ -71,7 +87,7 @@ export function pendingSignIn({
         if (state === 'checking') state = 'cancelled'
       }
     },
-    consume(originalSession) {
+    consume(originalSession: string) {
       if (originalSession !== session || state !== 'approved' || !valid())
         return false
       state = 'consumed'

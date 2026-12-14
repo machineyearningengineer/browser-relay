@@ -40,7 +40,7 @@ const { positionals, values: v } = parseArgs({
   },
 })
 const [cmd] = positionals
-const clean = []
+const clean: Array<() => unknown> = []
 function stop() {
   if (stopping) return
   stopping = true
@@ -164,7 +164,7 @@ async function main() {
   if (network) {
     const { share, direct } = await import('./direct.js')
     const options = {
-      dir: v.peer,
+      dir: v.peer!,
       port: Number(v.port),
       session: v.session,
       role,
@@ -174,7 +174,7 @@ async function main() {
       clean.push(
         await share({
           ...options,
-          host: v.listen || v.direct,
+          host: (v.listen || v.direct)!,
           outbound: !!v.direct,
           path,
         }),
@@ -192,7 +192,7 @@ async function main() {
     clean.push(
       await direct({
         ...options,
-        host: v.listen || v.direct,
+        host: (v.listen || v.direct)!,
         inbound: !!v.listen,
         path,
       }),
@@ -210,7 +210,7 @@ async function main() {
       if (!stopping) stop()
     })
     clean.push(() => terminal.close())
-    const invitation = await approvalClient(path, v.site, signal)
+    const invitation = await approvalClient(path, v.site!, signal)
     clean.push(invitation.close)
     if (
       (await terminal.question(
@@ -344,7 +344,7 @@ async function main() {
     if (stopping || !existsSync(join(tmp, 'ctl')))
       throw Error('SSH forwarding failed')
     if (reverse) {
-      const name = setup.stdout.split('/').pop()
+      const name = setup.stdout.split('/').pop() ?? ''
       if (!/^duplex-[a-zA-Z0-9]{8}$/.test(name))
         throw Error('Bad remote session')
       clean.push(() =>
@@ -352,7 +352,7 @@ async function main() {
           'ssh',
           [
             ...opts,
-            v.ssh,
+            v.ssh!,
             'cd "$HOME/.browser-relay/' +
               name +
               '" && rm -f agent.sock && cd .. && rmdir ' +

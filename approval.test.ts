@@ -38,13 +38,13 @@ function checkApproval(dedicated) {
       transaction,
       signedIn = false,
       local
-    const hold = Promise.withResolvers()
-    const changed = Promise.withResolvers()
+    const hold = Promise.withResolvers<import('node:http').ServerResponse>()
+    const changed = Promise.withResolvers<void>()
     const secure = process.env.RELAY_TEST_HTTPS === '1'
     const site = secure
       ? secureServer({
-          key: readFileSync(join(process.env.HOME, 'site.key')),
-          cert: readFileSync(join(process.env.HOME, 'site.crt')),
+          key: readFileSync(join(process.env.HOME!, 'site.key')),
+          cert: readFileSync(join(process.env.HOME!, 'site.crt')),
         })
       : createServer()
     site
@@ -55,14 +55,14 @@ function checkApproval(dedicated) {
             req.headers.origin !== origin ||
             req.headers['content-type'] !== 'application/json' ||
             req.url !== local ||
-            !transaction?.available(req.url.slice(prefix.length))
+            !transaction?.available(req.url!.slice(prefix.length))
           )
             return res.writeHead(410).end()
           let body = ''
           for await (const chunk of req) body += chunk
           response = JSON.parse(body)
           const ok = await transaction.verify(
-            req.url.slice(prefix.length),
+            req.url!.slice(prefix.length),
             response,
           )
           return res.writeHead(ok ? 204 : 403).end()
@@ -94,7 +94,7 @@ function checkApproval(dedicated) {
         if (req.url === local) {
           if (
             transaction &&
-            !transaction.available(req.url.slice(prefix.length))
+            !transaction.available(req.url!.slice(prefix.length))
           )
             return res.writeHead(410).end()
           return res.end(`<h1>Approve this sign-in</h1>
@@ -135,7 +135,9 @@ function checkApproval(dedicated) {
       .listen(0, 'localhost')
     await once(site, 'listening')
     const origin =
-      (secure ? 'https' : 'http') + '://localhost:' + site.address().port
+      (secure ? 'https' : 'http') +
+      '://localhost:' +
+      (site.address() as import('node:net').AddressInfo).port
     let stop, c, ui, b
     t.after(async () => {
       delete process.env.BROWSER_RELAY_TEST_ORIGIN
@@ -176,7 +178,7 @@ function checkApproval(dedicated) {
       rpID,
       userVerification: 'required',
     })
-    const binding = { session, origin, rpID, challenge: options.challenge }
+
     const id = randomUUID()
     local = prefix + id
     await go(origin)
@@ -282,10 +284,10 @@ function checkApproval(dedicated) {
     const registration = await device.evaluate(
       async (options) =>
         (
-          await navigator.credentials.create({
+          (await navigator.credentials.create({
             publicKey:
               PublicKeyCredential.parseCreationOptionsFromJSON(options),
-          })
+          })) as PublicKeyCredential
         ).toJSON(),
       reg,
     )
@@ -297,8 +299,14 @@ function checkApproval(dedicated) {
       requireUserVerification: true,
     })
     assert(result.verified)
-    binding.credential = result.registrationInfo.credential
-    const saved = []
+    const binding = {
+      session,
+      origin,
+      rpID,
+      challenge: options.challenge,
+      credential: result.registrationInfo.credential,
+    }
+    const saved: { id: string; previous: number; next: number }[] = []
     transaction = pendingSignIn({
       ...binding,
       id,
@@ -327,7 +335,7 @@ function checkApproval(dedicated) {
     assert.equal(conflict.consume(session), false)
     assert.equal((await device.request.get(origin + '/result')).status(), 403)
     assert.equal((await device.request.get(origin + local)).status(), 410)
-    await new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const deadline = Date.now() + 5000
       const poll = () => {
         if (signedIn) return resolve()

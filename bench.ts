@@ -12,7 +12,7 @@ try {
   const sample = async (name, fn) => {
     await fn()
     let bytes = 0,
-      ms = []
+      ms: number[] = []
     for (let i = 0; i < 30; i++) {
       const start = performance.now()
       const v = await fn()
@@ -51,10 +51,10 @@ try {
   frames = bytes = 0
   await page.evaluate(
     () =>
-      new Promise((done) => {
+      new Promise<void>((done) => {
         const start = performance.now()
         const step = () => {
-          document.querySelector('h1').textContent = performance.now()
+          document.querySelector('h1')!.textContent = String(performance.now())
           if (performance.now() - start < 2000) requestAnimationFrame(step)
           else done()
         }

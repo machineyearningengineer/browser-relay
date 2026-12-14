@@ -25,7 +25,9 @@ test(
       res.end(readFileSync('examples/demo.html'))
     }).listen(0, '127.0.0.1')
     await once(site, 'listening')
-    const url = 'http://127.0.0.1:' + site.address().port
+    const url =
+      'http://127.0.0.1:' +
+      (site.address() as import('node:net').AddressInfo).port
     let stop, ui, browser, c, second
     t.after(async () => {
       c?.close()
@@ -126,7 +128,7 @@ test(
         await mobile.evaluate(
           () =>
             document.documentElement.scrollWidth <= innerWidth &&
-            document.querySelector('#preferences').getBoundingClientRect()
+            document.querySelector('#preferences')!.getBoundingClientRect()
               .right <= innerWidth,
         ),
       )
@@ -224,7 +226,9 @@ test(
     const first = await c.call({ op: 'inspect', epoch })
     await c.call({
       op: 'goto',
-      url: 'http://127.0.0.1:' + site.address().port,
+      url:
+        'http://127.0.0.1:' +
+        (site.address() as import('node:net').AddressInfo).port,
       epoch,
       ticket: first.last.next,
     })
@@ -253,12 +257,18 @@ test(
 test('paired device must present a one-use invitation and loses control on revocation', async (t) => {
   const { WebSocket } = await import('ws')
   const { PNG } = await import('pngjs')
-  const { default: decode } = await import('jsqr')
+  const { default: decode } = (await import('jsqr')) as unknown as {
+    default: (
+      pixels: Uint8ClampedArray,
+      w: number,
+      h: number,
+    ) => { data: string }
+  }
   const dir = mkdtempSync('/tmp/br-pair-')
   const stop = await serve(dir)
   const server = createServer().listen(0, '127.0.0.1')
   await once(server, 'listening')
-  const port = server.address().port
+  const port = (server.address() as import('node:net').AddressInfo).port
   await new Promise((r) => server.close(r))
   const origin = 'https://viewer.invalid'
   let ui, b
@@ -281,7 +291,9 @@ test('paired device must present a one-use invitation and loses control on revoc
       'base64',
     ),
   )
-  const url = new URL(decode(png.data, png.width, png.height).data)
+  const url = new URL(
+    decode(new Uint8ClampedArray(png.data), png.width, png.height).data,
+  )
   assert.equal(url.origin, origin)
   const pair = () =>
     new WebSocket('ws://127.0.0.1:' + port, {
@@ -291,7 +303,7 @@ test('paired device must present a one-use invitation and loses control on revoc
   let resume, epoch
   mobile.on('message', (data, binary) => {
     if (binary) return
-    const msg = JSON.parse(data)
+    const msg = JSON.parse(data.toString())
     if (msg.paired) resume = msg.paired
     if (msg.mode === 'agent' && !epoch) {
       epoch = msg.epoch
@@ -334,7 +346,10 @@ test(
       )
     }).listen(0, '127.0.0.1')
     await once(site, 'listening')
-    const url = 'http://127.0.0.1:' + site.address().port + '/'
+    const url =
+      'http://127.0.0.1:' +
+      (site.address() as import('node:net').AddressInfo).port +
+      '/'
     let stop, ui, b, c
     t.after(async () => {
       c?.close()

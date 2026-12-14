@@ -27,10 +27,10 @@ test(
     })
     await once(human, 'open')
     const change = (op, epoch) =>
-      new Promise((resolve) => {
+      new Promise<{ epoch: string }>((resolve) => {
         const listen = (raw, binary) => {
           if (binary) return
-          const s = JSON.parse(raw)
+          const s = JSON.parse(raw.toString())
           if (
             s.mode === (op === 'take' ? 'human' : 'agent') &&
             s.epoch !== epoch
