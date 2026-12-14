@@ -6,7 +6,8 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { chromium } from 'playwright'
+import { launchViewer, chrome, rect, visible, viewerClock } from './probes.js'
+import { setTimeout as delay } from 'node:timers/promises'
 import { serve } from './relay.js'
 import { client } from './client.js'
 import { viewer } from './view.js'
@@ -50,7 +51,7 @@ test(
       /Stale ticket/,
     )
     const snapshot = await call('inspect')
-    const ref = snapshot.tree.match(/textbox .*?ref=([a-z0-9]+)/)[1]
+    const ref = snapshot.tree.match(/@(e[0-9]+) textbox/)[1]
     await call('fill', {
       selector: '@' + ref,
       text: 'Alex',
@@ -59,71 +60,76 @@ test(
     second = await client(agent)
     await assert.rejects(second.call({ op: 'inspect', epoch }), /occupied/)
     ui = await viewer(screen)
-    browser = await chromium.launch({ chromiumSandbox: true })
-    const page = await browser.newPage({
-      viewport: { width: 1000, height: 860 },
-    })
+    browser = await launchViewer()
+    const page = await browser.newPage()
+    await page.setViewport({ width: 1000, height: 860 })
     page.setDefaultTimeout(5000)
-    const mobile = await browser.newPage({
-      viewport: { width: 390, height: 844 },
-    })
+    const mobile = await browser.newPage()
+    await mobile.setViewport({ width: 390, height: 844 })
     mobile.setDefaultTimeout(5000)
     for (const p of [page, mobile]) {
       await p.goto('file://' + ui.file)
-      await p.waitForSelector('#shade', { state: 'hidden' })
+      await p.waitForSelector('#shade', { hidden: true })
       assert.equal(
         await p.evaluate(() => document.body.scrollWidth <= innerWidth),
         true,
       )
     }
-    const stage = await page.locator('canvas').boundingBox()
+    const stage = await rect(page, 'canvas')
     assert.equal(
-      await page.locator('header').evaluate((el) => el.offsetHeight),
+      await page.evaluate(() => document.querySelector('header')!.offsetHeight),
       52,
     )
-    await page.waitForTimeout(250)
+    await delay(250)
     if (process.env.PROOF)
       await page.screenshot({ path: process.env.PROOF + '/watch.png' })
-    await page
-      .locator('canvas')
-      .click({ position: { x: stage.width * 0.25, y: stage.height * 0.65 } })
-    await page.getByText('You have control').waitFor()
-    await page.waitForSelector('#shade', { state: 'hidden' })
-    await mobile.getByText('Another viewer has control').waitFor()
-    assert.deepEqual(await page.locator('canvas').boundingBox(), stage)
+    await page.mouse.click(
+      stage.x + stage.width * 0.25,
+      stage.y + stage.height * 0.65,
+    )
+    await visible(page, 'You have control')
+    await page.waitForSelector('#shade', { hidden: true })
+    await visible(mobile, 'Another viewer has control')
+    assert.deepEqual(await rect(page, 'canvas'), stage)
     assert.equal(stage.y, 52)
-    assert.equal(await page.locator('#typing').isVisible(), false)
-    await page.locator('#site').click()
-    await page.getByRole('textbox', { name: 'Web address' }).waitFor()
+    assert.equal(
+      await page.evaluate(() =>
+        document.querySelector('#typing')!.checkVisibility(),
+      ),
+      false,
+    )
+    await page.click('#site')
+    await page.waitForSelector('#tools input', { visible: true })
     await page.keyboard.press('Escape')
     await assert.rejects(call('screenshot'))
     await assert.rejects(call('click', { selector: 'button' }))
     assert.equal(sends, 0)
-    const rect = await page.locator('canvas').boundingBox()
+    const area = await rect(page, 'canvas')
     await page.mouse.click(
-      rect.x + rect.width * 0.39,
-      rect.y + rect.height * 0.55,
+      area.x + area.width * 0.39,
+      area.y + area.height * 0.55,
     )
     await page.keyboard.type(' Chen')
     await page.mouse.click(
-      rect.x + rect.width * 0.25,
-      rect.y + rect.height * 0.65,
+      area.x + area.width * 0.25,
+      area.y + area.height * 0.65,
     )
     await new Promise((r) => setTimeout(r, 500))
     assert.equal(sends, 1)
     if (process.env.PROOF)
       await page.screenshot({ path: process.env.PROOF + '/drive.png' })
     await page.close()
-    await mobile.getByText('Paused', { exact: true }).waitFor()
+    await visible(mobile, 'Paused')
     await assert.rejects(
       second.call({ op: 'inspect', epoch: (await call('status')).epoch }),
     )
-    await mobile.getByText('Take control', { exact: true }).click()
-    await mobile.getByText('You have control').waitFor()
-    await mobile.locator('#keyboard').click()
-    await mobile.locator('#typing input').fill('temporary')
+    await mobile.click('#control')
+    await visible(mobile, 'You have control')
+    await mobile.click('#keyboard')
+    await mobile.click('#typing input')
+    await mobile.keyboard.type('temporary')
     for (const width of [320, 390, 568, 768]) {
-      await mobile.setViewportSize({ width, height: width === 568 ? 320 : 844 })
+      await mobile.setViewport({ width, height: width === 568 ? 320 : 844 })
       assert.ok(
         await mobile.evaluate(
           () =>
@@ -135,9 +141,9 @@ test(
     }
     await mobile.keyboard.press('Escape')
     for (const width of [320, 390, 568, 768, 1000]) {
-      await mobile.setViewportSize({ width, height: width === 568 ? 320 : 844 })
-      await mobile.locator('#preferences').click()
-      const box = async (selector) => mobile.locator(selector).boundingBox()
+      await mobile.setViewport({ width, height: width === 568 ? 320 : 844 })
+      await mobile.click('#preferences')
+      const box = async (selector) => rect(mobile, selector)
       const action = await box('#control'),
         trigger = await box('#preferences'),
         menu = await box('#modes'),
@@ -151,8 +157,8 @@ test(
       assert.ok(menu.y >= trigger.y + trigger.height && menu.x >= 8)
       await mobile.keyboard.press('Escape')
     }
-    await mobile.getByText('Hand back', { exact: true }).click()
-    await mobile.getByText('Agent control').waitFor()
+    await mobile.click('#control')
+    await visible(mobile, 'Agent control')
     await assert.rejects(call('click', { selector: 'button' }))
     const fresh = (await call('status')).epoch
     await assert.rejects(
@@ -163,7 +169,7 @@ test(
     assert.match(data.tree, /Sent/)
     assert.equal(sends, 1)
     await second.call({ op: 'handoff', epoch: fresh })
-    await mobile.getByText('Paused', { exact: true }).waitFor()
+    await visible(mobile, 'Paused')
     await stop()
     stop = await serve(dir)
     const again = await client(agent)
@@ -198,13 +204,13 @@ test(
 )
 
 test(
-  'alternate Puppeteer executable shares the same owner checks, action contract and viewer',
+  'alternate driver executable shares the same owner checks, action contract and viewer',
   { timeout: 30000 },
   async (t) => {
     const dir = mkdtempSync('/tmp/relay-swap-')
     const stop = await serve(dir, {
-      executablePath: chromium.executablePath(),
-      driver: join(process.cwd(), 'examples/puppeteer.js'),
+      executablePath: chrome,
+      driver: join(process.cwd(), 'examples/reader.js'),
     })
     let c, ui, browser
     t.after(async () => {
@@ -216,7 +222,7 @@ test(
     })
     c = await client(join(dir, 'agent.sock'))
     ui = await viewer(join(dir, 'viewer.sock'))
-    browser = await chromium.launch({ chromiumSandbox: true })
+    browser = await launchViewer()
     const site = createServer((_, res) =>
       res.end('<button>Continue</button>'),
     ).listen(0, '127.0.0.1')
@@ -236,12 +242,12 @@ test(
     const page = await browser.newPage()
     page.setDefaultTimeout(5000)
     await page.goto('file://' + ui.file)
-    await page.waitForSelector('#shade', { state: 'hidden' })
-    await page.locator('#control').click()
-    await page.getByText('You have control').waitFor()
+    await page.waitForSelector('#shade', { hidden: true })
+    await page.click('#control')
+    await visible(page, 'You have control')
     await assert.rejects(c.call({ op: 'inspect', epoch }))
-    await page.locator('#control').click()
-    await page.getByText('Agent control').waitFor()
+    await page.click('#control')
+    await visible(page, 'Agent control')
     assert.match(
       (
         await c.call({
@@ -279,15 +285,19 @@ test('paired device must present a one-use invitation and loses control on revoc
     rmSync(dir, { recursive: true, force: true })
   })
   ui = await viewer(join(dir, 'viewer.sock'), undefined, { origin, port })
-  b = await chromium.launch({ chromiumSandbox: true })
+  b = await launchViewer()
   const desktop = await b.newPage()
   desktop.setDefaultTimeout(6000)
   await desktop.goto('file://' + ui.file)
-  await desktop.locator('#pair').click()
-  await desktop.locator('dialog img').waitFor()
+  await desktop.click('#pair')
+  await desktop.waitForSelector('dialog img', { visible: true })
   const png = PNG.sync.read(
     Buffer.from(
-      (await desktop.locator('dialog img').getAttribute('src')).split(',')[1],
+      (
+        await desktop.evaluate(() =>
+          document.querySelector('dialog img')!.getAttribute('src'),
+        )
+      ).split(',')[1],
       'base64',
     ),
   )
@@ -312,14 +322,14 @@ test('paired device must present a one-use invitation and loses control on revoc
   })
   await once(mobile, 'open')
   mobile.send(url.hash.slice(1))
-  await desktop.getByText('Another viewer has control').waitFor()
+  await visible(desktop, 'Another viewer has control')
   assert.ok(resume)
   const replay = pair()
   await once(replay, 'open')
   replay.send(url.hash.slice(1))
   assert.equal((await once(replay, 'close'))[0], 4003)
-  await desktop.locator('#revoke').click()
-  await desktop.getByText('Paused', { exact: true }).waitFor()
+  await desktop.click('#revoke')
+  await visible(desktop, 'Paused')
   const revoked = pair()
   await once(revoked, 'open')
   revoked.send(resume)
@@ -377,39 +387,26 @@ test(
     }
     await navigate()
     ui = await viewer(join(dir, 'viewer.sock'))
-    b = await chromium.launch({ chromiumSandbox: true })
-    const p = await b.newPage({
-      viewport: { width: 920, height: 627 },
-      ...(process.env.RECORD
-        ? {
-            recordVideo: {
-              dir: process.env.RECORD,
-              size: { width: 920, height: 628 },
-            },
-          }
-        : {}),
-    })
-    const show = async () => {
-      if (process.env.RECORD) await p.waitForTimeout(850)
-    }
+    b = await launchViewer()
+    const p = await b.newPage()
+    await p.setViewport({ width: 920, height: 627 })
+    const show = async () => {}
     p.setDefaultTimeout(3000)
-    const now = new Date('2026-01-01T01:00:00Z')
-    await p.clock.install({ time: now })
-    await p.clock.pauseAt(new Date(+now + 10000))
+    const advance = await viewerClock(p)
     await p.goto('file://' + ui.file)
-    const ready = () => p.locator('#shade').waitFor({ state: 'hidden' })
+    const ready = () => p.waitForSelector('#shade', { hidden: true })
     const mode = async (name) => {
       await ready()
-      await p.locator('#preferences').click()
+      await p.click('#preferences')
       if (process.env.PROOF && name === 'automatic')
         await p.screenshot({ path: process.env.PROOF + '/modes.png' })
       await show()
-      await p.locator('input[value=' + name + ']').check()
+      await p.click('input[value=' + name + ']')
     }
     const take = async () => {
       await ready()
-      await p.locator('canvas').click()
-      await p.getByText('You have control', { exact: true }).waitFor()
+      await p.click('canvas')
+      await visible(p, 'You have control')
       await ready()
     }
     await ready()
@@ -417,11 +414,13 @@ test(
     hold = Promise.withResolvers()
     const loading = navigate()
     try {
-      await p.locator('#stage[data-agent=busy]').waitFor()
+      await p.waitForSelector('#stage[data-agent=busy]', { visible: true })
       assert.equal(
-        await p
-          .locator('#stage')
-          .evaluate((el) => getComputedStyle(el, '::after').opacity),
+        await p.evaluate(
+          () =>
+            getComputedStyle(document.querySelector('#stage')!, '::after')
+              .opacity,
+        ),
         '1',
       )
       await show()
@@ -429,48 +428,70 @@ test(
       hold.resolve()
       await loading
     }
-    await p.locator('#stage[data-agent=idle]').waitFor()
+    await p.waitForSelector('#stage[data-agent=idle]', { visible: true })
     await show()
     await mode('manual')
-    await p.locator('canvas').click()
-    await p.locator('#control').click()
-    await p.getByText('You have control', { exact: true }).waitFor()
-    assert.equal(await p.locator('#stage').getAttribute('data-agent'), null)
-    await p.clock.fastForward(50000)
-    assert.equal(await p.locator('#idle').isVisible(), false)
-    await p.locator('#control').click()
-    await p.getByText('Agent control', { exact: true }).waitFor()
+    await p.click('canvas')
+    await p.click('#control')
+    await visible(p, 'You have control')
+    assert.equal(
+      await p.evaluate(() =>
+        document.querySelector('#stage')!.getAttribute('data-agent'),
+      ),
+      null,
+    )
+    await advance(50000)
+    assert.equal(
+      await p.evaluate(() =>
+        document.querySelector('#idle')!.checkVisibility(),
+      ),
+      false,
+    )
+    await p.click('#control')
+    await visible(p, 'Agent control')
     await mode('assisted')
     await show()
     await take()
-    await p.clock.fastForward(29000)
-    await p.locator('canvas').dispatchEvent('wheel', { deltaY: 8 })
-    await p.clock.fastForward(29000)
-    assert.equal(await p.locator('#idle').isVisible(), false)
-    await p.clock.fastForward(1100)
-    await p.getByText('Still working?').waitFor()
+    await advance(29000)
+    await p.evaluate(() =>
+      document
+        .querySelector('canvas')!
+        .dispatchEvent(new WheelEvent('wheel', { deltaY: 8 })),
+    )
+    await advance(29000)
+    assert.equal(
+      await p.evaluate(() =>
+        document.querySelector('#idle')!.checkVisibility(),
+      ),
+      false,
+    )
+    await advance(1100)
+    await visible(p, 'Still working?')
     if (process.env.PROOF)
       await p.screenshot({ path: process.env.PROOF + '/reminder.png' })
     await show()
-    await p.locator('#stay').click()
+    await p.click('#stay')
     assert.equal((await status()).mode, 'human')
-    await p.locator('#control').click()
-    await p.getByText('Agent control', { exact: true }).waitFor()
+    await p.click('#control')
+    await visible(p, 'Agent control')
     await mode('automatic')
     await show()
     await take()
-    await p.clock.fastForward(30001)
-    await p.getByText('Handing back in 10s').waitFor()
-    await p.locator('canvas').dispatchEvent('wheel', { deltaY: 9 })
-    await p.clock.fastForward(11000)
+    await advance(30001)
+    await visible(p, 'Handing back in 10s')
+    await p.evaluate(() =>
+      document
+        .querySelector('canvas')!
+        .dispatchEvent(new WheelEvent('wheel', { deltaY: 9 })),
+    )
+    await advance(11000)
     assert.equal((await status()).mode, 'human')
-    await p.clock.fastForward(20000)
-    await p.getByText('Handing back in 10s').waitFor()
+    await advance(20000)
+    await visible(p, 'Handing back in 10s')
     for (let i = 0; i < 10; i++) {
-      if (process.env.RECORD) await p.waitForTimeout(240)
-      await p.clock.runFor(1000)
+      await advance(1000)
     }
-    await p.getByText('Agent control', { exact: true }).waitFor()
+    await visible(p, 'Agent control')
     await assert.rejects(
       c.call({ op: 'back', epoch: (await status()).epoch }),
       /Inspect/,
@@ -479,10 +500,10 @@ test(
     sensitive = true
     await navigate()
     await take()
-    await p.clock.fastForward(30001)
-    await p.getByText('Hand back manually when ready.').waitFor()
+    await advance(30001)
+    await visible(p, 'Hand back manually when ready.')
     await show()
-    await p.clock.fastForward(60000)
+    await advance(60000)
     assert.equal((await status()).mode, 'human')
   },
 )

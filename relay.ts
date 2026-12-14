@@ -19,18 +19,17 @@ export async function serve(
     native = false,
     engine = process.env.BROWSER_RELAY_ENGINE || 'auto',
     uploads = '',
-    executablePath = '',
-    driver = process.env.BROWSER_RELAY_DRIVER || local('driver.js'),
+    executablePath = process.env.BROWSER_RELAY_CHROMIUM || '',
+    driver = process.env.BROWSER_RELAY_DRIVER || 'auto',
   } = {},
 ) {
+  if (driver === 'auto' || driver === 'cdp') driver = local('cdp.js')
   if (
-    !['shell', 'full', 'auto'].includes(engine) ||
+    !['auto', 'shell', 'full'].includes(engine) ||
     (engine !== 'auto' &&
-      (native || executablePath || driver !== local('driver.js')))
+      (native || executablePath || driver !== local('cdp.js')))
   )
-    throw Error(
-      'Engine selection requires the bundled Playwright driver without overrides',
-    )
+    throw Error('Invalid engine or driver combination')
   const binary = executable('browser-relay-core')
   const child = spawn(binary, [dir, driver, uploads, executablePath], {
     env: {

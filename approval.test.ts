@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 import { createServer as secureServer } from 'node:https'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
-import { chromium } from 'playwright'
+import { launchViewer, visible } from './probes.js'
 import {
   generateRegistrationOptions,
   verifyRegistrationResponse,
@@ -153,13 +153,13 @@ function checkApproval(dedicated) {
     stop = await serve(dir, { engine: secure ? 'full' : 'auto' })
     c = await client(join(dir, 'agent.sock'))
     ui = await viewer(join(dir, 'viewer.sock'))
-    b = await chromium.launch({ chromiumSandbox: true })
+    b = await launchViewer()
     const owner = await b.newPage(),
       other = await b.newPage()
     for (const p of [owner, other]) {
       p.setDefaultTimeout(6000)
       await p.goto('file://' + ui.file)
-      await p.locator('#control:enabled').waitFor()
+      await p.waitForSelector('#control:enabled', { visible: true })
     }
     const inspect = async () =>
       c.call({ op: 'inspect', epoch: (await c.call({ op: 'status' })).epoch })
@@ -169,11 +169,11 @@ function checkApproval(dedicated) {
       await inspect()
     }
     await go(origin + '/bad')
-    await owner.locator('#control').click()
-    await owner.locator('#device').click()
-    await owner.getByText(/no compatible approval/).waitFor()
-    await owner.locator('#control').click()
-    await owner.getByText('Agent control', { exact: true }).waitFor()
+    await owner.click('#control')
+    await owner.click('#device')
+    await visible(owner, 'no compatible approval')
+    await owner.click('#control')
+    await visible(owner, 'Agent control')
     const options = await generateAuthenticationOptions({
       rpID,
       userVerification: 'required',
@@ -197,7 +197,7 @@ function checkApproval(dedicated) {
       epoch: (await c.call({ op: 'status' })).epoch,
       wait: true,
     })
-    await owner.getByText('Paused', { exact: true }).waitFor()
+    await visible(owner, 'Paused')
     let endpoint, device
     if (dedicated) {
       const path = join(dir, 'approval.sock')
@@ -230,21 +230,25 @@ function checkApproval(dedicated) {
         endpoint.open(() => {}),
         /already used/,
       )
-      await other.getByText('Another viewer has control').waitFor()
+      await visible(other, 'Another viewer has control')
     } else {
-      await owner.locator('#control').click()
-      await owner.locator('#device').click()
-      await owner.locator('#approval a').waitFor()
+      await owner.click('#control')
+      await owner.click('#device')
+      await owner.waitForSelector('#approval a', { visible: true })
       await owner.keyboard.press('Escape')
       assert.equal(
-        await owner.locator('#approval a').getAttribute('href'),
+        await owner.evaluate(() =>
+          document.querySelector('#approval a')!.getAttribute('href'),
+        ),
         null,
       )
-      await owner.locator('#device').click()
-      await owner.locator('#approval a').waitFor()
-      await other.getByText('Another viewer has control').waitFor()
+      await owner.click('#device')
+      await owner.waitForSelector('#approval a', { visible: true })
+      await visible(other, 'Another viewer has control')
       assert.equal(
-        await other.locator('#approval a').getAttribute('href'),
+        await other.evaluate(() =>
+          document.querySelector('#approval a')!.getAttribute('href'),
+        ),
         null,
       )
       await assert.rejects(
@@ -254,13 +258,13 @@ function checkApproval(dedicated) {
         }),
       )
       ;[device] = await Promise.all([
-        owner.waitForEvent('popup'),
-        owner.locator('#approval a').click(),
+        b.popup(owner),
+        owner.click('#approval a'),
       ])
     }
-    await device.getByText('Approve this sign-in').waitFor()
-    assert.equal(device.url(), origin + local)
-    const auth = await device.context().newCDPSession(device)
+    await visible(device, 'Approve this sign-in')
+    assert.equal(await device.evaluate(() => location.href), origin + local)
+    const auth = device
     await auth.send('WebAuthn.enable')
     await auth.send('WebAuthn.addVirtualAuthenticator', {
       options: {
@@ -316,13 +320,14 @@ function checkApproval(dedicated) {
       },
     })
     assert.equal(signedIn, false)
-    await device.getByRole('button', { name: 'Approve' }).click()
-    await device.getByText('Signed in', { exact: true }).waitFor()
-    const replay = await device.request.post(origin + local, {
-      headers: { Origin: origin },
-      data: response,
+    await device.click('button')
+    await visible(device, 'Signed in')
+    const replay = await fetch(origin + local, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(response),
     })
-    assert.equal(replay.status(), 410)
+    assert.equal(replay.status, 410)
     assert.equal(saved.length, 1)
     assert.equal(saved[0].id, binding.credential.id)
     assert.equal(saved[0].previous, binding.credential.counter)
@@ -333,8 +338,8 @@ function checkApproval(dedicated) {
     })
     assert.equal(await conflict.verify(conflict.id, response), false)
     assert.equal(conflict.consume(session), false)
-    assert.equal((await device.request.get(origin + '/result')).status(), 403)
-    assert.equal((await device.request.get(origin + local)).status(), 410)
+    assert.equal((await fetch(origin + '/result')).status, 403)
+    assert.equal((await fetch(origin + local)).status, 410)
     await new Promise<void>((resolve, reject) => {
       const deadline = Date.now() + 5000
       const poll = () => {
@@ -345,8 +350,8 @@ function checkApproval(dedicated) {
       poll()
     })
     if (dedicated) await endpoint.handBack()
-    else await owner.locator('#control').click()
-    await owner.getByText('Agent control', { exact: true }).waitFor()
+    else await owner.click('#control')
+    await visible(owner, 'Agent control')
     const resumed = await parked
     assert.equal(resumed.mode, 'agent')
     await assert.rejects(
@@ -393,7 +398,7 @@ function checkApproval(dedicated) {
         c.call({ op: 'handoff', epoch, wait: true }),
         /Controller disconnected/,
       )
-      await owner.getByText('Paused', { exact: true }).waitFor()
+      await visible(owner, 'Paused')
       const revoked = await approvalClient(join(dir, 'approval.sock'), origin)
       t.after(revoked.close)
       ;(await hold.promise).end()

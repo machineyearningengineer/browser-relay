@@ -1,19 +1,21 @@
 # Install Browser Relay
 
-Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install the Chromium system dependencies for your distribution if needed.
+Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install Chrome or Chromium. For a custom location, set `BROWSER_RELAY_FULL` to the executable. The optional headless shell uses `BROWSER_RELAY_SHELL`.
 
 ```sh
 git clone https://github.com/machineyearningengineer/browser-relay
 cd browser-relay
 npm ci
 npm run build
-npx playwright install chromium
 cargo build --locked --release
-mkdir -p "$HOME/.local/bin"
-ln -s "$PWD/dist/cli.js" "$HOME/.local/bin/browser-relay"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share"
+npm run package -- "$HOME/.local/share/browser-relay"
+ln -s "$HOME/.local/share/browser-relay/dist/cli.js" "$HOME/.local/bin/browser-relay"
 export PATH="$HOME/.local/bin:$PATH"
 browser-relay serve --session demo
 ```
+
+The package destination must be new. It contains the runtime and production dependencies. Browser binaries stay separate.
 
 Leave the server running. In a second terminal run `browser-relay view --session demo`. Click the stream once to take control, then use the hostname to navigate. Choose **Hand back** when finished. The [handoff guide](HANDOFF.md) covers manual, assisted and automatic modes. The server keeps a private profile under `~/.browser-relay/demo`. Use a different name for each independent session.
 
@@ -73,9 +75,13 @@ Handoff waits for a person to take control and explicitly return it. The script 
 
 Takeover and handback keep the original process, document, cookies and unfinished form. A restart can lose open tabs, draft text and session storage. Keep a workflow on one browser until it finishes.
 
-On first launch, `serve --engine auto` picks full Chromium for `jobs`, names beginning with `jobs-`, upload sessions and headed windows. Other sessions use Chromium headless shell. Auto remembers the last successful selection. A headed window requires full Chromium. Choose `--engine full` for a new interactive workflow or `--engine shell` for headless work. The shell still runs a renderer. `--passkeys` selects installed Chrome with a separate profile.
+On first launch, `serve --engine auto` picks full Chromium for `jobs`, names beginning with `jobs-`, upload sessions and headed windows. Other sessions prefer the headless shell when installed and otherwise use full Chromium. Auto remembers the last successful selection. A headed window requires full Chromium. Choose `--engine full` for a new interactive workflow or `--engine shell` for headless work. The shell still runs a renderer. `--passkeys` selects installed Chrome with a separate profile.
 
 Run `browser-relay status --session demo` to see the engine and slot. The default limit is four simultaneous sessions per user. To change it, stop the services, put an integer from 1 through 256 in `~/.browser-relay/max-sessions` and restart. Excess launches fail without closing existing tabs. [Session storage and limits](DESIGN.md#budget-for-persistent-sessions) explains compatibility.
+
+## Watch in your terminal
+
+Run `browser-relay list` on the host to find running sessions. In Kitty, Ghostty, iTerm2 or WezTerm, run `browser-relay terminal --session demo`. Add `--ssh user@host` for a remote browser. Press Ctrl-T to take control, click and type, then Ctrl-G to hand back. Ctrl-C exits. Disconnecting while in control pauses the session. Use the web viewer for tab selection and device approval.
 
 ## Where the browser runs
 

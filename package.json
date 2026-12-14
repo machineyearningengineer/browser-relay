@@ -11,11 +11,13 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc && cp viewer.html dist/ && cp examples/demo.html dist/examples/ && chmod +x dist/cli.js dist/driver.js dist/examples/puppeteer.js",
-    "test": "npm run build && tsc -p tsconfig.test.json && cd dist && node --test"
+    "package": "sh scripts/package.sh",
+    "build": "tsc && cp viewer.html dist/ && cp examples/demo.html dist/examples/ && chmod +x dist/cli.js dist/cdp.js dist/examples/reader.js",
+    "test": "npm run build && tsc -p tsconfig.test.json && cd dist && node --test",
+    "browsers": "sh scripts/browsers.sh"
   },
   "dependencies": {
-    "playwright": "1.66.0",
+    "jpeg-js": "0.4.4",
     "qrcode": "1.5.4",
     "ws": "8.23.2"
   },
@@ -25,9 +27,9 @@
     "@types/pngjs": "^6.0.5",
     "@types/qrcode": "^1.5.6",
     "@types/ws": "^8.18.2",
+    "devtools-protocol": "0.0.1734725",
     "jsqr": "1.4.0",
     "pngjs": "7.0.0",
-    "puppeteer-core": "26.1.0",
     "typescript": "~6.0.3"
   }
 }
