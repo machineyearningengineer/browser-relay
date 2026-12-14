@@ -31,20 +31,3 @@ export function approvalURL(
     return
   }
 }
-
-export async function discoverApproval(page: import('playwright').Page) {
-  const before = page.url()
-  const links = page.locator('head > link[rel="browser-relay-approval"]')
-  const href = await links.evaluateAll((nodes) =>
-    nodes.length === 1 ? nodes[0].getAttribute('href') : null,
-  )
-  if (page.url() === before) {
-    const invitation = approvalURL(
-      before,
-      href,
-      process.env.BROWSER_RELAY_TEST_ORIGIN,
-    )
-    if (invitation) return invitation
-  }
-  return { unavailable: true }
-}

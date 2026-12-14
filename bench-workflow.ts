@@ -18,6 +18,16 @@ async function host() {
   let stop
   try {
     await once(site, 'listening')
+    if (process.argv[2] === '--local') {
+      const start = performance.now()
+      stop = await serve(dir)
+      console.log(JSON.stringify({ startupMs: performance.now() - start }))
+      await measure(
+        dir + '/agent.sock',
+        String((site.address() as import('node:net').AddressInfo).port),
+      )
+      return
+    }
     stop = await serve(dir)
     console.log(
       'node bench-workflow.js',
@@ -71,5 +81,5 @@ async function measure(socket, port) {
     c.close()
   }
 }
-if (process.argv.length === 2) await host()
+if (process.argv.length === 2 || process.argv[2] === '--local') await host()
 else await measure(process.argv[2], process.argv[3])

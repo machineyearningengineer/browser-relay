@@ -1,0 +1,198 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+  symlinkSync,
+} from 'node:fs'
+import { join } from 'node:path'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { chrome } from './probes.js'
+import { serve } from './relay.js'
+import { socket } from './client.js'
+import { connect, sessions } from './sdk.js'
+import { input, pixels } from './terminal.js'
+import type { Status } from './protocol.js'
+import type { WebSocket } from 'ws'
+
+async function state(ws: WebSocket, mode: string) {
+  for (;;) {
+    const [raw, binary] = await once(ws, 'message', {
+      signal: AbortSignal.timeout(3500),
+    })
+    if (!binary) {
+      const msg = JSON.parse(raw.toString())
+      if (msg.mode === mode) return msg
+    }
+  }
+}
+test(
+  'CDP session reconnects, validates targets and keeps one human owner',
+  { timeout: 20000 },
+  async (t) => {
+    const home = mkdtempSync('/tmp/br-cdp-'),
+      dir = join(home, '.browser-relay', 'demo')
+    mkdirSync(dir, { recursive: true })
+    const old = process.env.HOME
+    const site = createServer((req, res) =>
+      res
+        .writeHead(200, { 'Content-Type': 'text/html' })
+        .end(
+          '<input id="name" aria-label="Name"><button onclick="document.querySelector(\'h1\').textContent=++count"><span>Save</span></button><h1>Ready</h1><script>let count=0</script><input type=file onchange="document.title=this.files[0].name"><select onchange="document.title=this.value"><option>One</option><option>Two</option></select><a target=_blank href="/other">Other</a>',
+        ),
+    ).listen(0, '127.0.0.1')
+    await once(site, 'listening')
+    t.after(() => {
+      site.close()
+      if (old === undefined) delete process.env.HOME
+      else process.env.HOME = old
+      rmSync(home, { recursive: true, force: true })
+    })
+    const uploads = join(home, 'uploads')
+    mkdirSync(uploads)
+    writeFileSync(join(uploads, 'demo.txt'), 'fixture')
+    writeFileSync(join(home, 'outside.txt'), 'out of scope')
+    symlinkSync('../outside.txt', join(uploads, 'link.txt'))
+    const stop = await serve(dir, { executablePath: chrome, uploads })
+    process.env.HOME = home
+    const a = await connect('demo')
+    let b: typeof a | undefined
+    let ws: WebSocket | undefined
+    try {
+      const first = await a.inspect()
+      assert.deepEqual(await sessions(), [
+        { name: 'demo', engine: 'custom', busy: false, mode: 'agent' },
+      ])
+      const url =
+        'http://127.0.0.1:' +
+        (site.address() as import('node:net').AddressInfo).port
+      await a.act(first, 'goto', { url })
+      const form = await a.inspect()
+      const selector = form.tree!.match(/(@e\d+) textbox/)![1]
+      await a.act(form, 'fill', { selector, text: 'Alex' })
+      await assert.rejects(
+        a.act(form, 'fill', { selector, text: 'Wrong' }),
+        /Stale/,
+      )
+      const after = await a.inspect()
+      assert.match(after.tree!, /Alex/)
+      await assert.rejects(
+        a.act(after, 'fill', { selector, text: 'Wrong' }),
+        /uncertain/,
+      )
+      const failed = await a.resume(after.last!.next)
+      assert.equal(failed.receipt, 'unknown')
+      const saved = failed.snapshot!
+      const save = saved.tree!.match(/(@e\d+) button/)![1]
+      await a.act(saved, 'click', { selector: save })
+      a.close()
+      b = await connect('demo')
+      const resumed = await b.resume(saved.last!.next)
+      assert.equal(resumed.receipt, 'completed')
+      assert.match(resumed.snapshot!.tree!, /heading "1"/)
+      assert.equal((await b.resume('missing')).receipt, 'unknown')
+      const path = join(dir, 'viewer.sock')
+      ws = socket(path)
+      const watching = await state(ws, 'agent')
+      const frame = (w: WebSocket) =>
+        new Promise<Buffer>((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            w.off('message', listen)
+            reject(Error('Missing frame'))
+          }, 4000)
+          function listen(data: Buffer, binary: boolean) {
+            if (!binary) return
+            clearTimeout(timeout)
+            w.off('message', listen)
+            w.send('{"op":"ack"}')
+            resolve(data)
+          }
+          w.on('message', listen)
+        })
+      const jpeg = await frame(ws)
+      assert.match(pixels(jpeg, 80, 25, true), /a=T,f=24/)
+      assert.match(pixels(jpeg, 80, 25, false), /1337;File=inline=1/)
+      ws.send(JSON.stringify({ op: 'take', epoch: watching.epoch }))
+      const mine = await state(ws, 'human')
+      assert.ok(mine.mine)
+      await frame(ws)
+      await assert.rejects(b.inspect(), /paused/)
+      assert.equal((await b.resume()).snapshot, undefined)
+      ws.terminate()
+      await once(ws, 'close')
+      ws = socket(path)
+      const paused = await state(ws, 'paused')
+      ws.send(JSON.stringify({ op: 'take', epoch: paused.epoch }))
+      const again = await state(ws, 'human')
+      ws.send(JSON.stringify({ op: 'release', epoch: again.epoch }))
+      await state(ws, 'agent')
+      await assert.rejects(
+        b.act(resumed.snapshot!, 'click', { selector: 'button' }),
+        /Control changed/,
+      )
+      const current = await b.resume()
+      assert.match(current.snapshot!.tree!, /heading "1"/)
+      assert.match(current.snapshot!.tree!, /Alex/)
+      await b.act(current.snapshot!, 'select', {
+        selector: 'select',
+        text: 'Two',
+      })
+      assert.match((await b.inspect()).tree!, /RootWebArea "Two"/)
+      for (const file of ['../outside.txt', 'link.txt']) {
+        await assert.rejects(
+          b.act(await b.inspect(), 'upload', {
+            selector: 'input[type=file]',
+            file,
+          }),
+          /uncertain/,
+        )
+      }
+      await b.act(await b.inspect(), 'upload', {
+        selector: 'input[type=file]',
+        file: 'demo.txt',
+      })
+      assert.match((await b.inspect()).tree!, /RootWebArea "demo.txt"/)
+      // Opening another target may invalidate the in-flight observation.
+      await b
+        .act(await b.inspect(), 'click', { selector: 'a' })
+        .catch((error) => assert.match(error.message, /uncertain/))
+      let tabs = await b.inspect()
+      for (let i = 0; i < 40 && tabs.tabs?.length !== 2; i++) {
+        await new Promise((r) => setTimeout(r, 25))
+        tabs = await b.inspect()
+      }
+      assert.equal(tabs.tabs?.length, 2)
+      const switched = await b.act(tabs, 'tab', { index: 1 })
+      assert.notEqual(switched.epoch, tabs.epoch)
+      const other = await b.inspect()
+      assert.ok(other.tabs?.[1].active)
+      assert.doesNotMatch(other.tree!, /Alex/)
+      await b.act(other, 'tab', { index: 0 })
+      assert.match((await b.inspect()).tree!, /Alex/)
+    } finally {
+      a.close()
+      b?.close()
+      ws?.terminate()
+      await stop()
+    }
+  },
+)
+
+test('terminal requires a takeover and a fresh frame before typing or clicking', () => {
+  const s = { mode: 'agent', mine: false } as Status & { mine: boolean }
+  const action = (key: string, seen = true) => input(key, s, seen, 80, 25)
+  assert.equal(action('x'), undefined)
+  assert.deepEqual(action('\x14'), { op: 'take' })
+  s.mode = 'human'
+  assert.equal(action('\x14'), undefined)
+  s.mine = true
+  assert.equal(action('x', false), undefined)
+  assert.deepEqual(action('x'), { op: 'text', text: 'x' })
+  assert.deepEqual(action('\x1b[<0;1;2M'), { op: 'point', x: 8, y: 16 })
+  assert.equal(action('\x1b[<0;1;1M'), undefined)
+  assert.equal(action('\x1b[<0;1;2m'), undefined)
+  assert.deepEqual(action('\x07'), { op: 'release' })
+})

@@ -4,6 +4,8 @@
 
 For JavaScript use [sdk.ts](../sdk.ts). Call connect with the session name. Hold the connection for the task. Inspect claims the agent slot, status reads metadata, act takes a snapshot plus an operation and arguments, handoff pauses, close relinquishes the agent slot. The stdio MCP adapter exposes browser_status, browser_inspect, browser_handoff and supported driver methods. Tool schemas come from tools/list.
 
+Use `sessions()` to list local sessions without claiming them. After a disconnect, call `connect(name)`, then `session.resume(ticket)` with the original action ticket. Check `receipt` and the fresh `snapshot` before continuing. A missing snapshot means the browser is busy or waiting for handback. An unknown receipt requires reconciliation.
+
 A native agent can speak WebSocket over the private Unix socket ~/.browser-relay/NAME/agent.sock. Send JSON text messages. Each request carries an id. Replies echo id and contain result or error. Use status to obtain the current epoch. A fresh inspect with the current epoch is mandatory before actions. An agent disconnect rotates the epoch and releases its claim.
 
 ```json
@@ -26,7 +28,7 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 | scroll | dy |
 | key, text | key or text respectively |
 
-Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. The SDK uses CSS selectors or @refs in Playwright. Alternate drivers can expose a subset. Read their selector semantics before use.
+Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. Each action invalidates references. Alternate drivers can expose a subset. Read their selector semantics before use.
 
 ## MCP Events
 
@@ -64,8 +66,8 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 
 1. Announce readiness with `{"protocol":1,"operations":["inspect","goto"]}`. Include only supported operations. The core requires inspect. Use the defined names and arguments. New primitives require a corresponding client schema.
 2. For `{"action":{"op":"inspect"},"human":false}`, reply once with `{"result":{"tree":"...","tabs":[]}}` or `{"error":true}`. Other actions return an object, usually empty. A screenshot result uses image with base64 JPEG bytes. Never log the input. The server serializes driver actions.
-3. Emit `{"changed":true}` if the active tab changes. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
+3. Emit `{"changed":true}` for an unsolicited tab change. An explicit tab action rotates the epoch on success. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
 5. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
 
-Try the [Puppeteer example](../examples/puppeteer.ts) with development dependencies installed, BROWSER_RELAY_CHROMIUM set to a Chromium executable and BROWSER_RELAY_DRIVER set to the absolute path of dist/examples/puppeteer.js. This smaller adapter uses one tab and CSS selectors. It does not implement uploads, device approval or Playwright references.
+The [reader example](../examples/reader.ts) exposes only inspect and goto to agents. Set BROWSER_RELAY_CHROMIUM to a Chromium executable and BROWSER_RELAY_DRIVER to the absolute path of dist/examples/reader.js in a development build.

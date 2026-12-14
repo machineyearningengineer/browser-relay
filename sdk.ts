@@ -1,5 +1,6 @@
 // Agent SDK. No automatic reconnect, mutation retry or hidden observation.
-import type { Result, Purpose } from './protocol.js'
+import { readdir, lstat } from 'node:fs/promises'
+import type { Result, Purpose, Status } from './protocol.js'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { client } from './client.js'
@@ -11,6 +12,26 @@ export async function connect(name = 'default') {
   return {
     status,
     close: c.close,
+    // A lost reply is never authority to retry. The receipt describes the driver,
+    // not a business outcome such as a confirmed application.
+    async resume(ticket?: string) {
+      const state = await status()
+      const receipt =
+        ticket === undefined
+          ? undefined
+          : state.last?.ticket === ticket
+            ? (state.last.state ?? 'unknown')
+            : 'unknown'
+      if (
+        state.mode !== 'agent' ||
+        state.busy ||
+        receipt === 'pending' ||
+        state.last?.state === 'pending'
+      )
+        return { receipt, state, snapshot: undefined }
+      const snapshot = await c.call({ op: 'inspect', epoch: state.epoch })
+      return { receipt, state, snapshot }
+    },
     inspect: async (epoch?: string) =>
       c.call({ op: 'inspect', epoch: epoch ?? (await status()).epoch }),
     act: (snapshot: Result, op: string, args: Record<string, unknown> = {}) =>
@@ -93,4 +114,44 @@ export async function run<T>(
     signal?.removeEventListener('abort', close)
     close()
   }
+}
+
+// Discovery deliberately omits page titles, URLs, tickets and profile data.
+export async function sessions() {
+  const base = join(homedir(), '.browser-relay')
+  const entries = await readdir(base, { withFileTypes: true }).catch(
+    (e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT') return []
+      throw e
+    },
+  )
+  const live: {
+    name: string
+    mode: Status['mode']
+    busy: boolean
+    engine: string
+  }[] = []
+  const dirs = entries.filter(
+    (d) => d.isDirectory() && /^[A-Za-z0-9_-]{1,48}$/.test(d.name),
+  )
+  for (let i = 0; i < dirs.length; i += 8) {
+    await Promise.all(
+      dirs.slice(i, i + 8).map(async ({ name }) => {
+        const path = join(base, name, 'agent.sock')
+        if (!(await lstat(path).catch(() => null))?.isSocket()) return
+        const controller = AbortSignal.timeout(1200)
+        const c = await client(path, undefined, controller).catch(() => null)
+        if (!c) return
+        try {
+          const { mode, busy, engine } = await c.call({ op: 'status' })
+          live.push({ name, mode, busy, engine })
+        } catch {
+          /* Session exited during discovery. */
+        } finally {
+          c.close()
+        }
+      }),
+    )
+  }
+  return live.sort((a, b) => a.name.localeCompare(b.name))
 }

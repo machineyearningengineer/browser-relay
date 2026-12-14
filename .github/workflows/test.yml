@@ -19,15 +19,15 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
+      - run: npm run browsers
       # On Ubuntu 24.04 only profiled executables can create user namespaces.
-      # Limit the grant to the two pinned Playwright binaries on this disposable VM.
+      # Limit the grant to the two pinned Chromium binaries on this disposable VM.
       - name: Check sandboxed Chromium startup
         timeout-minutes: 2
         run: |
           if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
             for binary in chrome chrome-headless-shell; do
-              exe=$(find "$HOME/.cache/ms-playwright" -type f -name "$binary" -print -quit)
+              exe=$(realpath "bin/$binary")
               test -x "$exe"
               sudo apparmor_parser -r <<PROFILE
           abi <abi/4.0>,
@@ -37,15 +37,28 @@ jobs:
           PROFILE
             done
           fi
-          node --input-type=module <<'JS'
-          import { chromium } from 'playwright'
-          for (const channel of [undefined, 'chromium']) {
-            const browser = await chromium.launch({channel, chromiumSandbox:true})
-            await browser.close()
-          }
-          JS
       - run: npm test -- --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
         timeout-minutes: 4
+      - name: Check standalone runtime
+        run: |
+          PROFILE=debug npm run package -- "$RUNNER_TEMP/relay"
+          export BROWSER_RELAY_FULL="$(realpath bin/chrome)"
+          cd "$RUNNER_TEMP/relay"
+          HOME="$(mktemp -d)" node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { mkdirSync } from 'node:fs'
+          import { serve } from './dist/relay.js'
+          import { sessions, connect } from './dist/sdk.js'
+          const dir = process.env.HOME + '/.browser-relay/demo'
+          mkdirSync(dir, { recursive: true })
+          const stop = await serve(dir)
+          try {
+            assert.equal((await sessions())[0].name, 'demo')
+            const session = await connect('demo')
+            try { assert.ok((await session.resume()).snapshot) }
+            finally { session.close() }
+          } finally { await stop() }
+          JS
       - name: Verify device approval with an isolated HTTPS site
         timeout-minutes: 2
         run: |

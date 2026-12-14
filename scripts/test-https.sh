@@ -4,7 +4,6 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
-export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
 export HOME="$temp" NODE_EXTRA_CA_CERTS="$temp/ca.crt" RELAY_TEST_HTTPS=1
 unset BROWSER_RELAY_TEST_ORIGIN XDG_CONFIG_HOME XDG_DATA_HOME
 cd "$temp"

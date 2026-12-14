@@ -52,13 +52,15 @@ let stopping = false
 async function main() {
   if (!cmd || v.help)
     return console.log(
-      'browser-relay serve|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
+      'browser-relay serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
     )
   if (!/^[a-zA-Z0-9_-]{1,48}$/.test(v.session))
     throw Error('Invalid session name')
   if (
     ![
       'serve',
+      'list',
+      'terminal',
       'identity',
       'share',
       'approve',
@@ -87,6 +89,15 @@ async function main() {
     throw Error(
       'Use --passkeys with serve or duplex, the default driver, installed Chrome and manual handback',
     )
+  if (cmd === 'list') {
+    if (
+      Object.keys(v).some((k) => k !== 'session') ||
+      process.argv.length !== 3
+    )
+      throw Error('list takes no arguments')
+    const { sessions } = await import('./sdk.js')
+    return console.log(JSON.stringify(await sessions()))
+  }
   if ((cmd === 'serve' || v.passkeys) && v.session.startsWith('duplex-'))
     throw Error('Reserved reverse session name')
   if (
@@ -122,7 +133,10 @@ async function main() {
       v['pair-origin'] ||
       !!v.direct === !!v.listen ||
       (!sharing &&
-        (v.role || !['approve', 'view', 'status', 'mcp', 'luau'].includes(cmd)))
+        (v.role ||
+          !['approve', 'view', 'terminal', 'status', 'mcp', 'luau'].includes(
+            cmd,
+          )))
     )
       throw Error(
         'Use --listen IP on one end and --direct IP on the other, with --peer DIR --port PORT',
@@ -148,14 +162,14 @@ async function main() {
     ? v.role || 'viewer'
     : cmd === 'approve'
       ? 'approval'
-      : cmd === 'view'
+      : cmd === 'view' || cmd === 'terminal'
         ? 'viewer'
         : 'agent'
   let path = join(dir, role + '.sock')
   if (!network && !(cmd === 'luau' && v.ssh) && Buffer.byteLength(path) >= 103)
     throw Error('Socket path too long. Use a shorter session name.')
   if (v['viewer-socket']) {
-    if (cmd !== 'view' || v.ssh)
+    if (!['view', 'terminal'].includes(cmd) || v.ssh)
       throw Error('Viewer sockets require a local view command')
     path = v['viewer-socket']
   }
@@ -378,6 +392,12 @@ async function main() {
       }),
     )
     console.error('Browser ready for session ' + v.session)
+  } else if (cmd === 'terminal') {
+    const { terminal } = await import('./terminal.js')
+    const ui = await terminal(path)
+    clean.push(ui.close)
+    await ui.done
+    await stop()
   } else if (cmd === 'view') {
     const ui = await viewer(path, v['exit-on-close'] ? stop : undefined, {
       origin: v['pair-origin'],

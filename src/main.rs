@@ -488,6 +488,11 @@ impl Session {
                     }
                     self.last["next"] = json!(fresh());
                 }
+                // An explicit tab switch completes under the old epoch. Invalidate
+                // the old frame and queued inputs before reporting the new tab.
+                if pending.op == "tab" {
+                    self.rotate()?;
+                }
                 let mut result = self.status();
                 if let Some(obj) = v["result"].as_object() {
                     for (k, item) in obj {

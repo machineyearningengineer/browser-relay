@@ -10,8 +10,13 @@ export function socket(path: string) {
 export async function client(
   path: string,
   events?: ReturnType<typeof eventChannel>,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted()
   const ws = socket(path)
+  const abort = () => ws.terminate()
+  signal?.addEventListener('abort', abort, { once: true })
+  ws.once('close', () => signal?.removeEventListener('abort', abort))
   await once(ws, 'open')
   let id = 0
   const calls = new Map<

@@ -1,11 +1,13 @@
-import { chromium } from 'playwright'
+import { launchViewer } from './probes.js'
 import { performance } from 'node:perf_hooks'
-const b = await chromium.launch({
-  chromiumSandbox: true,
-})
+const b = await launchViewer()
 try {
-  const page = await b.newPage({ viewport: { width: 1280, height: 800 } })
-  await page.setContent(
+  const page = await b.newPage()
+  await page.setViewport({ width: 1280, height: 800 })
+  await page.evaluate(
+    (html) => {
+      document.body.innerHTML = html
+    },
     '<h1>Browser measurement</h1>' +
       '<label>Details<input></label><button>Next</button>'.repeat(40),
   )
@@ -30,9 +32,8 @@ try {
       Math.round(bytes / 30),
     )
   }
-  await sample('snapshot', () => page.ariaSnapshot({ mode: 'ai' }))
   await sample('JPEG', () => page.screenshot({ type: 'jpeg', quality: 65 }))
-  const cdp = await page.context().newCDPSession(page)
+  const cdp = page
   // Raw protocol output has no compact refs. This isolates the observation
   // primitive, not end-to-end native daemon or agent performance.
   await sample('CDP raw AX JSON', async () =>
@@ -40,7 +41,7 @@ try {
   )
   let frames = 0,
     bytes = 0
-  cdp.on('Page.screencastFrame', ({ data, sessionId }) => {
+  page.browser.events.on('Page.screencastFrame', ({ data, sessionId }) => {
     frames++
     bytes += Buffer.byteLength(data, 'base64')
     cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
