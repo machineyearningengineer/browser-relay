@@ -6,6 +6,7 @@ export type Transition = {
   data: {
     mode: Mode
     purpose?: Purpose
+    acpSession?: string
     reason: 'handoff' | 'takeover' | 'handback' | 'disconnect' | 'approval'
   }
 }

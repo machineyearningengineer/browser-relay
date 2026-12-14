@@ -44,6 +44,8 @@ Use `events/poll` with the same parameters for periodic checks. Save the cursor 
 
 Each payload contains `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). The optional `purpose` on `browser_handoff` accepts `authentication`, `verification` or `question`. It appears on the handoff event and paused status, then clears on takeover. Never include page text or personal information. An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
 
+ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass the UUID in `params._meta["org.job-harness/acp-session"]` on `browser_handoff`. The environment takes precedence. Events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval.
+
 ## Luau
 
 `browser-relay luau --session NAME` reads UTF-8 Luau source from stdin and writes one JSON object with a string `result`. Return a string. Install the same version on both ends. The Rust runner uses only the agent socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.

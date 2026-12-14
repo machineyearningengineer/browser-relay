@@ -126,6 +126,7 @@ struct Session {
     engine: String,
     slot: Option<usize>,
     purpose: Option<String>,
+    acp_session: Option<Uuid>,
     history: VecDeque<V>,
 }
 fn fresh() -> String {
@@ -165,6 +166,7 @@ impl Session {
             engine: "custom".into(),
             slot: None,
             purpose: None,
+            acp_session: None,
             history: VecDeque::from([json!({"eventId":fresh()})]),
         })
     }
@@ -245,6 +247,12 @@ impl Session {
            "data":{"mode":self.mode(),"reason":reason}});
         if let Some(purpose) = &self.purpose {
             event["data"]["purpose"] = json!(purpose);
+        }
+        if let Some(tag) = self.acp_session {
+            event["data"]["acpSession"] = json!(tag.to_string());
+            if control == Control::Agent {
+                self.acp_session = None;
+            }
         }
         if self.history.len() == 65 {
             self.history.pop_front();
@@ -414,6 +422,10 @@ impl Session {
                     }
                     self.parked = Some((id, key.clone()));
                 }
+                // Correlation only. Never use the tag for control or send it to a page.
+                self.acp_session = a["acpSession"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok());
                 self.purpose = purpose;
                 self.change(Control::Paused, "handoff")?;
                 if self.parked.is_none() {
