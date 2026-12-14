@@ -33,6 +33,11 @@ try {
   await sample('snapshot', () => page.ariaSnapshot({ mode: 'ai' }))
   await sample('JPEG', () => page.screenshot({ type: 'jpeg', quality: 65 }))
   const cdp = await page.context().newCDPSession(page)
+  // Raw protocol output has no compact refs. This isolates the observation
+  // primitive, not end-to-end native daemon or agent performance.
+  await sample('CDP raw AX JSON', async () =>
+    JSON.stringify(await cdp.send('Accessibility.getFullAXTree')),
+  )
   let frames = 0,
     bytes = 0
   cdp.on('Page.screencastFrame', ({ data, sessionId }) => {

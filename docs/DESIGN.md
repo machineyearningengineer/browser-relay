@@ -10,6 +10,12 @@ One Rust actor owns each browser's control state. Clients can disappear independ
 - [agent-browser](https://github.com/vercel-labs/agent-browser), [Playwright MCP](https://github.com/microsoft/playwright-mcp) and [Stagehand](https://github.com/browserbase/stagehand) favor observation before action. Use short references, declarative operations and compact structured page state.
 - [Dots](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot), [Browserbase](https://docs.browserbase.com/features/session-live-view), [Browser Use](https://browser-use.com/features/live-view) and [Steel](https://github.com/steel-dev/steel-browser) make the human view part of the session. [Cua](https://cua.ai/docs/cua-sdk/guides/desktop) illustrates why a whole desktop needs its own isolation and input model. This viewer covers browser page content only.
 
+## Reuse browser automation
+
+[agent-browser](https://agent-browser.dev/streaming) already provides a native CDP daemon, short references, a dashboard and interactive streaming. In a synthetic test with 0.45.0 a viewer clicked a counter, then the CLI read and clicked it again while the viewer stayed connected. Shared input works. Exclusive handoff still requires a coordinator. Keep any backend command, stream and debugging endpoints private to the driver so clients cannot bypass ownership. A driver must pass the same takeover, stale action, privacy and disconnect tests before replacing the default.
+
+[Steel](https://steel.dev/docs/observability/hand-control-to-a-human) verifies a page condition after a human step. [Browser Use](https://docs.browser-use.com/cloud/agent/human-in-the-loop) separates a checkpoint from browser lifetime. [Browserless](https://docs.browserless.io/baas/monitor-sessions/hybrid-automation) separates viewer expiry from session expiry. Treat handback as permission to inspect. Verify the intended result before taking another action. A disappearing viewer never signals completion.
+
 ## Budget for persistent sessions
 
 Each running session owns a Chromium profile, a driver and a relay. Closing the last viewer stops the screencast. The browser keeps running so a human can resume the same page. Budget memory for each concurrent session and its tabs, including the browser process tree. On Linux check for separate Chromium scopes and use proportional set size to account for shared memory. Measure with representative sites before setting concurrency limits.
@@ -18,4 +24,4 @@ Prefer an existing feed or HTTP extraction for simple public lookups. A stateles
 
 ## Measure before changing the route
 
-Run `node bench.js` for the synthetic 1280 × 800 capture benchmark. It reports median and p95 for 30 warm observations plus frame counts over two idle and two changing seconds. It measures raw driver capture and excludes transport, decoding and viewer latency. Desktop SSH forwards application messages, not terminal redraws. Loss on TCP can still delay a frame. Measure actual long-distance input-to-paint latency and recovery before adding a second transport such as WebRTC. The current viewer caps delivery near 20 fps.
+Run `node bench.js` for the synthetic 1280 × 800 capture benchmark. It reports median and p95 for 30 warm observations (including raw CDP accessibility JSON before filtering through a Playwright CDP session) plus frame counts over two idle and two changing seconds. It measures raw driver capture and excludes transport, decoding and viewer latency. Desktop SSH forwards application messages, not terminal redraws. Loss on TCP can still delay a frame. Measure actual long-distance input-to-paint latency and recovery before adding a second transport such as WebRTC. The current viewer caps delivery near 20 fps.

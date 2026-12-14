@@ -82,7 +82,9 @@ test(
     await page.waitForTimeout(250)
     if (process.env.PROOF)
       await page.screenshot({ path: process.env.PROOF + '/watch.png' })
-    await page.getByText('Take control', { exact: true }).click()
+    await page
+      .locator('canvas')
+      .click({ position: { x: stage.width * 0.25, y: stage.height * 0.65 } })
     await page.getByText('You have control').waitFor()
     await page.waitForSelector('#shade', { state: 'hidden' })
     await mobile.getByText('Another viewer has control').waitFor()
@@ -94,6 +96,7 @@ test(
     await page.keyboard.press('Escape')
     await assert.rejects(call('screenshot'))
     await assert.rejects(call('click', { selector: 'button' }))
+    assert.equal(sends, 0)
     const rect = await page.locator('canvas').boundingBox()
     await page.mouse.click(
       rect.x + rect.width * 0.39,
@@ -291,3 +294,141 @@ test('paired device must present a one-use invitation and loses control on revoc
   revoked.send(resume)
   assert.equal((await once(revoked, 'close'))[0], 4003)
 })
+
+test(
+  'takeover consumes the first click and idle release needs an approved read-only page',
+  { timeout: 30000 },
+  async (t) => {
+    const dir = mkdtempSync('/tmp/relay-modes-')
+    let sensitive = false
+    const site = createServer((req, res) => {
+      res.setHeader('Content-Type', 'text/html')
+      res.end(
+        sensitive
+          ? '<form><input type="password"></form>'
+          : `<body style="margin:12%;background:#f8f5ef;color:#193d34;font:24px system-ui">
+      <strong>Forma Studio</strong><hr style="margin:36px 0;border:0;border-top:1px solid #c9d7cf">
+      <h1 style="font:64px Georgia">Open studio hours</h1>
+      <p>Saturday, 10:30 am – 4:00 pm</p><p>Studio 3 · Printmaking and paper sculpture</p>`,
+      )
+    }).listen(0, '127.0.0.1')
+    await once(site, 'listening')
+    const url = 'http://127.0.0.1:' + site.address().port + '/'
+    let stop, ui, b, c
+    t.after(async () => {
+      c?.close()
+      ui?.close()
+      await b?.close()
+      await stop?.()
+      site.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const old = process.env.BROWSER_RELAY_AUTO_URL
+    try {
+      process.env.BROWSER_RELAY_AUTO_URL = url
+      stop = await serve(dir)
+    } finally {
+      if (old === undefined) delete process.env.BROWSER_RELAY_AUTO_URL
+      else process.env.BROWSER_RELAY_AUTO_URL = old
+    }
+    c = await client(join(dir, 'agent.sock'))
+    const status = () => c.call({ op: 'status' })
+    async function navigate() {
+      const { epoch } = await status()
+      const { last } = await c.call({ op: 'inspect', epoch })
+      await c.call({ op: 'goto', url, epoch, ticket: last.next })
+      await c.call({ op: 'inspect', epoch })
+    }
+    await navigate()
+    ui = await viewer(join(dir, 'viewer.sock'))
+    b = await chromium.launch()
+    const p = await b.newPage({
+      viewport: { width: 920, height: 627 },
+      ...(process.env.RECORD
+        ? {
+            recordVideo: {
+              dir: process.env.RECORD,
+              size: { width: 920, height: 628 },
+            },
+          }
+        : {}),
+    })
+    const show = async () => {
+      if (process.env.RECORD) await p.waitForTimeout(850)
+    }
+    p.setDefaultTimeout(3000)
+    const now = new Date('2026-01-01T01:00:00Z')
+    await p.clock.install({ time: now })
+    await p.clock.pauseAt(new Date(+now + 10000))
+    await p.goto('file://' + ui.file)
+    const ready = () => p.locator('#shade').waitFor({ state: 'hidden' })
+    const mode = async (name) => {
+      await ready()
+      await p.locator('#preferences').click()
+      if (process.env.PROOF && name === 'automatic')
+        await p.screenshot({ path: process.env.PROOF + '/modes.png' })
+      await show()
+      await p.locator('input[value=' + name + ']').check()
+    }
+    const take = async () => {
+      await ready()
+      await p.locator('canvas').click()
+      await p.getByText('You have control', { exact: true }).waitFor()
+      await ready()
+    }
+    await ready()
+    await show()
+    await mode('manual')
+    await p.locator('canvas').click()
+    await p.locator('#control').click()
+    await p.getByText('You have control', { exact: true }).waitFor()
+    await p.clock.fastForward(50000)
+    assert.equal(await p.locator('#idle').isVisible(), false)
+    await p.locator('#control').click()
+    await p.getByText('Agent control', { exact: true }).waitFor()
+    await mode('assisted')
+    await show()
+    await take()
+    await p.clock.fastForward(29000)
+    await p.locator('canvas').dispatchEvent('wheel', { deltaY: 8 })
+    await p.clock.fastForward(29000)
+    assert.equal(await p.locator('#idle').isVisible(), false)
+    await p.clock.fastForward(1100)
+    await p.getByText('Still working?').waitFor()
+    if (process.env.PROOF)
+      await p.screenshot({ path: process.env.PROOF + '/reminder.png' })
+    await show()
+    await p.locator('#stay').click()
+    assert.equal((await status()).mode, 'human')
+    await p.locator('#control').click()
+    await p.getByText('Agent control', { exact: true }).waitFor()
+    await mode('automatic')
+    await show()
+    await take()
+    await p.clock.fastForward(30001)
+    await p.getByText('Handing back in 10s').waitFor()
+    await p.locator('canvas').dispatchEvent('wheel', { deltaY: 9 })
+    await p.clock.fastForward(11000)
+    assert.equal((await status()).mode, 'human')
+    await p.clock.fastForward(20000)
+    await p.getByText('Handing back in 10s').waitFor()
+    for (let i = 0; i < 10; i++) {
+      if (process.env.RECORD) await p.waitForTimeout(240)
+      await p.clock.runFor(1000)
+    }
+    await p.getByText('Agent control', { exact: true }).waitFor()
+    await assert.rejects(
+      c.call({ op: 'back', epoch: (await status()).epoch }),
+      /Inspect/,
+    )
+    await show()
+    sensitive = true
+    await navigate()
+    await take()
+    await p.clock.fastForward(30001)
+    await p.getByText('Hand back manually when ready.').waitFor()
+    await show()
+    await p.clock.fastForward(60000)
+    assert.equal((await status()).mode, 'human')
+  },
+)

@@ -101,8 +101,8 @@
     #site:disabled .arrow {
       display: none;
     }
+
     #state {
-      margin-left: auto;
       font-size: 12px;
       gap: 7px;
       white-space: nowrap;
@@ -139,6 +139,60 @@
     .actions:has(> button:not([hidden])) {
       padding-left: 8px;
       border-left: 1px solid #393a3e;
+    }
+    #preferences {
+      margin-left: auto;
+      position: relative;
+      padding: 0 4px;
+      height: 36px;
+    }
+    #preferences:after {
+      content: '';
+      width: 5px;
+      height: 5px;
+      border-right: 1px solid;
+      border-bottom: 1px solid;
+      transform: rotate(45deg) translateY(-2px);
+    }
+    #modes {
+      left: auto;
+      right: 8px;
+      width: 310px;
+    }
+    #modes label {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px;
+      cursor: pointer;
+    }
+    #modes input {
+      flex: none;
+      height: auto;
+      accent-color: #82dec4;
+    }
+    #modes small {
+      display: block;
+      color: #b7bac4;
+      margin-top: 4px;
+    }
+    #idle {
+      position: fixed;
+      inset: auto 8px 12px auto;
+      z-index: 2;
+      max-width: calc(100vw - 16px);
+      padding: 8px 12px;
+      background: #202125;
+      border: 1px solid #393b40;
+      border-radius: 8px;
+      box-shadow: 0 4px 16px #0005;
+    }
+    #idle button {
+      display: inline-flex;
+      color: #87e5c8;
+    }
+    canvas.ready {
+      cursor: pointer;
     }
     #stage {
       min-width: 0;
@@ -320,7 +374,14 @@
         ><span id="host">Browser</span
         ><svg class="arrow" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></svg>
       </button>
-      <span id="state" role="status">Connecting</span>
+      <button
+        id="preferences"
+        popovertarget="modes"
+        aria-label="Control settings"
+        title="Control settings"
+      >
+        <span id="state" role="status">Connecting</span>
+      </button>
       <div class="actions">
         <button id="pair" hidden title="Pair device" aria-label="Pair device">
           <svg viewBox="0 0 24 24">
@@ -356,6 +417,34 @@
       </div>
       <button id="control" disabled>Take control</button>
     </header>
+    <div id="modes" popover>
+      <label
+        ><input name="mode" value="manual" type="radio" /><span
+          >Manual<small
+            >Use the toolbar to take control and hand back.</small
+          ></span
+        ></label
+      >
+      <label
+        ><input name="mode" value="assisted" type="radio" checked /><span
+          >Assisted<small
+            >Click to take control. Remind me after 30 seconds.</small
+          ></span
+        ></label
+      >
+      <label
+        ><input name="mode" value="automatic" type="radio" disabled /><span
+          >Automatic<small id="autoHelp"
+            >Requires a host-approved read-only page.</small
+          ></span
+        ></label
+      >
+    </div>
+    <div id="idle" hidden>
+      <span role="status" id="notice"></span>
+      <button id="stay">Keep control</button
+      ><button id="resume">Hand back now</button>
+    </div>
     <dialog>
       <p>Scan on a trusted device within 60 seconds.</p>
       <img width="280" height="280" alt="Private pairing code" />
@@ -429,7 +518,88 @@
       link.removeAttribute('href')
       link.textContent = ''
     }
+    let timer,
+      generation = 0,
+      touched = false,
+      automatic = false
+    const mode = () => $('#modes input:checked').value
+    function cancelReminder() {
+      generation++
+      clearTimeout(timer)
+      $('#idle').hidden = true
+    }
+    function activity() {
+      cancelReminder()
+      if (
+        !active ||
+        mode() === 'manual' ||
+        document.hidden ||
+        !document.hasFocus()
+      )
+        return
+      timer = setTimeout(() => {
+        if (document.hidden || !active || $('dialog[open],:popover-open'))
+          return
+        $('#idle').hidden = false
+        $('#notice').textContent = 'Still working?'
+        if (mode() === 'automatic' && !touched && automatic && seen) {
+          send('check_resume', { id: generation })
+        }
+      }, 30000)
+    }
+    function countdown() {
+      let remaining = 10
+      const tick = () => {
+        if (document.hidden || !document.hasFocus() || !active)
+          return cancelReminder()
+        if (!remaining) {
+          $('#notice').textContent = 'Checking page…'
+          send('check_resume', { id: generation, final: true })
+          return
+        }
+        $('#notice').textContent = 'Handing back in ' + remaining-- + 's'
+        timer = setTimeout(tick, 1000)
+      }
+      tick()
+    }
+    for (const type of [
+      'pointerdown',
+      'keydown',
+      'wheel',
+      'input',
+      'touchstart',
+      'visibilitychange',
+      'toggle',
+    ])
+      document.addEventListener(
+        type,
+        (e) => {
+          if (!$('#idle').contains(e.target)) activity()
+        },
+        true,
+      )
+    window.addEventListener('blur', cancelReminder)
+    window.addEventListener('focus', activity)
+    $('#modes').onchange = () => {
+      $('#modes').hidePopover()
+      canvas.classList.toggle(
+        'ready',
+        session.mode === 'agent' && mode() !== 'manual',
+      )
+      activity()
+    }
+    $('#stay').onclick = () => {
+      touched = true
+      activity()
+    }
+    $('#resume').onclick = () => {
+      cancelReminder()
+      send('release')
+    }
     function clear() {
+      cancelReminder()
+      $('#modes').hidePopover()
+      canvas.classList.remove('ready')
       forget()
       frame++
       seen = false
@@ -445,13 +615,31 @@
       previous = ''
     }
     function send(op, params = {}) {
+      if (active && !['scroll', 'check_resume'].includes(op)) touched = true
       if (ws.readyState === 1 && (active || op === 'take'))
         ws.send(JSON.stringify({ op, epoch: session.epoch, ...params }))
     }
     function render(s) {
-      if (session.epoch !== s.epoch) clear()
+      const changed = session.epoch !== s.epoch
+      if (changed) {
+        clear()
+        touched = !(s.mine && session.mode === 'agent' && !s.busy)
+      }
+      const wasActive = active
       session = s
       active = s.mine && !s.busy
+      automatic = s.operations.includes('check_resume')
+      $('#modes input[value=automatic]').disabled = !automatic
+      if (!automatic && mode() === 'automatic')
+        $('#modes input[value=assisted]').checked = true
+      $('#autoHelp').textContent = automatic
+        ? 'Approved read-only pages only. 30 seconds idle, then a 10-second countdown.'
+        : 'Requires a host-approved read-only page.'
+      canvas.classList.toggle(
+        'ready',
+        s.mode === 'agent' && mode() !== 'manual',
+      )
+      if (changed || wasActive !== active) activity()
       $('#device').hidden = !active || !s.operations.includes('device_approval')
       $('#control').textContent = s.mine ? 'Hand back' : 'Take control'
       $('#control').disabled = !!(
@@ -550,7 +738,28 @@
             expiry = setTimeout(forget, 60000)
           }
         }
-        if (msg.error) $('#feedback').textContent = msg.error
+        if (
+          msg.result?.canResume !== undefined &&
+          active &&
+          msg.id === generation &&
+          msg.result.epoch === session.epoch
+        ) {
+          if (
+            msg.result.canResume &&
+            !touched &&
+            mode() === 'automatic' &&
+            !document.hidden &&
+            document.hasFocus()
+          ) {
+            if (msg.result.final) send('release')
+            else countdown()
+          } else $('#notice').textContent = 'Hand back manually when ready.'
+        }
+        if (msg.error) {
+          cancelReminder()
+          touched = true
+          $('#feedback').textContent = msg.error
+        }
         if (msg.mode) render(msg)
         if (msg.tabs && msg.epoch === session.epoch) {
           const key = JSON.stringify(msg.tabs)
@@ -610,8 +819,18 @@
       if (e.newState === 'closed') $('#typing').reset()
     }
     $('#enter').onclick = () => send('key', { key: 'Enter' })
+    let acquiring = false
     canvas.onclick = (e) => {
-      if (!seen || !active) return
+      if (!seen) return
+      if (!active) {
+        if (mode() !== 'manual' && session.mode === 'agent') {
+          acquiring = true
+          send('take')
+        }
+        return
+      }
+      if (acquiring && e.detail > 1) return
+      acquiring = false
       canvas.focus()
       const r = canvas.getBoundingClientRect()
       send('point', {

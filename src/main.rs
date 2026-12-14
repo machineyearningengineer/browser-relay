@@ -269,11 +269,13 @@ impl Session {
             self.change(Control::Human(id))?;
             return Ok(());
         }
-        if op == "device_approval" && (!human || self.control != Control::Human(id)) {
+        if matches!(op, "device_approval" | "check_resume")
+            && (!human || self.control != Control::Human(id))
+        {
             self.reject(
                 id,
                 key,
-                "Only the controlling viewer may request device approval",
+                "Only the controlling viewer may request this operation",
             );
             return Ok(());
         }

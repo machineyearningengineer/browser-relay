@@ -1,6 +1,20 @@
 # Watch, approve and return
 
-Open the viewer on the device you want to use. Click **Take control**. Wait for any action already in progress to finish. Click or scroll directly on the page. Select the hostname to go back, enter an address or switch tabs. Use the keyboard icon to insert text on a phone. The key icon opens sign-in options. **Hand back** permits the agent to inspect the current page. Losing a connection while in control pauses the session. Reload, reclaim and check the result. The browser host must stay online.
+Open the viewer and click the page once to take control. The viewer consumes that click, even over a submit button. Moving the pointer leaves the agent in control. **Take control** also works when an agent has paused for help. Wait for any action already in progress to finish.
+
+Click or scroll directly on the page. Select the hostname to go back, enter an address or switch tabs. Use the keyboard icon to insert text on a phone. The key icon opens sign-in options. **Hand back** permits the agent to inspect the current page. Losing a connection while in control pauses the session. Reload, reclaim and check the result. The browser host must stay online.
+
+## Choose when to return control
+
+Open the status menu beside **Take control**. Each viewer starts in **Assisted** when opened or reloaded.
+
+- **Manual** requires the toolbar for takeover. There is no idle reminder.
+- **Assisted** lets you click to take control. After 30 seconds without input in the focused viewer, choose **Keep control** or **Hand back now**. Ignoring the reminder leaves you in control.
+- **Automatic** adds a 10-second countdown after the same idle period. It requires both an explicit viewer choice and host permission. Scroll to reset the timer. **Keep control**, typing into the page, clicking through to the page or requesting sign-in requires explicit handback for that takeover. A paused session always needs explicit handback.
+
+Only enable automatic return for a dedicated public reading session. Set `BROWSER_RELAY_AUTO_URL=https://example.org/public-guide` on the Playwright **serve** process for one exact trusted static URL. Never approve personal, authenticated or sensitive content. The driver checks the URL, single tab and frame, and absence of common interactive elements and scripts before the countdown and again before returning control. This check cannot determine whether arbitrary text is confidential. Other drivers default to manual return. Losing focus cancels the countdown. After any handback the agent must inspect again.
+
+![Control preferences](modes.png)
 
 ## Pair a phone
 

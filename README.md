@@ -1,5 +1,7 @@
 # Browser Relay
 
+**Build the best human-agent browser coordination infrastructure.**
+
 Run a browser beside your agent. Watch it from another device, take the controls and hand back the same tab.
 
 ![Browser Relay in human control on a synthetic studio booking form](docs/drive.png)
@@ -27,7 +29,7 @@ export PATH="$HOME/.local/bin:$PATH"
 browser-relay serve --session demo
 ```
 
-Leave the server running. In a second terminal run `browser-relay view --session demo`. Click **Take control**, navigate to a website, then **Hand back**. The server keeps a private profile under `~/.browser-relay/demo`. Use a different name for each independent session.
+Leave the server running. In a second terminal run `browser-relay view --session demo`. Click the stream once to take control, then use the hostname to navigate. Choose **Hand back** when finished. The [handoff guide](docs/HANDOFF.md) covers manual, assisted and automatic modes. The server keeps a private profile under `~/.browser-relay/demo`. Use a different name for each independent session.
 
 For a coding agent, give it the [agent setup guide](docs/AGENT-SETUP.md). For an application, use the [SDK and protocol](docs/PROTOCOL.md). [Job Harness](https://github.com/machineyearningengineer/job-harness) integrates with the same service.
 

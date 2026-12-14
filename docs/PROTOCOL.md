@@ -26,7 +26,7 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 | scroll | dy |
 | key, text | key or text respectively |
 
-Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. Only the human viewer may request device approval, claim or return human control. The SDK uses CSS selectors or @refs in Playwright. Alternate drivers can expose a subset. Read their selector semantics before use.
+Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. Only the human viewer may request device approval, claim or return human control. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. The SDK uses CSS selectors or @refs in Playwright. Alternate drivers can expose a subset. Read their selector semantics before use.
 
 ## Driver protocol v1
 

@@ -18,6 +18,21 @@ function webURL(url) {
 const emit = (msg) => process.stdout.write(JSON.stringify(msg) + '\n')
 const [dir, uploads, executablePath] = process.argv.slice(2)
 const root = uploads && realpathSync(uploads)
+// Host opt-in for one known public, read-only document. Never infer trust from the page.
+const autoURL = process.env.BROWSER_RELAY_AUTO_URL
+if (autoURL) {
+  const url = new URL(autoURL)
+  requireThat(
+    (url.protocol === 'https:' ||
+      (url.protocol === 'http:' && url.hostname === '127.0.0.1')) &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash &&
+      url.href === autoURL,
+    'Expected an exact public HTTPS URL',
+  )
+}
 const width = 1280,
   height = 800
 const context = await chromium.launchPersistentContext(join(dir, 'profile'), {
@@ -46,12 +61,10 @@ context.on('page', (p) => {
 })
 context.on('close', () => process.exit(0))
 function tabs() {
-  return context
-    .pages()
-    .map((p) => ({
-      host: new URL(p.url()).hostname || 'New tab',
-      active: p === page,
-    }))
+  return context.pages().map((p) => ({
+    host: new URL(p.url()).hostname || 'New tab',
+    active: p === page,
+  }))
 }
 async function operate(a, human) {
   if (a.op === 'tab') {
@@ -66,6 +79,22 @@ async function operate(a, human) {
     await context.newPage()
   }
   const p = page
+  if (human && a.op === 'check_resume' && autoURL) {
+    const eligible = () =>
+      context.pages().length === 1 &&
+      page === p &&
+      p.url() === autoURL &&
+      p.frames().length === 1
+    const canResume =
+      eligible() &&
+      (await p
+        .locator(
+          'form,input,textarea,select,button,[contenteditable],[role=textbox],iframe,object,embed,canvas,script,meta[http-equiv],link[rel=browser-relay-approval]',
+        )
+        .count()) === 0 &&
+      eligible()
+    return { canResume, final: a.final === true }
+  }
   if (human && a.op === 'device_approval') {
     const origin = new URL(p.url())
     const links = p.locator('head > link[rel="browser-relay-approval"]')
@@ -153,6 +182,7 @@ async function operate(a, human) {
 emit({
   protocol: 1,
   operations: [
+    ...(autoURL ? ['check_resume'] : []),
     'device_approval',
     'inspect',
     'screenshot',
