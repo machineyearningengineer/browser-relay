@@ -1,0 +1,24 @@
+// Serve on the relying party's own approval page. Call from a confirmation click.
+export async function approveSignIn(options, signal) {
+  if (
+    window.top !== window ||
+    !window.isSecureContext ||
+    options.rpId !== location.hostname ||
+    options.userVerification !== 'required'
+  )
+    throw Error('Invalid approval context')
+
+  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options)
+  const credential = await navigator.credentials.get({ publicKey, signal })
+  if (!credential) throw Error('Approval cancelled')
+  const result = await fetch(location.href, {
+    method: 'POST',
+    mode: 'same-origin',
+    redirect: 'error',
+    referrerPolicy: 'no-referrer',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(credential.toJSON()),
+    signal,
+  })
+  if (result.status !== 204) throw Error('Approval rejected or expired')
+}

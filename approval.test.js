@@ -1,7 +1,7 @@
 // Disposable relying party and authenticator. No account, vault or external site.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
@@ -26,7 +26,8 @@ test(
     const prefix = '/approve/'
     const session = randomUUID(),
       rpID = 'localhost'
-    let transaction,
+    let response,
+      transaction,
       signedIn = false,
       local
     const site = createServer(async (req, res) => {
@@ -34,19 +35,27 @@ test(
       if (req.method === 'POST') {
         if (
           req.headers.origin !== origin ||
+          req.headers['content-type'] !== 'application/json' ||
           req.url !== local ||
           !transaction?.available(req.url.slice(prefix.length))
         )
           return res.writeHead(410).end()
         let body = ''
         for await (const chunk of req) body += chunk
+        response = JSON.parse(body)
         const ok = await transaction.verify(
           req.url.slice(prefix.length),
-          JSON.parse(body),
+          response,
         )
         return res.writeHead(ok ? 204 : 403).end()
       }
 
+      if (req.url === '/device.js') {
+        res.setHeader('Content-Type', 'text/javascript')
+        return res.end(
+          readFileSync(new URL('./auth/device.js', import.meta.url)),
+        )
+      }
       res.setHeader('Content-Type', 'text/html')
       if (req.url === '/bad')
         return res.end(
@@ -55,7 +64,23 @@ test(
       if (req.url === local) {
         if (transaction && !transaction.available(req.url.slice(prefix.length)))
           return res.writeHead(410).end()
-        return res.end('<h1>Approve this sign-in</h1>')
+        return res.end(`<h1>Approve this sign-in</h1>
+          <p>Test account on the remote test browser</p>
+          <button disabled>Approve</button>
+          <script type="module">
+            import { approveSignIn } from '/device.js'
+            const button = document.querySelector('button')
+            button.disabled = false
+            button.onclick = async () => {
+              button.disabled = true
+              try {
+                await approveSignIn(${JSON.stringify(options)})
+                button.textContent = 'Signed in'
+              } catch {
+                button.textContent = 'Not approved'
+              }
+            }
+          </script>`)
       }
       if (req.url === '/result') {
         if (req.headers.cookie !== 'sid=' + session)
@@ -181,31 +206,25 @@ test(
     assert(result.verified)
     binding.credential = result.registrationInfo.credential
     transaction = pendingSignIn({ ...binding, id })
-    const response = await device.evaluate(
-      async (options) =>
-        (
-          await navigator.credentials.get({
-            publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options),
-          })
-        ).toJSON(),
-      options,
-    )
-    const post = () =>
-      device.evaluate(
-        async (response) =>
-          (
-            await fetch(location.pathname, {
-              method: 'POST',
-              body: JSON.stringify(response),
-            })
-          ).status,
-        response,
-      )
-    assert.equal(await post(), 204)
-    assert.equal(await post(), 410)
+    assert.equal(signedIn, false)
+    await device.getByRole('button', { name: 'Approve' }).click()
+    await device.getByText('Signed in', { exact: true }).waitFor()
+    const replay = await device.request.post(origin + local, {
+      headers: { Origin: origin },
+      data: response,
+    })
+    assert.equal(replay.status(), 410)
     assert.equal((await device.request.get(origin + '/result')).status(), 403)
     assert.equal((await device.request.get(origin + local)).status(), 410)
-    await owner.waitForTimeout(300)
+    await new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000
+      const poll = () => {
+        if (signedIn) return resolve()
+        if (Date.now() > deadline) return reject(Error('Approval timed out'))
+        setTimeout(poll, 25)
+      }
+      poll()
+    })
     await owner.locator('#control').click()
     await owner.getByText('Agent control', { exact: true }).waitFor()
     assert.match((await inspect()).tree, /Approved/)
