@@ -6,7 +6,7 @@ import { mkdirSync, chmodSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
 import { client, mcp } from './client.js'
 import { viewer } from './view.js'
-import { serve } from './relay.js'
+import { serve, executable } from './relay.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -19,6 +19,7 @@ const { positionals, values: v } = parseArgs({
     port: { type: 'string' },
     'exit-on-close': { type: 'boolean' },
     'viewer-socket': { type: 'string' },
+    passkeys: { type: 'boolean' },
     headed: { type: 'boolean' },
     uploads: { type: 'string' },
     'no-open': { type: 'boolean' },
@@ -38,12 +39,12 @@ let stopping = false
 async function main() {
   if (!cmd || v.help)
     return console.log(
-      'browser-relay serve|view|status|mcp|duplex [--session NAME] [--ssh USER@HOST] [--identity PATH] [--headed] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
+      'browser-relay serve|view|status|mcp|luau|duplex [--session NAME] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
     )
   if (!/^[a-zA-Z0-9_-]{1,48}$/.test(v.session))
     throw Error('Invalid session name')
   if (
-    !['serve', 'view', 'status', 'mcp', 'duplex'].includes(cmd) ||
+    !['serve', 'view', 'status', 'mcp', 'luau', 'duplex'].includes(cmd) ||
     positionals.length !== 1
   )
     throw Error('Unknown command')
@@ -53,27 +54,54 @@ async function main() {
     (v.identity && !v.ssh)
   )
     throw Error('Check SSH options. Run serve on the browser host.')
-  if (cmd === 'serve' && v.session.startsWith('duplex-'))
+  if (
+    v.passkeys &&
+    (!['serve', 'duplex'].includes(cmd) ||
+      process.env.BROWSER_RELAY_DRIVER ||
+      process.env.BROWSER_RELAY_CHROMIUM ||
+      process.env.BROWSER_RELAY_AUTO_URL)
+  )
+    throw Error(
+      'Use --passkeys with serve or duplex, the default driver, installed Chrome and manual handback',
+    )
+  if ((cmd === 'serve' || v.passkeys) && v.session.startsWith('duplex-'))
     throw Error('Reserved reverse session name')
   if (v.headed && cmd !== 'serve')
     throw Error('Use --headed on the browser host')
-  if (v.headed) process.env.BROWSER_RELAY_HEADED = '1'
+  if (v.headed || v.passkeys) process.env.BROWSER_RELAY_HEADED = '1'
   const base = join(homedir(), '.browser-relay')
   const dir = join(base, v.session)
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  chmodSync(base, 0o700)
+  if (cmd !== 'luau') {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(base, 0o700)
+  }
   const role = cmd === 'view' ? 'viewer' : 'agent'
   let path = join(dir, role + '.sock')
-  if (Buffer.byteLength(path) >= 103)
+  if (!(cmd === 'luau' && v.ssh) && Buffer.byteLength(path) >= 103)
     throw Error('Socket path too long. Use a shorter session name.')
   if (v['viewer-socket']) {
     if (cmd !== 'view' || v.ssh)
       throw Error('Viewer sockets require a local view command')
     path = v['viewer-socket']
   }
+  if (v.ssh && !/^[a-zA-Z0-9_][a-zA-Z0-9_@.-]*$/.test(v.ssh))
+    throw Error('Use an SSH host alias')
+  if (v.passkeys && cmd === 'duplex') {
+    clean.push(await serve(dir, { native: true }))
+    const ui = await viewer(join(dir, 'viewer.sock'))
+    clean.push(ui.close)
+    if (v['no-open']) console.log(ui.file)
+    else await ui.open()
+  }
+  if (cmd === 'luau' && !v.ssh) {
+    const program = executable('browser-relay-luau')
+    const env = {}
+    if (process.execve) process.execve(program, [program, path], env)
+    const result = spawnSync(program, [path], { stdio: 'inherit', env })
+    process.exitCode = result.status ?? 1
+    return
+  }
   if (v.ssh) {
-    if (!/^[a-zA-Z0-9_][a-zA-Z0-9_@.-]*$/.test(v.ssh))
-      throw Error('Use an SSH host alias')
     const tmp = mkdtempSync(
       join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'br-'),
     )
@@ -95,6 +123,15 @@ async function main() {
       join(tmp, 'ctl'),
     ]
     if (v.identity) opts.push('-i', v.identity)
+    if (cmd === 'luau') {
+      const result = spawnSync(
+        'ssh',
+        [...opts, '-T', v.ssh, 'browser-relay luau --session ' + v.session],
+        { stdio: 'inherit' },
+      )
+      process.exitCode = result.status ?? 1
+      return stop()
+    }
     const reverse = cmd === 'duplex'
     if (reverse && !existsSync(path))
       throw Error('Start the local browser first')
@@ -151,12 +188,16 @@ async function main() {
         ),
       )
       console.error('Remote agent command: browser-relay mcp --session ' + name)
+      console.error(
+        'Remote workflow command: browser-relay luau --session ' + name,
+      )
       return
     }
   }
   if (cmd === 'serve') {
     clean.push(
       await serve(dir, {
+        native: v.passkeys,
         uploads: v.uploads,
         executablePath: process.env.BROWSER_RELAY_CHROMIUM,
       }),

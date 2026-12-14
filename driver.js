@@ -36,13 +36,20 @@ if (autoURL) {
 }
 const width = 1280,
   height = 800
-const context = await chromium.launchPersistentContext(join(dir, 'profile'), {
-  headless: process.env.BROWSER_RELAY_HEADED !== '1',
-  executablePath: executablePath || undefined,
-  viewport: { width, height },
-  acceptDownloads: false,
-  chromiumSandbox: process.platform === 'linux',
-})
+const native = process.env.BROWSER_RELAY_NATIVE === '1'
+if (native && (autoURL || executablePath))
+  throw Error('Native sessions require installed Chrome and explicit handback')
+const context = await chromium.launchPersistentContext(
+  join(dir, native ? 'native-profile' : 'profile'),
+  {
+    channel: native ? 'chrome' : undefined,
+    headless: !native && process.env.BROWSER_RELAY_HEADED !== '1',
+    executablePath: executablePath || undefined,
+    viewport: { width, height },
+    acceptDownloads: false,
+    chromiumSandbox: true,
+  },
+)
 context.setDefaultTimeout(4000)
 let page = context.pages()[0] || (await context.newPage())
 const stream = media(context, tabs, emit)

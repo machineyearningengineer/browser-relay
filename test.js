@@ -57,7 +57,7 @@ test(
     second = await client(agent)
     await assert.rejects(second.call({ op: 'inspect', epoch }), /occupied/)
     ui = await viewer(screen)
-    browser = await chromium.launch()
+    browser = await chromium.launch({ chromiumSandbox: true })
     const page = await browser.newPage({
       viewport: { width: 1000, height: 860 },
     })
@@ -206,7 +206,7 @@ test(
     })
     const c = await client(join(dir, 'agent.sock'))
     const ui = await viewer(join(dir, 'viewer.sock'))
-    const browser = await chromium.launch()
+    const browser = await chromium.launch({ chromiumSandbox: true })
     const site = createServer((_, res) =>
       res.end('<button>Continue</button>'),
     ).listen(0, '127.0.0.1')
@@ -261,7 +261,7 @@ test('paired device must present a one-use invitation and loses control on revoc
   await new Promise((r) => server.close(r))
   const origin = 'https://viewer.invalid'
   const ui = await viewer(join(dir, 'viewer.sock'), undefined, { origin, port })
-  const b = await chromium.launch()
+  const b = await chromium.launch({ chromiumSandbox: true })
   t.after(async () => {
     ui.close()
     await b.close()
@@ -360,7 +360,7 @@ test(
     }
     await navigate()
     ui = await viewer(join(dir, 'viewer.sock'))
-    b = await chromium.launch()
+    b = await chromium.launch({ chromiumSandbox: true })
     const p = await b.newPage({
       viewport: { width: 920, height: 627 },
       ...(process.env.RECORD

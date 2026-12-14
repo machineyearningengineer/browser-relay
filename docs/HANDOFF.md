@@ -30,7 +30,19 @@ In the desktop viewer, click the phone icon (**Pair device**) and scan the priva
 
 ## Passkeys
 
-The computer running the actual site owns the native WebAuthn prompt. A page stream cannot show every OS dialog. Start a headed browser on a device where the intended credential provider is available, then connect the remote agent via duplex. Use the native window only while you hold control. An extension in a different browser profile will not automatically appear. Neither a personal profile nor an unlocked vault is imported.
+For sites without a device link, start the session on the machine with your passkey provider. Install Google Chrome there. Run the following on that machine with the SSH destination set to the agent host.
+
+```sh
+browser-relay duplex --passkeys --session login --ssh user@host
+```
+
+This opens a dedicated, sandboxed Chrome profile and the viewer. The terminal prints the agent commands for the temporary reverse route. Keep it open. For a local agent, use `browser-relay serve --passkeys --session login` and open the viewer separately.
+
+1. Have the agent stop before authentication. In Luau, `browser("handoff")` waits up to two minutes.
+2. Take control in the viewer. Use the actual Chrome window to check the site and approve with your device provider. OS dialogs can be invisible in the stream.
+3. Close sensitive tabs, then choose **Hand back** in the viewer. The waiting script inspects again. If the controller disconnected or the script timed out, review the session manually.
+
+Use a fresh session name. The site's cookies persist in that session's `native-profile` on the local machine. No existing remote tab is migrated. Chrome can offer system providers enabled on this device. Extensions installed in a personal profile do not carry over. Automatic handback and driver overrides are disabled in this mode. Never approve a request you did not initiate.
 
 If a site offers its own QR or device-code flow, follow its instructions. Standard [FIDO cross-device authentication](https://fidoalliance.org/passkeys-2/) can require physical proximity to the browser host.
 

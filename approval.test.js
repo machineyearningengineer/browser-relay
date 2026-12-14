@@ -115,7 +115,7 @@ test(
     stop = await serve(dir)
     c = await client(join(dir, 'agent.sock'))
     ui = await viewer(join(dir, 'viewer.sock'))
-    b = await chromium.launch()
+    b = await chromium.launch({ chromiumSandbox: true })
     const owner = await b.newPage(),
       other = await b.newPage()
     for (const p of [owner, other]) {
@@ -144,6 +144,12 @@ test(
     const id = randomUUID()
     local = prefix + id
     await go(origin)
+    const parked = c.call({
+      op: 'handoff',
+      epoch: (await c.call({ op: 'status' })).epoch,
+      wait: true,
+    })
+    await owner.getByText('Paused', { exact: true }).waitFor()
     await owner.locator('#control').click()
     await owner.locator('#device').click()
     await owner.locator('#approval a').waitFor()
@@ -227,6 +233,17 @@ test(
     })
     await owner.locator('#control').click()
     await owner.getByText('Agent control', { exact: true }).waitFor()
+    const resumed = await parked
+    assert.equal(resumed.mode, 'agent')
+    await assert.rejects(
+      c.call({
+        op: 'click',
+        selector: 'button',
+        epoch: resumed.epoch,
+        ticket: resumed.last.next,
+      }),
+      /Inspect before acting/,
+    )
     assert.match((await inspect()).tree, /Approved/)
     assert.equal(transaction.consume(session), false)
     const race = pendingSignIn(binding)

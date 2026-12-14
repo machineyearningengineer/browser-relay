@@ -4,22 +4,27 @@ import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 
 const local = (name) => fileURLToPath(new URL(name, import.meta.url))
+export function executable(name) {
+  const path = ['bin/', 'target/release/', 'target/debug/']
+    .map((prefix) => local(prefix + name))
+    .find(existsSync)
+  if (!path)
+    throw Error('Build Browser Relay with cargo build --release --locked first')
+  return path
+}
+
 export async function serve(
   dir,
   {
+    native = false,
     uploads = '',
     executablePath = '',
     driver = process.env.BROWSER_RELAY_DRIVER || local('driver.js'),
   } = {},
 ) {
-  const binary = [
-    local('bin/browser-relay-core'),
-    local('target/release/browser-relay-core'),
-    local('target/debug/browser-relay-core'),
-  ].find(existsSync)
-  if (!binary)
-    throw Error('Build Browser Relay with cargo build --release --locked first')
+  const binary = executable('browser-relay-core')
   const child = spawn(binary, [dir, driver, uploads, executablePath], {
+    env: { ...process.env, BROWSER_RELAY_NATIVE: native ? '1' : '0' },
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   const done = once(child, 'exit')

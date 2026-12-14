@@ -6,7 +6,7 @@ Run a browser beside your agent. Watch it from another device, take the controls
 
 ![Browser Relay in human control on a synthetic studio booking form](docs/drive.png)
 
-- **Drive.** Connect an MCP client or a JavaScript loop. Inspect the page, use short element references, fill forms and follow tabs.
+- **Drive.** Connect an MCP client, a JavaScript loop or a Luau workflow. Inspect the page, use short element references, fill forms and follow tabs.
 - **Take over.** One viewer gets input. Agent reads and actions stop. Other viewers lose the picture. An action already admitted can finish before human input starts.
 - **Reconnect.** Close a controller and the session pauses. Reclaim it, check what happened and explicitly hand it back. Old commands fail.
 - **Change the driver.** Rust owns session state, sockets and recovery. Playwright is the default browser driver. A smaller Puppeteer example exercises the same protocol.
@@ -15,7 +15,7 @@ Early release for macOS and Linux. No hosted account, model provider or database
 
 ## Quick start
 
-Install Node 22.13+ and current stable Rust. Install the Chromium system dependencies for your distribution if needed.
+Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install the Chromium system dependencies for your distribution if needed.
 
 ```sh
 git clone https://github.com/machineyearningengineer/browser-relay
@@ -67,16 +67,33 @@ const title = await run('demo', async call => {
 }, { maxSteps: 1, signal: AbortSignal.timeout(5000) })
 ```
 
+### Luau code mode
+
+Run a short script beside the browser. Add `--ssh user@host` to run it on a machine with Browser Relay on its PATH. Only the script and result cross that SSH connection.
+
+```sh
+browser-relay luau --session demo <<'LUA'
+local page = browser("inspect")
+if string.find(page, "Sign in", 1, true) then
+    page = browser("handoff")
+end
+return string.sub(page, 1, 120)
+LUA
+```
+
+Handoff waits for a person to take control and explicitly return it. The script receives a new inspection. Check the site result before continuing. See [instructions and limits](docs/PROTOCOL.md#luau).
+
 ## Where the browser runs
 
 | Goal | Command |
 |---|---|
+| Use local Chrome passkeys with a remote agent | `browser-relay duplex --passkeys --session login --ssh user@host` |
 | Run beside the agent | `browser-relay serve --session demo` |
 | Watch the remote browser | `browser-relay view --session demo --ssh user@host` |
 | Run beside the human with native prompts | `browser-relay serve --session demo --headed` |
 | Let the remote agent reach this local browser | `browser-relay duplex --session demo --ssh user@host` |
 | Check state without claiming control | `browser-relay status --session demo` |
 
-Duplex prints an MCP command for the agent machine. Keep the tunnel running. Only the agent socket crosses the reverse route. Browser state stays on the original host. SSH uses the system SSH configuration, known hosts, and optionally `--identity PATH`. The CLI fails closed if a tunnel dies. Restart the command and inspect before resuming.
+Duplex prints MCP and Luau commands for the agent machine. Keep the tunnel running. Only the agent socket crosses the reverse route. Browser state stays on the original host. SSH uses the system SSH configuration, known hosts, and optionally `--identity PATH`. The CLI fails closed if a tunnel dies. Restart the command and inspect before resuming.
 
 [Pair another device and handle passkeys](docs/HANDOFF.md) · [Design and prior art](docs/DESIGN.md) · [Contribute](CONTRIBUTING.md)

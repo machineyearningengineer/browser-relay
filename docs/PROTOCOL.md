@@ -28,6 +28,22 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. Only the human viewer may request device approval, claim or return human control. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. The SDK uses CSS selectors or @refs in Playwright. Alternate drivers can expose a subset. Read their selector semantics before use.
 
+## Luau
+
+`browser-relay luau --session NAME` reads UTF-8 Luau source from stdin and writes one JSON object with a string `result`. Return a string. Install the same version on both ends. The Rust runner uses only the agent socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.
+
+| Call | Result |
+|---|---|
+| `browser("inspect")` | Current accessibility tree. Required first. |
+| `browser("goto", url)` | Empty string |
+| `browser("click", selector)` | Empty string |
+| `browser("fill", selector, value)`, `browser("select", selector, label)` | Empty string |
+| `browser("handoff")` | Fresh tree after explicit human return |
+
+The runner binds commands to one epoch and supplies the last action ticket. Unexpected takeover ends the run on its next call. An explicit `handoff` with `wait: true` reserves the reply for the same connection. A controller disconnect cancels it. Only handback issues a new epoch to the waiting client. A fresh inspect is mandatory and counts as a second call. Never retry an action on a timeout.
+
+Limits are 32 browser calls, 64 KiB of source and result each, 16 KiB per argument, a 4 MiB VM heap and 100,000 Luau interrupt checks. The watchdog allows five seconds of computation between calls, 15 seconds per browser operation and 120 seconds for handoff. A timeout ends the worker. A pending site action may still complete.
+
 ## Driver protocol v1
 
 Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted executable. It receives three arguments in order, session directory, optional upload directory and optional Chromium executable (empty strings when absent). Each implementation owns its own profile folder. The service owns the session lock. Communicate using one JSON object per line over stdin and stdout. Log only non-sensitive diagnostics to stderr. Close the browser on EOF.

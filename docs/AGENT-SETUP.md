@@ -7,4 +7,6 @@
 5. For login, human verification or a decision outside scope, call browser_handoff. Wait for explicit handback. Never use a second automation tool to bypass human control. After handback inspect the page again. Record a receipt or reconcile an uncertain outcome before further action.
 6. If the host permits uploads, serve with `--uploads /dedicated/approved/files`. Only reviewed files belong there. Agent paths are relative to that directory.
 
+For a [Luau workflow](PROTOCOL.md#luau), use the printed Luau command instead of the MCP client. One connection owns the agent role at a time. Call `browser("handoff")` before the user initiates a passkey prompt. Check the returned tree for the intended signed-in state. A timeout or cancellation needs a fresh review.
+
 A separate browser process has no access to the task ledger's permissions. For Job Harness, follow the normal prepare, begin, single submit and finish sequence. Browser action completion alone cannot prove a successful application.

@@ -1,7 +1,7 @@
 import { chromium } from 'playwright'
 import { performance } from 'node:perf_hooks'
 const b = await chromium.launch({
-  chromiumSandbox: process.platform === 'linux',
+  chromiumSandbox: true,
 })
 try {
   const page = await b.newPage({ viewport: { width: 1280, height: 800 } })

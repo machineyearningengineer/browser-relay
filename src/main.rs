@@ -105,6 +105,7 @@ struct Session {
     control: Control,
     epoch: String,
     driver: Option<Id>,
+    parked: Option<(Id, V)>,
     observed: bool,
     peers: HashMap<Id, Peer>,
     pending: Option<Pending>,
@@ -139,6 +140,7 @@ impl Session {
             control,
             epoch: fresh(),
             driver: None,
+            parked: None,
             observed: false,
             peers: HashMap::new(),
             pending: None,
@@ -298,6 +300,10 @@ impl Session {
             }
             if op == "release" {
                 self.change(Control::Agent)?;
+                if let Some((owner, request)) = self.parked.take() {
+                    self.driver = Some(owner);
+                    self.reply(owner, &request, self.status());
+                }
                 return Ok(());
             }
         } else {
@@ -310,8 +316,17 @@ impl Session {
                 return Ok(());
             }
             if op == "handoff" {
+                if a["wait"] == true {
+                    if self.driver != Some(id) || !self.observed {
+                        self.reject(id, key, "Inspect before waiting for handback");
+                        return Ok(());
+                    }
+                    self.parked = Some((id, key.clone()));
+                }
                 self.change(Control::Paused)?;
-                self.reply(id, key, self.status());
+                if self.parked.is_none() {
+                    self.reply(id, key, self.status());
+                }
                 return Ok(());
             }
             if op != "inspect" && !self.observed {
@@ -414,7 +429,13 @@ impl Session {
             }
             Event::Gone(id) => {
                 let human = self.peers.remove(&id).is_some_and(|p| p.human);
+                if self.parked.as_ref().is_some_and(|(peer, _)| *peer == id) {
+                    self.parked = None;
+                }
                 if self.control == Control::Human(id) {
+                    if let Some((owner, request)) = self.parked.take() {
+                        self.reject(owner, &request, "Controller disconnected. Review the page.");
+                    }
                     self.change(Control::Paused)?
                 } else if self.driver == Some(id) {
                     self.driver = None;
