@@ -40,7 +40,7 @@ The stdio adapter advertises [MCP Events](https://github.com/modelcontextprotoco
 
 Use `events/poll` with the same parameters for periodic checks. Save the cursor and pass it on reconnect. A null cursor starts now. The session keeps 64 changes in memory. A restart or expired cursor returns `truncated: true`. Read status and inspect again before acting.
 
-Each payload contains only `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
+Each payload contains `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). The optional `purpose` on `browser_handoff` accepts `authentication`, `verification` or `question`. It appears on the handoff event and paused status, then clears on takeover. Never include page text or personal information. An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
 
 ## Luau
 

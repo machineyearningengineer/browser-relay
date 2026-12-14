@@ -1,3 +1,4 @@
+import { eventChannel, purpose } from './events.js'
 import { WebSocket } from 'ws'
 import { createInterface } from 'node:readline'
 import { once } from 'node:events'
@@ -71,12 +72,14 @@ const tools = Object.entries(fields).map(([op, params]) => {
       { type: ['x', 'y', 'dy', 'index'].includes(k) ? 'integer' : 'string' },
     ]),
   )
-  if (op === 'handoff')
+  if (op === 'handoff') {
+    properties.purpose = purpose
     properties.wait = {
       type: 'boolean',
       description:
         'Keep this connection parked for a trusted approval client or explicit viewer handback.',
     }
+  }
   return {
     name: 'browser_' + op,
     description:
@@ -105,7 +108,6 @@ const tools = Object.entries(fields).map(([op, params]) => {
   }
 })
 export async function mcp(path) {
-  const { eventChannel } = await import('./events.js')
   const out = (msg) => {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
   }

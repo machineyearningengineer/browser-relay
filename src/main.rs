@@ -125,6 +125,7 @@ struct Session {
     ops: Vec<String>,
     engine: String,
     slot: Option<usize>,
+    purpose: Option<String>,
     history: VecDeque<V>,
 }
 fn fresh() -> String {
@@ -163,6 +164,7 @@ impl Session {
             ops,
             engine: "custom".into(),
             slot: None,
+            purpose: None,
             history: VecDeque::from([json!({"eventId":fresh()})]),
         })
     }
@@ -174,7 +176,7 @@ impl Session {
         }
     }
     fn status(&self) -> V {
-        json!({"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
+        json!({"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
     }
     fn send(&mut self, id: Id, msg: Message) {
         if let Some(peer) = self.peers.get_mut(&id)
@@ -232,12 +234,18 @@ impl Session {
         } else {
             fs::write(marker, [])?
         }
+        if reason != "handoff" {
+            self.purpose = None;
+        }
         self.control = control;
         self.driver = None;
         self.rotate()?;
         // Retain 64 transitions plus the preceding cursor. No page data or authority.
-        let event = json!({"eventId":fresh(),"time":SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+        let mut event = json!({"eventId":fresh(),"time":SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
            "data":{"mode":self.mode(),"reason":reason}});
+        if let Some(purpose) = &self.purpose {
+            event["data"]["purpose"] = json!(purpose);
+        }
         if self.history.len() == 65 {
             self.history.pop_front();
         }
@@ -384,6 +392,21 @@ impl Session {
                 return Ok(());
             }
             if op == "handoff" {
+                let purpose = match a.get("purpose") {
+                    None => None,
+                    Some(value)
+                        if matches!(
+                            value.as_str(),
+                            Some("authentication" | "verification" | "question")
+                        ) =>
+                    {
+                        value.as_str().map(str::to_owned)
+                    }
+                    _ => {
+                        self.reject(id, key, "Invalid handoff purpose");
+                        return Ok(());
+                    }
+                };
                 if a["wait"] == true {
                     if self.driver != Some(id) || !self.observed {
                         self.reject(id, key, "Inspect before waiting for handback");
@@ -391,6 +414,7 @@ impl Session {
                     }
                     self.parked = Some((id, key.clone()));
                 }
+                self.purpose = purpose;
                 self.change(Control::Paused, "handoff")?;
                 if self.parked.is_none() {
                     self.reply(id, key, self.status());
