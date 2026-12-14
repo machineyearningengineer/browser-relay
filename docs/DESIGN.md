@@ -16,6 +16,8 @@ One Rust actor owns each browser's control state. Clients can disappear independ
 
 [Steel](https://steel.dev/docs/observability/hand-control-to-a-human) verifies a page condition after a human step. [Browser Use](https://docs.browser-use.com/cloud/agent/human-in-the-loop) separates a checkpoint from browser lifetime. [Browserless](https://docs.browserless.io/baas/monitor-sessions/hybrid-automation) separates viewer expiry from session expiry. Treat handback as permission to inspect. Verify the intended result before taking another action. A disappearing viewer never signals completion.
 
+[browser-handoff](https://github.com/synacktraa/browser-handoff) distinguishes a request that nobody opened from an unfinished human step. Its passthrough mode can reuse a hosted viewer. Only delegate viewing where the host can enforce the same ownership rules. [Steel’s screencast source](https://github.com/steel-dev/steel-browser/blob/60ad2f1e11458f2843bc877864b4edefe9e9efee/api/src/plugins/browser-socket/page-screencast.ts) paces frame acknowledgements upstream. Our driver currently acknowledges every frame before coalescing delivery. Measure encoder CPU and input latency on busy pages before changing that timing.
+
 ## Budget for persistent sessions
 
 Each running session owns a Chromium profile, a driver and a relay. Closing the last viewer stops the screencast. The browser keeps running so a human can resume the same page. Budget memory for each concurrent session and its tabs, including the browser process tree. On Linux check for separate Chromium scopes and use proportional set size to account for shared memory. Measure with representative sites before setting concurrency limits.

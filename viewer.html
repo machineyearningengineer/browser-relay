@@ -118,63 +118,115 @@
     #state.live:before {
       background: #70daba;
     }
-    #control {
-      background: #f4f5f6;
-      color: #191a1d;
-      font-weight: 600;
-      padding: 0 12px;
-      font-size: 12px;
-      min-width: 116px;
-    }
-    #control:hover:enabled {
-      background: #d9e0e3;
-      color: #101114;
-    }
-    #control:disabled {
-      opacity: 0.55;
-    }
     .actions {
+      margin-left: auto;
       gap: 2px;
     }
-    .actions:has(> button:not([hidden])) {
-      padding-left: 8px;
+    .actions:not(:has(button:not([hidden]))) {
+      display: none;
+    }
+    #state {
+      margin-left: auto;
+    }
+    .actions:has(button:not([hidden])) + #state {
+      margin-left: 0;
+      padding-left: 14px;
       border-left: 1px solid #393a3e;
     }
-    #preferences {
-      margin-left: auto;
-      position: relative;
-      padding: 0 4px;
-      height: 36px;
+    .handoff {
+      display: flex;
+      align-items: stretch;
+      flex: none;
+      background: #f4f5f6;
+      border-radius: 6px;
+      overflow: hidden;
     }
-    #preferences:after {
-      content: '';
-      width: 5px;
-      height: 5px;
-      border-right: 1px solid;
-      border-bottom: 1px solid;
-      transform: rotate(45deg) translateY(-2px);
+    .handoff button {
+      border-radius: 0;
+      color: #191a1d;
+      height: 32px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    #control {
+      min-width: 98px;
+      padding: 0 12px;
+    }
+    #control:disabled {
+      color: #74787f;
+    }
+    #preferences {
+      width: 32px;
+      padding: 0;
+      border-left: 1px solid #d2d4d7;
+    }
+    #preferences svg {
+      width: 14px;
+      height: 14px;
+      stroke-width: 2;
+    }
+    .handoff button:enabled:hover,
+    header:has(~ #modes:popover-open) #preferences {
+      background: #dde0e4;
+      color: #101114;
+    }
+    .handoff button:focus-visible {
+      outline-color: #206e62;
     }
     #modes {
-      left: auto;
-      right: 8px;
-      width: 310px;
+      inset: 48px 14px auto auto;
+      width: 276px;
+      padding: 5px;
+      border-radius: 8px;
     }
     #modes label {
-      display: flex;
+      position: relative;
+      display: grid;
+      grid-template-columns: 1fr 18px;
+      gap: 6px;
       align-items: center;
-      gap: 10px;
-      padding: 8px;
+      padding: 9px 10px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-weight: 550;
+      line-height: 18px;
       cursor: pointer;
     }
+    #modes label:hover:not(:has(:disabled)),
+    #modes label:has(:checked) {
+      background: #303136;
+    }
+    #modes label:has(:focus-visible) {
+      outline: 2px solid #82dec4;
+      outline-offset: -2px;
+    }
+    #modes label:has(:disabled) {
+      opacity: 0.6;
+      cursor: default;
+    }
     #modes input {
-      flex: none;
-      height: auto;
-      accent-color: #82dec4;
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      opacity: 0;
+      cursor: inherit;
+    }
+    #modes svg {
+      visibility: hidden;
+      color: #82dec4;
+    }
+    #modes input:checked ~ svg {
+      visibility: visible;
     }
     #modes small {
       display: block;
       color: #b7bac4;
-      margin-top: 4px;
+      font-size: 12px;
+      font-weight: 400;
+      line-height: 17px;
+      margin-top: 2px;
     }
     #idle {
       position: fixed;
@@ -205,6 +257,7 @@
     main {
       height: 100dvh;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       grid-template-rows: 52px 1fr;
     }
     canvas {
@@ -321,15 +374,24 @@
       button {
         height: 36px;
       }
+      .handoff button {
+        height: 36px;
+      }
+      #preferences {
+        width: 36px;
+      }
       #control {
         min-width: 0;
         padding: 0 9px;
+      }
+      #modes {
+        right: 8px;
       }
       .actions {
         gap: 0;
       }
       .actions button {
-        padding: 0 7px;
+        padding: 0 6px;
       }
     }
     @media (max-width: 560px) {
@@ -345,7 +407,7 @@
       #site {
         gap: 2px;
       }
-      .actions:has(> button:not([hidden])) {
+      .actions:has(button:not([hidden])) + #state {
         padding-left: 0;
         border: 0;
       }
@@ -373,14 +435,6 @@
           <path d="M3 12h18" /></svg
         ><span id="host">Browser</span
         ><svg class="arrow" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></svg>
-      </button>
-      <button
-        id="preferences"
-        popovertarget="modes"
-        aria-label="Control settings"
-        title="Control settings"
-      >
-        <span id="state" role="status">Connecting</span>
       </button>
       <div class="actions">
         <button id="pair" hidden title="Pair device" aria-label="Pair device">
@@ -415,30 +469,40 @@
           </svg>
         </button>
       </div>
-      <button id="control" disabled>Take control</button>
+      <span id="state" role="status">Connecting</span>
+      <div class="handoff" role="group" aria-label="Browser control">
+        <button id="control" disabled>Take control</button>
+        <button
+          id="preferences"
+          popovertarget="modes"
+          aria-label="Control settings"
+          title="Control settings"
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 6l4 4 4-4" />
+          </svg>
+        </button>
+      </div>
     </header>
-    <div id="modes" popover>
+    <div id="modes" popover role="radiogroup" aria-label="Control mode">
       <label
         ><input name="mode" value="manual" type="radio" /><span
-          >Manual<small
-            >Use the toolbar to take control and hand back.</small
-          ></span
-        ></label
-      >
+          >Manual<small>Use the toolbar to switch control.</small></span
+        ><svg aria-hidden="true" viewBox="0 0 24 24">
+          <path d="m5 12 4 4L19 6" /></svg
+      ></label>
       <label
         ><input name="mode" value="assisted" type="radio" checked /><span
-          >Assisted<small
-            >Click to take control. Remind me after 30 seconds.</small
-          ></span
-        ></label
-      >
+          >Assisted<small>Click to take over. 30s idle reminder.</small></span
+        ><svg aria-hidden="true" viewBox="0 0 24 24">
+          <path d="m5 12 4 4L19 6" /></svg
+      ></label>
       <label
         ><input name="mode" value="automatic" type="radio" disabled /><span
-          >Automatic<small id="autoHelp"
-            >Requires a host-approved read-only page.</small
-          ></span
-        ></label
-      >
+          >Automatic<small id="autoHelp">Requires host approval.</small></span
+        ><svg aria-hidden="true" viewBox="0 0 24 24">
+          <path d="m5 12 4 4L19 6" /></svg
+      ></label>
     </div>
     <div id="idle" hidden>
       <span role="status" id="notice"></span>
@@ -633,8 +697,8 @@
       if (!automatic && mode() === 'automatic')
         $('#modes input[value=assisted]').checked = true
       $('#autoHelp').textContent = automatic
-        ? 'Approved read-only pages only. 30 seconds idle, then a 10-second countdown.'
-        : 'Requires a host-approved read-only page.'
+        ? 'After 30s idle, count down from 10.'
+        : 'Requires a host-approved page.'
       canvas.classList.toggle(
         'ready',
         s.mode === 'agent' && mode() !== 'manual',

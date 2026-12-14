@@ -21,7 +21,7 @@ test(
     let sends = 0
     const site = createServer((req, res) => {
       if (req.url === '/sent') sends++
-      res.setHeader('Content-Type', 'text/html')
+      res.setHeader('Content-Type', 'text/html; charset=utf-8')
       res.end(readFileSync('examples/demo.html'))
     }).listen(0, '127.0.0.1')
     await once(site, 'listening')
@@ -126,12 +126,29 @@ test(
         await mobile.evaluate(
           () =>
             document.documentElement.scrollWidth <= innerWidth &&
-            document.querySelector('#control').getBoundingClientRect().right <=
-              innerWidth,
+            document.querySelector('#preferences').getBoundingClientRect()
+              .right <= innerWidth,
         ),
       )
     }
     await mobile.keyboard.press('Escape')
+    for (const width of [320, 390, 568, 768, 1000]) {
+      await mobile.setViewportSize({ width, height: width === 568 ? 320 : 844 })
+      await mobile.locator('#preferences').click()
+      const box = async (selector) => mobile.locator(selector).boundingBox()
+      const action = await box('#control'),
+        trigger = await box('#preferences'),
+        menu = await box('#modes'),
+        icon = await box('#preferences svg')
+      assert.equal(action.x + action.width, trigger.x)
+      assert.equal(action.height, trigger.height)
+      assert.ok(
+        Math.abs(icon.x + icon.width / 2 - trigger.x - trigger.width / 2) <= 1,
+      )
+      assert.equal(menu.x + menu.width, trigger.x + trigger.width)
+      assert.ok(menu.y >= trigger.y + trigger.height && menu.x >= 8)
+      await mobile.keyboard.press('Escape')
+    }
     await mobile.getByText('Hand back', { exact: true }).click()
     await mobile.getByText('Agent control').waitFor()
     await assert.rejects(call('click', { selector: 'button' }))
@@ -302,7 +319,7 @@ test(
     const dir = mkdtempSync('/tmp/relay-modes-')
     let sensitive = false
     const site = createServer((req, res) => {
-      res.setHeader('Content-Type', 'text/html')
+      res.setHeader('Content-Type', 'text/html; charset=utf-8')
       res.end(
         sensitive
           ? '<form><input type="password"></form>'

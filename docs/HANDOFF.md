@@ -6,7 +6,7 @@ Click or scroll directly on the page. Select the hostname to go back, enter an a
 
 ## Choose when to return control
 
-Open the status menu beside **Take control**. Each viewer starts in **Assisted** when opened or reloaded.
+Use the arrow on the right of **Take control** or **Hand back**. The text on the left shows who currently has control. Each viewer starts in **Assisted** when opened or reloaded.
 
 - **Manual** requires the toolbar for takeover. There is no idle reminder.
 - **Assisted** lets you click to take control. After 30 seconds without input in the focused viewer, choose **Keep control** or **Hand back now**. Ignoring the reminder leaves you in control.
@@ -33,6 +33,10 @@ In the desktop viewer, click the phone icon (**Pair device**) and scan the priva
 The computer running the actual site owns the native WebAuthn prompt. A page stream cannot show every OS dialog. Start a headed browser on a device where the intended credential provider is available, then connect the remote agent via duplex. Use the native window only while you hold control. An extension in a different browser profile will not automatically appear. Neither a personal profile nor an unlocked vault is imported.
 
 If a site offers its own QR or device-code flow, follow its instructions. Standard [FIDO cross-device authentication](https://fidoalliance.org/passkeys-2/) can require physical proximity to the browser host.
+
+### Remote passkey support
+
+Some remote desktop clients support [WebAuthn redirection](https://learn.microsoft.com/en-us/azure/virtual-desktop/redirection-configure-webauthn). [Remote FIDO](https://github.com/Percivio-Ltd/remote-fido) is a separate prototype for selecting an enrolled approver. [CrabAuth](https://github.com/madhavajay/crabauth) tests host-managed credentials for macOS virtual machines. Browser Relay does not install either project. A native prompt in a remote desktop client does not establish compatibility with a [browser extension provider](https://contributing.bitwarden.com/architecture/deep-dives/passkeys/implementations/provider/browser-extension/).
 
 ### Optional site integration
 
