@@ -1,0 +1,41 @@
+# Session and driver contracts
+
+## Agent clients
+
+For JavaScript use [sdk.js](../sdk.js). Call connect with the session name. Hold the connection for the task. Inspect claims the agent slot, status reads metadata, act takes a snapshot plus an operation and arguments, handoff pauses, close relinquishes the agent slot. The stdio MCP adapter exposes browser_status, browser_inspect, browser_handoff and supported driver methods. Tool schemas come from tools/list.
+
+A native agent can speak WebSocket over the private Unix socket ~/.browser-relay/NAME/agent.sock. Send JSON text messages. Each request carries an id. Replies echo id and contain result or error. Use status to obtain the current epoch. A fresh inspect with the current epoch is mandatory before actions. An agent disconnect rotates the epoch and releases its claim.
+
+```json
+{"id":1,"op":"status"}
+{"id":2,"op":"inspect","epoch":"FROM_STATUS"}
+{"id":3,"op":"click","selector":"@e2","epoch":"FROM_INSPECT","ticket":"FROM_LAST_NEXT"}
+```
+
+Each action consumes last.next. The last.ticket field names the last dispatched agent mutation. Its state is pending, completed or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host retains only the latest record. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
+
+| Operation | Fields |
+|---|---|
+| inspect, screenshot, back | None |
+| goto | url |
+| tab | zero-based index |
+| click | selector |
+| fill, select | selector, text (label for select) |
+| upload | selector, file |
+| point | x, y in a 1280 × 800 viewport |
+| scroll | dy |
+| key, text | key or text respectively |
+
+Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. Only the human viewer may request device approval, claim or return human control. The SDK uses CSS selectors or @refs in Playwright. Alternate drivers can expose a subset. Read their selector semantics before use.
+
+## Driver protocol v1
+
+Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted executable. It receives three arguments in order, session directory, optional upload directory and optional Chromium executable (empty strings when absent). Each implementation owns its own profile folder. The service owns the session lock. Communicate using one JSON object per line over stdin and stdout. Log only non-sensitive diagnostics to stderr. Close the browser on EOF.
+
+1. Announce readiness with `{"protocol":1,"operations":["inspect","goto"]}`. Include only supported operations. The core requires inspect. Use the defined names and arguments. New primitives require a corresponding client schema.
+2. For `{"action":{"op":"inspect"},"human":false}`, reply once with `{"result":{"tree":"...","tabs":[]}}` or `{"error":true}`. Other actions return an object, usually empty. A screenshot result uses image with base64 JPEG bytes. Never log the input. The server serializes driver actions.
+3. Emit `{"changed":true}` if the active tab changes. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
+4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
+5. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
+
+Try the [Puppeteer example](../examples/puppeteer.js) with development dependencies installed, BROWSER_RELAY_CHROMIUM set to a Chromium executable and BROWSER_RELAY_DRIVER set to the absolute example path. This smaller adapter uses one tab and CSS selectors. It does not implement uploads, device approval or Playwright references.

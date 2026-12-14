@@ -1,0 +1,543 @@
+//! One actor owns each browser. Never await a network peer inside the actor.
+use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value as V, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    process::Command,
+    sync::mpsc::{self, Sender},
+    time::timeout,
+};
+use tokio_tungstenite::{
+    accept_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
+use uuid::Uuid;
+type Id = u64;
+struct Peer {
+    human: bool,
+    tx: Sender<Message>,
+    sent: u64,
+    waiting: bool,
+}
+enum Event {
+    Join(Id, Peer),
+    Request(Id, V),
+    Gone(Id),
+}
+async fn connection(stream: UnixStream, id: Id, human: bool, events: Sender<Event>) -> Result<()> {
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(131072))
+        .max_frame_size(Some(131072));
+    let mut socket = timeout(
+        Duration::from_secs(5),
+        accept_async_with_config(stream, Some(cfg)),
+    )
+    .await??;
+    let (tx, mut rx) = mpsc::channel(32);
+    events
+        .send(Event::Join(
+            id,
+            Peer {
+                human,
+                tx,
+                sent: 0,
+                waiting: false,
+            },
+        ))
+        .await?;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(6));
+    let mut alive = true;
+    loop {
+        tokio::select! {
+            _=heartbeat.tick()=>{
+                if !alive {break}
+                alive=false;
+                timeout(Duration::from_secs(5),socket.send(Message::Ping(Default::default()))).await??;
+            },
+            msg=socket.next()=>match msg{
+                Some(Ok(Message::Text(s)))=>events.send(Event::Request(id,serde_json::from_str(&s)?)).await?,
+                Some(Ok(Message::Pong(_)))=>alive=true,
+                Some(Ok(Message::Ping(_)))=>continue,
+                _=>break,
+            },
+            out=rx.recv()=>match out{
+                Some(msg)=>timeout(Duration::from_secs(5),socket.send(msg)).await??,
+                None=>break
+            }
+        }
+    }
+    Ok(())
+}
+fn bind(dir: &Path, name: &str) -> Result<UnixListener> {
+    let path = dir.join(name);
+    if path.exists() {
+        fs::remove_file(&path)?
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Control {
+    Agent,
+    Human(Id),
+    Paused,
+}
+struct Pending {
+    peer: Id,
+    request: V,
+    epoch: String,
+    op: String,
+}
+struct Session {
+    dir: PathBuf,
+    control: Control,
+    epoch: String,
+    driver: Option<Id>,
+    observed: bool,
+    peers: HashMap<Id, Peer>,
+    pending: Option<Pending>,
+    keys: VecDeque<(Id, V)>,
+    frame: Option<(V, Message)>,
+    number: u64,
+    pipe: Sender<V>,
+    last: V,
+    ops: Vec<String>,
+}
+fn fresh() -> String {
+    Uuid::new_v4().to_string()
+}
+fn text(msg: V) -> Message {
+    Message::Text(msg.to_string().into())
+}
+impl Session {
+    fn new(dir: PathBuf, pipe: Sender<V>, ops: Vec<String>) -> Result<Self> {
+        let record = dir.join("last.json");
+        let last = if record.exists() {
+            serde_json::from_slice(&fs::read(record)?)?
+        } else {
+            V::Null
+        };
+        let control = if dir.join("paused").exists() || last["state"] == "pending" {
+            Control::Paused
+        } else {
+            Control::Agent
+        };
+        Ok(Self {
+            dir,
+            control,
+            epoch: fresh(),
+            driver: None,
+            observed: false,
+            peers: HashMap::new(),
+            pending: None,
+            keys: VecDeque::new(),
+            frame: None,
+            number: 0,
+            pipe,
+            last,
+            ops,
+        })
+    }
+    fn status(&self) -> V {
+        json!({"epoch":self.epoch,"mode":match self.control{Control::Agent=>"agent",Control::Human(_)=>"human",Control::Paused=>"paused"},"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
+    }
+    fn send(&mut self, id: Id, msg: Message) {
+        if let Some(peer) = self.peers.get_mut(&id)
+            && peer.tx.try_send(msg).is_err()
+        {
+            // Backpressure must never queue an unlimited history for a slow viewer.
+            peer.tx = mpsc::channel(1).0;
+        }
+    }
+    fn notify(&mut self) {
+        let s = self.status();
+        for (&id, p) in &mut self.peers {
+            if p.human {
+                let mut v = s.clone();
+                v["mine"] = json!(self.control == Control::Human(id));
+                // Only agent actions are a takeover barrier. Human keystrokes serialize.
+                v["busy"] = json!(
+                    self.pending
+                        .as_ref()
+                        .is_some_and(|a| self.control != Control::Human(a.peer))
+                );
+                if p.tx.try_send(text(v)).is_err() {
+                    p.tx = mpsc::channel(1).0;
+                }
+            }
+        }
+    }
+    fn stream(&mut self) -> Result<()> {
+        self.frame = None;
+        let on = self.control != Control::Paused && self.peers.values().any(|p| p.human);
+        self.pipe
+            .try_send(json!({"stream":on,"epoch":self.epoch}))?;
+        Ok(())
+    }
+    fn rotate(&mut self) -> Result<()> {
+        self.epoch = fresh();
+        self.observed = false;
+        self.keys.clear();
+        self.notify();
+        self.stream()
+    }
+    fn change(&mut self, control: Control) -> Result<()> {
+        let marker = self.dir.join("paused");
+        if control == Control::Agent {
+            if self.last["state"] == "pending" {
+                self.record("unknown")?;
+            }
+            if marker.exists() {
+                fs::remove_file(marker)?
+            }
+        } else {
+            fs::write(marker, [])?
+        }
+        self.control = control;
+        self.driver = None;
+        self.rotate()
+    }
+    fn deliver(&mut self, id: Id) {
+        let Some(p) = self.peers.get_mut(&id) else {
+            return;
+        };
+        if !p.human
+            || p.waiting
+            || p.sent == self.number
+            || matches!(self.control,Control::Human(who) if who!=id)
+        {
+            return;
+        }
+        if let Some((meta, frame)) = &self.frame
+            && p.tx.capacity() >= 2
+        {
+            p.sent = self.number;
+            p.waiting = true;
+            let _ = p.tx.try_send(text(meta.clone()));
+            let _ = p.tx.try_send(frame.clone());
+        }
+    }
+    fn reply(&mut self, id: Id, key: &V, result: V) {
+        self.send(id, text(json!({"id":key,"result":result})))
+    }
+    fn reject(&mut self, id: Id, key: &V, error: &str) {
+        self.send(id, text(json!({"id":key,"error":error})))
+    }
+    fn record(&mut self, state: &str) -> Result<()> {
+        // No page contents, selectors, text, credentials or screenshots on disk.
+        let file = self.dir.join("last.tmp");
+        self.last = json!({"ticket":self.last["ticket"],"state":state});
+        let mut f = fs::File::create(&file)?;
+        std::io::Write::write_all(&mut f, self.last.to_string().as_bytes())?;
+        f.sync_all()?;
+        fs::rename(file, self.dir.join("last.json"))?;
+        Ok(())
+    }
+    fn request(&mut self, id: Id, a: V) -> Result<()> {
+        let Some(p) = self.peers.get_mut(&id) else {
+            return Ok(());
+        };
+        let human = p.human;
+        let op = a["op"].as_str().unwrap_or("");
+        let key = &a["id"];
+        if op == "ack" && human {
+            p.waiting = false;
+            self.deliver(id);
+            return Ok(());
+        }
+        if op == "status" {
+            self.reply(id, key, self.status());
+            return Ok(());
+        }
+        if a["epoch"] != self.epoch {
+            self.reject(id, key, "Control changed. Inspect again.");
+            return Ok(());
+        }
+        if human && op == "take" && !matches!(self.control, Control::Human(_)) {
+            self.change(Control::Human(id))?;
+            return Ok(());
+        }
+        if op == "device_approval" && (!human || self.control != Control::Human(id)) {
+            self.reject(
+                id,
+                key,
+                "Only the controlling viewer may request device approval",
+            );
+            return Ok(());
+        }
+        if !matches!(op, "handoff" | "release") && !self.ops.iter().any(|x| x == op) {
+            self.reject(id, key, "Unsupported driver operation");
+            return Ok(());
+        }
+        if human {
+            if self.control != Control::Human(id) {
+                self.reject(id, key, "Viewer has no control");
+                return Ok(());
+            }
+            if let Some(inflight) = &self.pending {
+                if inflight.peer == id && self.keys.len() < 128 {
+                    self.keys.push_back((id, a))
+                } else {
+                    self.reject(id, key, "Wait for the active command to finish")
+                }
+                return Ok(());
+            }
+            if op == "release" {
+                self.change(Control::Agent)?;
+                return Ok(());
+            }
+        } else {
+            if self.control != Control::Agent || self.driver.is_some_and(|d| d != id) {
+                self.reject(id, key, "Agent access paused or occupied");
+                return Ok(());
+            }
+            if self.pending.is_some() {
+                self.reject(id, key, "Busy. Inspect before continuing.");
+                return Ok(());
+            }
+            if op == "handoff" {
+                self.change(Control::Paused)?;
+                self.reply(id, key, self.status());
+                return Ok(());
+            }
+            if op != "inspect" && !self.observed {
+                self.reject(id, key, "Inspect before acting");
+                return Ok(());
+            }
+            if op == "release" {
+                self.reject(id, key, "Only a human may hand back");
+                return Ok(());
+            }
+            self.driver = Some(id);
+            if !matches!(op, "inspect" | "screenshot") {
+                // A one-use ticket makes a stale command unrepeatable even if its reply was lost.
+                if a["ticket"] != self.last["next"] || !a["ticket"].is_string() {
+                    self.reject(id, key, "Stale ticket. Inspect the result first.");
+                    return Ok(());
+                }
+                self.last = json!({"ticket":a["ticket"]});
+                self.record("pending")?;
+            }
+        }
+        self.pending = Some(Pending {
+            peer: id,
+            request: key.clone(),
+            epoch: self.epoch.clone(),
+            op: op.into(),
+        });
+        if !human {
+            self.notify()
+        }
+        self.pipe.try_send(json!({"action":a,"human":human}))?;
+        Ok(())
+    }
+    fn driver_event(&mut self, v: V) -> Result<()> {
+        if let Some(data) = v["frame"].as_str() {
+            if v["epoch"] != self.epoch {
+                return Ok(());
+            }
+            self.number += 1;
+            self.frame = Some((
+                json!({"tabs":v["tabs"],"epoch":self.epoch}),
+                Message::Binary(STANDARD.decode(data)?.into()),
+            ));
+            for id in self.peers.keys().copied().collect::<Vec<_>>() {
+                self.deliver(id)
+            }
+        } else if v["changed"] == true {
+            self.rotate()?
+        } else {
+            let pending = self.pending.take().context("Unexpected driver event")?;
+            let id = pending.peer;
+            let human = self.peers.get(&id).is_some_and(|p| p.human);
+            let failed = v.get("error").is_some();
+            if self.last["state"] == "pending"
+                && !human
+                && !matches!(pending.op.as_str(), "inspect" | "screenshot")
+            {
+                self.record(if failed { "unknown" } else { "completed" })?;
+            }
+            if failed || self.epoch != pending.epoch {
+                self.observed = false;
+                self.reject(id,&pending.request,"Outcome uncertain or page changed. Inspect before continuing. Never retry a submission.")
+            } else {
+                if !human {
+                    if pending.op == "inspect" {
+                        self.observed = true;
+                    }
+                    self.last["next"] = json!(fresh());
+                }
+                let mut result = self.status();
+                if let Some(obj) = v["result"].as_object() {
+                    for (k, item) in obj {
+                        result[k] = item.clone()
+                    }
+                }
+                self.reply(id, &pending.request, result);
+            }
+            if !human || self.control != Control::Human(id) {
+                self.notify()
+            }
+            if let Some((who, a)) = self.keys.pop_front() {
+                self.request(who, a)?
+            }
+        }
+        Ok(())
+    }
+    fn event(&mut self, e: Event) -> Result<()> {
+        match e {
+            Event::Join(id, p) => {
+                let viewer = p.human;
+                self.peers.insert(id, p);
+                if viewer {
+                    self.notify();
+                    if self.frame.is_some() {
+                        self.deliver(id)
+                    } else {
+                        self.stream()?
+                    }
+                }
+            }
+            Event::Gone(id) => {
+                let human = self.peers.remove(&id).is_some_and(|p| p.human);
+                if self.control == Control::Human(id) {
+                    self.change(Control::Paused)?
+                } else if self.driver == Some(id) {
+                    self.driver = None;
+                    self.rotate()?
+                } else if human && !self.peers.values().any(|p| p.human) {
+                    self.stream()?
+                }
+            }
+            Event::Request(id, a) => self.request(id, a)?,
+        }
+        Ok(())
+    }
+}
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let dir = PathBuf::from(&args[0]);
+    let lock = fs::File::create(dir.join("service.lock"))?;
+    lock.try_lock().context("Session already running")?;
+    let mut child = Command::new(&args[1])
+        .args([&args[0], &args[2], &args[3]])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready = timeout(Duration::from_secs(30), lines.next_line())
+        .await??
+        .context("Browser exited")?;
+    let hello = serde_json::from_str::<V>(&ready)?;
+    let ops: Vec<String> = serde_json::from_value(hello["operations"].clone())?;
+    if hello["protocol"] != 1 || !ops.iter().any(|x| x == "inspect") {
+        bail!("Unsupported driver protocol")
+    }
+    // The service lock covers every driver, including drivers without a profile lock.
+    let agent = bind(&dir, "agent.sock")?;
+    let viewer = bind(&dir, "viewer.sock")?;
+    let (tx, mut rx) = mpsc::channel::<V>(64);
+    let writer = tokio::spawn(async move {
+        while let Some(v) = rx.recv().await {
+            input.write_all(format!("{v}\n").as_bytes()).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+    let mut state = Session::new(dir, tx, ops)?;
+    let (events, mut queue) = mpsc::channel(128);
+    let mut next = 0;
+    let mut stdin = tokio::io::stdin();
+    let mut end = [0];
+    println!("Ready");
+    loop {
+        let (stream, human) = tokio::select! {
+            _=stdin.read(&mut end)=>break,
+            _=tokio::signal::ctrl_c()=>break,
+            event=queue.recv()=>{state.event(event.unwrap())?;continue},
+            result=lines.next_line()=>{let line=result?.context("Browser driver exited")?;state.driver_event(serde_json::from_str(&line)?)?;continue},
+            s=agent.accept()=>(s?.0,false),
+            s=viewer.accept()=>(s?.0,true),
+        };
+        next += 1;
+        let id = next;
+        let events = events.clone();
+        tokio::spawn(async move {
+            let _ = connection(stream, id, human, events.clone()).await;
+            let _ = events.send(Event::Gone(id)).await;
+        });
+    }
+    drop(state);
+    writer.await??;
+    timeout(Duration::from_secs(6), child.wait()).await??;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn takeover_drops_inflight_reads_and_stale_user_events() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        let (tx, _driver) = mpsc::channel(16);
+        let mut s = Session::new(dir.clone(), tx, vec!["inspect".into(), "point".into()])?;
+        let (agent, mut replies) = mpsc::channel(8);
+        let (human, _screen) = mpsc::channel(16);
+        for (id, tx) in [(1, agent), (2, human)] {
+            s.event(Event::Join(
+                id,
+                Peer {
+                    human: id == 2,
+                    tx,
+                    sent: 0,
+                    waiting: false,
+                },
+            ))?;
+        }
+        let epoch = s.epoch.clone();
+        s.request(1, json!({"op":"inspect","epoch":epoch,"id":1}))?;
+        s.request(2, json!({"op":"take","epoch":epoch}))?;
+        let mine = s.epoch.clone();
+        s.request(2, json!({"op":"point","epoch":mine}))?;
+        assert!(s.keys.is_empty());
+        s.driver_event(json!({"result":{"tree":"private"}}))?;
+        let msg = replies.try_recv()?.into_text()?;
+        assert!(msg.contains("error") && !msg.contains("private"));
+        s.event(Event::Gone(2))?;
+        assert_eq!(s.control, Control::Paused);
+        assert!(dir.join("paused").exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn crash_during_action_requires_review_and_preserves_ticket() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        let (tx, _rx) = mpsc::channel(8);
+        let mut s = Session::new(dir.clone(), tx.clone(), vec![])?;
+        s.last = json!({"ticket":"unique","text":"sensitive"});
+        s.record("pending")?;
+        let mut restarted = Session::new(dir.clone(), tx, vec![])?;
+        assert_eq!(restarted.control, Control::Paused);
+        restarted.change(Control::Human(2))?;
+        restarted.change(Control::Agent)?;
+        assert_eq!(restarted.last, json!({"ticket":"unique","state":"unknown"}));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

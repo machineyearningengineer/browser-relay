@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Browser Relay</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #111518;
+      color: #f3f6f7;
+      font:
+        14px system-ui,
+        sans-serif;
+    }
+    main {
+      max-width: 1410px;
+      margin: auto;
+      padding: 20px 3vw;
+    }
+    header,
+    nav,
+    footer,
+    .line {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    h1 {
+      font-size: 18px;
+      font-weight: 650;
+      letter-spacing: -0.5px;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    svg {
+      color: #80ebc7;
+    }
+    header {
+      justify-content: space-between;
+      margin-bottom: 20px;
+    }
+    #state {
+      font-weight: 550;
+      color: #8ce4c9;
+      background: #1c332f;
+      border-radius: 24px;
+      padding: 7px 13px;
+    }
+    a {
+      color: #93edcd;
+    }
+    button,
+    input {
+      font: inherit;
+      color: inherit;
+      background: #232a30;
+      border: 1px solid #38424a;
+      border-radius: 8px;
+      padding: 10px 14px;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 550;
+    }
+    button:hover {
+      border-color: #85ecd1;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    #control {
+      background: #85ecd1;
+      color: #102f26;
+      border-color: transparent;
+    }
+    #control:disabled {
+      background: #40504e;
+      color: white;
+    }
+    nav {
+      margin: 10px 0;
+      flex-wrap: nowrap;
+      overflow: auto;
+    }
+    nav button {
+      padding: 7px 13px;
+      max-width: 240px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    nav button[aria-current='true'] {
+      background: #354148;
+      color: white;
+      border-color: #688680;
+      opacity: 1;
+    }
+    #stage {
+      position: relative;
+      aspect-ratio: 1.6;
+      background: #20262b;
+      border-radius: 10px;
+      overflow: hidden;
+      outline: 1px solid #394247;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      outline: none;
+    }
+    canvas:focus {
+      box-shadow: inset 0 0 0 3px #85ecd1;
+    }
+    #shade {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      background: #1d2428;
+      color: #cedadf;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    footer {
+      margin-top: 13px;
+      color: #aebcc6;
+      justify-content: space-between;
+    }
+    #tools {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    input {
+      flex: 1;
+      min-width: 80px;
+    }
+    #feedback {
+      color: #ffca91;
+    }
+    @media (max-width: 640px) {
+      main {
+        padding: 12px;
+      }
+      header {
+        margin-bottom: 12px;
+      }
+      h1 {
+        font-size: 16px;
+      }
+      button,
+      input {
+        font-size: 14px;
+        padding: 9px;
+      }
+      #state {
+        font-size: 12px;
+      }
+      input {
+        font-size: 16px;
+      }
+      .line {
+        width: 100%;
+        justify-content: space-between;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <h1>
+        <svg
+          width="27"
+          height="27"
+          viewBox="0 0 28 28"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.5"
+        >
+          <rect x="2" y="3" width="17" height="15" rx="4" />
+          <path
+            d="M9 21v1a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3V12a3 3 0 0 0-3-3h-1M7 10h7m-3-3 3 3-3 3"
+          /></svg
+        >Browser Relay
+      </h1>
+      <div class="line">
+        <button id="pair" hidden>Pair device</button
+        ><span id="state" role="status">Connecting</span
+        ><button id="control" disabled>Take control</button>
+      </div>
+    </header>
+    <dialog>
+      <p>Scan on a trusted device within 60 seconds.</p>
+      <img width="280" height="280" alt="Private pairing code" />
+      <p>Pairing a new device revokes the previous one.</p>
+      <button id="revoke">Revoke access</button>
+      <button id="dismiss">Done</button>
+    </dialog>
+    <nav aria-label="Browser tabs"></nav>
+    <form id="tools" hidden>
+      <button type="button" id="back">← Back</button
+      ><input
+        aria-label="Web address"
+        type="url"
+        placeholder="https://"
+        required
+        autocomplete="off"
+      /><button>Go</button
+      ><button type="button" id="device" hidden>Sign in on this device</button>
+    </form>
+    <p id="approval" hidden>
+      <strong>Check the site before signing in.</strong>
+      <a target="_blank" rel="noopener noreferrer"></a> · Approve only a request
+      you started. Return here to check the result.
+    </p>
+    <div id="stage">
+      <canvas
+        width="1280"
+        height="800"
+        tabindex="0"
+        aria-label="Remote browser"
+      ></canvas>
+      <div id="shade">Connecting to the browser…</div>
+    </div>
+    <footer>
+      <span id="hint">Waiting for a session</span
+      ><span id="feedback" role="alert"></span>
+      <form id="typing" hidden>
+        <input
+          aria-label="Insert text"
+          autocomplete="off"
+          type="password"
+          placeholder="Type on device"
+        /><button>Insert</button><button type="button" id="enter">Enter</button>
+      </form>
+    </footer>
+  </main>
+  <script>
+    const $ = (s) => document.querySelector(s),
+      canvas = $('canvas'),
+      ctx = canvas.getContext('2d')
+    let secret = location.hash.slice(1) || sessionStorage.relay
+    if (secret) sessionStorage.relay = secret
+    history.replaceState(null, '', '/')
+    let ws,
+      session = {},
+      frame = 0,
+      previous = '',
+      active = false,
+      seen = false
+    const approval = $('#approval'),
+      link = $('#approval a')
+    let expiry
+    function forget() {
+      clearTimeout(expiry)
+      approval.hidden = true
+      link.removeAttribute('href')
+      link.textContent = ''
+    }
+    function clear() {
+      forget()
+      frame++
+      seen = false
+      ctx.clearRect(0, 0, 1280, 800)
+      $('#shade').hidden = false
+      $('#typing').reset()
+      $('#tools').reset()
+      $('nav').replaceChildren()
+      previous = ''
+    }
+    function send(op, params = {}) {
+      if (ws.readyState === 1 && (active || op === 'take'))
+        ws.send(JSON.stringify({ op, epoch: session.epoch, ...params }))
+    }
+    function render(s) {
+      if (session.epoch !== s.epoch) clear()
+      session = s
+      active = s.mine && !s.busy
+      $('#device').hidden = !s.operations.includes('device_approval')
+      $('#control').textContent = s.mine ? 'Hand back' : 'Take control'
+      $('#control').disabled = !!(
+        (s.mine && s.busy) ||
+        (!s.mine && s.mode === 'human')
+      )
+      $('#tools').hidden = $('#typing').hidden = !active
+      $('#state').textContent = s.mine
+        ? s.busy
+          ? 'Finishing action'
+          : 'You have control'
+        : s.mode === 'agent'
+          ? 'Agent control'
+          : s.mode === 'paused'
+            ? 'Paused'
+            : 'Private session'
+      $('#hint').textContent = s.mine
+        ? 'Hand back when finished. Disconnecting pauses the session.'
+        : 'Watch live or take control to interact.'
+      $('#shade').textContent =
+        !s.mine && s.mode === 'human'
+          ? 'Another viewer has control'
+          : s.mode === 'paused'
+            ? 'Paused · Take control to resume'
+            : 'Waiting for a frame…'
+      if (!s.mine && s.mode === 'human') clear()
+    }
+    function connect() {
+      ws = new WebSocket(
+        (location.protocol === 'https:' ? 'wss://' : 'ws://') +
+          location.host +
+          '/',
+      )
+      ws.onopen = () => ws.send(secret || '')
+      ws.onclose = (event) => {
+        clear()
+        active = false
+        session = {}
+        $('#state').textContent = 'Disconnected'
+        $('#control').disabled = true
+        $('#tools').hidden = $('#typing').hidden = true
+        $('#shade').textContent = 'Connection lost. Reconnecting…'
+        $('#hint').textContent = 'Check that the browser service is running.'
+        if (event.code === 4003) {
+          $('#shade').textContent =
+            'Invite expired or revoked. Pair this device again.'
+          return
+        }
+        setTimeout(connect, 1800)
+      }
+      ws.onmessage = async ({ data }) => {
+        if (typeof data !== 'string') {
+          const n = ++frame,
+            image = await createImageBitmap(data)
+          if (n === frame) {
+            ctx.drawImage(image, 0, 0)
+            $('#shade').hidden = true
+            seen = true
+          }
+          image.close()
+          if (ws.readyState === 1) ws.send(JSON.stringify({ op: 'ack' }))
+          return
+        }
+        const msg = JSON.parse(data)
+        if (msg.pairing) $('#pair').hidden = false
+        if (msg.paired) sessionStorage.relay = secret = msg.paired
+        if (msg.qr) {
+          $('dialog img').src = msg.qr
+          $('dialog').showModal()
+          setTimeout(() => {
+            if ($('dialog img').src === msg.qr) $('dialog').close()
+          }, 60000)
+        }
+        if (msg.result?.unavailable)
+          $('#feedback').textContent =
+            'This site has no compatible approval link. Use its own sign-in options.'
+        if (
+          msg.result?.approval &&
+          active &&
+          session.epoch === msg.result.epoch
+        ) {
+          const target = new URL(msg.result.approval)
+          if (
+            target.origin === msg.result.site &&
+            (target.protocol === 'https:' || target.hostname === 'localhost')
+          ) {
+            forget()
+            link.href = target.href
+            link.textContent = 'Continue to ' + target.origin
+            approval.hidden = false
+            expiry = setTimeout(forget, 60000)
+          }
+        }
+        if (msg.error) $('#feedback').textContent = msg.error
+        if (msg.mode) render(msg)
+        if (msg.tabs && msg.epoch === session.epoch) {
+          const key = JSON.stringify(msg.tabs)
+          if (previous === key) return
+          previous = key
+          $('nav').replaceChildren(
+            ...msg.tabs.map((tab, index) => {
+              const b = document.createElement('button')
+              b.textContent = tab.host
+              b.disabled = !session.mine
+              b.setAttribute('aria-current', tab.active)
+              b.onclick = () => send('tab', { index })
+              return b
+            }),
+          )
+        }
+      }
+    }
+    $('#pair').onclick = () => ws.send('pair')
+    $('#revoke').onclick = () => {
+      ws.send('revoke')
+      $('dialog').close()
+    }
+    $('#dismiss').onclick = () => $('dialog').close()
+    $('dialog').onclose = () => $('dialog img').removeAttribute('src')
+    $('#control').onclick = () => {
+      $('#feedback').textContent = ''
+      send(session.mine ? 'release' : 'take')
+    }
+    $('#device').onclick = () => {
+      forget()
+      $('#feedback').textContent = ''
+      send('device_approval')
+    }
+    link.onclick = () => setTimeout(forget, 0)
+    $('#back').onclick = () => send('back')
+    $('#tools').onsubmit = (e) => {
+      e.preventDefault()
+      send('goto', { url: $('#tools input').value })
+    }
+    $('#typing').onsubmit = (e) => {
+      e.preventDefault()
+      send('text', { text: $('#typing input').value })
+      e.target.reset()
+    }
+    $('#enter').onclick = () => send('key', { key: 'Enter' })
+    canvas.onclick = (e) => {
+      if (!seen || !active) return
+      canvas.focus()
+      const r = canvas.getBoundingClientRect()
+      send('point', {
+        x: Math.floor(((e.clientX - r.left) * 1280) / r.width),
+        y: Math.floor(((e.clientY - r.top) * 800) / r.height),
+      })
+    }
+    canvas.onwheel = (e) => {
+      if (active) {
+        e.preventDefault()
+        send('scroll', { dx: e.deltaX, dy: e.deltaY })
+      }
+    }
+    canvas.onkeydown = (e) => {
+      if (!active || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return
+      e.preventDefault()
+      if (e.key.length === 1) send('text', { text: e.key })
+      else if (!['Shift', 'CapsLock'].includes(e.key))
+        send('key', { key: e.key })
+    }
+    canvas.onpaste = (e) => {
+      if (active) {
+        e.preventDefault()
+        send('text', { text: e.clipboardData.getData('text') })
+      }
+    }
+    connect()
+  </script>
+</html>
