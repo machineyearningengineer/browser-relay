@@ -10,6 +10,7 @@ import { socket } from './client.js'
 import { eventChannel } from './events.js'
 
 const name = 'browser.control'
+const acpSession = '97520772-0cc8-48c0-bb00-80326321bc45'
 const key = 'io.modelcontextprotocol/subscriptionId'
 const version = 'io.modelcontextprotocol/protocolVersion'
 function connection(path, t) {
@@ -32,13 +33,13 @@ function connection(path, t) {
   t.after(close)
   return {
     close,
-    send(id, method, params = {}) {
+    send(id, method, params = {}, meta = {}) {
       child.stdin.write(
         JSON.stringify({
           jsonrpc: '2.0',
           id,
           method,
-          params: { ...params, _meta: { [version]: '2026-07-28' } },
+          params: { ...params, _meta: { ...meta, [version]: '2026-07-28' } },
         }) + '\n',
       )
     },
@@ -108,13 +109,13 @@ test(
     rpc.send(6, 'tools/call', {
       name: 'browser_handoff',
       arguments: { epoch, wait: true, purpose: 'question' },
-    })
+    }, { 'org.job-harness/acp-session': acpSession })
     const records: string[] = []
     async function event(mode, reason, extra = {}) {
       const e = await rpc.next()
       assert.equal(e.method, 'notifications/events/event')
       assert.equal(e.params._meta[key], 'second')
-      assert.deepEqual(e.params.data, { mode, reason, ...extra })
+      assert.deepEqual(e.params.data, { mode, reason, acpSession, ...extra })
       assert.equal(e.params.name, name)
       assert.ok(Number.isFinite(Date.parse(e.params.timestamp)))
       records.push(e.params.eventId)
@@ -136,6 +137,8 @@ test(
     await act('release', 'human')
     await event('agent', 'handback')
     assert.equal((await rpc.next()).id, 6)
+    await act('take', 'agent')
+    assert.deepEqual((await rpc.next()).params.data, { mode: 'human', reason: 'takeover' })
     await rpc.close()
     const again = connection(path, t)
     again.send(1, 'events/poll', { name, cursor: start.cursor, maxEvents: 2 })
@@ -144,11 +147,13 @@ test(
       batch.events.map((e) => e.eventId),
       records.slice(0, 2),
     )
+    assert.equal(batch.events[0].data.acpSession, acpSession)
     assert.equal(batch.events[0].data.purpose, 'question')
     assert.equal(batch.hasMore, true)
     again.send(2, 'events/stream', { name, cursor: batch.cursor })
     assert.equal((await again.next()).params.truncated, false)
     assert.equal((await again.next()).params.eventId, records[2])
+    assert.equal((await again.next()).params.data.acpSession, undefined)
     again.send(undefined, 'notifications/cancelled', { requestId: 2 })
     again.send(3, 'events/poll', { name, cursor: 'another-session' })
     assert.equal((await again.next()).result.truncated, true)

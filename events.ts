@@ -14,6 +14,7 @@ const descriptor = {
     required: ['mode', 'reason'],
     properties: {
       purpose,
+      acpSession: { type: 'string', format: 'uuid' },
       mode: { type: 'string', enum: ['agent', 'human', 'paused'] },
       reason: {
         type: 'string',

@@ -185,6 +185,7 @@ export async function mcp(path: string) {
     id: import('./protocol.js').Id,
     params: {
       name: string
+      _meta?: Record<string, unknown>
       arguments?: Record<string, unknown> & { epoch?: string }
     },
   ) {
@@ -208,7 +209,12 @@ export async function mcp(path: string) {
       const op = tool.name.slice(8)
       const epoch =
         op === 'inspect' ? (await c.call({ op: 'status' })).epoch : args.epoch
-      const { image, ...data } = await c.call({ ...args, op, epoch })
+      const acpSession =
+        process.env.ACP_SESSION_TAG ?? params._meta?.['org.job-harness/acp-session']
+      const { image, ...data } = await c.call({
+        ...args, op, epoch,
+        ...(op === 'handoff' ? { acpSession } : {}),
+      })
       const content: (
         | { type: 'text'; text: string }
         | { type: 'image'; data: string; mimeType: string }
