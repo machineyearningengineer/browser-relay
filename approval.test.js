@@ -15,13 +15,20 @@ import {
 import { pendingSignIn } from './auth/site.js'
 import { approvalURL } from './auth/approval.js'
 import { serve } from './relay.js'
+import { approvalClient } from './auth/client.js'
 import { client } from './client.js'
 import { viewer } from './view.js'
 
-test(
-  'device approval stays with the controller, RP verifies once and original session resumes',
-  { timeout: 30000 },
-  async (t) => {
+for (const dedicated of [false, true])
+  test(
+    (dedicated ? 'Approval client' : 'Viewer') +
+      ' verifies once and resumes the same document',
+    { timeout: 30000 },
+    checkApproval(dedicated),
+  )
+
+function checkApproval(dedicated) {
+  return async (t) => {
     const dir = mkdtempSync('/tmp/br-approval-')
     const prefix = '/approve/'
     const session = randomUUID(),
@@ -96,7 +103,7 @@ test(
       res.end(
         '<link rel="browser-relay-approval" href="' +
           local +
-          '"><h1>Waiting</h1><script>setInterval(async()=>{document.querySelector("h1").textContent=await (await fetch("/result")).text()},100)</script>',
+          '"><h1>Waiting</h1><input id="draft"><p id="instance"></p><script>document.getElementById("instance").textContent=crypto.randomUUID();setInterval(async()=>{document.querySelector("h1").textContent=await (await fetch("/result")).text()},100)</script>',
       )
     }).listen(0, 'localhost')
     await once(site, 'listening')
@@ -144,31 +151,82 @@ test(
     const id = randomUUID()
     local = prefix + id
     await go(origin)
+    const initial = await inspect()
+    const instance = initial.tree.match(/[0-9a-f]{8}-[0-9a-f-]{27}/)[0]
+    const draft = 'unsaved-' + randomUUID()
+    await c.call({
+      op: 'fill',
+      epoch: initial.epoch,
+      ticket: initial.last.next,
+      selector: '#draft',
+      text: draft,
+    })
     const parked = c.call({
       op: 'handoff',
       epoch: (await c.call({ op: 'status' })).epoch,
       wait: true,
     })
     await owner.getByText('Paused', { exact: true }).waitFor()
-    await owner.locator('#control').click()
-    await owner.locator('#device').click()
-    await owner.locator('#approval a').waitFor()
-    await owner.keyboard.press('Escape')
-    assert.equal(await owner.locator('#approval a').getAttribute('href'), null)
-    await owner.locator('#device').click()
-    await owner.locator('#approval a').waitFor()
-    await other.getByText('Another viewer has control').waitFor()
-    assert.equal(await other.locator('#approval a').getAttribute('href'), null)
-    await assert.rejects(
-      c.call({
-        op: 'device_approval',
-        epoch: (await c.call({ op: 'status' })).epoch,
-      }),
-    )
-    const [device] = await Promise.all([
-      owner.waitForEvent('popup'),
-      owner.locator('#approval a').click(),
-    ])
+    let endpoint, device
+    if (dedicated) {
+      const path = join(dir, 'approval.sock')
+      const restricted = await client(path)
+      try {
+        const { epoch } = await restricted.call({ op: 'status' })
+        for (const op of [
+          'take',
+          'inspect',
+          'point',
+          'screenshot',
+          'goto',
+          'ack',
+        ])
+          await assert.rejects(
+            restricted.call({ op, epoch }),
+            /Approval endpoint only/,
+          )
+      } finally {
+        restricted.close()
+      }
+      endpoint = await approvalClient(path, origin)
+      t.after(endpoint.close)
+      await assert.rejects(endpoint.handBack(), /Open the invitation/)
+      await endpoint.open(async (url) => {
+        device = await b.newPage()
+        await device.goto(url)
+      })
+      await assert.rejects(
+        endpoint.open(() => {}),
+        /already used/,
+      )
+      await other.getByText('Another viewer has control').waitFor()
+    } else {
+      await owner.locator('#control').click()
+      await owner.locator('#device').click()
+      await owner.locator('#approval a').waitFor()
+      await owner.keyboard.press('Escape')
+      assert.equal(
+        await owner.locator('#approval a').getAttribute('href'),
+        null,
+      )
+      await owner.locator('#device').click()
+      await owner.locator('#approval a').waitFor()
+      await other.getByText('Another viewer has control').waitFor()
+      assert.equal(
+        await other.locator('#approval a').getAttribute('href'),
+        null,
+      )
+      await assert.rejects(
+        c.call({
+          op: 'device_approval',
+          epoch: (await c.call({ op: 'status' })).epoch,
+        }),
+      )
+      ;[device] = await Promise.all([
+        owner.waitForEvent('popup'),
+        owner.locator('#approval a').click(),
+      ])
+    }
     await device.getByText('Approve this sign-in').waitFor()
     assert.equal(device.url(), origin + local)
     const auth = await device.context().newCDPSession(device)
@@ -231,7 +289,8 @@ test(
       }
       poll()
     })
-    await owner.locator('#control').click()
+    if (dedicated) await endpoint.handBack()
+    else await owner.locator('#control').click()
     await owner.getByText('Agent control', { exact: true }).waitFor()
     const resumed = await parked
     assert.equal(resumed.mode, 'agent')
@@ -244,7 +303,11 @@ test(
       }),
       /Inspect before acting/,
     )
-    assert.match((await inspect()).tree, /Approved/)
+    const final = await inspect()
+    assert.match(final.tree, /Approved/)
+    assert.ok(final.tree.includes(draft))
+    assert.ok(final.tree.includes(instance))
+    assert.equal(final.tabs.length, 1)
     assert.equal(transaction.consume(session), false)
     const race = pendingSignIn(binding)
     assert.deepEqual(
@@ -268,8 +331,8 @@ test(
     assert.equal(await expired.verify(expired.id, response), false)
     const invalid = pendingSignIn({ ...binding, challenge: randomUUID() })
     assert.equal(await invalid.verify(invalid.id, response), false)
-  },
-)
+  }
+}
 
 test('rejects insecure, ambiguous or cross-site invitations', () => {
   for (const link of [

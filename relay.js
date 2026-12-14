@@ -17,14 +17,27 @@ export async function serve(
   dir,
   {
     native = false,
+    engine = process.env.BROWSER_RELAY_ENGINE || 'auto',
     uploads = '',
     executablePath = '',
     driver = process.env.BROWSER_RELAY_DRIVER || local('driver.js'),
   } = {},
 ) {
+  if (
+    !['shell', 'full', 'auto'].includes(engine) ||
+    (engine !== 'auto' &&
+      (native || executablePath || driver !== local('driver.js')))
+  )
+    throw Error(
+      'Engine selection requires the bundled Playwright driver without overrides',
+    )
   const binary = executable('browser-relay-core')
   const child = spawn(binary, [dir, driver, uploads, executablePath], {
-    env: { ...process.env, BROWSER_RELAY_NATIVE: native ? '1' : '0' },
+    env: {
+      ...process.env,
+      BROWSER_RELAY_ENGINE: engine,
+      BROWSER_RELAY_NATIVE: native ? '1' : '0',
+    },
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   const done = once(child, 'exit')

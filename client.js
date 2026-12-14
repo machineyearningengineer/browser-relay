@@ -28,6 +28,8 @@ export async function client(path) {
     close: () => ws.close(),
     call: (args) =>
       new Promise((resolve, reject) => {
+        if (ws.readyState !== WebSocket.OPEN)
+          return reject(Error('Disconnected. Check outcome before continuing.'))
         calls.set(++id, { resolve, reject })
         ws.send(JSON.stringify({ ...args, id }))
       }),
@@ -66,6 +68,12 @@ const tools = Object.entries(fields).map(([op, params]) => {
       { type: ['x', 'y', 'dy', 'index'].includes(k) ? 'integer' : 'string' },
     ]),
   )
+  if (op === 'handoff')
+    properties.wait = {
+      type: 'boolean',
+      description:
+        'Keep this connection parked for a trusted approval client or explicit viewer handback.',
+    }
   return {
     name: 'browser_' + op,
     description:
@@ -130,6 +138,7 @@ export async function mcp(path) {
           const args = params?.arguments || {}
           if (
             !tool ||
+            (Object.hasOwn(args, 'wait') && typeof args.wait !== 'boolean') ||
             Object.keys(args).some(
               (k) => !Object.hasOwn(tool.inputSchema.properties, k),
             ) ||

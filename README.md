@@ -83,6 +83,14 @@ LUA
 
 Handoff waits for a person to take control and explicitly return it. The script receives a new inspection. Check the site result before continuing. See [instructions and limits](docs/PROTOCOL.md#luau).
 
+## Keep the tab alive
+
+Takeover and handback keep the original process, document, cookies and unfinished form. A restart can lose open tabs, draft text and session storage. Keep a workflow on one browser until it finishes.
+
+On first launch, `serve --engine auto` picks full Chromium for `jobs`, names beginning with `jobs-`, upload sessions and headed windows. Other sessions use Chromium headless shell. Auto remembers the last successful selection. A headed window requires full Chromium. Choose `--engine full` for a new interactive workflow or `--engine shell` for headless work. The shell still runs a renderer. `--passkeys` selects installed Chrome with a separate profile.
+
+Run `browser-relay status --session demo` to see the engine and slot. The default limit is four simultaneous sessions per user. To change it, stop the services, put an integer from 1 through 256 in `~/.browser-relay/max-sessions` and restart. Excess launches fail without closing existing tabs. [Session storage and limits](docs/DESIGN.md#budget-for-persistent-sessions) explains compatibility.
+
 ## Where the browser runs
 
 | Goal | Command |
@@ -93,6 +101,8 @@ Handoff waits for a person to take control and explicitly return it. The script 
 | Run beside the human with native prompts | `browser-relay serve --session demo --headed` |
 | Let the remote agent reach this local browser | `browser-relay duplex --session demo --ssh user@host` |
 | Check state without claiming control | `browser-relay status --session demo` |
+
+[Direct HTTPS](docs/HANDOFF.md#direct-https) pairs two private hosts for viewer, agent or approval traffic. Either host can initiate the connection. [Device approval](docs/HANDOFF.md#dedicated-approval-client) lets a participating site finish sign-in in the original remote tab.
 
 Duplex prints MCP and Luau commands for the agent machine. Keep the tunnel running. Only the agent socket crosses the reverse route. Browser state stays on the original host. SSH uses the system SSH configuration, known hosts, and optionally `--identity PATH`. The CLI fails closed if a tunnel dies. Restart the command and inspect before resuming.
 

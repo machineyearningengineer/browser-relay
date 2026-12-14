@@ -1,6 +1,12 @@
 #!/usr/bin/env node
-import { realpathSync, statSync } from 'node:fs'
-import { join, relative, isAbsolute } from 'node:path'
+import {
+  realpathSync,
+  statSync,
+  readFileSync,
+  writeFileSync,
+  renameSync,
+} from 'node:fs'
+import { join, relative, isAbsolute, basename } from 'node:path'
 import { createInterface } from 'node:readline'
 import { chromium } from 'playwright'
 import { discoverApproval } from './auth/approval.js'
@@ -39,17 +45,50 @@ const width = 1280,
 const native = process.env.BROWSER_RELAY_NATIVE === '1'
 if (native && (autoURL || executablePath))
   throw Error('Native sessions require installed Chrome and explicit handback')
+// Choose under the service lock. An automatic restart keeps the last successful build.
+const headed = process.env.BROWSER_RELAY_HEADED === '1'
+const marker = join(dir, 'engine')
+let engine = process.env.BROWSER_RELAY_ENGINE || 'auto'
+if (native) engine = 'chrome'
+else if (executablePath) engine = 'custom'
+else {
+  let previous
+  try {
+    previous = readFileSync(marker, 'utf8').trim()
+    requireThat(['shell', 'full'].includes(previous), 'Invalid saved engine')
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e
+  }
+  if (engine === 'auto')
+    engine = headed
+      ? 'full'
+      : (previous ??
+        (root || /^jobs(?:-|$)/.test(basename(dir)) ? 'full' : 'shell'))
+  requireThat(
+    ['full', 'shell'].includes(engine) && !(engine === 'shell' && headed),
+    'Headed windows require full Chromium',
+  )
+  // On macOS shell and full Chromium cannot reliably read each other's cookies.
+  if (process.platform === 'darwin' && previous && previous !== engine)
+    throw Error(
+      'Keep the same engine on macOS. Choose a new session name to change engines.',
+    )
+}
 const context = await chromium.launchPersistentContext(
   join(dir, native ? 'native-profile' : 'profile'),
   {
-    channel: native ? 'chrome' : undefined,
-    headless: !native && process.env.BROWSER_RELAY_HEADED !== '1',
+    channel: native ? 'chrome' : engine === 'full' ? 'chromium' : undefined,
+    headless: !native && !headed,
     executablePath: executablePath || undefined,
     viewport: { width, height },
     acceptDownloads: false,
     chromiumSandbox: true,
   },
 )
+if (engine === 'shell' || engine === 'full') {
+  writeFileSync(marker + '.tmp', engine + '\n', { mode: 0o600 })
+  renameSync(marker + '.tmp', marker)
+}
 context.setDefaultTimeout(4000)
 let page = context.pages()[0] || (await context.newPage())
 const stream = media(context, tabs, emit)
@@ -167,6 +206,7 @@ async function operate(a, human) {
 
 emit({
   protocol: 1,
+  engine,
   operations: [
     ...(autoURL ? ['check_resume'] : []),
     'device_approval',

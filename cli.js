@@ -2,7 +2,14 @@
 import { join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { parseArgs } from 'node:util'
-import { mkdirSync, chmodSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
+import {
+  mkdirSync,
+  chmodSync,
+  mkdtempSync,
+  rmSync,
+  existsSync,
+  writeFileSync,
+} from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
 import { client, mcp } from './client.js'
 import { viewer } from './view.js'
@@ -13,6 +20,12 @@ const { positionals, values: v } = parseArgs({
   allowPositionals: true,
   options: {
     session: { type: 'string', default: 'default' },
+    site: { type: 'string' },
+    direct: { type: 'string' },
+    listen: { type: 'string' },
+    peer: { type: 'string' },
+    role: { type: 'string' },
+    engine: { type: 'string' },
     ssh: { type: 'string' },
     identity: { type: 'string' },
     'pair-origin': { type: 'string' },
@@ -39,12 +52,22 @@ let stopping = false
 async function main() {
   if (!cmd || v.help)
     return console.log(
-      'browser-relay serve|view|status|mcp|luau|duplex [--session NAME] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
+      'browser-relay serve|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
     )
   if (!/^[a-zA-Z0-9_-]{1,48}$/.test(v.session))
     throw Error('Invalid session name')
   if (
-    !['serve', 'view', 'status', 'mcp', 'luau', 'duplex'].includes(cmd) ||
+    ![
+      'serve',
+      'identity',
+      'share',
+      'approve',
+      'view',
+      'status',
+      'mcp',
+      'luau',
+      'duplex',
+    ].includes(cmd) ||
     positionals.length !== 1
   )
     throw Error('Unknown command')
@@ -66,18 +89,70 @@ async function main() {
     )
   if ((cmd === 'serve' || v.passkeys) && v.session.startsWith('duplex-'))
     throw Error('Reserved reverse session name')
+  if (
+    cmd === 'approve'
+      ? !v.site || !process.stdin.isTTY || !process.stdout.isTTY || v.ssh
+      : v.site
+  )
+    throw Error(
+      'Use approve --site HTTPS_ORIGIN from an interactive terminal on the approving device',
+    )
+  if (cmd === 'identity') {
+    if (
+      !v.listen ||
+      !v.peer ||
+      Object.keys(v).some((k) => !['listen', 'peer', 'session'].includes(k))
+    )
+      throw Error('Use identity --listen IP --peer NEW_DIRECTORY')
+    const { identity } = await import('./direct.js')
+    identity(v.peer, v.listen)
+    console.log(
+      'Share only cert.pem. Save the verified peer certificate as peer.pem.',
+    )
+    return
+  }
+  const sharing = cmd === 'share'
+  const network = !!(v.direct || v.listen)
+  if (sharing || network || v.peer || v.role) {
+    if (
+      v.ssh ||
+      v['viewer-socket'] ||
+      !v.peer ||
+      !v.port ||
+      v['pair-origin'] ||
+      !!v.direct === !!v.listen ||
+      (!sharing &&
+        (v.role || !['approve', 'view', 'status', 'mcp', 'luau'].includes(cmd)))
+    )
+      throw Error(
+        'Use --listen IP on one end and --direct IP on the other, with --peer DIR --port PORT',
+      )
+  }
+  if (
+    v.engine &&
+    (cmd !== 'serve' ||
+      v.passkeys ||
+      !['auto', 'shell', 'full'].includes(v.engine))
+  )
+    throw Error('Choose auto, shell or full on serve without --passkeys')
   if (v.headed && cmd !== 'serve')
     throw Error('Use --headed on the browser host')
   if (v.headed || v.passkeys) process.env.BROWSER_RELAY_HEADED = '1'
   const base = join(homedir(), '.browser-relay')
   const dir = join(base, v.session)
-  if (cmd !== 'luau') {
+  if (!network && cmd !== 'luau' && !sharing) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(base, 0o700)
   }
-  const role = cmd === 'view' ? 'viewer' : 'agent'
+  const role = sharing
+    ? v.role || 'viewer'
+    : cmd === 'approve'
+      ? 'approval'
+      : cmd === 'view'
+        ? 'viewer'
+        : 'agent'
   let path = join(dir, role + '.sock')
-  if (!(cmd === 'luau' && v.ssh) && Buffer.byteLength(path) >= 103)
+  if (!network && !(cmd === 'luau' && v.ssh) && Buffer.byteLength(path) >= 103)
     throw Error('Socket path too long. Use a shorter session name.')
   if (v['viewer-socket']) {
     if (cmd !== 'view' || v.ssh)
@@ -86,12 +161,111 @@ async function main() {
   }
   if (v.ssh && !/^[a-zA-Z0-9_][a-zA-Z0-9_@.-]*$/.test(v.ssh))
     throw Error('Use an SSH host alias')
+  if (network) {
+    const { share, direct } = await import('./direct.js')
+    const options = {
+      dir: v.peer,
+      port: Number(v.port),
+      session: v.session,
+      role,
+    }
+    if (sharing) {
+      if (!existsSync(path)) throw Error('Start the requested session first')
+      clean.push(
+        await share({
+          ...options,
+          host: v.listen || v.direct,
+          outbound: !!v.direct,
+          path,
+        }),
+      )
+      if (v['exit-on-close']) {
+        process.stdin.once('end', stop)
+        process.stdin.resume()
+      }
+      console.error('Direct ' + role + ' route started')
+      return
+    }
+    const tmp = mkdtempSync('/tmp/br-direct-')
+    clean.push(() => rmSync(tmp, { recursive: true, force: true }))
+    path = join(tmp, 'peer.sock')
+    clean.push(
+      await direct({
+        ...options,
+        host: v.listen || v.direct,
+        inbound: !!v.listen,
+        path,
+      }),
+    )
+  }
+  if (cmd === 'approve') {
+    const { approvalClient } = await import('./auth/client.js')
+    const { createInterface } = await import('node:readline/promises')
+    const terminal = createInterface({
+      input: process.stdin,
+      output: process.stdout,
+    })
+    const signal = AbortSignal.timeout(120000)
+    terminal.once('close', () => {
+      if (!stopping) stop()
+    })
+    clean.push(() => terminal.close())
+    const invitation = await approvalClient(path, v.site, signal)
+    clean.push(invitation.close)
+    if (
+      (await terminal.question(
+        'Type open to continue to ' + v.site + ' on this device: ',
+        { signal },
+      )) === 'open'
+    ) {
+      await invitation.open(async (url) => {
+        const tmp = mkdtempSync(join(tmpdir(), 'br-approval-'))
+        clean.push(() => rmSync(tmp, { recursive: true, force: true }))
+        const file = join(tmp, 'open.html')
+        writeFileSync(
+          file,
+          '<meta name="referrer" content="no-referrer"><script>location.replace(' +
+            JSON.stringify(url).replaceAll('<', '\\u003c') +
+            ')</script>',
+          { mode: 0o600 },
+        )
+        const result = spawnSync(
+          process.platform === 'darwin' ? 'open' : 'xdg-open',
+          [file],
+          { stdio: 'ignore', timeout: 10000 },
+        )
+        if (result.status !== 0) throw Error('Could not open approval')
+      })
+      if (
+        (await terminal.question(
+          'After checking the outcome, type hand back to resume the agent: ',
+          { signal },
+        )) === 'hand back'
+      )
+        await invitation.handBack()
+    }
+    return stop()
+  }
   if (v.passkeys && cmd === 'duplex') {
     clean.push(await serve(dir, { native: true }))
     const ui = await viewer(join(dir, 'viewer.sock'))
     clean.push(ui.close)
     if (v['no-open']) console.log(ui.file)
     else await ui.open()
+  }
+  if (cmd === 'luau' && network) {
+    const child = spawn(executable('browser-relay-luau'), [path], {
+      stdio: 'inherit',
+      env: {},
+    })
+    clean.push(() => {
+      if (child.exitCode === null) child.kill()
+    })
+    process.exitCode = await new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('exit', (code) => resolve(code ?? 1))
+    })
+    return stop()
   }
   if (cmd === 'luau' && !v.ssh) {
     const program = executable('browser-relay-luau')
@@ -198,6 +372,7 @@ async function main() {
     clean.push(
       await serve(dir, {
         native: v.passkeys,
+        engine: v.engine,
         uploads: v.uploads,
         executablePath: process.env.BROWSER_RELAY_CHROMIUM,
       }),
@@ -206,7 +381,7 @@ async function main() {
   } else if (cmd === 'view') {
     const ui = await viewer(path, v['exit-on-close'] ? stop : undefined, {
       origin: v['pair-origin'],
-      port: Number(v.port || 0),
+      port: network ? 0 : Number(v.port || 0),
     })
     clean.push(ui.close)
     if (v['no-open']) console.log(ui.file)

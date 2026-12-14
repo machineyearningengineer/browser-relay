@@ -24,8 +24,14 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 type Id = u64;
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Agent,
+    Viewer,
+    Approver,
+}
 struct Peer {
-    human: bool,
+    role: Role,
     tx: Sender<Message>,
     sent: u64,
     waiting: bool,
@@ -35,7 +41,7 @@ enum Event {
     Request(Id, V),
     Gone(Id),
 }
-async fn connection(stream: UnixStream, id: Id, human: bool, events: Sender<Event>) -> Result<()> {
+async fn connection(stream: UnixStream, id: Id, role: Role, events: Sender<Event>) -> Result<()> {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(131072))
         .max_frame_size(Some(131072));
@@ -49,7 +55,7 @@ async fn connection(stream: UnixStream, id: Id, human: bool, events: Sender<Even
         .send(Event::Join(
             id,
             Peer {
-                human,
+                role,
                 tx,
                 sent: 0,
                 waiting: false,
@@ -115,6 +121,8 @@ struct Session {
     pipe: Sender<V>,
     last: V,
     ops: Vec<String>,
+    engine: String,
+    slot: Option<usize>,
 }
 fn fresh() -> String {
     Uuid::new_v4().to_string()
@@ -150,10 +158,12 @@ impl Session {
             pipe,
             last,
             ops,
+            engine: "custom".into(),
+            slot: None,
         })
     }
     fn status(&self) -> V {
-        json!({"epoch":self.epoch,"mode":match self.control{Control::Agent=>"agent",Control::Human(_)=>"human",Control::Paused=>"paused"},"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
+        json!({"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":match self.control{Control::Agent=>"agent",Control::Human(_)=>"human",Control::Paused=>"paused"},"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
     }
     fn send(&mut self, id: Id, msg: Message) {
         if let Some(peer) = self.peers.get_mut(&id)
@@ -166,7 +176,7 @@ impl Session {
     fn notify(&mut self) {
         let s = self.status();
         for (&id, p) in &mut self.peers {
-            if p.human {
+            if p.role == Role::Viewer {
                 let mut v = s.clone();
                 v["mine"] = json!(self.control == Control::Human(id));
                 // Only agent actions are a takeover barrier. Human keystrokes serialize.
@@ -183,7 +193,11 @@ impl Session {
     }
     fn stream(&mut self) -> Result<()> {
         self.frame = None;
-        let on = self.control != Control::Paused && self.peers.values().any(|p| p.human);
+        let on = match self.control {
+            Control::Paused => false,
+            Control::Agent => self.peers.values().any(|p| p.role == Role::Viewer),
+            Control::Human(id) => self.peers.get(&id).is_some_and(|p| p.role == Role::Viewer),
+        };
         self.pipe
             .try_send(json!({"stream":on,"epoch":self.epoch}))?;
         Ok(())
@@ -215,7 +229,7 @@ impl Session {
         let Some(p) = self.peers.get_mut(&id) else {
             return;
         };
-        if !p.human
+        if p.role != Role::Viewer
             || p.waiting
             || p.sent == self.number
             || matches!(self.control,Control::Human(who) if who!=id)
@@ -251,9 +265,14 @@ impl Session {
         let Some(p) = self.peers.get_mut(&id) else {
             return Ok(());
         };
-        let human = p.human;
+        let human = p.role != Role::Agent;
+        let approver = p.role == Role::Approver;
         let op = a["op"].as_str().unwrap_or("");
         let key = &a["id"];
+        if approver && !matches!(op, "status" | "device_approval" | "release") {
+            self.reject(id, key, "Approval endpoint only");
+            return Ok(());
+        }
         if op == "ack" && human {
             p.waiting = false;
             self.deliver(id);
@@ -266,6 +285,19 @@ impl Session {
         if a["epoch"] != self.epoch {
             self.reject(id, key, "Control changed. Inspect again.");
             return Ok(());
+        }
+        // An approval endpoint has no screen or input access. Only an
+        // already parked session can delegate a single invitation.
+        if approver && op == "device_approval" {
+            if self.control != Control::Paused
+                || self.pending.is_some()
+                || self.parked.is_none()
+                || !self.ops.iter().any(|x| x == op)
+            {
+                self.reject(id, key, "A waiting handoff is required");
+                return Ok(());
+            }
+            self.change(Control::Human(id))?;
         }
         if human && op == "take" && !matches!(self.control, Control::Human(_)) {
             self.change(Control::Human(id))?;
@@ -300,6 +332,9 @@ impl Session {
             }
             if op == "release" {
                 self.change(Control::Agent)?;
+                if approver {
+                    self.reply(id, key, self.status());
+                }
                 if let Some((owner, request)) = self.parked.take() {
                     self.driver = Some(owner);
                     self.reply(owner, &request, self.status());
@@ -378,7 +413,7 @@ impl Session {
         } else {
             let pending = self.pending.take().context("Unexpected driver event")?;
             let id = pending.peer;
-            let human = self.peers.get(&id).is_some_and(|p| p.human);
+            let human = self.peers.get(&id).is_some_and(|p| p.role != Role::Agent);
             let failed = v.get("error").is_some();
             if self.last["state"] == "pending"
                 && !human
@@ -416,7 +451,7 @@ impl Session {
     fn event(&mut self, e: Event) -> Result<()> {
         match e {
             Event::Join(id, p) => {
-                let viewer = p.human;
+                let viewer = p.role == Role::Viewer;
                 self.peers.insert(id, p);
                 if viewer {
                     self.notify();
@@ -428,9 +463,20 @@ impl Session {
                 }
             }
             Event::Gone(id) => {
-                let human = self.peers.remove(&id).is_some_and(|p| p.human);
+                let human = self
+                    .peers
+                    .remove(&id)
+                    .is_some_and(|p| p.role == Role::Viewer);
                 if self.parked.as_ref().is_some_and(|(peer, _)| *peer == id) {
                     self.parked = None;
+                    if let Control::Human(owner) = self.control
+                        && self
+                            .peers
+                            .get(&owner)
+                            .is_some_and(|p| p.role == Role::Approver)
+                    {
+                        self.change(Control::Paused)?;
+                    }
                 }
                 if self.control == Control::Human(id) {
                     if let Some((owner, request)) = self.parked.take() {
@@ -440,7 +486,7 @@ impl Session {
                 } else if self.driver == Some(id) {
                     self.driver = None;
                     self.rotate()?
-                } else if human && !self.peers.values().any(|p| p.human) {
+                } else if human && !self.peers.values().any(|p| p.role == Role::Viewer) {
                     self.stream()?
                 }
             }
@@ -449,12 +495,43 @@ impl Session {
         Ok(())
     }
 }
+// Reserve before spawning a browser. The kernel releases the slot on exit,
+// including crashes. Keep locks in the account directory, outside profiles.
+fn reserve(base: &Path) -> Result<(usize, fs::File)> {
+    let max: usize = match fs::read_to_string(base.join("max-sessions")) {
+        Ok(n) => n.trim().parse().context("Invalid max-sessions")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 4,
+        Err(e) => return Err(e.into()),
+    };
+    if !(1..=256).contains(&max) {
+        bail!("Expected max-sessions between 1 and 256")
+    }
+    for index in 1..=max {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(base.join(format!(".slot-{index}")))?;
+        match file.try_lock() {
+            Ok(()) => return Ok((index, file)),
+            Err(fs::TryLockError::WouldBlock) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("Session limit reached ({max}). Stop an unused session or adjust max-sessions.")
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let dir = PathBuf::from(&args[0]);
     let lock = fs::File::create(dir.join("service.lock"))?;
     lock.try_lock().context("Session already running")?;
+    let lease = dir
+        .parent()
+        .filter(|base| base.ends_with(".browser-relay"))
+        .map(reserve)
+        .transpose()?;
     let mut child = Command::new(&args[1])
         .args([&args[0], &args[2], &args[3]])
         .stdin(Stdio::piped())
@@ -474,6 +551,7 @@ async fn main() -> Result<()> {
     // The service lock covers every driver, including drivers without a profile lock.
     let agent = bind(&dir, "agent.sock")?;
     let viewer = bind(&dir, "viewer.sock")?;
+    let approval = bind(&dir, "approval.sock")?;
     let (tx, mut rx) = mpsc::channel::<V>(64);
     let writer = tokio::spawn(async move {
         while let Some(v) = rx.recv().await {
@@ -482,25 +560,28 @@ async fn main() -> Result<()> {
         Ok::<(), std::io::Error>(())
     });
     let mut state = Session::new(dir, tx, ops)?;
+    state.engine = hello["engine"].as_str().unwrap_or("custom").into();
+    state.slot = lease.as_ref().map(|(slot, _)| *slot);
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;
     let mut stdin = tokio::io::stdin();
     let mut end = [0];
     println!("Ready");
     loop {
-        let (stream, human) = tokio::select! {
+        let (stream, role) = tokio::select! {
             _=stdin.read(&mut end)=>break,
             _=tokio::signal::ctrl_c()=>break,
             event=queue.recv()=>{state.event(event.unwrap())?;continue},
             result=lines.next_line()=>{let line=result?.context("Browser driver exited")?;state.driver_event(serde_json::from_str(&line)?)?;continue},
-            s=agent.accept()=>(s?.0,false),
-            s=viewer.accept()=>(s?.0,true),
+            s=agent.accept()=>(s?.0,Role::Agent),
+            s=viewer.accept()=>(s?.0,Role::Viewer),
+            s=approval.accept()=>(s?.0,Role::Approver),
         };
         next += 1;
         let id = next;
         let events = events.clone();
         tokio::spawn(async move {
-            let _ = connection(stream, id, human, events.clone()).await;
+            let _ = connection(stream, id, role, events.clone()).await;
             let _ = events.send(Event::Gone(id)).await;
         });
     }
@@ -514,6 +595,55 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn slots_do_not_evict_live_sessions() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("max-sessions"), "2")?;
+        let first = reserve(&dir)?;
+        let second = reserve(&dir)?;
+        assert_ne!(first.0, second.0);
+        assert!(reserve(&dir).is_err());
+        let slot = first.0;
+        drop(first);
+        assert_eq!(reserve(&dir)?.0, slot);
+        fs::write(dir.join("max-sessions"), "0")?;
+        assert!(reserve(&dir).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn approval_requires_waiter_and_cannot_resume_after_agent_loss() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        let (tx, _rx) = mpsc::channel(16);
+        let mut s = Session::new(dir.clone(), tx, vec!["device_approval".into()])?;
+        let (send, _receive) = mpsc::channel(16);
+        for (id, role) in [(1, Role::Agent), (2, Role::Approver)] {
+            s.event(Event::Join(
+                id,
+                Peer {
+                    role,
+                    tx: send.clone(),
+                    sent: 0,
+                    waiting: false,
+                },
+            ))?;
+        }
+        s.change(Control::Paused)?;
+        s.request(2, json!({"op":"device_approval","epoch":s.epoch}))?;
+        assert_eq!(s.control, Control::Paused);
+        s.parked = Some((1, json!(1)));
+        s.request(2, json!({"op":"device_approval","epoch":s.epoch}))?;
+        assert_eq!(s.control, Control::Human(2));
+        let stale = s.epoch.clone();
+        s.event(Event::Gone(1))?;
+        s.request(2, json!({"op":"release","epoch":stale}))?;
+        assert_eq!(s.control, Control::Paused);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn takeover_drops_inflight_reads_and_stale_user_events() -> Result<()> {
         let dir = std::env::temp_dir().join(fresh());
         fs::create_dir(&dir)?;
@@ -525,7 +655,7 @@ mod tests {
             s.event(Event::Join(
                 id,
                 Peer {
-                    human: id == 2,
+                    role: if id == 2 { Role::Viewer } else { Role::Agent },
                     tx,
                     sent: 0,
                     waiting: false,

@@ -16,6 +16,44 @@ Only enable automatic return for a dedicated public reading session. Set `BROWSE
 
 ![Control preferences](modes.png)
 
+## Direct HTTPS
+
+Use this on a private LAN or VPN with one reachable IPv4 address. Pick one session and one role per certificate pair. In this example the human device listens on `192.168.1.20`. On **each** machine, generate its own 90-day identity with OpenSSL 3 or newer.
+
+```sh
+browser-relay identity --listen 192.168.1.20 --peer demo-view
+```
+
+Exchange only the two public `cert.pem` files over a verified channel. Save the other machine's certificate as `demo-view/peer.pem` on each side. Keep each private key where it was created. This does not change OS trust. Start the browser on the browser host, then use the following commands in separate terminals.
+
+```sh
+# Browser host
+browser-relay share --session demo --role viewer --direct 192.168.1.20 --port 45172 --peer demo-view
+
+# Human device
+browser-relay view --session demo --listen 192.168.1.20 --port 45172 --peer demo-view
+```
+
+If the browser host is reachable instead, use its IP during identity generation, put `--listen` on share and `--direct` on the device. Each side requires the other's exact leaf certificate. The TLS 1.3 connection carries the existing WebSocket protocol through HTTPS CONNECT. The viewer page still opens on device loopback. No SSH tunnel, public listener, hosted service or browser debugging port is needed. The listener accepts at most 16 connections. A reverse route keeps an idle request ready for the next connection. A lost controller stays paused through reconnect.
+
+Stop share to revoke live access. Rotate by creating a new pair in fresh directories and restarting both commands. An orchestration process can use `share --exit-on-close` and close stdin to tear down the route. For agent access, create a separate pair and port, share with `--role agent` and use `status`, `mcp` or `luau` on the other end. Direct Luau runs on the invoking host. Run it on the browser host to avoid round trips.
+
+## Dedicated approval client
+
+A participating site supplies a short-lived [device link](#optional-site-integration). For an approval-only connection, repeat the pairing above with a fresh directory named `demo-approval`. The agent inspects the page and waits with Luau `browser("handoff")`, MCP `browser_handoff` with `wait: true`, or SDK `handoff(snapshot, { wait: true })`.
+
+```sh
+# Browser host
+browser-relay share --session demo --role approval --direct 192.168.1.20 --port 45173 --peer demo-approval
+
+# Approving device, using the exact site origin you expect
+browser-relay approve --session demo --listen 192.168.1.20 --port 45173 --peer demo-approval --site https://login.example.org
+```
+
+Check the origin, type `open` within a minute and confirm the account and action on the site's page. The default browser handles this one link. The original browser stays on its host. Type `hand back` only after checking the result. The terminal expires after two minutes. Cancellation or loss of the waiting agent leaves the session paused. Reclaim it in a viewer to review. Always inspect again before acting.
+
+An application can call [approvalClient](../auth/client.js) with the private approval socket path, expected HTTPS origin and an optional abort signal. After human confirmation, call `open(handler)` once to give a trusted local handler the site's URL. Call `handBack()` only on explicit permission and `close()` in a finally block. This role cannot receive frames, inspect, navigate or send input. The site verifies the passkey on its own origin. A site without this integration needs its own device flow or a browser running where its authenticator is available.
+
 ## Pair a phone
 
 A loopback viewer is the default. For a second device, the host operator needs a **dedicated private HTTPS origin** with a trusted certificate and a WebSocket-capable reverse proxy. Preserve Host and Origin, forward the root path to 127.0.0.1:4177, and disable body and WebSocket logging. Keep this origin separate from sites the agent visits. Only enable the route for trusted users.

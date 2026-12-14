@@ -19,7 +19,8 @@ export async function connect(name = 'default') {
         epoch: snapshot.epoch,
         ticket: snapshot.last.next,
       }),
-    handoff: (snapshot) => c.call({ op: 'handoff', epoch: snapshot.epoch }),
+    handoff: (snapshot, { wait = false } = {}) =>
+      c.call({ op: 'handoff', epoch: snapshot.epoch, wait }),
   }
 }
 

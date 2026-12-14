@@ -1,12 +1,12 @@
 # Design decisions
 
-One Rust actor owns each browser's control state. Clients can disappear independently. The service accepts commands on a private agent socket and a separate viewer socket. Driver code runs outside the actor. The CLI, MCP adapter and web viewer use Node. The default Playwright driver uses Chromium's change-driven screencast. One unacknowledged frame per viewer bounds visual backlog. Input is ordered. Normal browsing doesn't require a viewer.
+One Rust actor owns each browser's control state. Clients can disappear independently. The service accepts commands on a private agent socket and separate viewer and approval sockets. Driver code runs outside the actor. The CLI, MCP adapter and web viewer use Node. The default Playwright driver uses Chromium's change-driven screencast. One unacknowledged frame per viewer bounds visual backlog. Input is ordered. Normal browsing doesn't require a viewer.
 
 ## What transfers from other projects
 
 - [Rex program resume](https://www.superlogical.com/rex/docs/build/program-resume) distinguishes a resume description from permission to execute. Reconnect by session name and verify state before driving.
 - [Mosh](https://mosh.org/) synchronizes current state. [Mosshi](https://github.com/BasisResearch/mosshi) keeps agent sessions host-side and checks before resending. Keep the latest frame, identify the last action, never automatically resend clicks.
-- [T3 remote environments](https://github.com/pingdotgg/t3code/blob/main/docs/internals/05_remote.md) separate host identity from the route. Use existing SSH host verification and Unix sockets. Opening a new route does not create a new browser.
+- [T3 remote environments](https://github.com/pingdotgg/t3code/blob/main/docs/internals/05_remote.md) separate host identity from the route. Use verified SSH hosts or mutually pinned TLS peers and Unix sockets. Opening a new route does not create a new browser.
 - [agent-browser](https://github.com/vercel-labs/agent-browser), [Playwright MCP](https://github.com/microsoft/playwright-mcp) and [Stagehand](https://github.com/browserbase/stagehand) favor observation before action. Use short references, declarative operations and compact structured page state.
 - [Dots](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot), [Browserbase](https://docs.browserbase.com/features/session-live-view), [Browser Use](https://browser-use.com/features/live-view) and [Steel](https://github.com/steel-dev/steel-browser) make the human view part of the session. [Cua](https://cua.ai/docs/cua-sdk/guides/desktop) illustrates why a whole desktop needs its own isolation and input model. This viewer covers browser page content only.
 
@@ -27,6 +27,10 @@ Prefer a local Unix socket for agents on the host. The existing SSH forwards car
 [browser-handoff](https://github.com/synacktraa/browser-handoff) distinguishes a request that nobody opened from an unfinished human step. Its passthrough mode can reuse a hosted viewer. Only delegate viewing where the host can enforce the same ownership rules. [Steel’s screencast source](https://github.com/steel-dev/steel-browser/blob/60ad2f1e11458f2843bc877864b4edefe9e9efee/api/src/plugins/browser-socket/page-screencast.ts) paces frame acknowledgements upstream. Our driver currently acknowledges every frame before coalescing delivery. Measure encoder CPU and input latency on busy pages before changing that timing.
 
 ## Budget for persistent sessions
+
+The Rust core locks the session and a free numbered slot under `~/.browser-relay` before starting the driver. Shutdown and process exit release the locks. Stale slot files are harmless. The cap applies to standard session directories. It counts services, so use OS limits for memory, CPU or tab budgets.
+
+The shell and full Chromium use the same persistent profile sequentially. The [restart test](../direct.test.js) checks a persistent synthetic cookie, local storage and an unsaved draft. The cookie and local storage survived switching builds on Linux. On macOS the cookie disappeared across builds, so a recorded session refuses that switch. Choose a new name to change builds on macOS. An older unmarked profile should start with its original engine explicitly. Native Chrome has a separate profile. No live document, authenticator or sign-in state is exported to another engine.
 
 Each running session owns a Chromium profile, a driver and a relay. Closing the last viewer stops the screencast. The browser keeps running so a human can resume the same page. Budget memory for each concurrent session and its tabs, including the browser process tree. On Linux check for separate Chromium scopes and use proportional set size to account for shared memory. Measure with representative sites before setting concurrency limits.
 
