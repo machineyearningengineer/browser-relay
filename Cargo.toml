@@ -1,0 +1,19 @@
+[package]
+name = "browser-relay-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "io-std", "net", "macros", "process", "rt", "sync", "time", "signal"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+uuid = { version = "1", features = ["v4"] }
+
+[workspace]
+members = ["luau"]
+default-members = [".", "luau"]
