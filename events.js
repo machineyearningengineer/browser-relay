@@ -1,4 +1,8 @@
 // SEP-3415 over stdio. A subscription only observes control transitions.
+export const purpose = {
+  type: 'string',
+  enum: ['authentication', 'verification', 'question'],
+}
 const descriptor = {
   name: 'browser.control',
   description:
@@ -9,6 +13,7 @@ const descriptor = {
     type: 'object',
     required: ['mode', 'reason'],
     properties: {
+      purpose,
       mode: { type: 'string', enum: ['agent', 'human', 'paused'] },
       reason: {
         type: 'string',

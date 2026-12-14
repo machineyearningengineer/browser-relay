@@ -100,21 +100,31 @@ test(
     rpc.send(undefined, 'notifications/cancelled', { requestId: 4 })
     rpc.send(5, 'tools/call', { name: 'browser_inspect', arguments: {} })
     const { epoch } = JSON.parse((await rpc.next()).result.content[0].text)
+    rpc.send('invalid', 'tools/call', {
+      name: 'browser_handoff',
+      arguments: { epoch, purpose: 'private text' },
+    })
+    assert.equal((await rpc.next()).result.isError, true)
     rpc.send(6, 'tools/call', {
       name: 'browser_handoff',
-      arguments: { epoch, wait: true },
+      arguments: { epoch, wait: true, purpose: 'question' },
     })
     const records = []
-    async function event(mode, reason) {
+    async function event(mode, reason, extra = {}) {
       const e = await rpc.next()
       assert.equal(e.method, 'notifications/events/event')
       assert.equal(e.params._meta[key], 'second')
-      assert.deepEqual(e.params.data, { mode, reason })
+      assert.deepEqual(e.params.data, { mode, reason, ...extra })
       assert.equal(e.params.name, name)
       assert.ok(Number.isFinite(Date.parse(e.params.timestamp)))
       records.push(e.params.eventId)
     }
-    await event('paused', 'handoff')
+    await event('paused', 'handoff', { purpose: 'question' })
+    rpc.send(9, 'tools/call', { name: 'browser_status' })
+    assert.equal(
+      JSON.parse((await rpc.next()).result.content[0].text).purpose,
+      'question',
+    )
     rpc.send(7, 'events/poll', { name, cursor: start.cursor })
     assert.equal((await rpc.next()).result.events[0].eventId, records[0])
     async function act(op, expected) {
@@ -134,6 +144,7 @@ test(
       batch.events.map((e) => e.eventId),
       records.slice(0, 2),
     )
+    assert.equal(batch.events[0].data.purpose, 'question')
     assert.equal(batch.hasMore, true)
     again.send(2, 'events/stream', { name, cursor: batch.cursor })
     assert.equal((await again.next()).params.truncated, false)
