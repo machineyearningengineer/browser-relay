@@ -7,196 +7,354 @@
     * {
       box-sizing: border-box;
     }
+    [hidden] {
+      display: none !important;
+    }
     body {
       margin: 0;
-      background: #111518;
-      color: #f3f6f7;
+      background: #0e0f11;
+      color: #f4f5f6;
       font:
-        14px system-ui,
+        13px system-ui,
         sans-serif;
-    }
-    main {
-      max-width: 1410px;
-      margin: auto;
-      padding: 20px 3vw;
+      color-scheme: dark;
     }
     header,
-    nav,
-    footer,
-    .line {
-      display: flex;
-      gap: 10px;
-      align-items: center;
-      flex-wrap: wrap;
-    }
-    h1 {
-      font-size: 18px;
-      font-weight: 650;
-      letter-spacing: -0.5px;
-      margin: 0;
+    button,
+    h1,
+    #state,
+    form,
+    .actions {
       display: flex;
       align-items: center;
-      gap: 10px;
-    }
-    svg {
-      color: #80ebc7;
     }
     header {
-      justify-content: space-between;
-      margin-bottom: 20px;
+      height: 52px;
+      padding: 0 14px;
+      gap: 12px;
+      background: #191a1d;
+      border-bottom: 1px solid #303135;
     }
-    #state {
-      font-weight: 550;
-      color: #8ce4c9;
-      background: #1c332f;
-      border-radius: 24px;
-      padding: 7px 13px;
+    h1 {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.35px;
+      gap: 8px;
+      margin: 0;
+      white-space: nowrap;
+      padding-right: 16px;
+      border-right: 1px solid #393a3e;
     }
-    a {
-      color: #93edcd;
+    h1 svg {
+      color: #82dec4;
+    }
+    svg {
+      width: 17px;
+      height: 17px;
+      flex: none;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.65;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
     button,
     input {
       font: inherit;
       color: inherit;
-      background: #232a30;
-      border: 1px solid #38424a;
-      border-radius: 8px;
-      padding: 10px 14px;
+      background: none;
+      border: 0;
+      border-radius: 6px;
+      height: 32px;
+      padding: 0 8px;
+      gap: 7px;
+      white-space: nowrap;
+      justify-content: center;
     }
     button {
       cursor: pointer;
-      font-weight: 550;
+      color: #c8cad0;
     }
-    button:hover {
-      border-color: #85ecd1;
+    button:hover:enabled,
+    header:has(~ #typing:popover-open) #keyboard,
+    header:has(~ #navigation:popover-open) #site {
+      background: #303136;
+      color: white;
     }
     button:disabled {
-      opacity: 0.45;
       cursor: default;
     }
-    #control {
-      background: #85ecd1;
-      color: #102f26;
-      border-color: transparent;
+    :focus-visible {
+      outline: 2px solid #86decb;
+      outline-offset: -2px;
     }
-    #control:disabled {
-      background: #40504e;
-      color: white;
+    #site {
+      min-width: 0;
+      padding: 0 4px;
     }
-    nav {
-      margin: 10px 0;
-      flex-wrap: nowrap;
-      overflow: auto;
-    }
+    #host,
     nav button {
-      padding: 7px 13px;
-      max-width: 240px;
-      white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      white-space: nowrap;
     }
-    nav button[aria-current='true'] {
-      background: #354148;
-      color: white;
-      border-color: #688680;
-      opacity: 1;
+    #site:disabled .arrow {
+      display: none;
+    }
+    #state {
+      margin-left: auto;
+      font-size: 12px;
+      gap: 7px;
+      white-space: nowrap;
+      color: #c4c6cd;
+    }
+    #state:before {
+      content: '';
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #efb56a;
+    }
+    #state.live:before {
+      background: #70daba;
+    }
+    #control {
+      background: #f4f5f6;
+      color: #191a1d;
+      font-weight: 600;
+      padding: 0 12px;
+      font-size: 12px;
+      min-width: 116px;
+    }
+    #control:hover:enabled {
+      background: #d9e0e3;
+      color: #101114;
+    }
+    #control:disabled {
+      opacity: 0.55;
+    }
+    .actions {
+      gap: 2px;
+    }
+    .actions:has(> button:not([hidden])) {
+      padding-left: 8px;
+      border-left: 1px solid #393a3e;
     }
     #stage {
+      min-width: 0;
       position: relative;
+      width: min(100%, calc((100dvh - 52px) * 1.6));
       aspect-ratio: 1.6;
-      background: #20262b;
-      border-radius: 10px;
-      overflow: hidden;
-      outline: 1px solid #394247;
+      margin: 0 auto;
+      align-self: start;
+    }
+    main {
+      height: 100dvh;
+      display: grid;
+      grid-template-rows: 52px 1fr;
     }
     canvas {
       width: 100%;
       height: 100%;
       display: block;
-      outline: none;
-    }
-    canvas:focus {
-      box-shadow: inset 0 0 0 3px #85ecd1;
     }
     #shade {
       position: absolute;
       inset: 0;
       display: grid;
       place-items: center;
-      background: #1d2428;
-      color: #cedadf;
+      color: #c5c8cf;
+      text-align: center;
     }
-    [hidden] {
-      display: none !important;
+    [popover],
+    dialog,
+    #messages {
+      z-index: 1;
+      background: #202125;
+      border: 1px solid #393b40;
+      border-radius: 10px;
+      box-shadow: 0 10px 36px #0006;
+      color: inherit;
+      padding: 12px;
+      max-width: calc(100vw - 16px);
     }
-    footer {
-      margin-top: 13px;
-      color: #aebcc6;
-      justify-content: space-between;
+    [popover] {
+      position: fixed;
+      inset: 56px auto auto 8px;
+      margin: 0;
+      width: 400px;
     }
-    #tools {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-      margin-bottom: 10px;
+    #typing {
+      left: auto;
+      right: 8px;
+    }
+    form {
+      gap: 5px;
     }
     input {
       flex: 1;
-      min-width: 80px;
+      min-width: 0;
+      background: #121316;
+      border: 1px solid #42434a;
+    }
+    nav {
+      max-height: 45dvh;
+      overflow: auto;
+    }
+    nav:not(:empty) {
+      margin-top: 8px;
+    }
+    nav button {
+      display: block;
+      text-align: left;
+      width: 100%;
+    }
+    [aria-current='true'],
+    a {
+      color: #87e5c8;
+    }
+    dialog {
+      text-align: center;
+    }
+    dialog::backdrop {
+      background: #0009;
+    }
+    dialog img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+      margin: auto;
+    }
+    dialog button {
+      display: inline-flex;
+    }
+    [popover]:not(:popover-open) {
+      display: none;
+    }
+    #messages {
+      z-index: 1;
+      position: fixed;
+      top: 56px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: max-content;
+      overflow-wrap: anywhere;
+    }
+    #messages:has(#approval[hidden]):has(#feedback:empty) {
+      display: none;
     }
     #feedback {
-      color: #ffca91;
+      color: #ffcb99;
     }
-    @media (max-width: 640px) {
-      main {
-        padding: 12px;
-      }
+    #approval {
+      margin: 0;
+    }
+    @media (max-width: 760px) {
       header {
-        margin-bottom: 12px;
+        gap: 6px;
+        padding: 0 8px;
+      }
+      h1 span,
+      #site > svg:first-child {
+        display: none;
       }
       h1 {
+        padding-right: 8px;
+      }
+      input {
         font-size: 16px;
       }
-      button,
-      input {
-        font-size: 14px;
-        padding: 9px;
+      button {
+        height: 36px;
       }
+      #control {
+        min-width: 0;
+        padding: 0 9px;
+      }
+      .actions {
+        gap: 0;
+      }
+      .actions button {
+        padding: 0 7px;
+      }
+    }
+    @media (max-width: 560px) {
       #state {
-        font-size: 12px;
+        position: relative;
+        width: 7px;
+        font-size: 0;
+        gap: 0;
       }
-      input {
-        font-size: 16px;
+      #state:before {
+        flex: none;
       }
-      .line {
-        width: 100%;
-        justify-content: space-between;
+      #site {
+        gap: 2px;
+      }
+      .actions:has(> button:not([hidden])) {
+        padding-left: 0;
+        border: 0;
       }
     }
   </style>
   <main>
     <header>
-      <h1>
-        <svg
-          width="27"
-          height="27"
-          viewBox="0 0 28 28"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2.5"
-        >
-          <rect x="2" y="3" width="17" height="15" rx="4" />
+      <h1 aria-label="Browser Relay">
+        <svg viewBox="0 0 24 24">
+          <rect x="2" y="3" width="15" height="13" rx="3" />
           <path
-            d="M9 21v1a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3V12a3 3 0 0 0-3-3h-1M7 10h7m-3-3 3 3-3 3"
+            d="M8 19q0 2 3 2h8q3 0 3-3V11q0-3-2-3M6 9.5h7m-3-3 3 3-3 3"
           /></svg
-        >Browser Relay
+        ><span>Browser Relay</span>
       </h1>
-      <div class="line">
-        <button id="pair" hidden>Pair device</button
-        ><span id="state" role="status">Connecting</span
-        ><button id="control" disabled>Take control</button>
+      <button
+        id="site"
+        disabled
+        popovertarget="navigation"
+        title="Address and tabs"
+      >
+        <svg viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" />
+          <ellipse cx="12" cy="12" rx="4" ry="9" />
+          <path d="M3 12h18" /></svg
+        ><span id="host">Browser</span
+        ><svg class="arrow" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></svg>
+      </button>
+      <span id="state" role="status">Connecting</span>
+      <div class="actions">
+        <button id="pair" hidden title="Pair device" aria-label="Pair device">
+          <svg viewBox="0 0 24 24">
+            <rect x="6" y="2" width="12" height="20" rx="2" />
+            <path d="M11 18h2" />
+          </svg>
+        </button>
+        <button
+          id="device"
+          hidden
+          title="Sign in on this device"
+          aria-label="Sign in on this device"
+        >
+          <svg viewBox="0 0 24 24">
+            <circle cx="8" cy="15" r="5" />
+            <path d="m12 11 9-9m-5 5 3 3m0-6 3 3" />
+          </svg>
+        </button>
+        <button
+          id="keyboard"
+          hidden
+          popovertarget="typing"
+          title="Insert text"
+          aria-label="Insert text"
+        >
+          <svg viewBox="0 0 24 24">
+            <rect x="2" y="5" width="20" height="14" rx="2" />
+            <path
+              d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M9 15h6"
+            />
+          </svg>
+        </button>
       </div>
+      <button id="control" disabled>Take control</button>
     </header>
     <dialog>
       <p>Scan on a trusted device within 60 seconds.</p>
@@ -205,23 +363,31 @@
       <button id="revoke">Revoke access</button>
       <button id="dismiss">Done</button>
     </dialog>
-    <nav aria-label="Browser tabs"></nav>
-    <form id="tools" hidden>
-      <button type="button" id="back">← Back</button
-      ><input
-        aria-label="Web address"
-        type="url"
-        placeholder="https://"
-        required
-        autocomplete="off"
-      /><button>Go</button
-      ><button type="button" id="device" hidden>Sign in on this device</button>
-    </form>
-    <p id="approval" hidden>
-      <strong>Check the site before signing in.</strong>
-      <a target="_blank" rel="noopener noreferrer"></a> · Approve only a request
-      you started. Return here to check the result.
-    </p>
+    <div id="navigation" popover>
+      <form id="tools">
+        <button type="button" id="back" aria-label="Back" title="Back">
+          <svg viewBox="0 0 24 24">
+            <path d="M20 12H4m7-7-7 7 7 7" />
+          </svg></button
+        ><input
+          aria-label="Web address"
+          type="url"
+          placeholder="https://"
+          required
+          autocomplete="off"
+          autofocus
+        /><button>Go</button>
+      </form>
+      <nav aria-label="Browser tabs"></nav>
+    </div>
+    <div id="messages">
+      <p id="approval" hidden>
+        <strong>Check the site before signing in.</strong>
+        <a target="_blank" rel="noopener noreferrer"></a> · Approve only a
+        request you started. Return here to check the result.
+      </p>
+      <span id="feedback" role="alert"></span>
+    </div>
     <div id="stage">
       <canvas
         width="1280"
@@ -231,18 +397,15 @@
       ></canvas>
       <div id="shade">Connecting to the browser…</div>
     </div>
-    <footer>
-      <span id="hint">Waiting for a session</span
-      ><span id="feedback" role="alert"></span>
-      <form id="typing" hidden>
-        <input
-          aria-label="Insert text"
-          autocomplete="off"
-          type="password"
-          placeholder="Type on device"
-        /><button>Insert</button><button type="button" id="enter">Enter</button>
-      </form>
-    </footer>
+    <form id="typing" popover>
+      <input
+        aria-label="Insert text"
+        autocomplete="off"
+        type="password"
+        autofocus
+        placeholder="Type on device"
+      /><button>Insert</button><button type="button" id="enter">Enter</button>
+    </form>
   </main>
   <script>
     const $ = (s) => document.querySelector(s),
@@ -272,6 +435,10 @@
       seen = false
       ctx.clearRect(0, 0, 1280, 800)
       $('#shade').hidden = false
+      $('#navigation').hidePopover()
+      $('#typing').hidePopover()
+      $('#host').textContent = 'Browser'
+      $('#feedback').textContent = ''
       $('#typing').reset()
       $('#tools').reset()
       $('nav').replaceChildren()
@@ -285,13 +452,13 @@
       if (session.epoch !== s.epoch) clear()
       session = s
       active = s.mine && !s.busy
-      $('#device').hidden = !s.operations.includes('device_approval')
+      $('#device').hidden = !active || !s.operations.includes('device_approval')
       $('#control').textContent = s.mine ? 'Hand back' : 'Take control'
       $('#control').disabled = !!(
         (s.mine && s.busy) ||
         (!s.mine && s.mode === 'human')
       )
-      $('#tools').hidden = $('#typing').hidden = !active
+      $('#site').disabled = $('#keyboard').hidden = !active
       $('#state').textContent = s.mine
         ? s.busy
           ? 'Finishing action'
@@ -301,9 +468,8 @@
           : s.mode === 'paused'
             ? 'Paused'
             : 'Private session'
-      $('#hint').textContent = s.mine
-        ? 'Hand back when finished. Disconnecting pauses the session.'
-        : 'Watch live or take control to interact.'
+      $('#state').classList.toggle('live', active || s.mode === 'agent')
+      $('#state').title = $('#state').textContent
       $('#shade').textContent =
         !s.mine && s.mode === 'human'
           ? 'Another viewer has control'
@@ -325,9 +491,15 @@
         session = {}
         $('#state').textContent = 'Disconnected'
         $('#control').disabled = true
-        $('#tools').hidden = $('#typing').hidden = true
+        $('#state').classList.remove('live')
+        $('#state').title = 'Disconnected'
+        $('#pair').hidden =
+          $('#site').disabled =
+          $('#device').hidden =
+          $('#keyboard').hidden =
+            true
         $('#shade').textContent = 'Connection lost. Reconnecting…'
-        $('#hint').textContent = 'Check that the browser service is running.'
+
         if (event.code === 4003) {
           $('#shade').textContent =
             'Invite expired or revoked. Pair this device again.'
@@ -384,13 +556,18 @@
           const key = JSON.stringify(msg.tabs)
           if (previous === key) return
           previous = key
+          $('#host').textContent =
+            msg.tabs.find((t) => t.active)?.host || 'Browser'
           $('nav').replaceChildren(
-            ...msg.tabs.map((tab, index) => {
+            ...(msg.tabs.length > 1 ? msg.tabs : []).map((tab, index) => {
               const b = document.createElement('button')
               b.textContent = tab.host
               b.disabled = !session.mine
               b.setAttribute('aria-current', tab.active)
-              b.onclick = () => send('tab', { index })
+              b.onclick = () => {
+                send('tab', { index })
+                $('#navigation').hidePopover()
+              }
               return b
             }),
           )
@@ -414,15 +591,23 @@
       send('device_approval')
     }
     link.onclick = () => setTimeout(forget, 0)
-    $('#back').onclick = () => send('back')
+    $('#back').onclick = () => {
+      send('back')
+      $('#navigation').hidePopover()
+    }
     $('#tools').onsubmit = (e) => {
       e.preventDefault()
       send('goto', { url: $('#tools input').value })
+      e.target.reset()
+      $('#navigation').hidePopover()
     }
     $('#typing').onsubmit = (e) => {
       e.preventDefault()
       send('text', { text: $('#typing input').value })
       e.target.reset()
+    }
+    $('#typing').ontoggle = (e) => {
+      if (e.newState === 'closed') $('#typing').reset()
     }
     $('#enter').onclick = () => send('key', { key: 'Enter' })
     canvas.onclick = (e) => {

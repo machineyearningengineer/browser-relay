@@ -74,6 +74,11 @@ test(
         true,
       )
     }
+    const stage = await page.locator('canvas').boundingBox()
+    assert.equal(
+      await page.locator('header').evaluate((el) => el.offsetHeight),
+      52,
+    )
     await page.waitForTimeout(250)
     if (process.env.PROOF)
       await page.screenshot({ path: process.env.PROOF + '/watch.png' })
@@ -81,6 +86,12 @@ test(
     await page.getByText('You have control').waitFor()
     await page.waitForSelector('#shade', { state: 'hidden' })
     await mobile.getByText('Another viewer has control').waitFor()
+    assert.deepEqual(await page.locator('canvas').boundingBox(), stage)
+    assert.equal(stage.y, 52)
+    assert.equal(await page.locator('#typing').isVisible(), false)
+    await page.locator('#site').click()
+    await page.getByRole('textbox', { name: 'Web address' }).waitFor()
+    await page.keyboard.press('Escape')
     await assert.rejects(call('screenshot'))
     await assert.rejects(call('click', { selector: 'button' }))
     const rect = await page.locator('canvas').boundingBox()
@@ -103,6 +114,21 @@ test(
       second.call({ op: 'inspect', epoch: (await call('status')).epoch }),
     )
     await mobile.getByText('Take control', { exact: true }).click()
+    await mobile.getByText('You have control').waitFor()
+    await mobile.locator('#keyboard').click()
+    await mobile.locator('#typing input').fill('temporary')
+    for (const width of [320, 390, 568, 768]) {
+      await mobile.setViewportSize({ width, height: width === 568 ? 320 : 844 })
+      assert.ok(
+        await mobile.evaluate(
+          () =>
+            document.documentElement.scrollWidth <= innerWidth &&
+            document.querySelector('#control').getBoundingClientRect().right <=
+              innerWidth,
+        ),
+      )
+    }
+    await mobile.keyboard.press('Escape')
     await mobile.getByText('Hand back', { exact: true }).click()
     await mobile.getByText('Agent control').waitFor()
     await assert.rejects(call('click', { selector: 'button' }))
