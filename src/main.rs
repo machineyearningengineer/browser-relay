@@ -484,13 +484,27 @@ impl Session {
             let id = pending.peer;
             let human = self.peers.get(&id).is_some_and(|p| p.role != Role::Agent);
             let failed = v.get("error").is_some();
+            // The driver refuses only before any input reaches the page.
+            let refused = v["refused"]
+                .as_str()
+                .filter(|_| self.epoch == pending.epoch);
             if self.last["state"] == "pending"
                 && !human
                 && !matches!(pending.op.as_str(), "inspect" | "screenshot")
             {
-                self.record(if failed { "unknown" } else { "completed" })?;
+                self.record(match (failed, refused) {
+                    (_, Some(_)) => "refused",
+                    (true, None) => "unknown",
+                    (false, None) => "completed",
+                })?;
             }
-            if failed || self.epoch != pending.epoch {
+            if let Some(reason) = refused {
+                self.observed = false;
+                let reason = format!(
+                    "Refused before acting: {reason}. Nothing reached the page. Inspect, then choose another action."
+                );
+                self.reject(id, &pending.request, &reason)
+            } else if failed || self.epoch != pending.epoch {
                 self.observed = false;
                 self.reject(id,&pending.request,"Outcome uncertain or page changed. Inspect before continuing. Never retry a submission.")
             } else {

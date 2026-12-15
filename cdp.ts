@@ -282,10 +282,12 @@ async function inspect(send: Send) {
   }
   return { tree: tree.slice(0, 30000), tabs: list() }
 }
+// Thrown only before any input reaches the page, so the agent may correct and act again.
+class Refused extends Error {}
 async function target(send: Send, selector: string) {
   if (selector.startsWith('@')) {
     const backendNodeId = refs.get(selector)
-    if (!backendNodeId) throw Error('Inspect again')
+    if (!backendNodeId) throw new Refused('Inspect again')
     return backendNodeId
   }
   const { root } = await send('DOM.getDocument', { depth: 0 })
@@ -293,12 +295,13 @@ async function target(send: Send, selector: string) {
     nodeId: root.nodeId,
     selector,
   })
-  if (nodeIds.length !== 1) throw Error('Need one match')
+  if (nodeIds.length !== 1) throw new Refused('Need one match')
   return (await send('DOM.describeNode', { nodeId: nodeIds[0] })).node
     .backendNodeId
 }
 async function point(send: Send, x: number, y: number) {
-  if (!(x >= 0 && x < width && y >= 0 && y < height)) throw Error('Bounds')
+  if (!(x >= 0 && x < width && y >= 0 && y < height))
+    throw new Refused('Bounds')
   for (const type of ['mousePressed', 'mouseReleased'] as const)
     await send('Input.dispatchMouseEvent', {
       type,
@@ -307,6 +310,64 @@ async function point(send: Send, x: number, y: number) {
       button: 'left',
       clickCount: 1,
     })
+}
+async function onNode<T>(
+  send: Send,
+  backendNodeId: number,
+  fn: string,
+  args: unknown[] = [],
+) {
+  const { object } = await send('DOM.resolveNode', { backendNodeId })
+  if (!object.objectId) throw Error('Detached')
+  try {
+    const { result } = await send('Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      arguments: args.map((value) => ({ value })),
+      functionDeclaration: fn,
+      returnByValue: true,
+    })
+    return result.value as T
+  } finally {
+    await send('Runtime.releaseObject', { objectId: object.objectId }).catch(
+      () => {},
+    )
+  }
+}
+// Rich-text editors (contenteditable) ignore value setters; they take typed text.
+const editable = (send: Send, backendNodeId: number) =>
+  onNode<boolean>(
+    send,
+    backendNodeId,
+    `function(){
+    return this.isConnected&&this.isContentEditable&&this.getAttribute('aria-disabled')!=='true'&&this.getClientRects().length>0
+  }`,
+  )
+async function fillEditor(send: Send, backendNodeId: number, text: string) {
+  // Focus and select the editor's own contents so typing replaces only this field.
+  const ready = await onNode<boolean>(
+    send,
+    backendNodeId,
+    `function(){
+    this.focus()
+    const active=document.activeElement
+    if(!active||!(active===this||this.contains(active)))return false
+    const range=document.createRange()
+    range.selectNodeContents(this)
+    const sel=getSelection()
+    sel.removeAllRanges()
+    sel.addRange(range)
+    return true
+  }`,
+  )
+  if (!ready) throw new Refused('Editor did not take focus')
+  await send('Input.insertText', { text })
+  const typed = await onNode<string>(
+    send,
+    backendNodeId,
+    `function(){return this.innerText}`,
+  )
+  if (typed.replace(/[\u200b\n]/g, '').trim() !== text.trim())
+    throw Error('Fill failed')
 }
 async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
@@ -355,7 +416,7 @@ async function operate(a: DriverAction, human: boolean) {
       Home: 36,
       End: 35,
     }
-    if (!Object.hasOwn(codes, a.key)) throw Error('Unknown key')
+    if (!Object.hasOwn(codes, a.key)) throw new Refused('Unknown key')
     for (const type of ['keyDown', 'keyUp'] as const)
       await send('Input.dispatchKeyEvent', {
         type,
@@ -397,12 +458,17 @@ async function operate(a: DriverAction, human: boolean) {
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   if (a.op === 'fill' || a.op === 'select') {
     const { node } = await send('DOM.describeNode', { backendNodeId })
+    const rich =
+      a.op === 'fill' && !['INPUT', 'TEXTAREA'].includes(node.nodeName)
     if (
-      !(a.op === 'select'
-        ? node.nodeName === 'SELECT'
-        : ['INPUT', 'TEXTAREA'].includes(node.nodeName))
+      a.op === 'select'
+        ? node.nodeName !== 'SELECT'
+        : rich && !(await editable(send, backendNodeId))
     )
-      throw Error('Expected a text field')
+      throw new Refused(
+        a.op === 'select' ? 'Expected a select' : 'Expected a text field',
+      )
+    if (rich) return fillEditor(send, backendNodeId, a.text)
     // Keep validation, focus, selection and input on the same element. No caller-provided code.
     const { object } = await send('DOM.resolveNode', { backendNodeId })
     if (!object.objectId) throw Error('Detached')
@@ -493,8 +559,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   try {
     const result = await operate(msg.action, msg.human)
     emit({ result: result ?? {} })
-  } catch {
-    emit({ error: true })
+  } catch (error) {
+    emit(
+      error instanceof Refused
+        ? { error: true, refused: error.message }
+        : { error: true },
+    )
   } finally {
     if (!['inspect', 'screenshot'].includes(msg.action.op)) refs.clear()
   }

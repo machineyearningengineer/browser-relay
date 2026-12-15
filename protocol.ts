@@ -22,7 +22,7 @@ export interface Status {
   last: {
     next?: string
     ticket?: string
-    state?: 'unknown' | 'completed' | 'pending'
+    state?: 'unknown' | 'completed' | 'pending' | 'refused'
   } | null
 }
 export interface Result extends Status {

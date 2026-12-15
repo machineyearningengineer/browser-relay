@@ -41,7 +41,7 @@ test(
       res
         .writeHead(200, { 'Content-Type': 'text/html' })
         .end(
-          '<input id="name" aria-label="Name"><button onclick="document.querySelector(\'h1\').textContent=++count"><span>Save</span></button><h1>Ready</h1><script>let count=0</script><input type=file onchange="document.title=this.files[0].name"><select onchange="document.title=this.value"><option>One</option><option>Two</option></select><a target=_blank href="/other">Other</a>',
+          '<input id="name" aria-label="Name"><div contenteditable role=textbox aria-label="Bio"><p><br></p></div><button onclick="document.querySelector(\'h1\').textContent=++count"><span>Save</span></button><h1>Ready</h1><script>let count=0</script><input type=file onchange="document.title=this.files[0].name"><select onchange="document.title=this.value"><option>One</option><option>Two</option></select><a target=_blank href="/other">Other</a>',
         ),
     ).listen(0, '127.0.0.1')
     await once(site, 'listening')
@@ -81,11 +81,25 @@ test(
       assert.match(after.tree!, /Alex/)
       await assert.rejects(
         a.act(after, 'fill', { selector, text: 'Wrong' }),
-        /uncertain/,
+        /Refused before acting: Inspect again/,
       )
       const failed = await a.resume(after.last!.next)
-      assert.equal(failed.receipt, 'unknown')
-      const saved = failed.snapshot!
+      assert.equal(failed.receipt, 'refused')
+      // Rich-text editors take typed text; a refused action leaves the page untouched.
+      const rich = failed.snapshot!
+      const bio = rich.tree!.match(/(@e\d+) textbox "Bio"/)![1]
+      await a.act(rich, 'fill', { selector: bio, text: 'Go and Postgres' })
+      const typed = await a.inspect()
+      assert.match(typed.tree!, /Go and Postgres/)
+      const button = typed.tree!.match(/(@e\d+) button/)![1]
+      await assert.rejects(
+        a.act(typed, 'fill', { selector: button, text: 'No' }),
+        /Refused before acting: Expected a text field/,
+      )
+      const refused = await a.resume(typed.last!.next)
+      assert.equal(refused.receipt, 'refused')
+      assert.doesNotMatch(refused.snapshot!.tree!, /heading "1"/)
+      const saved = refused.snapshot!
       const save = saved.tree!.match(/(@e\d+) button/)![1]
       await a.act(saved, 'click', { selector: save })
       a.close()
