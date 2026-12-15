@@ -19,14 +19,18 @@ const target = path => {
 }
 
 // Packages the checkout with the old `npm run package -- DEST` step, then swaps links.
-// `build(dest)` must create a new directory dest; tests pass a stub.
+// `build(dest)` must create a new directory dest; tests pass a stub. A version already
+// installed is reused, not rebuilt, so files under running processes are never replaced.
 export function publish({ home, bin, name, build, listProcesses = psLines }) {
   const versions = join(home, 'versions')
   const dest = join(versions, name)
   const stage = `${home}.staging-${name}`
-  rmSync(stage, { recursive: true, force: true })
+  const fresh = !existsSync(dest)
   mkdirSync(dirname(home), { recursive: true })
-  try { build(stage) } catch (error) { rmSync(stage, { recursive: true, force: true }); throw error }
+  if (fresh) {
+    rmSync(stage, { recursive: true, force: true })
+    try { build(stage) } catch (error) { rmSync(stage, { recursive: true, force: true }); throw error }
+  }
 
   // Migrate a plain package directory (dist/cli.js, no versions/) into versions/legacy.
   let migrated
@@ -39,8 +43,7 @@ export function publish({ home, bin, name, build, listProcesses = psLines }) {
   }
   mkdirSync(versions, { recursive: true })
 
-  rmSync(dest, { recursive: true, force: true })
-  renameSync(stage, dest)
+  if (fresh) renameSync(stage, dest)
 
   const current = join(home, 'current')
   const previous = join(home, 'previous')
@@ -55,8 +58,11 @@ export function publish({ home, bin, name, build, listProcesses = psLines }) {
   const kept = new Set([name, keep && keep.split('/').pop()])
   for (const entry of readdirSync(versions)) if (!kept.has(entry)) rmSync(join(versions, entry), { recursive: true, force: true })
 
-  // Read-only: processes whose command line names this install's tree but not the new version.
-  const stale = listProcesses().filter(line => line.includes(home + '/') && !line.includes(join(versions, name)) && !line.includes(join(home, 'current')))
+  // Read-only: anything started before this install from its tree or bin link runs older code.
+  const binLink = join(bin, 'browser-relay')
+  const stale = fresh
+    ? listProcesses().filter(line => (line.includes(home + '/') || line.includes(binLink)) && !line.includes(dest))
+    : []
   return { dest, stale }
 }
 
@@ -74,23 +80,24 @@ function main() {
   const bin = resolve(process.env.BIN_DIR ?? join(homedir(), '.local', 'bin'))
   const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
   const sha = execFileSync('git', ['-C', root, 'rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8' }).trim()
-  const name = `${version}-${sha}`
   const dirty = execFileSync('git', ['-C', root, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
-  if (dirty) console.warn('warning: uncommitted changes are built but the version name is the commit only')
+  const name = dirty ? `${version}-${sha}-dirty-${Date.now()}` : `${version}-${sha}`
 
-  run('npm', ['ci', '--no-audit', '--no-fund'])
-  run('npm', ['run', 'build'])
-  run('cargo', ['build', '--locked', '--release'])
   const { dest, stale } = publish({
     home,
     bin,
     name,
-    build: stage => run('npm', ['run', 'package', '--', stage]),
+    build: stage => {
+      run('npm', ['ci', '--no-audit', '--no-fund'])
+      run('npm', ['run', 'build'])
+      run('cargo', ['build', '--locked', '--release'])
+      run('npm', ['run', 'package', '--', stage])
+    },
   })
   console.log(`installed ${name} at ${dest}`)
   console.log(`bin: ${join(bin, 'browser-relay')}`)
   if (stale.length) {
-    console.log('still running from a replaced version (not stopped; restart them to use the new one):')
+    console.log('started before this update (not stopped; restart them to use the new version):')
     for (const line of stale) console.log(`  ${line}`)
   }
 }

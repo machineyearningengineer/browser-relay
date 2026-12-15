@@ -12,9 +12,9 @@ export PATH="$HOME/.local/bin:$PATH"
 browser-relay serve --session demo
 ```
 
-The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions are deleted. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reinstalls the same version and keeps the same `previous`.
+The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions are deleted. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reuses the installed version without rebuilding. Uncommitted changes install as a separate `-dirty-<time>` version.
 
-It prints any running `browser-relay` processes still started from a replaced version. It does not stop them; restart those sessions to use the new code. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
+After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them; restart those sessions to use the new version. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
 
 An install from the old layout (`~/.local/share/browser-relay` holding `dist/` directly) is migrated automatically: the old directory moves to `versions/legacy`, which becomes `previous`.
 

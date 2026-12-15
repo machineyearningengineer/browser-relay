@@ -32,12 +32,15 @@ test('one install points current, previous and the bin link at the new version',
   } finally { env.cleanup() }
 })
 
-test('running twice from the same commit leaves one directory and keeps the earlier previous', () => {
+test('running twice from the same commit reuses the install and keeps the earlier previous', () => {
   const env = sandbox()
   try {
     install(env, 'a')
     install(env, 'b')
-    install(env, 'b')
+    writeFileSync(join(env.home, 'versions', 'b', 'marker'), 'live')
+    const again = install(env, 'b', { build: () => { throw new Error('rebuilt') }, listProcesses: () => ['1 node anything'] })
+    assert.deepEqual(again.stale, [])
+    assert.equal(readFileSync(join(env.home, 'versions', 'b', 'marker'), 'utf8'), 'live')
     assert.deepEqual(versions(env), ['a', 'b'])
     assert.equal(link(env, 'current'), join(env.home, 'versions', 'b'))
     assert.equal(link(env, 'previous'), join(env.home, 'versions', 'a'))
@@ -83,16 +86,18 @@ test('a failed build changes nothing and leaves no staging directory', () => {
   } finally { env.cleanup() }
 })
 
-test('reports processes still running from a replaced version, without touching them', () => {
+test('reports processes started before the update, without touching them', () => {
   const env = sandbox()
   try {
     install(env, 'a')
     const running = [
       `101 node ${join(env.home, 'versions', 'a', 'dist', 'cli.js')} serve`,
       `102 node ${join(env.home, 'current', 'dist', 'cli.js')} serve`,
-      '103 node /elsewhere/other.js',
+      `103 node ${join(env.bin, 'browser-relay')} serve`,
+      `104 node ${join(env.home, 'versions', 'b', 'dist', 'cli.js')} serve`,
+      '105 node /elsewhere/other.js',
     ]
     const { stale } = install(env, 'b', { listProcesses: () => running })
-    assert.deepEqual(stale, [running[0]])
+    assert.deepEqual(stale, running.slice(0, 3))
   } finally { env.cleanup() }
 })
