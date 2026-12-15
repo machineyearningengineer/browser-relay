@@ -28,6 +28,8 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 | scroll | dy |
 | key, text | key or text respectively |
 
+The MCP adapter adds `browser_form` when the driver supports fill. Its `fields` is a list of up to 50 `{selector, text, op}` entries, where op is fill (the default) or select. Each entry runs as its own fill or select action on the previous result's ticket, so every edit keeps its receipt and only the model round trips between them go away. It stops at the first failure and says which field failed; earlier fields stay filled.
+
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. Each action invalidates references. Alternate drivers can expose a subset. Read their selector semantics before use.
 
 ## MCP Events

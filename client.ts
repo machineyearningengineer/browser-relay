@@ -52,6 +52,60 @@ export async function client(
   }
 }
 
+type Field = { selector: string; text: string; op?: 'fill' | 'select' }
+const isFields = (v: unknown): v is Field[] =>
+  Array.isArray(v) &&
+  v.length > 0 &&
+  v.length <= 50 &&
+  v.every(
+    (f) =>
+      typeof f?.selector === 'string' &&
+      typeof f.text === 'string' &&
+      [undefined, 'fill', 'select'].includes(f.op) &&
+      Object.keys(f).every((k) => ['selector', 'text', 'op'].includes(k)),
+  )
+// Each field stays its own relay action with its own one-use ticket and receipt;
+// only the model round trips between them go away.
+export async function form(
+  call: (a: Action) => Promise<Result>,
+  epoch: string | undefined,
+  ticket: string | undefined,
+  fields: Field[],
+) {
+  let result: Result | undefined
+  for (const [i, f] of fields.entries()) {
+    try {
+      result = await call({
+        op: f.op ?? 'fill',
+        selector: f.selector,
+        text: f.text,
+        epoch,
+        ticket,
+      })
+    } catch (e) {
+      throw Error(
+        `Field ${i + 1} of ${fields.length} failed; the ${i} before it were filled. ` +
+          (e instanceof Error ? e.message : ''),
+      )
+    }
+    ticket = result.last?.next
+  }
+  return { ...result!, filled: fields.length }
+}
+const fieldsSchema = {
+  type: 'array',
+  maxItems: 50,
+  items: {
+    type: 'object',
+    properties: {
+      selector: { type: 'string' },
+      text: { type: 'string' },
+      op: { type: 'string', enum: ['fill', 'select'] },
+    },
+    required: ['selector', 'text'],
+    additionalProperties: false,
+  },
+}
 const fields = {
   status: [],
   inspect: [],
@@ -62,6 +116,7 @@ const fields = {
   tab: ['index'],
   click: ['selector'],
   fill: ['selector', 'text'],
+  form: ['fields'],
   select: ['selector', 'text'],
   upload: ['selector', 'file'],
   key: ['key'],
@@ -84,7 +139,11 @@ const tools = Object.entries(fields).map(([op, params]) => {
   > = Object.fromEntries(
     required.map((k) => [
       k,
-      { type: ['x', 'y', 'dy', 'index'].includes(k) ? 'integer' : 'string' },
+      k === 'fields'
+        ? fieldsSchema
+        : {
+            type: ['x', 'y', 'dy', 'index'].includes(k) ? 'integer' : 'string',
+          },
     ]),
   )
   if (op === 'handoff') {
@@ -110,6 +169,7 @@ const tools = Object.entries(fields).map(([op, params]) => {
         select:
           'Select a native <select> option by visible label. For a custom dropdown, click it, then click the option.',
         tab: 'Switch to a zero-based tab index.',
+        form: 'Fill several fields of a form in one call: fields is [{selector, text, op?: "fill" | "select"}], applied in order from this ticket. Use it instead of repeated browser_fill. It stops at the first failure and says which field; earlier fields stay filled. Use the returned last.next as ticket.',
         point: 'Click at viewport coordinates (1280 by 800).',
       }[op] ||
       'Browser ' +
@@ -131,7 +191,12 @@ export async function mcp(path: string) {
   const c = await client(path, events)
   const { operations } = await c.call({ op: 'status', watch: true })
   const available = tools.filter((t) =>
-    ['status', 'handoff', ...operations].includes(t.name.slice(8)),
+    [
+      'status',
+      'handoff',
+      ...operations,
+      ...(operations.includes('fill') ? ['form'] : []),
+    ].includes(t.name.slice(8)),
   )
   try {
     for await (const line of createInterface({ input: process.stdin })) {
@@ -200,11 +265,14 @@ export async function mcp(path: string) {
         Object.keys(args).some(
           (k) => !Object.hasOwn(tool.inputSchema.properties, k),
         ) ||
-        tool.inputSchema.required.some((k) =>
-          tool.inputSchema.properties[k].type === 'integer'
+        tool.inputSchema.required.some((k) => {
+          const type = tool.inputSchema.properties[k].type
+          return type === 'integer'
             ? !Number.isInteger(args[k])
-            : typeof args[k] !== 'string',
-        )
+            : type === 'array'
+              ? !isFields(args[k])
+              : typeof args[k] !== 'string'
+        })
       )
         throw Error('Invalid tool or arguments')
       const op = tool.name.slice(8)
@@ -213,12 +281,20 @@ export async function mcp(path: string) {
       const acpSession =
         process.env.ACP_SESSION_TAG ??
         params._meta?.['org.job-harness/acp-session']
-      const { image, ...data } = await c.call({
-        ...args,
-        op,
-        epoch,
-        ...(op === 'handoff' ? { acpSession } : {}),
-      })
+      const { image, ...data } =
+        op === 'form'
+          ? await form(
+              c.call,
+              epoch,
+              args.ticket as string,
+              args.fields as Field[],
+            )
+          : await c.call({
+              ...args,
+              op,
+              epoch,
+              ...(op === 'handoff' ? { acpSession } : {}),
+            })
       const content: (
         | { type: 'text'; text: string }
         | { type: 'image'; data: string; mimeType: string }
