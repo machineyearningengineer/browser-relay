@@ -364,7 +364,22 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
   }`,
   )
   if (!ready) throw new Refused('Editor did not take focus')
-  await send('Input.insertText', { text })
+  // Rich editors split typed newlines unpredictably; they all handle a paste.
+  const pasted =
+    text.includes('\n') &&
+    (await onNode<boolean>(
+      send,
+      backendNodeId,
+      `function(text){
+    const data=new DataTransfer()
+    data.setData('text/plain',text)
+    const event=new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})
+    ;(document.activeElement||this).dispatchEvent(event)
+    return event.defaultPrevented
+  }`,
+      [text],
+    ))
+  if (!pasted) await send('Input.insertText', { text })
   const typed = await onNode<string>(
     send,
     backendNodeId,
@@ -376,6 +391,119 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
       .replace(/\s+/g, ' ')
       .trim()
   if (plain(typed) !== plain(text)) throw Error('Fill failed')
+}
+// Click the centre of a node, refusing before input if something else covers it.
+async function click(send: Send, backendNodeId: number) {
+  const box = await send('DOM.getBoxModel', { backendNodeId }).catch(() => {
+    throw new Refused('Not visible')
+  })
+  const q = box.model.content
+  const x = Math.floor((q[0] + q[4]) / 2),
+    y = Math.floor((q[1] + q[5]) / 2)
+  const hit = await send('DOM.getNodeForLocation', { x, y })
+  if (hit.backendNodeId !== backendNodeId) {
+    // A label or icon inside a button is a valid hit. An overlapping sibling isn't.
+    await send('DOM.getDocument', { depth: 0 })
+    const {
+      nodeIds: [parent, child],
+    } = await send('DOM.pushNodesByBackendIdsToFrontend', {
+      backendNodeIds: [backendNodeId, hit.backendNodeId],
+    })
+    if (
+      !parent ||
+      !child ||
+      !(
+        await send('DOM.querySelectorAll', { nodeId: parent, selector: '*' })
+      ).nodeIds.includes(child)
+    )
+      throw new Refused('Covered by another element; close it or scroll')
+  }
+  await point(send, x, y)
+  return { left: q[0], top: q[1], right: q[4], bottom: q[5] }
+}
+async function fillField(
+  send: Send,
+  backendNodeId: number,
+  a: { op: 'fill' | 'select'; text: string },
+) {
+  // Check first, without side effects, so a mismatch is refused rather than uncertain.
+  const problem = await onNode<string>(
+    send,
+    backendNodeId,
+    a.op === 'select'
+      ? `function(label){
+     if(!this.isConnected||this.disabled)return 'Field is disabled'
+     const matches=Array.from(this.options).filter(o=>o.label===label&&!o.disabled)
+     if(matches.length!==1)return 'No single option labelled '+JSON.stringify(label)+'. Options: '+JSON.stringify(Array.from(this.options,o=>o.label).slice(0,50))
+     return ''
+   }`
+      : `function(){
+     if(!this.isConnected||this.disabled||this.readOnly)return 'Field is disabled or read-only'
+     if(!['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local'].includes(this.type))return 'Unsupported field type '+this.type
+     if(!this.getClientRects().length)return 'Field is not visible'
+     return ''
+   }`,
+    [a.text],
+  )
+  if (problem) throw new Refused(problem)
+  // Keep focus, selection and input on the same element. No caller-provided code.
+  const done = await onNode<boolean>(
+    send,
+    backendNodeId,
+    a.op === 'select'
+      ? `function(label){
+     const match=Array.from(this.options).find(o=>o.label===label&&!o.disabled)
+     this.selectedIndex=match.index
+     this.dispatchEvent(new Event('input',{bubbles:true}))
+     this.dispatchEvent(new Event('change',{bubbles:true}))
+     return this.selectedIndex===match.index
+   }`
+      : `function(value){
+     this.focus()
+     if(document.activeElement!==this)return false
+     const proto=this.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
+     Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
+     this.dispatchEvent(new Event('input',{bubbles:true}))
+     this.dispatchEvent(new Event('change',{bubbles:true}))
+     return this.value===value
+   }`,
+    [a.text],
+  )
+  if (!done) throw Error('Fill failed')
+}
+// A plain cell that turns into an editor when clicked. Never a control.
+const clickToEdit = (send: Send, backendNodeId: number) =>
+  onNode<boolean>(
+    send,
+    backendNodeId,
+    `function(){
+    if(!this.isConnected||this.getAttribute('aria-disabled')==='true'||!this.getClientRects().length)return false
+    if(this.closest('button,a,select,label,[role=button],[role=link],[role=checkbox],[role=radio],[role=combobox],[role=option],[role=menuitem],[role=tab],[role=switch]'))return false
+    const role=this.getAttribute('role')
+    return role==='textbox'||(!role&&['DIV','SPAN','TD'].includes(this.tagName))
+  }`,
+  )
+// The text field that took focus over the clicked cell, if any.
+async function focusedField(
+  send: Send,
+  r: { left: number; top: number; right: number; bottom: number },
+) {
+  for (let i = 0; i < 20; i++) {
+    const { result } = await send('Runtime.evaluate', {
+      expression: `(()=>{const a=document.activeElement
+      if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
+      const b=a.getBoundingClientRect()
+      return b.left<${r.right}&&${r.left}<b.right&&b.top<${r.bottom}&&${r.top}<b.bottom?a:null})()`,
+    })
+    if (result.objectId) {
+      const { node } = await send('DOM.describeNode', {
+        objectId: result.objectId,
+      })
+      await send('Runtime.releaseObject', { objectId: result.objectId })
+      return node.backendNodeId
+    }
+    await new Promise((resolve) => setTimeout(resolve, 75))
+  }
 }
 async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
@@ -482,86 +610,33 @@ async function operate(a: DriverAction, human: boolean) {
     const { node } = await send('DOM.describeNode', { backendNodeId })
     const rich =
       a.op === 'fill' && !['INPUT', 'TEXTAREA'].includes(node.nodeName)
-    if (
-      a.op === 'select'
-        ? node.nodeName !== 'SELECT'
-        : rich && !(await editable(send, backendNodeId))
-    )
-      throw new Refused(
-        a.op === 'select' ? 'Expected a select' : 'Expected a text field',
-      )
-    if (rich) return fillEditor(send, backendNodeId, a.text)
-    // Check first, without side effects, so a mismatch is refused rather than uncertain.
-    const problem = await onNode<string>(
-      send,
-      backendNodeId,
-      a.op === 'select'
-        ? `function(label){
-       if(!this.isConnected||this.disabled)return 'Field is disabled'
-       const matches=Array.from(this.options).filter(o=>o.label===label&&!o.disabled)
-       if(matches.length!==1)return 'No single option labelled '+JSON.stringify(label)+'. Options: '+JSON.stringify(Array.from(this.options,o=>o.label).slice(0,50))
-       return ''
-     }`
-        : `function(){
-       if(!this.isConnected||this.disabled||this.readOnly)return 'Field is disabled or read-only'
-       if(!['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local'].includes(this.type))return 'Unsupported field type '+this.type
-       if(!this.getClientRects().length)return 'Field is not visible'
-       return ''
-     }`,
-      [a.text],
-    )
-    if (problem) throw new Refused(problem)
-    // Keep focus, selection and input on the same element. No caller-provided code.
-    const done = await onNode<boolean>(
-      send,
-      backendNodeId,
-      a.op === 'select'
-        ? `function(label){
-       const match=Array.from(this.options).find(o=>o.label===label&&!o.disabled)
-       this.selectedIndex=match.index
-       this.dispatchEvent(new Event('input',{bubbles:true}))
-       this.dispatchEvent(new Event('change',{bubbles:true}))
-       return this.selectedIndex===match.index
-     }`
-        : `function(value){
-       this.focus()
-       if(document.activeElement!==this)return false
-       const proto=this.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
-       Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
-       this.dispatchEvent(new Event('input',{bubbles:true}))
-       this.dispatchEvent(new Event('change',{bubbles:true}))
-       return this.value===value
-     }`,
-      [a.text],
-    )
-    if (!done) throw Error('Fill failed')
+    if (a.op === 'select' && node.nodeName !== 'SELECT')
+      throw new Refused('Expected a select')
+    if (rich) {
+      if (await editable(send, backendNodeId))
+        return fillEditor(send, backendNodeId, a.text)
+      if (!(await clickToEdit(send, backendNodeId)))
+        throw new Refused('Expected a text field')
+      // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
+      // After the click, input has reached the page: any failure is uncertain.
+      const rect = await click(send, backendNodeId)
+      try {
+        const field = await focusedField(send, rect)
+        if (!field) throw Error('No editor took focus')
+        const { node: f } = await send('DOM.describeNode', {
+          backendNodeId: field,
+        })
+        return ['INPUT', 'TEXTAREA'].includes(f.nodeName)
+          ? await fillField(send, field, { op: 'fill', text: a.text })
+          : await fillEditor(send, field, a.text)
+      } catch {
+        throw Error('Fill failed')
+      }
+    }
+    return fillField(send, backendNodeId, a)
     return
   }
-  const box = await send('DOM.getBoxModel', { backendNodeId }).catch(() => {
-    throw new Refused('Not visible')
-  })
-  const q = box.model.content
-  const x = Math.floor((q[0] + q[4]) / 2),
-    y = Math.floor((q[1] + q[5]) / 2)
-  const hit = await send('DOM.getNodeForLocation', { x, y })
-  if (hit.backendNodeId !== backendNodeId) {
-    // A label or icon inside a button is a valid hit. An overlapping sibling isn't.
-    await send('DOM.getDocument', { depth: 0 })
-    const {
-      nodeIds: [parent, child],
-    } = await send('DOM.pushNodesByBackendIdsToFrontend', {
-      backendNodeIds: [backendNodeId, hit.backendNodeId],
-    })
-    if (
-      !parent ||
-      !child ||
-      !(
-        await send('DOM.querySelectorAll', { nodeId: parent, selector: '*' })
-      ).nodeIds.includes(child)
-    )
-      throw new Refused('Covered by another element; close it or scroll')
-  }
-  await point(send, x, y)
+  await click(send, backendNodeId)
 }
 emit({
   protocol: 1,
