@@ -41,7 +41,7 @@ test(
       res
         .writeHead(200, { 'Content-Type': 'text/html' })
         .end(
-          '<input id="name" aria-label="Name"><div contenteditable role=textbox aria-label="Bio"><p><br></p></div><button onclick="document.querySelector(\'h1\').textContent=++count"><span>Save</span></button><h1>Ready</h1><script>let count=0</script><input type=file onchange="document.title=this.files[0].name"><select onchange="document.title=this.value"><option>One</option><option>Two</option></select><a target=_blank href="/other">Other</a>',
+          '<input id="name" aria-label="Name"><div contenteditable role=textbox aria-label="Bio"><p><br></p></div><div role=textbox aria-label="Cell" tabindex=0 style="min-height:20px" onclick="if(!this.firstChild){const e=document.createElement(\'div\');e.contentEditable=true;this.append(e);e.focus()}"></div><button onclick="document.querySelector(\'h1\').textContent=++count"><span>Save</span></button><h1>Ready</h1><script>let count=0</script><input type=file onchange="document.title=this.files[0].name"><select onchange="document.title=this.value"><option>One</option><option>Two</option></select><a target=_blank href="/other">Other</a>',
         ),
     ).listen(0, '127.0.0.1')
     await once(site, 'listening')
@@ -95,7 +95,12 @@ test(
         text: 'Go and\nPostgres',
       })
       await a.act(next, 'fill', { selector: name, text: 'Alex' })
+      // A click-to-edit cell (Coda, Airtable) mounts its editor on click.
+      const grid = await a.inspect()
+      const cell = grid.tree!.match(/(@e\d+) textbox "Cell"/)![1]
+      await a.act(grid, 'fill', { selector: cell, text: 'Remote OK' })
       const typed = await a.inspect()
+      assert.match(typed.tree!, /Remote OK/)
       assert.match(typed.tree!, /Go and/)
       assert.match(typed.tree!, /Postgres/)
       const button = typed.tree!.match(/(@e\d+) button/)![1]
