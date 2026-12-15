@@ -2,20 +2,23 @@
 
 Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install Chrome or Chromium. For a custom location, set `BROWSER_RELAY_FULL` to the executable. The optional headless shell uses `BROWSER_RELAY_SHELL`.
 
+Install, and later update, from a checkout with one command:
+
 ```sh
 git clone https://github.com/machineyearningengineer/browser-relay
 cd browser-relay
-npm ci
-npm run build
-cargo build --locked --release
-mkdir -p "$HOME/.local/bin" "$HOME/.local/share"
-npm run package -- "$HOME/.local/share/browser-relay"
-ln -s "$HOME/.local/share/browser-relay/dist/cli.js" "$HOME/.local/bin/browser-relay"
+npm run install-local
 export PATH="$HOME/.local/bin:$PATH"
 browser-relay serve --session demo
 ```
 
-The package destination must be new. It contains the runtime and production dependencies. Browser binaries stay separate.
+The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions are deleted. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reuses the installed version without rebuilding. Uncommitted changes install as a separate `-dirty-<time>` version.
+
+After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them; restart those sessions to use the new version. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
+
+An install from the old layout (`~/.local/share/browser-relay` holding `dist/` directly) is migrated automatically: the old directory moves to `versions/legacy`, which becomes `previous`.
+
+The browser binaries stay separate. The installed runtime holds only production dependencies.
 
 Leave the server running. In a second terminal run `browser-relay view --session demo`. Click the stream once to take control, then use the hostname to navigate. Choose **Hand back** when finished. The [handoff guide](HANDOFF.md) covers manual, assisted and automatic modes. The server keeps a private profile under `~/.browser-relay/demo`. Use a different name for each independent session.
 
