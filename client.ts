@@ -41,6 +41,7 @@ export async function client(
     calls.clear()
   })
   return {
+    open: () => ws.readyState === WebSocket.OPEN,
     close: () => ws.close(),
     call: (args: Action) =>
       new Promise<Result>((resolve, reject) => {
@@ -114,6 +115,7 @@ const fields = {
   goto: ['url'],
   back: [],
   tab: ['index'],
+  close: ['index'],
   click: ['selector'],
   fill: ['selector', 'text'],
   form: ['fields'],
@@ -169,6 +171,8 @@ const tools = Object.entries(fields).map(([op, params]) => {
         select:
           'Select a native <select> option by visible label. For a custom dropdown, click it, then click the option.',
         tab: 'Switch to a zero-based tab index.',
+        close:
+          'Close a zero-based tab index that is no longer needed, such as one a site opened. The last tab stays open.',
         form: 'Fill several fields of a form in one call: fields is [{selector, text, op?: "fill" | "select"}], applied in order from this ticket. Use it instead of repeated browser_fill. It stops at the first failure and says which field; earlier fields stay filled. Use the returned last.next as ticket.',
         point: 'Click at viewport coordinates (1280 by 800).',
       }[op] ||
@@ -188,8 +192,22 @@ export async function mcp(path: string) {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
   }
   const events = eventChannel(out)
-  const c = await client(path, events)
+  let c = await client(path, events)
   const { operations } = await c.call({ op: 'status', watch: true })
+  // After the service restarts, the next tool call opens a new connection. The call
+  // in flight at the drop already failed with "Disconnected"; nothing is replayed.
+  let reconnecting: Promise<void> | undefined
+  const reconnect = async () => {
+    c = await client(path, events).catch(() => {
+      throw Error('Browser Relay is not running for this session. Start it, then inspect.')
+    })
+    await c.call({ op: 'status', watch: true })
+  }
+  const call = async (a: Action) => {
+    if (!c.open())
+      await (reconnecting ??= reconnect().finally(() => (reconnecting = undefined)))
+    return c.call(a)
+  }
   const available = tools.filter((t) =>
     [
       'status',
@@ -277,19 +295,19 @@ export async function mcp(path: string) {
         throw Error('Invalid tool or arguments')
       const op = tool.name.slice(8)
       const epoch =
-        op === 'inspect' ? (await c.call({ op: 'status' })).epoch : args.epoch
+        op === 'inspect' ? (await call({ op: 'status' })).epoch : args.epoch
       const acpSession =
         process.env.ACP_SESSION_TAG ??
         params._meta?.['org.job-harness/acp-session']
       const { image, ...data } =
         op === 'form'
           ? await form(
-              c.call,
+              call,
               epoch,
               args.ticket as string,
               args.fields as Field[],
             )
-          : await c.call({
+          : await call({
               ...args,
               op,
               epoch,

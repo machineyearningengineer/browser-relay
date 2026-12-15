@@ -514,9 +514,9 @@ impl Session {
                     }
                     self.last["next"] = json!(fresh());
                 }
-                // An explicit tab switch completes under the old epoch. Invalidate
-                // the old frame and queued inputs before reporting the new tab.
-                if pending.op == "tab" {
+                // An explicit tab switch or close completes under the old epoch. Invalidate
+                // the old frame, queued inputs and tab indexes before reporting.
+                if matches!(pending.op.as_str(), "tab" | "close") {
                     self.rotate()?;
                 }
                 let mut result = self.status();

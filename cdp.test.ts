@@ -204,7 +204,18 @@ test(
       assert.ok(other.tabs?.[1].active)
       assert.doesNotMatch(other.tree!, /Alex/)
       await b.act(other, 'tab', { index: 0 })
-      assert.match((await b.inspect()).tree!, /Alex/)
+      const back = await b.inspect()
+      assert.match(back.tree!, /Alex/)
+      // Closing the site-opened tab keeps the agent on its page.
+      const closed = await b.act(back, 'close', { index: 1 })
+      assert.notEqual(closed.epoch, back.epoch)
+      const one = await b.inspect()
+      assert.equal(one.tabs?.length, 1)
+      assert.match(one.tree!, /Alex/)
+      await assert.rejects(
+        b.act(one, 'close', { index: 0 }),
+        /Keep one tab/,
+      )
     } finally {
       a.close()
       b?.close()
