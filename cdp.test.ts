@@ -88,9 +88,16 @@ test(
       // Rich-text editors take typed text; a refused action leaves the page untouched.
       const rich = failed.snapshot!
       const bio = rich.tree!.match(/(@e\d+) textbox "Bio"/)![1]
-      await a.act(rich, 'fill', { selector: bio, text: 'Go and Postgres' })
+      // Field edits keep refs, so a second field needs no fresh inspect.
+      const name = rich.tree!.match(/(@e\d+) textbox "Name"/)![1]
+      const next = await a.act(rich, 'fill', {
+        selector: bio,
+        text: 'Go and\nPostgres',
+      })
+      await a.act(next, 'fill', { selector: name, text: 'Alex' })
       const typed = await a.inspect()
-      assert.match(typed.tree!, /Go and Postgres/)
+      assert.match(typed.tree!, /Go and/)
+      assert.match(typed.tree!, /Postgres/)
       const button = typed.tree!.match(/(@e\d+) button/)![1]
       await assert.rejects(
         a.act(typed, 'fill', { selector: button, text: 'No' }),
@@ -150,7 +157,14 @@ test(
       const current = await b.resume()
       assert.match(current.snapshot!.tree!, /heading "1"/)
       assert.match(current.snapshot!.tree!, /Alex/)
-      await b.act(current.snapshot!, 'select', {
+      await assert.rejects(
+        b.act(current.snapshot!, 'select', {
+          selector: 'select',
+          text: 'Three',
+        }),
+        /Refused before acting: No single option labelled "Three". Options: \["One","Two"\]/,
+      )
+      await b.act(await b.inspect(), 'select', {
         selector: 'select',
         text: 'Two',
       })
@@ -161,7 +175,7 @@ test(
             selector: 'input[type=file]',
             file,
           }),
-          /uncertain/,
+          /Refused before acting: Invalid upload/,
         )
       }
       await b.act(await b.inspect(), 'upload', {

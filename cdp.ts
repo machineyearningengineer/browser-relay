@@ -280,7 +280,9 @@ async function inspect(send: Send) {
         .join(' ') + '\n'
     if (tree.length >= 30000) break
   }
-  return { tree: tree.slice(0, 30000), tabs: list() }
+  // Say when the tree was cut so the agent scrolls rather than missing fields.
+  const truncated = tree.length >= 30000
+  return { tree: tree.slice(0, 30000), tabs: list(), truncated }
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
 class Refused extends Error {}
@@ -317,8 +319,10 @@ async function onNode<T>(
   fn: string,
   args: unknown[] = [],
 ) {
-  const { object } = await send('DOM.resolveNode', { backendNodeId })
-  if (!object.objectId) throw Error('Detached')
+  const { object } = await send('DOM.resolveNode', { backendNodeId }).catch(
+    () => ({ object: {} as { objectId?: string } }),
+  )
+  if (!object.objectId) throw new Refused('Inspect again')
   try {
     const { result } = await send('Runtime.callFunctionOn', {
       objectId: object.objectId,
@@ -366,13 +370,17 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
     backendNodeId,
     `function(){return this.innerText}`,
   )
-  if (typed.replace(/[\u200b\n]/g, '').trim() !== text.trim())
-    throw Error('Fill failed')
+  const plain = (s: string) =>
+    s
+      .replace(/[\u200b\ufeff]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  if (plain(typed) !== plain(text)) throw Error('Fill failed')
 }
 async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
     const key = [...pages.keys()][a.index]
-    requireThat(key, 'Unknown tab')
+    if (!key) throw new Refused('Unknown tab')
     if (key !== page.targetId) await activate(key, false)
     return
   }
@@ -445,13 +453,27 @@ async function operate(a: DriverAction, human: boolean) {
   if (!('selector' in a)) throw Error('Unsupported')
   const backendNodeId = await target(send, a.selector)
   if (a.op === 'upload') {
-    requireThat(root && !isAbsolute(a.file), 'Invalid upload')
-    const path = realpathSync(join(root, a.file))
-    const rel = relative(root, path)
-    requireThat(
-      !rel.startsWith('..') && !isAbsolute(rel) && statSync(path).isFile(),
-      'Invalid upload',
+    let path = ''
+    try {
+      path = realpathSync(join(root, a.file))
+    } catch {}
+    const rel = root && path && relative(root, path)
+    if (
+      !rel ||
+      isAbsolute(a.file) ||
+      rel.startsWith('..') ||
+      isAbsolute(rel) ||
+      !statSync(path).isFile()
     )
+      throw new Refused('Invalid upload')
+    if (
+      !(await onNode<boolean>(
+        send,
+        backendNodeId,
+        `function(){return this.isConnected&&this.type==='file'&&!this.disabled}`,
+      ))
+    )
+      throw new Refused('Expected a file input')
     await send('DOM.setFileInputFiles', { backendNodeId, files: [path] })
     return
   }
@@ -469,26 +491,39 @@ async function operate(a: DriverAction, human: boolean) {
         a.op === 'select' ? 'Expected a select' : 'Expected a text field',
       )
     if (rich) return fillEditor(send, backendNodeId, a.text)
-    // Keep validation, focus, selection and input on the same element. No caller-provided code.
-    const { object } = await send('DOM.resolveNode', { backendNodeId })
-    if (!object.objectId) throw Error('Detached')
-    const objectId = object.objectId
-    try {
-      const { result } = await send('Runtime.callFunctionOn', {
-        objectId,
-        arguments: [{ value: a.text }],
-        functionDeclaration:
-          a.op === 'select'
-            ? `function(label){
-       const matches=Array.from(this.options).filter(o=>o.label===label)
-       if(!this.isConnected||this.disabled||matches.length!==1||matches[0].disabled)return false
-       this.selectedIndex=matches[0].index
+    // Check first, without side effects, so a mismatch is refused rather than uncertain.
+    const problem = await onNode<string>(
+      send,
+      backendNodeId,
+      a.op === 'select'
+        ? `function(label){
+       if(!this.isConnected||this.disabled)return 'Field is disabled'
+       const matches=Array.from(this.options).filter(o=>o.label===label&&!o.disabled)
+       if(matches.length!==1)return 'No single option labelled '+JSON.stringify(label)+'. Options: '+JSON.stringify(Array.from(this.options,o=>o.label).slice(0,50))
+       return ''
+     }`
+        : `function(){
+       if(!this.isConnected||this.disabled||this.readOnly)return 'Field is disabled or read-only'
+       if(!['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local'].includes(this.type))return 'Unsupported field type '+this.type
+       if(!this.getClientRects().length)return 'Field is not visible'
+       return ''
+     }`,
+      [a.text],
+    )
+    if (problem) throw new Refused(problem)
+    // Keep focus, selection and input on the same element. No caller-provided code.
+    const done = await onNode<boolean>(
+      send,
+      backendNodeId,
+      a.op === 'select'
+        ? `function(label){
+       const match=Array.from(this.options).find(o=>o.label===label&&!o.disabled)
+       this.selectedIndex=match.index
        this.dispatchEvent(new Event('input',{bubbles:true}))
        this.dispatchEvent(new Event('change',{bubbles:true}))
-       return this.selectedIndex===matches[0].index
+       return this.selectedIndex===match.index
      }`
-            : `function(value){
-       if(!this.isConnected||this.disabled||this.readOnly||!['text','textarea','email','tel','search','url','password','number'].includes(this.type)||!this.getClientRects().length)return false
+        : `function(value){
        this.focus()
        if(document.activeElement!==this)return false
        const proto=this.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
@@ -497,16 +532,15 @@ async function operate(a: DriverAction, human: boolean) {
        this.dispatchEvent(new Event('change',{bubbles:true}))
        return this.value===value
      }`,
-      })
-      if (result.value !== true) throw Error('Fill failed')
-    } finally {
-      await send('Runtime.releaseObject', { objectId }).catch(() => {})
-    }
+      [a.text],
+    )
+    if (!done) throw Error('Fill failed')
     return
   }
-  const {
-    model: { content: q },
-  } = await send('DOM.getBoxModel', { backendNodeId })
+  const box = await send('DOM.getBoxModel', { backendNodeId }).catch(() => {
+    throw new Refused('Not visible')
+  })
+  const q = box.model.content
   const x = Math.floor((q[0] + q[4]) / 2),
     y = Math.floor((q[1] + q[5]) / 2)
   const hit = await send('DOM.getNodeForLocation', { x, y })
@@ -525,7 +559,7 @@ async function operate(a: DriverAction, human: boolean) {
         await send('DOM.querySelectorAll', { nodeId: parent, selector: '*' })
       ).nodeIds.includes(child)
     )
-      throw Error('Obscured target')
+      throw new Refused('Covered by another element; close it or scroll')
   }
   await point(send, x, y)
 }
@@ -566,7 +600,21 @@ for await (const line of createInterface({ input: process.stdin })) {
         : { error: true },
     )
   } finally {
-    if (!['inspect', 'screenshot'].includes(msg.action.op)) refs.clear()
+    // Field edits keep node identity, so refs survive them; anything that can
+    // open, close or navigate needs a fresh look. Navigation also clears refs.
+    if (
+      ![
+        'inspect',
+        'screenshot',
+        'fill',
+        'select',
+        'upload',
+        'text',
+        'key',
+        'scroll',
+      ].includes(msg.action.op)
+    )
+      refs.clear()
   }
 }
 await browser.close()
