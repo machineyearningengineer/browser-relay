@@ -41,7 +41,7 @@ export type Action = {
 export type DriverAction =
   | { op: 'inspect' | 'screenshot' | 'back' | 'device_approval' }
   | { op: 'check_resume'; final?: boolean }
-  | { op: 'tab'; index: number }
+  | { op: 'tab' | 'close'; index: number }
   | { op: 'goto'; url: string }
   | { op: 'key'; key: string }
   | { op: 'text'; text: string }

@@ -116,6 +116,8 @@ if (engine === 'shell' || engine === 'full') {
 
 const { events } = browser
 const pages = new Map<string, string>()
+// A tab the agent asked to close: its destruction is expected, not a page change.
+let closing: string | undefined
 let ref = 0
 const refs = new Map<string, number>()
 const list = () =>
@@ -168,7 +170,8 @@ events.on('Target.targetCreated', ({ targetInfo: t }) => {
 })
 events.on('Target.targetDestroyed', ({ targetId }) => {
   if (!pages.delete(targetId) || !page) return
-  if (targetId === page.targetId) {
+  if (targetId === closing) closing = undefined
+  else if (targetId === page.targetId) {
     const last = [...pages.keys()].at(-1)
     if (last) void activate(last)
     else void browser.close().finally(() => process.exit())
@@ -512,6 +515,19 @@ async function operate(a: DriverAction, human: boolean) {
     if (key !== page.targetId) await activate(key, false)
     return
   }
+  if (a.op === 'close') {
+    const keys = [...pages.keys()]
+    const key = keys[a.index]
+    if (!key) throw new Refused('Unknown tab')
+    if (keys.length === 1) throw new Refused('Keep one tab')
+    if (key === page.targetId)
+      await activate(keys.findLast((k) => k !== key)!, false)
+    closing = key
+    await browser.root('Target.closeTarget', { targetId: key })
+    for (let i = 0; i < 80 && pages.has(key); i++)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    return
+  }
   // Pin every step to the same CDP session even if a tab closes mid-action.
   const send = active
   if (human && a.op === 'device_approval') return documentCheck(send, a.op)
@@ -643,6 +659,7 @@ emit({
   engine,
   operations: [
     'tab',
+    'close',
     'select',
     'device_approval',
     ...(autoURL ? ['check_resume'] : []),

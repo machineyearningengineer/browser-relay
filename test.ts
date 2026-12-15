@@ -198,6 +198,18 @@ test(
         assert.ok(result.tools.some((x) => x.name === 'browser_inspect'))
       if (id === 2) assert.match(result.content[0].text, /paused/)
     }
+    // A service restart costs one failed call at most, never the adapter.
+    await stop()
+    stop = await serve(dir)
+    proc.stdin.write(
+      JSON.stringify({
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'browser_status' },
+      }) + '\n',
+    )
+    const [line] = await once(lines, 'line')
+    assert.match(JSON.parse(line).result.content[0].text, /paused/)
     proc.stdin.end()
     assert.equal((await once(proc, 'exit'))[0], 0)
   },
