@@ -50,7 +50,9 @@ ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass the UUID in `pa
 
 ## Luau
 
-`browser-relay luau --session NAME` reads UTF-8 Luau source from stdin and writes one JSON object with a string `result`. Return a string. Install the same version on both ends. The Rust runner uses only the agent socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.
+`browser-relay luau --session NAME` reads UTF-8 Luau source from stdin and writes one JSON object with a string `result`. Return a string. Install the same version on both ends.
+
+The MCP adapter offers the same runner as `browser_run` with a `source` argument when `browser-relay-luau` is installed. It returns only the string the script returns, so a workflow can read several trees and send the model one line. The runner's calls travel over the adapter's own connection through a private per-call socket, so the run keeps the adapter's claim, epoch and events. Other MCP requests are still answered while a run waits in handoff. The adapter's ticket is consumed by the run. Inspect again before the next tool action. The Rust runner uses only the agent socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.
 
 | Call | Result |
 |---|---|
