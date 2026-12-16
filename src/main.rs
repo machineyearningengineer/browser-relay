@@ -173,6 +173,14 @@ impl Session {
             preview: false,
         })
     }
+    /// Nothing a person or agent holds would be lost by a restart: agent control with no
+    /// action in flight and nobody connected but watchers, who reconnect.
+    fn idle(&self) -> bool {
+        self.control == Control::Agent
+            && self.pending.is_none()
+            && self.parked.is_none()
+            && self.peers.values().all(|p| p.watch)
+    }
     fn mode(&self) -> &'static str {
         match self.control {
             Control::Agent => "agent",
@@ -616,6 +624,16 @@ fn reserve(base: &Path) -> Result<(usize, fs::File)> {
     bail!("Session limit reached ({max}). Stop an unused session or adjust max-sessions.")
 }
 
+/// The `current` link of an install whose versions/<name>/bin holds this program.
+fn current_link(exe: &Path) -> Option<PathBuf> {
+    let versions = exe.parent()?.parent()?.parent()?;
+    let current = versions.parent()?.join("current");
+    (versions.file_name()? == "versions").then_some(current)
+}
+
+/// Exit status asking the supervisor to start the build `current` now names.
+const SWITCH_EXIT: i32 = 75;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -661,10 +679,27 @@ async fn main() -> Result<()> {
     let mut next = 0;
     let mut stdin = tokio::io::stdin();
     let mut end = [0];
+    // Under a supervisor, an idle service starts a newer install in its place.
+    let install = std::env::var_os("BROWSER_RELAY_SWITCH")
+        .and_then(|_| std::env::current_exe().ok()?.canonicalize().ok())
+        .and_then(|exe| current_link(&exe))
+        .map(|current| (fs::canonicalize(&current).ok(), current));
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let mut switching = false;
     println!("Ready");
     loop {
         let (stream, role) = tokio::select! {
             _=stdin.read(&mut end)=>break,
+            _=tick.tick(), if install.is_some() => {
+                // Only a change after start counts, so a service run from an older package never loops.
+                let (started, current) = install.as_ref().unwrap();
+                if state.idle() && fs::canonicalize(current).is_ok_and(|now| Some(now) != *started) {
+                    eprintln!("Browser Relay: a new build is installed; stopping for it");
+                    switching = true;
+                    break;
+                }
+                continue
+            },
             _=tokio::signal::ctrl_c()=>break,
             event=queue.recv()=>{state.event(event.unwrap())?;continue},
             result=lines.next_line()=>{let line=result?.context("Browser driver exited")?;state.driver_event(serde_json::from_str(&line)?)?;continue},
@@ -683,6 +718,11 @@ async fn main() -> Result<()> {
     drop(state);
     writer.await??;
     timeout(Duration::from_secs(6), child.wait()).await??;
+    if switching {
+        drop(lock);
+        drop(lease);
+        std::process::exit(SWITCH_EXIT);
+    }
     Ok(())
 }
 
@@ -706,6 +746,49 @@ mod tests {
         fs::remove_dir_all(dir)?;
         Ok(())
     }
+    #[test]
+    fn idle_only_when_nothing_would_be_lost() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        let (tx, _rx) = mpsc::channel(16);
+        let mut s = Session::new(dir.clone(), tx, vec![])?;
+        let (send, _receive) = mpsc::channel(16);
+        let peer = |role, watch| Peer {
+            role,
+            tx: send.clone(),
+            sent: 0,
+            waiting: false,
+            watch,
+        };
+        assert!(s.idle());
+        s.event(Event::Join(1, peer(Role::Viewer, true)))?;
+        assert!(s.idle(), "a watcher reconnects");
+        s.event(Event::Join(2, peer(Role::Agent, false)))?;
+        assert!(!s.idle(), "an agent is connected");
+        s.event(Event::Gone(2))?;
+        assert!(s.idle());
+        s.parked = Some((2, json!(1)));
+        assert!(!s.idle(), "an action is parked");
+        s.parked = None;
+        s.change(Control::Paused, "handoff")?;
+        assert!(!s.idle(), "a person holds the page");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn switches_only_inside_an_install() {
+        let exe = Path::new("/h/browser-relay/versions/0.1.0-abc/bin/browser-relay-core");
+        assert_eq!(
+            current_link(exe),
+            Some(PathBuf::from("/h/browser-relay/current"))
+        );
+        assert_eq!(
+            current_link(Path::new("/src/target/release/browser-relay-core")),
+            None
+        );
+    }
+
     #[test]
     fn approval_requires_waiter_and_cannot_resume_after_agent_loss() -> Result<()> {
         let dir = std::env::temp_dir().join(fresh());

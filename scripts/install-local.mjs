@@ -1,5 +1,5 @@
 // Build this checkout into versions/<version>-<sha>, point current, previous and the bin link at it,
-// then keep only current and previous. Nothing running is stopped; stale processes are only listed.
+// then keep only current and previous. Nothing running is stopped; supervised services switch once idle.
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -97,7 +97,7 @@ function main() {
   console.log(`installed ${name} at ${dest}`)
   console.log(`bin: ${join(bin, 'browser-relay')}`)
   if (stale.length) {
-    console.log('started before this update (not stopped; restart them to use the new version):')
+    console.log('started before this update (not stopped; a supervised serve switches once idle, restart the rest):')
     for (const line of stale) console.log(`  ${line}`)
   }
 }

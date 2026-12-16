@@ -36,17 +36,27 @@ export async function serve(
       ...process.env,
       BROWSER_RELAY_ENGINE: engine,
       BROWSER_RELAY_NATIVE: native ? '1' : '0',
+      // systemd or launchd starts it again, so it may stop for a newer install.
+      ...((process.env.INVOCATION_ID || process.ppid === 1) && {
+        BROWSER_RELAY_SWITCH: '1',
+      }),
     },
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   const done = once(child, 'exit')
-  await Promise.race([
-    once(child.stdout, 'data'),
-    done.then(() => {
-      throw Error('Browser service failed to start')
-    }),
-  ])
+  let ready = false
+  let stopping = false
+  const exited = done.then(([code]) => {
+    if (!ready) throw Error('Browser service failed to start')
+    if (stopping) return
+    // 75: a new build is installed and the service was idle; its supervisor starts it.
+    if (code !== 75) console.error('Browser service stopped')
+    process.exit(code === 75 ? 75 : 1)
+  })
+  await Promise.race([once(child.stdout, 'data'), exited])
+  ready = true
   return async () => {
+    stopping = true
     child.stdin.end()
     await done
   }

@@ -14,7 +14,7 @@ browser-relay serve --session demo
 
 The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions are deleted. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reuses the installed version without rebuilding. Uncommitted changes install as a separate `-dirty-<time>` version.
 
-After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them; restart those sessions to use the new version. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
+After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them. A `serve` run by systemd or launchd switches to the new version by itself once idle: agent control, no action in flight and nobody connected but watchers. It exits with status 75 and its service manager starts it again, so it must restart on failure. A browser paused for a person keeps running. Restart other sessions yourself; a restart loses open tabs. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
 
 An install from the old layout (`~/.local/share/browser-relay` holding `dist/` directly) is migrated automatically: the old directory moves to `versions/legacy`, which becomes `previous`.
 
