@@ -43,6 +43,11 @@ let timer: ReturnType<typeof setTimeout> | undefined,
   touched = false,
   automatic = false
 const mode = () => $('#modes input:checked').value
+// The page is the control: a tap takes over from a working or paused agent.
+const takeable = () =>
+  !session.mine &&
+  (session.mode === 'agent' || session.mode === 'paused') &&
+  mode() !== 'manual'
 function cancelReminder() {
   generation++
   clearTimeout(timer)
@@ -94,12 +99,22 @@ for (const type of [
   )
 window.addEventListener('blur', cancelReminder)
 window.addEventListener('focus', activity)
+const closeModes = () =>
+  $('#modes').matches(':popover-open') && $('#modes').hidePopover()
+addEventListener('resize', closeModes)
+addEventListener('scroll', closeModes)
+// The menu opens above the bar, flush with its trigger.
+$('#modes').onbeforetoggle = (e) => {
+  if ((e as ToggleEvent).newState !== 'open') return
+  const r = $('#preferences').getBoundingClientRect()
+  // The viewport without scrollbars: classic scrollbars would offset the menu.
+  const { clientWidth, clientHeight } = document.documentElement
+  $('#modes').style.right = clientWidth - r.right + 'px'
+  $('#modes').style.bottom = clientHeight - r.top + 6 + 'px'
+}
 $('#modes').onchange = () => {
   $('#modes').hidePopover()
-  canvas.classList.toggle(
-    'ready',
-    session.mode === 'agent' && mode() !== 'manual',
-  )
+  if (session.mode) render(session as Status & { mine: boolean })
   activity()
 }
 $('#stay').onclick = () => {
@@ -132,8 +147,11 @@ function clear() {
 function send(op: string, params = {}) {
   if (active && !['scroll', 'check_resume'].includes(op)) touched = true
   if (invitation && !['device_approval', 'scroll'].includes(op)) forget()
-  if (ws.readyState === 1 && (active || op === 'take'))
+  if (ws.readyState === 1 && (active || op === 'take')) {
+    if (op === 'take' || op === 'release')
+      $('#stage').toggleAttribute('data-pending', true)
     ws.send(JSON.stringify({ op, epoch: session.epoch, ...params }))
+  }
 }
 function render(s: Status & { mine: boolean }) {
   const changed = session.epoch !== s.epoch
@@ -143,6 +161,10 @@ function render(s: Status & { mine: boolean }) {
   }
   const wasActive = active
   session = s
+  // The bar moves when control changes hands; its menu would be left behind.
+  if ($('#stage').hasAttribute('data-mine') !== s.mine) closeModes()
+  $('#stage').toggleAttribute('data-mine', s.mine)
+  $('#stage').removeAttribute('data-pending')
   if (s.mode === 'agent') $('#stage').dataset.agent = s.busy ? 'busy' : 'idle'
   else delete $('#stage').dataset.agent
   active = s.mine && !s.busy
@@ -153,10 +175,10 @@ function render(s: Status & { mine: boolean }) {
   $('#autoHelp').textContent = automatic
     ? 'Countdown after 30s idle.'
     : 'Requires host approval.'
-  canvas.classList.toggle('ready', s.mode === 'agent' && mode() !== 'manual')
+  canvas.classList.toggle('ready', takeable())
   if (changed || wasActive !== active) activity()
   $('#device').hidden = !active || !s.operations.includes('device_approval')
-  $('#control').textContent = s.mine ? 'Hand back' : 'Take control'
+  $('#control').textContent = s.mine ? 'Return control' : 'Take over'
   $('#control').disabled = !!(
     (s.mine && s.busy) ||
     (!s.mine && s.mode === 'human')
@@ -167,18 +189,18 @@ function render(s: Status & { mine: boolean }) {
       ? 'Finishing action'
       : 'You have control'
     : s.mode === 'agent'
-      ? 'Agent control'
+      ? 'Agent has control'
       : s.mode === 'paused'
-        ? 'Paused'
-        : 'Private session'
-  $('#state').classList.toggle('live', active || s.mode === 'agent')
-  $('#state').title = $('#state').textContent
+        ? 'Paused for you'
+        : 'Another viewer has control'
   $('#shade').textContent =
     !s.mine && s.mode === 'human'
       ? 'Another viewer has control'
-      : s.mode === 'paused'
-        ? 'Take control to resume'
-        : 'Waiting for a frame…'
+      : takeable()
+        ? 'Tap to take control'
+        : s.mode === 'paused'
+          ? 'Take control to resume'
+          : 'Waiting for a frame…'
   if (!s.mine && s.mode === 'human') clear()
 }
 function connect() {
@@ -192,8 +214,8 @@ function connect() {
     session = {}
     $('#state').textContent = 'Disconnected'
     $('#control').disabled = true
-    $('#state').classList.remove('live')
-    $('#state').title = 'Disconnected'
+    $('#stage').removeAttribute('data-mine')
+    $('#stage').removeAttribute('data-pending')
     $('#pair').hidden =
       $('#site').disabled =
       $('#device').hidden =
@@ -274,6 +296,7 @@ function connect() {
       } else $('#notice').textContent = 'Hand back manually when ready.'
     }
     if (msg.error) {
+      $('#stage').removeAttribute('data-pending')
       forget()
       cancelReminder()
       touched = true
@@ -359,18 +382,23 @@ $('#typing').ontoggle = (e) => {
   if (e.newState === 'closed') $('#typing').reset()
 }
 $('#enter').onclick = () => send('key', { key: 'Enter' })
-let acquiring = false
+// The tap that takes control never reaches the page, nor does the rest of a
+// double tap or double click on the same spot.
+let tap = { t: -Infinity, x: 0, y: 0 }
 canvas.onclick = (e) => {
-  if (!seen) return
   if (!active) {
-    if (mode() !== 'manual' && session.mode === 'agent') {
-      acquiring = true
+    if (takeable()) {
+      tap = { t: e.timeStamp, x: e.clientX, y: e.clientY }
       send('take')
     }
     return
   }
-  if (acquiring && e.detail > 1) return
-  acquiring = false
+  if (
+    !seen ||
+    (e.timeStamp - tap.t < 500 &&
+      Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 24)
+  )
+    return
   canvas.focus()
   const r = canvas.getBoundingClientRect()
   send('point', {
@@ -384,9 +412,16 @@ canvas.onwheel = (e) => {
     send('scroll', { dx: e.deltaX, dy: e.deltaY })
   }
 }
+let escaped = -Infinity
 canvas.onkeydown = (e) => {
   if (!active || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return
   e.preventDefault()
+  // Keys, Tab included, go to the page; Escape twice leaves it for the controls.
+  // A held key repeats; only a second press counts.
+  if (e.key === 'Escape' && !e.repeat) {
+    if (e.timeStamp - escaped < 600) return $('#control').focus()
+    escaped = e.timeStamp
+  }
   if (e.key.length === 1) send('text', { text: e.key })
   else if (!['Shift', 'CapsLock'].includes(e.key)) send('key', { key: e.key })
 }

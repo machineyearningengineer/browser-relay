@@ -107,6 +107,12 @@ test(
     })
     const epoch = await paused
     assert.match(await tool('browser_status'), /paused/)
+    // The run owns the claim: a second run or another action waits its turn.
+    for (const [name, args] of [
+      ['browser_run', { source: 'return 1' }],
+      ['browser_inspect', {}],
+    ] as const)
+      await assert.rejects(tool(name, args), /A workflow is running/)
     const human = new Promise<string>((resolve) =>
       h.on('message', (data, binary) => {
         const state = !binary && JSON.parse(data.toString())

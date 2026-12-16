@@ -1,12 +1,12 @@
 # Watch, approve and return
 
-Open the viewer and click the page once to take control. The viewer consumes that click, even over a submit button. Moving the pointer leaves the agent in control. **Take control** also works when an agent has paused for help. Wait for any action already in progress to finish.
+Open the viewer and tap or click the page once to take control, whether the agent is working or has paused for help. The viewer consumes that tap, and a quick second tap, even over a submit button. Moving the pointer leaves the agent in control. While the agent works or waits for you, the viewer shows its page. After a person's connection drops, other viewers see no page until one of them takes control. Wait for any action already in progress to finish.
 
-Click or scroll directly on the page. Select the hostname to go back, enter an address or switch tabs. Use the keyboard icon to insert text on a phone. The key icon opens sign-in options. **Hand back** permits the agent to inspect the current page. Losing a connection while in control pauses the session. Reload, reclaim and check the result. The browser host must stay online.
+Click or scroll directly on the page. Select the hostname to go back, enter an address or switch tabs. Use the keyboard icon to insert text on a phone. Keys, Tab included, go to the page; press Escape twice to reach **Return control**. The key icon opens sign-in options. **Return control** permits the agent to inspect the current page. Losing a connection while in control pauses the session. Reload, reclaim and check the result. The browser host must stay online.
 
 ## Choose when to return control
 
-Use the arrow on the right of **Take control** or **Hand back**. The text on the left shows who currently has control. Each viewer starts in **Assisted** when opened or reloaded.
+Use the arrow on the right of **Take over** or **Return control**, in the bar under the page. The text on the left shows who has control; a blue frame means you do. Each viewer starts in **Assisted** when opened or reloaded.
 
 - **Manual** requires the toolbar for takeover. There is no idle reminder.
 - **Assisted** lets you click to take control. After 30 seconds without input in the focused viewer, choose **Keep control** or **Hand back now**. Ignoring the reminder leaves you in control.
@@ -78,7 +78,7 @@ This opens a dedicated, sandboxed Chrome profile and the viewer. The terminal pr
 
 1. Have the agent stop before authentication. In Luau, `browser("handoff")` waits up to two minutes.
 2. Take control in the viewer. Use the actual Chrome window to check the site and approve with your device provider. OS dialogs can be invisible in the stream.
-3. Close sensitive tabs, then choose **Hand back** in the viewer. The waiting script inspects again. If the controller disconnected or the script timed out, review the session manually.
+3. Close sensitive tabs, then choose **Return control** in the viewer. The waiting script inspects again. If the controller disconnected or the script timed out, review the session manually.
 
 Use a fresh session name. The site's cookies persist in that session's `native-profile` on the local machine. No existing remote tab is migrated. Chrome can offer system providers enabled on this device. Extensions installed in a personal profile do not carry over. Automatic handback and driver overrides are disabled in this mode. Never approve a request you did not initiate.
 

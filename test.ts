@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { launchViewer, chrome, rect, visible, viewerClock } from './probes.js'
+import { launchViewer, chrome, rect, visible, viewerClock, until } from './probes.js'
 import { setTimeout as delay } from 'node:timers/promises'
 import { serve } from './relay.js'
 import { client } from './client.js'
@@ -88,10 +88,15 @@ test(
       stage.y + stage.height * 0.65,
     )
     await visible(page, 'You have control')
+    // A touch double tap arrives as two single clicks; the second misses the page too.
+    await page.mouse.click(
+      stage.x + stage.width * 0.25,
+      stage.y + stage.height * 0.65,
+    )
     await page.waitForSelector('#shade', { hidden: true })
     await visible(mobile, 'Another viewer has control')
     assert.deepEqual(await rect(page, 'canvas'), stage)
-    assert.equal(stage.y, 52)
+    assert.equal(stage.y, 60)
     assert.equal(
       await page.evaluate(() =>
         document.querySelector('#typing')!.checkVisibility(),
@@ -101,9 +106,19 @@ test(
     await page.click('#site')
     await page.waitForSelector('#tools input', { visible: true })
     await page.keyboard.press('Escape')
+    // Escape twice leaves the page for the controls under it.
+    await page.evaluate(() => document.querySelector('canvas')!.focus())
+    // Holding Escape repeats the key; that is still one press.
+    await page.keyboard.press('Escape', 3)
+    assert.equal(await page.evaluate(() => document.activeElement!.tagName), 'CANVAS')
+    await delay(600)
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Escape')
+    assert.equal(await page.evaluate(() => document.activeElement!.id), 'control')
     await assert.rejects(call('screenshot'))
     await assert.rejects(call('click', { selector: 'button' }))
     assert.equal(sends, 0)
+    await delay(500)
     const area = await rect(page, 'canvas')
     await page.mouse.click(
       area.x + area.width * 0.39,
@@ -123,7 +138,12 @@ test(
     await assert.rejects(
       second.call({ op: 'inspect', epoch: (await call('status')).epoch }),
     )
-    await mobile.click('#control')
+    // A human's dropped session stays private, but the blank screen still takes a tap.
+    await visible(mobile, 'Tap to take control')
+    await delay(300)
+    assert.equal(await mobile.evaluate(() => !document.querySelector<HTMLElement>('#shade')!.hidden), true)
+    const blank = await rect(mobile, 'canvas')
+    await mobile.mouse.click(blank.x + blank.width / 2, blank.y + blank.height / 2)
     await visible(mobile, 'You have control')
     await mobile.click('#keyboard')
     await mobile.click('#typing input')
@@ -142,23 +162,38 @@ test(
     await mobile.keyboard.press('Escape')
     for (const width of [320, 390, 568, 768, 1000]) {
       await mobile.setViewport({ width, height: width === 568 ? 320 : 844 })
+      // Let the resize event land first: it closes an open menu by design.
+      await until(
+        () => mobile.evaluate((w) => innerWidth === w, width),
+        'viewport ' + width,
+        5000,
+      )
+      await mobile.evaluate(
+        () =>
+          new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+      )
       await mobile.click('#preferences')
-      const box = async (selector) => rect(mobile, selector)
-      const action = await box('#control'),
-        trigger = await box('#preferences'),
-        menu = await box('#modes'),
-        icon = await box('#preferences svg')
+      assert.ok(await mobile.evaluate(() => document.querySelector('#modes')!.matches(':popover-open')))
+      // Measure in one frame so a settling layout cannot skew the comparison.
+      const [action, trigger, menu, icon] = await mobile.evaluate(() =>
+        ['#control', '#preferences', '#modes', '#preferences svg'].map((s) => {
+          const { x, y, width, height } = document
+            .querySelector(s)!
+            .getBoundingClientRect()
+          return { x, y, width, height }
+        }),
+      )
       assert.equal(action.x + action.width, trigger.x)
       assert.equal(action.height, trigger.height)
       assert.ok(
         Math.abs(icon.x + icon.width / 2 - trigger.x - trigger.width / 2) <= 1,
       )
-      assert.equal(menu.x + menu.width, trigger.x + trigger.width)
-      assert.ok(menu.y >= trigger.y + trigger.height && menu.x >= 8)
+      assert.ok(Math.abs(menu.x + menu.width - trigger.x - trigger.width) <= 1)
+      assert.ok(menu.y + menu.height <= trigger.y && menu.x >= 8)
       await mobile.keyboard.press('Escape')
     }
     await mobile.click('#control')
-    await visible(mobile, 'Agent control')
+    await visible(mobile, 'Agent has control')
     await assert.rejects(call('click', { selector: 'button' }))
     const fresh = (await call('status')).epoch
     await assert.rejects(
@@ -170,6 +205,13 @@ test(
     assert.equal(sends, 1)
     await second.call({ op: 'handoff', epoch: fresh })
     await visible(mobile, 'Paused')
+    // An agent's handoff keeps the picture, and tapping it takes control.
+    await mobile.waitForSelector('#shade', { hidden: true })
+    if (process.env.PROOF)
+      await mobile.screenshot({ path: process.env.PROOF + '/handoff.png' })
+    const paused = await rect(mobile, 'canvas')
+    await mobile.mouse.click(paused.x + paused.width / 2, paused.y + paused.height / 2)
+    await visible(mobile, 'You have control')
     await stop()
     stop = await serve(dir)
     const again = await client(agent)
@@ -259,7 +301,7 @@ test(
     await visible(page, 'You have control')
     await assert.rejects(c.call({ op: 'inspect', epoch }))
     await page.click('#control')
-    await visible(page, 'Agent control')
+    await visible(page, 'Agent has control')
     assert.match(
       (
         await c.call({
@@ -460,7 +502,7 @@ test(
       false,
     )
     await p.click('#control')
-    await visible(p, 'Agent control')
+    await visible(p, 'Agent has control')
     await mode('assisted')
     await show()
     await take()
@@ -485,7 +527,7 @@ test(
     await p.click('#stay')
     assert.equal((await status()).mode, 'human')
     await p.click('#control')
-    await visible(p, 'Agent control')
+    await visible(p, 'Agent has control')
     await mode('automatic')
     await show()
     await take()
@@ -503,7 +545,7 @@ test(
     for (let i = 0; i < 10; i++) {
       await advance(1000)
     }
-    await visible(p, 'Agent control')
+    await visible(p, 'Agent has control')
     await assert.rejects(
       c.call({ op: 'back', epoch: (await status()).epoch }),
       /Inspect/,

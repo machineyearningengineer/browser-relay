@@ -173,7 +173,7 @@ function checkApproval(dedicated) {
     await owner.click('#device')
     await visible(owner, 'no compatible approval')
     await owner.click('#control')
-    await visible(owner, 'Agent control')
+    await visible(owner, 'Agent has control')
     const options = await generateAuthenticationOptions({
       rpID,
       userVerification: 'required',
@@ -351,7 +351,7 @@ function checkApproval(dedicated) {
     })
     if (dedicated) await endpoint.handBack()
     else await owner.click('#control')
-    await visible(owner, 'Agent control')
+    await visible(owner, 'Agent has control')
     const resumed = await parked
     assert.equal(resumed.mode, 'agent')
     await assert.rejects(
