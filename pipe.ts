@@ -23,6 +23,7 @@ export async function launch(
       '--no-default-browser-check',
       '--disable-background-networking',
       '--disable-sync',
+      '--disable-blink-features=AutomationControlled',
       '--user-data-dir=' + profile,
       'about:blank',
     ],
