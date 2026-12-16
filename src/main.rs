@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     process::Command,
     sync::mpsc::{self, Sender},
@@ -677,8 +677,14 @@ async fn main() -> Result<()> {
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;
-    let mut stdin = tokio::io::stdin();
-    let mut end = [0];
+    // Watch stdin on a plain thread. Tokio's stdin reader blocks runtime shutdown
+    // until the parent closes stdin, so a service whose driver died would hang
+    // with dead sockets instead of exiting for its supervisor to restart.
+    let (closed, mut end) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
+        let _ = closed.send(());
+    });
     // Under a supervisor, an idle service starts a newer install in its place.
     let install = std::env::var_os("BROWSER_RELAY_SWITCH")
         .and_then(|_| std::env::current_exe().ok()?.canonicalize().ok())
@@ -689,7 +695,7 @@ async fn main() -> Result<()> {
     println!("Ready");
     loop {
         let (stream, role) = tokio::select! {
-            _=stdin.read(&mut end)=>break,
+            _=&mut end=>break,
             _=tick.tick(), if install.is_some() => {
                 // Only a change after start counts, so a service run from an older package never loops.
                 let (started, current) = install.as_ref().unwrap();
