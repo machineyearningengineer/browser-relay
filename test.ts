@@ -123,7 +123,12 @@ test(
     await assert.rejects(
       second.call({ op: 'inspect', epoch: (await call('status')).epoch }),
     )
-    await mobile.click('#control')
+    // A human's dropped session stays private, but the blank screen still takes a tap.
+    await visible(mobile, 'Tap to take control')
+    await delay(300)
+    assert.equal(await mobile.evaluate(() => !document.querySelector<HTMLElement>('#shade')!.hidden), true)
+    const blank = await rect(mobile, 'canvas')
+    await mobile.mouse.click(blank.x + blank.width / 2, blank.y + blank.height / 2)
     await visible(mobile, 'You have control')
     await mobile.click('#keyboard')
     await mobile.click('#typing input')
@@ -170,6 +175,13 @@ test(
     assert.equal(sends, 1)
     await second.call({ op: 'handoff', epoch: fresh })
     await visible(mobile, 'Paused')
+    // An agent's handoff keeps the picture, and tapping it takes control.
+    await mobile.waitForSelector('#shade', { hidden: true })
+    if (process.env.PROOF)
+      await mobile.screenshot({ path: process.env.PROOF + '/handoff.png' })
+    const paused = await rect(mobile, 'canvas')
+    await mobile.mouse.click(paused.x + paused.width / 2, paused.y + paused.height / 2)
+    await visible(mobile, 'You have control')
     await stop()
     stop = await serve(dir)
     const again = await client(agent)

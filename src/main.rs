@@ -128,6 +128,8 @@ struct Session {
     purpose: Option<String>,
     acp_session: Option<Uuid>,
     history: VecDeque<V>,
+    // Viewers keep the picture through an agent's handoff, never after a human's.
+    preview: bool,
 }
 fn fresh() -> String {
     Uuid::new_v4().to_string()
@@ -168,6 +170,7 @@ impl Session {
             purpose: None,
             acp_session: None,
             history: VecDeque::from([json!({"eventId":fresh()})]),
+            preview: false,
         })
     }
     fn mode(&self) -> &'static str {
@@ -209,7 +212,7 @@ impl Session {
     fn stream(&mut self) -> Result<()> {
         self.frame = None;
         let on = match self.control {
-            Control::Paused => false,
+            Control::Paused => self.preview && self.peers.values().any(|p| p.role == Role::Viewer),
             Control::Agent => self.peers.values().any(|p| p.role == Role::Viewer),
             Control::Human(id) => self.peers.get(&id).is_some_and(|p| p.role == Role::Viewer),
         };
@@ -240,6 +243,7 @@ impl Session {
             self.purpose = None;
         }
         self.control = control;
+        self.preview = reason == "handoff";
         self.driver = None;
         self.rotate()?;
         // Retain 64 transitions plus the preceding cursor. No page data or authority.

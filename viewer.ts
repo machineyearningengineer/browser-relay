@@ -43,6 +43,11 @@ let timer: ReturnType<typeof setTimeout> | undefined,
   touched = false,
   automatic = false
 const mode = () => $('#modes input:checked').value
+// The page is the control: a tap takes over from a working or paused agent.
+const takeable = () =>
+  !session.mine &&
+  (session.mode === 'agent' || session.mode === 'paused') &&
+  mode() !== 'manual'
 function cancelReminder() {
   generation++
   clearTimeout(timer)
@@ -96,10 +101,7 @@ window.addEventListener('blur', cancelReminder)
 window.addEventListener('focus', activity)
 $('#modes').onchange = () => {
   $('#modes').hidePopover()
-  canvas.classList.toggle(
-    'ready',
-    session.mode === 'agent' && mode() !== 'manual',
-  )
+  if (session.mode) render(session as Status & { mine: boolean })
   activity()
 }
 $('#stay').onclick = () => {
@@ -153,7 +155,7 @@ function render(s: Status & { mine: boolean }) {
   $('#autoHelp').textContent = automatic
     ? 'Countdown after 30s idle.'
     : 'Requires host approval.'
-  canvas.classList.toggle('ready', s.mode === 'agent' && mode() !== 'manual')
+  canvas.classList.toggle('ready', takeable())
   if (changed || wasActive !== active) activity()
   $('#device').hidden = !active || !s.operations.includes('device_approval')
   $('#control').textContent = s.mine ? 'Hand back' : 'Take control'
@@ -176,9 +178,11 @@ function render(s: Status & { mine: boolean }) {
   $('#shade').textContent =
     !s.mine && s.mode === 'human'
       ? 'Another viewer has control'
-      : s.mode === 'paused'
-        ? 'Take control to resume'
-        : 'Waiting for a frame…'
+      : takeable()
+        ? 'Tap to take control'
+        : s.mode === 'paused'
+          ? 'Take control to resume'
+          : 'Waiting for a frame…'
   if (!s.mine && s.mode === 'human') clear()
 }
 function connect() {
@@ -361,14 +365,14 @@ $('#typing').ontoggle = (e) => {
 $('#enter').onclick = () => send('key', { key: 'Enter' })
 let acquiring = false
 canvas.onclick = (e) => {
-  if (!seen) return
   if (!active) {
-    if (mode() !== 'manual' && session.mode === 'agent') {
+    if (takeable()) {
       acquiring = true
       send('take')
     }
     return
   }
+  if (!seen) return
   if (acquiring && e.detail > 1) return
   acquiring = false
   canvas.focus()

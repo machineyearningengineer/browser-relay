@@ -1,6 +1,6 @@
 # Watch, approve and return
 
-Open the viewer and click the page once to take control. The viewer consumes that click, even over a submit button. Moving the pointer leaves the agent in control. **Take control** also works when an agent has paused for help. Wait for any action already in progress to finish.
+Open the viewer and tap or click the page once to take control, whether the agent is working or has paused for help. The viewer consumes that tap, even over a submit button. Moving the pointer leaves the agent in control. While the agent works or waits for you, the viewer shows its page. After a person's connection drops, other viewers see no page until one of them takes control. Wait for any action already in progress to finish.
 
 Click or scroll directly on the page. Select the hostname to go back, enter an address or switch tabs. Use the keyboard icon to insert text on a phone. The key icon opens sign-in options. **Hand back** permits the agent to inspect the current page. Losing a connection while in control pauses the session. Reload, reclaim and check the result. The browser host must stay online.
 
