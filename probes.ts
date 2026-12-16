@@ -110,9 +110,9 @@ class Probe {
       throw Error('Fixture evaluation failed: ' + exceptionDetails.text)
     return result.value
   }
-  evaluateOnNewDocument(fn: () => void) {
+  evaluateOnNewDocument<A extends unknown[]>(fn: (...a: A) => void, ...args: A) {
     return this.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: '(' + fn.toString() + ')()',
+      source: '(' + fn.toString() + ')(...' + JSON.stringify(args) + ')',
     })
   }
   async waitForSelector(
@@ -149,19 +149,20 @@ class Probe {
     },
   }
   keyboard = {
-    // `repeats` holds the key down for that many autorepeats.
-    press: async (key: 'Escape', repeats = 0) => {
-      const events = [
-        { type: 'keyDown', autoRepeat: false },
-        ...Array(repeats).fill({ type: 'keyDown', autoRepeat: true }),
-        { type: 'keyUp', autoRepeat: false },
-      ]
+    // `repeats` holds the key down; modifiers use the CDP bits (Ctrl 2, Meta 4).
+    press: async (key: string, { repeats = 0, modifiers = 0 } = {}) => {
+      const code = key.length === 1 ? 'Key' + key.toUpperCase() : key,
+        events = [
+          { type: 'rawKeyDown', autoRepeat: false },
+          ...Array(repeats).fill({ type: 'rawKeyDown', autoRepeat: true }),
+          { type: 'keyUp', autoRepeat: false },
+        ]
       for (const event of events)
         await this.send('Input.dispatchKeyEvent', {
           ...event,
           key,
-          code: key,
-          windowsVirtualKeyCode: 27,
+          code,
+          modifiers,
         })
     },
     type: async (text: string) => {

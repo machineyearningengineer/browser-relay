@@ -2,7 +2,7 @@
 
 Open the viewer and tap or click the page once to take control, whether the agent is working or has paused for help. The viewer consumes that tap, and a quick second tap, even over a submit button. Moving the pointer leaves the agent in control. While the agent works or waits for you, the viewer shows its page. After a person's connection drops, other viewers see no page until one of them takes control. Wait for any action already in progress to finish.
 
-Click or scroll directly on the page. Select the hostname to go back, enter an address or switch tabs. Use the keyboard icon to insert text on a phone. Keys, Tab included, go to the page; press Escape twice to reach **Return control**. The key icon opens sign-in options. **Return control** permits the agent to inspect the current page. Losing a connection while in control pauses the session. Reload, reclaim and check the result. The browser host must stay online.
+Click or scroll directly on the page. Select the hostname to go back, enter an address or switch tabs. Use the keyboard icon to insert text on a phone. Keys and shortcuts, Tab included, go to the page as real key presses. Select all, undo and cut work, and copy puts the text on your clipboard. Cmd and Ctrl are swapped when the viewer and the browser run on different systems. Press Escape twice to reach **Return control**. The key icon opens sign-in options. **Return control** permits the agent to inspect the current page. Losing a connection while in control pauses the session. Reload, reclaim and check the result. The browser host must stay online.
 
 ## Choose when to return control
 

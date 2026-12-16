@@ -487,6 +487,106 @@ const clickToEdit = (send: Send, backendNodeId: number) =>
   }`,
   )
 // The text field that took focus over the clicked cell, if any.
+// Key codes for keys whose code is not a letter, digit or function key.
+const virtual: Record<string, number> = {
+  Enter: 13,
+  Tab: 9,
+  Escape: 27,
+  Backspace: 8,
+  Delete: 46,
+  Insert: 45,
+  Space: 32,
+  ArrowUp: 38,
+  ArrowDown: 40,
+  ArrowRight: 39,
+  ArrowLeft: 37,
+  Home: 36,
+  End: 35,
+  PageUp: 33,
+  PageDown: 34,
+  Semicolon: 186,
+  Equal: 187,
+  Comma: 188,
+  Minus: 189,
+  Period: 190,
+  Slash: 191,
+  Backquote: 192,
+  BracketLeft: 219,
+  Backslash: 220,
+  BracketRight: 221,
+  Quote: 222,
+}
+// Chrome on macOS ignores synthetic editing shortcuts unless told the command.
+const macCommands: Record<string, string> = {
+  KeyA: 'selectAll',
+  KeyC: 'copy',
+  KeyX: 'cut',
+  KeyZ: 'undo',
+}
+const darwin = process.platform === 'darwin'
+const agentKeys =
+  /^(Enter|Tab|Escape|Backspace|Delete|Insert|Arrow(Up|Down|Left|Right)|Home|End|Page(Up|Down)|F([1-9]|1[0-2]))$/
+// Modifiers use the CDP bits: Alt 1, Ctrl 2, Meta 4, Shift 8.
+async function press(
+  send: Send,
+  a: { key: string; code?: string; modifiers?: number; mac?: boolean },
+) {
+  // A viewer forwards whatever the person pressed; an agent names a key.
+  // (A viewer always says its platform; its code is empty for some keyboards.)
+  if (a.mac === undefined && !agentKeys.test(a.key))
+    throw new Refused('Unknown key')
+  const code = a.code || a.key,
+    vk = /^(Key[A-Z]|Digit[0-9])$/.test(code)
+      ? code.charCodeAt(code.length - 1)
+      : /^F([1-9]|1[0-2])$/.test(code)
+        ? 111 + Number(code.slice(1))
+        : Object.hasOwn(virtual, code)
+          ? virtual[code]
+          : 0,
+    pressed = (a.modifiers ?? 0) & 15,
+    // Cmd or Ctrl alone make a shortcut; Option and AltGr (Ctrl+Alt) type characters.
+    shortcut = (pressed & 4) !== 0 || (pressed & 3) === 2,
+    character = [...a.key].length === 1 && !shortcut,
+    text = a.key === 'Enter' ? '\r' : character ? a.key : undefined
+  let m = pressed
+  // A typed character keeps only Shift, so Option or AltGr is no accelerator here.
+  if (character) m &= 8
+  // Cmd on a Mac viewer is Ctrl on another browser host, and the reverse.
+  else if (a.mac !== undefined && a.mac !== darwin)
+    m = (m & 9) | (m & 2 ? 4 : 0) | (m & 4 ? 2 : 0)
+  let copied
+  // Only the plain copy or cut shortcut, and never a password field.
+  if (m === (darwin ? 4 : 2) && (code === 'KeyC' || code === 'KeyX'))
+    ({
+      result: { value: copied },
+    } = await send('Runtime.evaluate', {
+      expression: `(()=>{const a=document.activeElement
+      if(a?.type==='password')return''
+      return typeof a?.value==='string'&&typeof a.selectionStart==='number'?a.value.slice(a.selectionStart,a.selectionEnd):String(getSelection())})()`,
+      returnByValue: true,
+    }))
+  const command =
+    darwin && m === 4 && Object.hasOwn(macCommands, code)
+      ? macCommands[code]
+      : darwin && m === 12 && code === 'KeyZ'
+        ? 'redo'
+        : undefined
+  const event = {
+    key: a.key,
+    code,
+    windowsVirtualKeyCode: vk,
+    modifiers: m,
+  }
+  await send('Input.dispatchKeyEvent', {
+    ...event,
+    type: text ? 'keyDown' : 'rawKeyDown',
+    text,
+    unmodifiedText: text,
+    commands: command ? [command] : undefined,
+  })
+  await send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
+  if (copied) return { copied }
+}
 async function focusedField(
   send: Send,
   r: { left: number; top: number; right: number; bottom: number },
@@ -554,31 +654,7 @@ async function operate(a: DriverAction, human: boolean) {
       })
     return
   }
-  if (a.op === 'key') {
-    const codes: Record<string, number> = {
-      Enter: 13,
-      Tab: 9,
-      Escape: 27,
-      Backspace: 8,
-      Delete: 46,
-      ArrowUp: 38,
-      ArrowDown: 40,
-      ArrowRight: 39,
-      ArrowLeft: 37,
-      Home: 36,
-      End: 35,
-    }
-    if (!Object.hasOwn(codes, a.key)) throw new Refused('Unknown key')
-    for (const type of ['keyDown', 'keyUp'] as const)
-      await send('Input.dispatchKeyEvent', {
-        type,
-        key: a.key,
-        code: a.key,
-        windowsVirtualKeyCode: codes[a.key],
-        text: a.key === 'Enter' && type === 'keyDown' ? '\r' : undefined,
-      })
-    return
-  }
+  if (a.op === 'key') return press(send, a)
   if (a.op === 'text') {
     await send('Input.insertText', { text: a.text })
     return
