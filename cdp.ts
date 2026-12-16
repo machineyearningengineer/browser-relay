@@ -524,41 +524,49 @@ const macCommands: Record<string, string> = {
   KeyZ: 'undo',
 }
 const darwin = process.platform === 'darwin'
+const agentKeys =
+  /^(Enter|Tab|Escape|Backspace|Delete|Insert|Arrow(Up|Down|Left|Right)|Home|End|Page(Up|Down)|F([1-9]|1[0-2]))$/
 // Modifiers use the CDP bits: Alt 1, Ctrl 2, Meta 4, Shift 8.
 async function press(
   send: Send,
   a: { key: string; code?: string; modifiers?: number; mac?: boolean },
 ) {
+  // A viewer forwards whatever the person pressed; an agent names a key.
+  // (A viewer always says its platform; its code is empty for some keyboards.)
+  if (a.mac === undefined && !agentKeys.test(a.key))
+    throw new Refused('Unknown key')
   const code = a.code || a.key,
-    printable = [...a.key].length === 1,
     vk = /^(Key[A-Z]|Digit[0-9])$/.test(code)
       ? code.charCodeAt(code.length - 1)
       : /^F([1-9]|1[0-2])$/.test(code)
         ? 111 + Number(code.slice(1))
-        : virtual[code]
-  // A viewer forwards whatever the person pressed; an agent must name a known key.
-  if (vk === undefined && !printable && !a.code)
-    throw new Refused('Unknown key')
-  let m = (a.modifiers ?? 0) & 15
+        : Object.hasOwn(virtual, code)
+          ? virtual[code]
+          : 0,
+    pressed = (a.modifiers ?? 0) & 15,
+    // Cmd or Ctrl alone make a shortcut; Option and AltGr (Ctrl+Alt) type characters.
+    shortcut = (pressed & 4) !== 0 || (pressed & 3) === 2,
+    character = [...a.key].length === 1 && !shortcut,
+    text = a.key === 'Enter' ? '\r' : character ? a.key : undefined
+  let m = pressed
+  // A typed character keeps only Shift, so Option or AltGr is no accelerator here.
+  if (character) m &= 8
   // Cmd on a Mac viewer is Ctrl on another browser host, and the reverse.
-  if (a.mac !== undefined && a.mac !== darwin)
+  else if (a.mac !== undefined && a.mac !== darwin)
     m = (m & 9) | (m & 2 ? 4 : 0) | (m & 4 ? 2 : 0)
-  const primary = (m & (darwin ? 4 : 2)) !== 0,
-    // Option and AltGr type characters; Ctrl or Cmd alone make a shortcut.
-    shortcut = (m & 4) !== 0 || (m & 3) === 2,
-    text =
-      a.key === 'Enter' ? '\r' : printable && !shortcut ? a.key : undefined
   let copied
-  if (primary && (code === 'KeyC' || code === 'KeyX'))
+  // Only the plain copy or cut shortcut, and never a password field.
+  if (m === (darwin ? 4 : 2) && (code === 'KeyC' || code === 'KeyX'))
     ({
       result: { value: copied },
     } = await send('Runtime.evaluate', {
       expression: `(()=>{const a=document.activeElement
+      if(a?.type==='password')return''
       return typeof a?.value==='string'&&typeof a.selectionStart==='number'?a.value.slice(a.selectionStart,a.selectionEnd):String(getSelection())})()`,
       returnByValue: true,
     }))
   const command =
-    darwin && m === 4
+    darwin && m === 4 && Object.hasOwn(macCommands, code)
       ? macCommands[code]
       : darwin && m === 12 && code === 'KeyZ'
         ? 'redo'
@@ -566,7 +574,7 @@ async function press(
   const event = {
     key: a.key,
     code,
-    windowsVirtualKeyCode: vk ?? 0,
+    windowsVirtualKeyCode: vk,
     modifiers: m,
   }
   await send('Input.dispatchKeyEvent', {

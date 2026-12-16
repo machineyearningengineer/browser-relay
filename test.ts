@@ -137,11 +137,18 @@ test(
     )
     // Shortcuts reach the page: select all, type over it, then copy it back.
     await page.keyboard.press('a', primary)
-    await page.keyboard.type('Sam Chen')
+    await page.keyboard.type('Sam')
+    // AltGr (Ctrl+Alt) types a character on any host.
+    await page.keyboard.press('@', { modifiers: 3 })
+    await page.keyboard.type('Chen')
     await page.keyboard.press('a', primary)
+    // Only the plain copy shortcut copies.
+    await page.keyboard.press('c', { modifiers: primary.modifiers | 8 })
+    await delay(300)
+    assert.equal(await page.evaluate(() => (window as any).copied), undefined)
     await page.keyboard.press('c', primary)
     await until(
-      () => page.evaluate(() => (window as any).copied === 'Sam Chen'),
+      () => page.evaluate(() => (window as any).copied === 'Sam@Chen'),
       'copied text',
       5000,
     )
@@ -220,10 +227,18 @@ test(
       c.call({ op: 'click', epoch: fresh, selector: 'button' }),
     )
     const data = await second.call({ op: 'inspect', epoch: fresh })
-    assert.match(data.tree, /Sam Chen/)
+    assert.match(data.tree, /Sam@Chen/)
     assert.doesNotMatch(data.tree, /Alex/)
     assert.match(data.tree, /Sent/)
     assert.equal(sends, 1)
+    // Agents name keys; letters and inherited names are not keys.
+    for (const key of ['a', 'constructor']) {
+      const { last } = await second.call({ op: 'inspect', epoch: fresh })
+      await assert.rejects(
+        second.call({ op: 'key', epoch: fresh, key, ticket: last.next }),
+        /Unknown key/,
+      )
+    }
     await second.call({ op: 'handoff', epoch: fresh })
     await visible(mobile, 'Paused')
     // An agent's handoff keeps the picture, and tapping it takes control.
