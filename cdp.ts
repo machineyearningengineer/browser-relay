@@ -8,7 +8,7 @@ import {
   writeFileSync,
   renameSync,
 } from 'node:fs'
-import { join, relative, isAbsolute, basename } from 'node:path'
+import { join, relative, isAbsolute, basename, dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 
 import { fileURLToPath } from 'node:url'
@@ -149,6 +149,8 @@ async function activate(targetId: string, notify = true) {
     }),
     nextSend('Page.bringToFront'),
   ])
+  // Its destruction may have been handled while it was not yet the page.
+  if (!pages.has(targetId)) throw Error('Tab closed')
   page = tab(targetId)
   active = nextSend
   id = next
@@ -177,6 +179,19 @@ events.on('Target.targetDestroyed', ({ targetId }) => {
     else void browser.close().finally(() => process.exit())
   } else emit({ changed: true })
 })
+// Missing, under a directory that really is inside the uploads root: wait.
+// Never wait outside it, so timing reveals nothing about other files.
+function syncing(file: string) {
+  try {
+    if (lstatSync(file, { throwIfNoEntry: false })) return false
+    let dir = dirname(file)
+    while (!lstatSync(dir, { throwIfNoEntry: false })) dir = dirname(dir)
+    const rel = relative(root, realpathSync(dir))
+    return !rel.startsWith('..') && !isAbsolute(rel)
+  } catch {
+    return false
+  }
+}
 // The active tab closed: attach to the newest remaining tab, trying each once.
 async function fallback(tried: Set<string>) {
   const next = [...pages.keys()].findLast((k) => !tried.has(k))
@@ -746,11 +761,7 @@ async function operate(a: DriverAction, human: boolean) {
     if (!lexical || relative(root, lexical).startsWith('..'))
       throw new Refused('Invalid upload')
     // A file staged elsewhere may still be syncing into the root.
-    for (
-      let i = 0;
-      i < 50 && !lstatSync(lexical, { throwIfNoEntry: false });
-      i++
-    )
+    for (let i = 0; i < 50 && syncing(lexical); i++)
       await new Promise((r) => setTimeout(r, 100))
     let path = ''
     try {

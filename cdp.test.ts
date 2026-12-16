@@ -56,6 +56,7 @@ test(
     writeFileSync(join(uploads, 'demo.txt'), 'fixture')
     writeFileSync(join(home, 'outside.txt'), 'out of scope')
     symlinkSync('../outside.txt', join(uploads, 'link.txt'))
+    symlinkSync('..', join(uploads, 'up'))
     const stop = await serve(dir, { executablePath: chrome, uploads })
     process.env.HOME = home
     const a = await connect('demo')
@@ -175,7 +176,13 @@ test(
       })
       assert.match((await b.inspect()).tree!, /RootWebArea "Two"/)
       const started = Date.now()
-      for (const file of ['../outside.txt', 'link.txt', '../missing.txt']) {
+      for (const file of [
+        '../outside.txt',
+        'link.txt',
+        '../missing.txt',
+        'up/missing.txt',
+        'demo.txt/child',
+      ]) {
         await assert.rejects(
           b.act(await b.inspect(), 'upload', {
             selector: 'input[type=file]',
