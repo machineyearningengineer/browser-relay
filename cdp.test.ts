@@ -174,7 +174,8 @@ test(
         text: 'Two',
       })
       assert.match((await b.inspect()).tree!, /RootWebArea "Two"/)
-      for (const file of ['../outside.txt', 'link.txt']) {
+      const started = Date.now()
+      for (const file of ['../outside.txt', 'link.txt', '../missing.txt']) {
         await assert.rejects(
           b.act(await b.inspect(), 'upload', {
             selector: 'input[type=file]',
@@ -183,11 +184,24 @@ test(
           /Refused before acting: Invalid upload/,
         )
       }
+      assert.ok(Date.now() - started < 2000, 'out-of-root paths refuse at once')
       await b.act(await b.inspect(), 'upload', {
         selector: 'input[type=file]',
         file: 'demo.txt',
       })
       assert.match((await b.inspect()).tree!, /RootWebArea "demo.txt"/)
+      // A file still syncing into the root is waited for.
+      const seen = await b.inspect()
+      const late = setTimeout(
+        () => writeFileSync(join(uploads, 'late.txt'), 'late'),
+        300,
+      )
+      await b.act(seen, 'upload', {
+        selector: 'input[type=file]',
+        file: 'late.txt',
+      })
+      clearTimeout(late)
+      assert.match((await b.inspect()).tree!, /RootWebArea "late.txt"/)
       // Opening another target may invalidate the in-flight observation.
       await b
         .act(await b.inspect(), 'click', { selector: 'a' })
@@ -212,10 +226,7 @@ test(
       const one = await b.inspect()
       assert.equal(one.tabs?.length, 1)
       assert.match(one.tree!, /Alex/)
-      await assert.rejects(
-        b.act(one, 'close', { index: 0 }),
-        /Keep one tab/,
-      )
+      await assert.rejects(b.act(one, 'close', { index: 0 }), /Keep one tab/)
     } finally {
       a.close()
       b?.close()

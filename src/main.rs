@@ -653,7 +653,7 @@ async fn main() -> Result<()> {
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let ready = timeout(Duration::from_secs(30), lines.next_line())
+    let ready = timeout(Duration::from_secs(90), lines.next_line())
         .await??
         .context("Browser exited")?;
     let hello = serde_json::from_str::<V>(&ready)?;
