@@ -99,6 +99,13 @@ for (const type of [
   )
 window.addEventListener('blur', cancelReminder)
 window.addEventListener('focus', activity)
+// The menu opens above the bar, flush with its trigger.
+$('#modes').onbeforetoggle = (e) => {
+  if ((e as ToggleEvent).newState !== 'open') return
+  const r = $('#preferences').getBoundingClientRect()
+  $('#modes').style.right = innerWidth - r.right + 'px'
+  $('#modes').style.bottom = innerHeight - r.top + 6 + 'px'
+}
 $('#modes').onchange = () => {
   $('#modes').hidePopover()
   if (session.mode) render(session as Status & { mine: boolean })
@@ -134,6 +141,8 @@ function clear() {
 function send(op: string, params = {}) {
   if (active && !['scroll', 'check_resume'].includes(op)) touched = true
   if (invitation && !['device_approval', 'scroll'].includes(op)) forget()
+  if (op === 'take' || op === 'release')
+    $('#stage').toggleAttribute('data-pending', true)
   if (ws.readyState === 1 && (active || op === 'take'))
     ws.send(JSON.stringify({ op, epoch: session.epoch, ...params }))
 }
@@ -145,6 +154,8 @@ function render(s: Status & { mine: boolean }) {
   }
   const wasActive = active
   session = s
+  $('#stage').toggleAttribute('data-mine', s.mine)
+  $('#stage').removeAttribute('data-pending')
   if (s.mode === 'agent') $('#stage').dataset.agent = s.busy ? 'busy' : 'idle'
   else delete $('#stage').dataset.agent
   active = s.mine && !s.busy
@@ -158,7 +169,7 @@ function render(s: Status & { mine: boolean }) {
   canvas.classList.toggle('ready', takeable())
   if (changed || wasActive !== active) activity()
   $('#device').hidden = !active || !s.operations.includes('device_approval')
-  $('#control').textContent = s.mine ? 'Hand back' : 'Take control'
+  $('#control').textContent = s.mine ? 'Return control' : 'Take over'
   $('#control').disabled = !!(
     (s.mine && s.busy) ||
     (!s.mine && s.mode === 'human')
@@ -169,12 +180,10 @@ function render(s: Status & { mine: boolean }) {
       ? 'Finishing action'
       : 'You have control'
     : s.mode === 'agent'
-      ? 'Agent control'
+      ? 'Agent has control'
       : s.mode === 'paused'
-        ? 'Paused'
-        : 'Private session'
-  $('#state').classList.toggle('live', active || s.mode === 'agent')
-  $('#state').title = $('#state').textContent
+        ? 'Paused for you'
+        : 'Another viewer has control'
   $('#shade').textContent =
     !s.mine && s.mode === 'human'
       ? 'Another viewer has control'
@@ -196,8 +205,8 @@ function connect() {
     session = {}
     $('#state').textContent = 'Disconnected'
     $('#control').disabled = true
-    $('#state').classList.remove('live')
-    $('#state').title = 'Disconnected'
+    $('#stage').removeAttribute('data-mine')
+    $('#stage').removeAttribute('data-pending')
     $('#pair').hidden =
       $('#site').disabled =
       $('#device').hidden =
@@ -278,6 +287,7 @@ function connect() {
       } else $('#notice').textContent = 'Hand back manually when ready.'
     }
     if (msg.error) {
+      $('#stage').removeAttribute('data-pending')
       forget()
       cancelReminder()
       touched = true
@@ -363,18 +373,23 @@ $('#typing').ontoggle = (e) => {
   if (e.newState === 'closed') $('#typing').reset()
 }
 $('#enter').onclick = () => send('key', { key: 'Enter' })
-let acquiring = false
+// The tap that takes control never reaches the page, nor does the rest of a
+// double tap or double click on the same spot.
+let tap = { t: -Infinity, x: 0, y: 0 }
 canvas.onclick = (e) => {
   if (!active) {
     if (takeable()) {
-      acquiring = true
+      tap = { t: e.timeStamp, x: e.clientX, y: e.clientY }
       send('take')
     }
     return
   }
-  if (!seen) return
-  if (acquiring && e.detail > 1) return
-  acquiring = false
+  if (
+    !seen ||
+    (e.timeStamp - tap.t < 500 &&
+      Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 24)
+  )
+    return
   canvas.focus()
   const r = canvas.getBoundingClientRect()
   send('point', {

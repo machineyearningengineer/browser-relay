@@ -102,22 +102,6 @@
       display: none;
     }
 
-    #state {
-      font-size: 12px;
-      gap: 7px;
-      white-space: nowrap;
-      color: #c4c6cd;
-    }
-    #state:before {
-      content: '';
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #efb56a;
-    }
-    #state.live:before {
-      background: #70daba;
-    }
     .actions {
       margin-left: auto;
       gap: 2px;
@@ -125,40 +109,139 @@
     .actions:not(:has(button:not([hidden]))) {
       display: none;
     }
-    #state {
-      margin-left: auto;
+    /* Who has the browser, and the one action that changes it, hang under the page. */
+    /* Taking control fills the bar with blue from below, then fuses it to the
+       frame's border with concave corners. */
+    #bar {
+      position: absolute;
+      top: calc(100% + 10px);
+      left: 50%;
+      translate: -50% 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 4px 4px 14px;
+      border-radius: 20px;
+      background: linear-gradient(#1f8fff, #1f8fff) bottom / 100% 0 no-repeat
+        #26272b;
+      white-space: nowrap;
     }
-    .actions:has(button:not([hidden])) + #state {
-      margin-left: 0;
-      padding-left: 14px;
-      border-left: 1px solid #393a3e;
+    #bar::before,
+    #bar::after {
+      content: '';
+      position: absolute;
+      top: 0;
+      width: 18px;
+      height: 18px;
+      scale: 0;
+    }
+    #bar::before {
+      right: 100%;
+      transform-origin: 100% 0;
+      background: radial-gradient(
+        circle at 0 100%,
+        transparent 17.5px,
+        #1f8fff 18px
+      );
+    }
+    #bar::after {
+      left: 100%;
+      transform-origin: 0 0;
+      background: radial-gradient(
+        circle at 100% 100%,
+        transparent 17.5px,
+        #1f8fff 18px
+      );
+    }
+    #stage {
+      outline: 3px solid transparent;
+    }
+    #stage[data-mine] {
+      outline-color: #1f8fff;
+    }
+    #stage[data-mine] #bar {
+      top: 100%;
+      border-radius: 0 0 18px 18px;
+      padding: 6px 6px 8px 18px;
+      background-size: 100% 100%;
+    }
+    #stage[data-mine] #bar::before,
+    #stage[data-mine] #bar::after {
+      scale: 1;
+    }
+    #stage[data-pending] #control {
+      opacity: 0.45;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      #stage,
+      #bar,
+      #bar::before,
+      #bar::after,
+      .handoff,
+      #control {
+        transition: 180ms ease-out;
+        transition-property:
+          outline-color, top, border-radius, padding, background-size, scale,
+          background-color, opacity;
+      }
+      #stage[data-mine] {
+        transition: outline-color 220ms 120ms ease-out;
+      }
+      #stage[data-mine] #bar {
+        transition:
+          background-size 180ms cubic-bezier(0.3, 0, 0.2, 1),
+          top 280ms 120ms cubic-bezier(0.2, 0.9, 0.25, 1),
+          border-radius 280ms 120ms cubic-bezier(0.2, 0.9, 0.25, 1),
+          padding 280ms 120ms cubic-bezier(0.2, 0.9, 0.25, 1);
+      }
+      #stage[data-mine] #bar::before,
+      #stage[data-mine] #bar::after {
+        transition: scale 260ms 200ms cubic-bezier(0.2, 0.9, 0.25, 1);
+      }
+      #stage[data-mine] .handoff {
+        transition: background-color 240ms 200ms ease-out;
+      }
+    }
+    #state {
+      font-size: 13px;
+      color: #c4c6cd;
+    }
+    #stage[data-mine] #state {
+      color: white;
     }
     .handoff {
       display: flex;
       align-items: stretch;
       flex: none;
-      background: #f4f5f6;
-      border-radius: 6px;
+      border-radius: 16px;
       overflow: hidden;
+      background: #e9e9eb;
     }
     .handoff button {
       border-radius: 0;
-      color: #191a1d;
-      height: 32px;
-      font-size: 12px;
+      color: #1b1c1f;
+      height: 30px;
       font-weight: 600;
     }
+    #stage[data-mine] .handoff {
+      background: #0b5fc2;
+    }
+    #stage[data-mine] .handoff button {
+      color: white;
+    }
     #control {
-      min-width: 98px;
       padding: 0 12px;
     }
     #control:disabled {
-      color: #74787f;
+      color: #8a8d94;
     }
     #preferences {
-      width: 32px;
+      width: 28px;
       padding: 0;
-      border-left: 1px solid #191a1d12;
+      border-left: 1px solid #0000001a;
+    }
+    #stage[data-mine] #preferences {
+      border-color: #ffffff26;
     }
     #preferences svg {
       width: 14px;
@@ -166,14 +249,13 @@
       stroke-width: 2;
     }
     .handoff button:enabled:hover {
-      background: #ebecee;
-      color: #101114;
+      background: #0000000f;
     }
-    .handoff button:focus-visible {
-      outline-color: #206e62;
+    #stage[data-mine] .handoff button:enabled:hover {
+      background: #ffffff1f;
     }
     #modes {
-      inset: 48px 14px auto auto;
+      inset: auto;
       width: 226px;
       padding: 4px;
       border: 0;
@@ -250,15 +332,17 @@
     #stage {
       min-width: 0;
       position: relative;
-      width: min(100%, calc((100dvh - 52px) * 1.6));
+      width: min(100% - 16px, calc((100dvh - 112px) * 1.6));
       aspect-ratio: 1.6;
-      margin: 0 auto;
+      margin: 8px auto 52px;
+      border-radius: 12px;
       align-self: start;
     }
     #stage::after {
       content: '';
       position: absolute;
       inset: 0;
+      border-radius: inherit;
       pointer-events: none;
       box-shadow:
         inset 0 0 0 2px #57d9bbbd,
@@ -283,6 +367,8 @@
       width: 100%;
       height: 100%;
       display: block;
+      border-radius: inherit;
+      background: #191a1d;
     }
     #shade {
       position: absolute;
@@ -400,13 +486,6 @@
       #preferences {
         width: 36px;
       }
-      #control {
-        min-width: 0;
-        padding: 0 9px;
-      }
-      #modes {
-        right: 8px;
-      }
       .actions {
         gap: 0;
       }
@@ -415,21 +494,8 @@
       }
     }
     @media (max-width: 560px) {
-      #state {
-        position: relative;
-        width: 7px;
-        font-size: 0;
-        gap: 0;
-      }
-      #state:before {
-        flex: none;
-      }
       #site {
         gap: 2px;
-      }
-      .actions:has(button:not([hidden])) + #state {
-        padding-left: 0;
-        border: 0;
       }
     }
   </style>
@@ -486,20 +552,6 @@
             <path
               d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M9 15h6"
             />
-          </svg>
-        </button>
-      </div>
-      <span id="state" role="status">Connecting</span>
-      <div class="handoff" role="group" aria-label="Browser control">
-        <button id="control" disabled>Take control</button>
-        <button
-          id="preferences"
-          popovertarget="modes"
-          aria-label="Control settings"
-          title="Control settings"
-        >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M4 6l4 4 4-4" />
           </svg>
         </button>
       </div>
@@ -569,6 +621,22 @@
         aria-label="Remote browser"
       ></canvas>
       <div id="shade">Connecting to the browser…</div>
+      <div id="bar">
+        <span id="state" role="status">Connecting</span>
+        <div class="handoff" role="group" aria-label="Browser control">
+          <button id="control" disabled>Take over</button>
+          <button
+            id="preferences"
+            popovertarget="modes"
+            aria-label="Control settings"
+            title="Control settings"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m4 10 4-4 4 4" />
+            </svg>
+          </button>
+        </div>
+      </div>
     </div>
     <form id="typing" popover>
       <input

@@ -35,7 +35,12 @@ impl Agent {
                     let next = &reply["result"];
                     ensure!(
                         next["mode"] == "agent" && next["busy"] == false,
-                        "Browser unavailable"
+                        "Browser unavailable: {}",
+                        if next["busy"] == true {
+                            "busy"
+                        } else {
+                            next["mode"].as_str().unwrap_or("unknown")
+                        }
                     );
                     if self.steps > 1 && !waiting {
                         ensure!(next["epoch"] == self.state["epoch"], "Control changed");

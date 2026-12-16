@@ -266,7 +266,8 @@ export async function mcp(path: string) {
       await (reconnecting ??= reconnect().finally(() => (reconnecting = undefined)))
     return c.call(a)
   }
-  let runner: string | undefined
+  let runner: string | undefined,
+    running = false
   try {
     runner = executable('browser-relay-luau')
   } catch {}
@@ -360,9 +361,21 @@ export async function mcp(path: string) {
       )
         throw Error('Invalid tool or arguments')
       const op = tool.name.slice(8)
+      // A run owns the adapter's claim until it returns; only status may share it.
+      if (running && op !== 'status')
+        throw Error('A workflow is running. Wait for its result.')
       if (op === 'run') {
-        // Never reconnect inside a run: a new connection is not the claim it started with.
-        const text = await run((a) => c.call(a), runner!, args.source as string)
+        running = true
+        let text
+        try {
+          // Reconnect once before, never during: a new connection is not the claim
+          // the run started with.
+          await call({ op: 'status' })
+          const own = c
+          text = await run((a) => own.call(a), runner!, args.source as string)
+        } finally {
+          running = false
+        }
         return out({
           id,
           result: { resultType: 'complete', content: [{ type: 'text', text }] },

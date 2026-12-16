@@ -20,7 +20,7 @@ An install from the old layout (`~/.local/share/browser-relay` holding `dist/` d
 
 The browser binaries stay separate. The installed runtime holds only production dependencies.
 
-Leave the server running. In a second terminal run `browser-relay view --session demo`. Click the stream once to take control, then use the hostname to navigate. Choose **Hand back** when finished. The [handoff guide](HANDOFF.md) covers manual, assisted and automatic modes. The server keeps a private profile under `~/.browser-relay/demo`. Use a different name for each independent session.
+Leave the server running. In a second terminal run `browser-relay view --session demo`. Click the stream once to take control, then use the hostname to navigate. Choose **Return control** when finished. The [handoff guide](HANDOFF.md) covers manual, assisted and automatic modes. The server keeps a private profile under `~/.browser-relay/demo`. Use a different name for each independent session.
 
 For a coding agent, give it the [agent setup guide](AGENT-SETUP.md). For an application, use the [SDK and protocol](PROTOCOL.md). [Job Harness](https://github.com/machineyearningengineer/job-harness) integrates with the same service.
 

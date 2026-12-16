@@ -88,10 +88,15 @@ test(
       stage.y + stage.height * 0.65,
     )
     await visible(page, 'You have control')
+    // A touch double tap arrives as two single clicks; the second misses the page too.
+    await page.mouse.click(
+      stage.x + stage.width * 0.25,
+      stage.y + stage.height * 0.65,
+    )
     await page.waitForSelector('#shade', { hidden: true })
     await visible(mobile, 'Another viewer has control')
     assert.deepEqual(await rect(page, 'canvas'), stage)
-    assert.equal(stage.y, 52)
+    assert.equal(stage.y, 60)
     assert.equal(
       await page.evaluate(() =>
         document.querySelector('#typing')!.checkVisibility(),
@@ -104,6 +109,7 @@ test(
     await assert.rejects(call('screenshot'))
     await assert.rejects(call('click', { selector: 'button' }))
     assert.equal(sends, 0)
+    await delay(500)
     const area = await rect(page, 'canvas')
     await page.mouse.click(
       area.x + area.width * 0.39,
@@ -158,12 +164,12 @@ test(
       assert.ok(
         Math.abs(icon.x + icon.width / 2 - trigger.x - trigger.width / 2) <= 1,
       )
-      assert.equal(menu.x + menu.width, trigger.x + trigger.width)
-      assert.ok(menu.y >= trigger.y + trigger.height && menu.x >= 8)
+      assert.ok(Math.abs(menu.x + menu.width - trigger.x - trigger.width) <= 1)
+      assert.ok(menu.y + menu.height <= trigger.y && menu.x >= 8)
       await mobile.keyboard.press('Escape')
     }
     await mobile.click('#control')
-    await visible(mobile, 'Agent control')
+    await visible(mobile, 'Agent has control')
     await assert.rejects(call('click', { selector: 'button' }))
     const fresh = (await call('status')).epoch
     await assert.rejects(
@@ -271,7 +277,7 @@ test(
     await visible(page, 'You have control')
     await assert.rejects(c.call({ op: 'inspect', epoch }))
     await page.click('#control')
-    await visible(page, 'Agent control')
+    await visible(page, 'Agent has control')
     assert.match(
       (
         await c.call({
@@ -472,7 +478,7 @@ test(
       false,
     )
     await p.click('#control')
-    await visible(p, 'Agent control')
+    await visible(p, 'Agent has control')
     await mode('assisted')
     await show()
     await take()
@@ -497,7 +503,7 @@ test(
     await p.click('#stay')
     assert.equal((await status()).mode, 'human')
     await p.click('#control')
-    await visible(p, 'Agent control')
+    await visible(p, 'Agent has control')
     await mode('automatic')
     await show()
     await take()
@@ -515,7 +521,7 @@ test(
     for (let i = 0; i < 10; i++) {
       await advance(1000)
     }
-    await visible(p, 'Agent control')
+    await visible(p, 'Agent has control')
     await assert.rejects(
       c.call({ op: 'back', epoch: (await status()).epoch }),
       /Inspect/,

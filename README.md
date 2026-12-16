@@ -12,7 +12,7 @@
 
 1. **Watch** your agent work on your machine or a remote server.
 2. **Click** to pause the agent and take control. Your first click never hits the page.
-3. **Hand back** when you're ready. The agent checks the page and continues with your edits intact.
+3. **Return control** when you're ready. The agent checks the page and continues with your edits intact.
 
 ## Quick start
 
