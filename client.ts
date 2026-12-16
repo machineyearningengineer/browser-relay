@@ -250,8 +250,19 @@ export async function mcp(path: string) {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
   }
   const events = eventChannel(out)
+  // A duplex identity may run another Browser Relay build on another host.
+  const subscribe = async () => {
+    const s = await c.call({ op: 'status', watch: true })
+    if ((s.protocol ?? 1) !== 1) {
+      c.close()
+      throw Error(
+        'Browser Relay versions differ between this host and the browser host. Update both, then restart the browser.',
+      )
+    }
+    return s
+  }
   let c = await client(path, events)
-  const { operations } = await c.call({ op: 'status', watch: true })
+  const { operations } = await subscribe()
   // After the service restarts, the next tool call opens a new connection. The call
   // in flight at the drop already failed with "Disconnected"; nothing is replayed.
   let reconnecting: Promise<void> | undefined
@@ -259,7 +270,7 @@ export async function mcp(path: string) {
     c = await client(path, events).catch(() => {
       throw Error('Browser Relay is not running for this session. Start it, then inspect.')
     })
-    await c.call({ op: 'status', watch: true })
+    await subscribe()
   }
   const call = async (a: Action) => {
     if (!c.open())

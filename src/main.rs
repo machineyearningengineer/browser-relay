@@ -181,7 +181,10 @@ impl Session {
         }
     }
     fn status(&self) -> V {
-        json!({"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
+        // The session name is the browser identity a remote agent sees through duplex.
+        // Bump protocol only for a change older peers cannot read.
+        let identity = self.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
     }
     fn send(&mut self, id: Id, msg: Message) {
         if let Some(peer) = self.peers.get_mut(&id)

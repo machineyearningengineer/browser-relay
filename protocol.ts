@@ -12,6 +12,8 @@ export type Transition = {
 }
 export type Tab = { host: string; active: boolean }
 export interface Status {
+  protocol?: number
+  identity?: string
   mode: Mode
   purpose?: Purpose | null
   busy: boolean

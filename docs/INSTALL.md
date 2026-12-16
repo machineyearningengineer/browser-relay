@@ -101,4 +101,8 @@ Run `browser-relay list` on the host to find running sessions. In Kitty, Ghostty
 
 Duplex prints MCP and Luau commands for the agent machine. Keep the tunnel running. Only the agent socket crosses the reverse route. Browser state stays on the original host. SSH uses the system SSH configuration, known hosts, and optionally `--identity PATH`. The CLI fails closed if a tunnel dies. Restart the command and inspect before resuming.
 
+### Browser identities
+
+A duplex session keeps its name on the agent host, so the name is the browser identity: `duplex --session mac-chrome --ssh user@host` appears there as `mac-chrome` in `browser-relay list`, and an agent pins it with `mcp --session mac-chrome`. `browser_status` reports it as `identity`. Cookies, passkeys and the profile stay in the browser's own storage on its host; only the agent socket and the name cross. Duplex refuses a name the agent host already uses for its own browser, and reclaims the socket a dropped tunnel left behind. Run the browser (`serve`) and the tunnel (`duplex` without `--passkeys`) as two services so a dropped connection never closes the browser, and let the service manager restart the tunnel. Status carries a protocol number; the MCP adapter refuses a browser host on another protocol, so update both hosts together.
+
 [Pair another device and handle passkeys](HANDOFF.md) · [Design and prior art](DESIGN.md) · [Contribute](../CONTRIBUTING.md)
