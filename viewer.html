@@ -122,7 +122,7 @@
       gap: 10px;
       padding: 4px 4px 4px 14px;
       border-radius: 20px;
-      background: linear-gradient(#1f8fff, #1f8fff) bottom / 100% 0 no-repeat
+      background: linear-gradient(#0866d6, #0866d6) bottom / 100% 0 no-repeat
         #26272b;
       white-space: nowrap;
     }
@@ -141,7 +141,7 @@
       background: radial-gradient(
         circle at 0 100%,
         transparent 17.5px,
-        #1f8fff 18px
+        #0866d6 18px
       );
     }
     #bar::after {
@@ -150,14 +150,14 @@
       background: radial-gradient(
         circle at 100% 100%,
         transparent 17.5px,
-        #1f8fff 18px
+        #0866d6 18px
       );
     }
     #stage {
       outline: 3px solid transparent;
     }
     #stage[data-mine] {
-      outline-color: #1f8fff;
+      outline-color: #0866d6;
     }
     #stage[data-mine] #bar {
       top: 100%;
@@ -224,7 +224,7 @@
       font-weight: 600;
     }
     #stage[data-mine] .handoff {
-      background: #0b5fc2;
+      background: #054a9c;
     }
     #stage[data-mine] .handoff button {
       color: white;
@@ -619,7 +619,12 @@
         height="800"
         tabindex="0"
         aria-label="Remote browser"
+        aria-describedby="keys"
       ></canvas>
+      <p id="keys" hidden>
+        While you have control, keys go to the page. Press Escape twice to
+        reach Return control.
+      </p>
       <div id="shade">Connecting to the browser…</div>
       <div id="bar">
         <span id="state" role="status">Connecting</span>

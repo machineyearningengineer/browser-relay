@@ -106,6 +106,11 @@ test(
     await page.click('#site')
     await page.waitForSelector('#tools input', { visible: true })
     await page.keyboard.press('Escape')
+    // Escape twice leaves the page for the controls under it.
+    await page.evaluate(() => document.querySelector('canvas')!.focus())
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Escape')
+    assert.equal(await page.evaluate(() => document.activeElement!.id), 'control')
     await assert.rejects(call('screenshot'))
     await assert.rejects(call('click', { selector: 'button' }))
     assert.equal(sends, 0)
@@ -153,6 +158,8 @@ test(
     await mobile.keyboard.press('Escape')
     for (const width of [320, 390, 568, 768, 1000]) {
       await mobile.setViewport({ width, height: width === 568 ? 320 : 844 })
+      // Let the resize event land first: it closes an open menu by design.
+      await mobile.evaluate(() => new Promise(requestAnimationFrame))
       await mobile.click('#preferences')
       const box = async (selector) => rect(mobile, selector)
       const action = await box('#control'),

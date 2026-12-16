@@ -99,6 +99,9 @@ for (const type of [
   )
 window.addEventListener('blur', cancelReminder)
 window.addEventListener('focus', activity)
+const closeModes = () =>
+  $('#modes').matches(':popover-open') && $('#modes').hidePopover()
+addEventListener('resize', closeModes)
 // The menu opens above the bar, flush with its trigger.
 $('#modes').onbeforetoggle = (e) => {
   if ((e as ToggleEvent).newState !== 'open') return
@@ -141,10 +144,11 @@ function clear() {
 function send(op: string, params = {}) {
   if (active && !['scroll', 'check_resume'].includes(op)) touched = true
   if (invitation && !['device_approval', 'scroll'].includes(op)) forget()
-  if (op === 'take' || op === 'release')
-    $('#stage').toggleAttribute('data-pending', true)
-  if (ws.readyState === 1 && (active || op === 'take'))
+  if (ws.readyState === 1 && (active || op === 'take')) {
+    if (op === 'take' || op === 'release')
+      $('#stage').toggleAttribute('data-pending', true)
     ws.send(JSON.stringify({ op, epoch: session.epoch, ...params }))
+  }
 }
 function render(s: Status & { mine: boolean }) {
   const changed = session.epoch !== s.epoch
@@ -154,6 +158,8 @@ function render(s: Status & { mine: boolean }) {
   }
   const wasActive = active
   session = s
+  // The bar moves when control changes hands; its menu would be left behind.
+  if ($('#stage').hasAttribute('data-mine') !== s.mine) closeModes()
   $('#stage').toggleAttribute('data-mine', s.mine)
   $('#stage').removeAttribute('data-pending')
   if (s.mode === 'agent') $('#stage').dataset.agent = s.busy ? 'busy' : 'idle'
@@ -403,9 +409,14 @@ canvas.onwheel = (e) => {
     send('scroll', { dx: e.deltaX, dy: e.deltaY })
   }
 }
+let escaped = -Infinity
 canvas.onkeydown = (e) => {
   if (!active || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return
   e.preventDefault()
+  // Keys, Tab included, go to the page; Escape twice leaves it for the controls.
+  if (e.key === 'Escape' && e.timeStamp - escaped < 600)
+    return $('#control').focus()
+  if (e.key === 'Escape') escaped = e.timeStamp
   if (e.key.length === 1) send('text', { text: e.key })
   else if (!['Shift', 'CapsLock'].includes(e.key)) send('key', { key: e.key })
 }
