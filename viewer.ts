@@ -414,9 +414,11 @@ canvas.onkeydown = (e) => {
   if (!active || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return
   e.preventDefault()
   // Keys, Tab included, go to the page; Escape twice leaves it for the controls.
-  if (e.key === 'Escape' && e.timeStamp - escaped < 600)
-    return $('#control').focus()
-  if (e.key === 'Escape') escaped = e.timeStamp
+  // A held key repeats; only a second press counts.
+  if (e.key === 'Escape' && !e.repeat) {
+    if (e.timeStamp - escaped < 600) return $('#control').focus()
+    escaped = e.timeStamp
+  }
   if (e.key.length === 1) send('text', { text: e.key })
   else if (!['Shift', 'CapsLock'].includes(e.key)) send('key', { key: e.key })
 }

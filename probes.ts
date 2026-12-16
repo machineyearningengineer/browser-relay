@@ -149,10 +149,16 @@ class Probe {
     },
   }
   keyboard = {
-    press: async (key: 'Escape') => {
-      for (const type of ['keyDown', 'keyUp'] as const)
+    // `repeats` holds the key down for that many autorepeats.
+    press: async (key: 'Escape', repeats = 0) => {
+      const events = [
+        { type: 'keyDown', autoRepeat: false },
+        ...Array(repeats).fill({ type: 'keyDown', autoRepeat: true }),
+        { type: 'keyUp', autoRepeat: false },
+      ]
+      for (const event of events)
         await this.send('Input.dispatchKeyEvent', {
-          type,
+          ...event,
           key,
           code: key,
           windowsVirtualKeyCode: 27,

@@ -108,6 +108,10 @@ test(
     await page.keyboard.press('Escape')
     // Escape twice leaves the page for the controls under it.
     await page.evaluate(() => document.querySelector('canvas')!.focus())
+    // Holding Escape repeats the key; that is still one press.
+    await page.keyboard.press('Escape', 3)
+    assert.equal(await page.evaluate(() => document.activeElement!.tagName), 'CANVAS')
+    await delay(600)
     await page.keyboard.press('Escape')
     await page.keyboard.press('Escape')
     assert.equal(await page.evaluate(() => document.activeElement!.id), 'control')
@@ -161,11 +165,15 @@ test(
       // Let the resize event land first: it closes an open menu by design.
       await mobile.evaluate(() => new Promise(requestAnimationFrame))
       await mobile.click('#preferences')
-      const box = async (selector) => rect(mobile, selector)
-      const action = await box('#control'),
-        trigger = await box('#preferences'),
-        menu = await box('#modes'),
-        icon = await box('#preferences svg')
+      // Measure in one frame so a settling layout cannot skew the comparison.
+      const [action, trigger, menu, icon] = await mobile.evaluate(() =>
+        ['#control', '#preferences', '#modes', '#preferences svg'].map((s) => {
+          const { x, y, width, height } = document
+            .querySelector(s)!
+            .getBoundingClientRect()
+          return { x, y, width, height }
+        }),
+      )
       assert.equal(action.x + action.width, trigger.x)
       assert.equal(action.height, trigger.height)
       assert.ok(
