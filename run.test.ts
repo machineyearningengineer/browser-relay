@@ -122,6 +122,27 @@ test(
       tool('browser_run', { source: 'return browser("click", "h1")' }),
       /Inspect first/,
     )
+    await assert.rejects(
+      tool('browser_run', { source: 'x'.repeat(200000) }),
+      /64 KiB/,
+    )
     assert.match(await tool('browser_status'), /agent/)
+
+    // Closing stdin mid-run ends the run; it never reconnects on its own.
+    rpc('tools/call', {
+      name: 'browser_run',
+      arguments: { source: 'browser("inspect"); return "late"' },
+    })
+    proc.stdin.end()
+    await once(proc, 'exit')
+    const probe = socket(join(dir, 'agent.sock'))
+    await once(probe, 'open')
+    probe.send(JSON.stringify({ id: 1, op: 'status' }))
+    const [reply] = await once(probe, 'message')
+    const after = JSON.parse(reply.toString()).result.epoch
+    probe.send(JSON.stringify({ id: 2, op: 'inspect', epoch: after }))
+    const [claimed] = await once(probe, 'message')
+    assert.match(JSON.parse(claimed.toString()).result.tree, /Hello Ada/)
+    probe.terminate()
   },
 )

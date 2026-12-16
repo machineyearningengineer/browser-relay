@@ -107,6 +107,7 @@ export async function run(
   runner: string,
   source: string,
 ) {
+  if (Buffer.byteLength(source) > 65536) throw Error('Workflow exceeds 64 KiB')
   const dir = mkdtempSync(
     join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'br-run-'),
   )
@@ -128,7 +129,10 @@ export async function run(
     server.listen(sock)
     await once(server, 'listening')
     const child = spawn(runner, [sock], { env: {} })
+    child.stdin.on('error', () => {})
     child.stdin.end(source)
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
     let out = ''
     let err = ''
     child.stdout.on('data', (d) => (out += d))
@@ -357,7 +361,8 @@ export async function mcp(path: string) {
         throw Error('Invalid tool or arguments')
       const op = tool.name.slice(8)
       if (op === 'run') {
-        const text = await run(call, runner!, args.source as string)
+        // Never reconnect inside a run: a new connection is not the claim it started with.
+        const text = await run((a) => c.call(a), runner!, args.source as string)
         return out({
           id,
           result: { resultType: 'complete', content: [{ type: 'text', text }] },
