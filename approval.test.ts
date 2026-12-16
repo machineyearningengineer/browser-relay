@@ -109,8 +109,8 @@ function checkApproval(dedicated) {
               try {
                 await approveSignIn(${JSON.stringify(options)})
                 button.textContent = 'Signed in'
-              } catch {
-                button.textContent = 'Not approved'
+              } catch (error) {
+                button.textContent = 'Not approved: ' + error
               }
             }
           </script>`)
