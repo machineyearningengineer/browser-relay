@@ -78,7 +78,14 @@ test(
   { timeout: 30000 },
   async (t) => {
     const root = mkdtempSync('/tmp/br-dx-')
-    t.after(() => rmSync(root, { recursive: true, force: true }))
+    // Stop the tunnel and the browser first, so neither writes into root after it goes.
+    let run: ReturnType<typeof duplex> | undefined
+    let stop: (() => unknown) | undefined
+    t.after(async () => {
+      if (run?.child.kill('SIGTERM')) await once(run.child, 'exit')
+      await stop?.()
+      rmSync(root, { recursive: true, force: true })
+    })
     const [local, remote, bin] = ['l', 'r', 'b'].map((d) => join(root, d))
     for (const d of [local, remote, bin]) mkdirSync(d)
     writeFileSync(join(bin, 'ssh'), fakeSsh)
@@ -90,15 +97,14 @@ test(
       PATH: bin + ':' + process.env.PATH,
     }
     mkdirSync(join(local, '.browser-relay', 'mac'), { recursive: true })
-    const stop = await serve(join(local, '.browser-relay', 'mac'))
-    t.after(stop)
+    stop = await serve(join(local, '.browser-relay', 'mac'))
 
     // A tunnel that dropped left its socket and marker behind.
     const named = join(remote, '.browser-relay', 'mac')
     mkdirSync(named, { recursive: true })
     writeFileSync(join(named, 'duplex'), '')
     writeFileSync(join(named, 'agent.sock'), '')
-    const run = duplex(env, 'mac')
+    run = duplex(env, 'mac')
     assert.match(await run.ready(), /browser-relay mcp --session mac\n/)
     const c = await client(join(named, 'agent.sock'))
     const status = await c.call({ op: 'status' })
