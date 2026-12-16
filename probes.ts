@@ -107,7 +107,10 @@ class Probe {
       userGesture: true,
     })
     if (exceptionDetails)
-      throw Error('Fixture evaluation failed: ' + exceptionDetails.text)
+      throw Error(
+        'Fixture evaluation failed: ' +
+          (exceptionDetails.exception?.description ?? exceptionDetails.text),
+      )
     return result.value
   }
   evaluateOnNewDocument<A extends unknown[]>(fn: (...a: A) => void, ...args: A) {
@@ -199,10 +202,16 @@ class Probe {
 }
 export const visible = (page: Probe, text: string) =>
   until(
-    () => page.evaluate((s) => document.body.innerText.includes(s), text),
+    () =>
+      page.evaluate((s) => Boolean(document.body?.innerText.includes(s)), text),
     text,
     page.timeout,
-  )
+  ).catch(async (error) => {
+    const shown = await page
+      .evaluate(() => document.body?.innerText.slice(0, 300))
+      .catch(() => undefined)
+    throw Error(`${error.message}; the page shows ${JSON.stringify(shown)}`)
+  })
 export const rect = (page: Probe, selector: string) =>
   page.evaluate((s) => {
     const { x, y, width, height } = document
