@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { launchViewer, chrome, rect, visible, viewerClock } from './probes.js'
+import { launchViewer, chrome, rect, visible, viewerClock, until } from './probes.js'
 import { setTimeout as delay } from 'node:timers/promises'
 import { serve } from './relay.js'
 import { client } from './client.js'
@@ -163,8 +163,17 @@ test(
     for (const width of [320, 390, 568, 768, 1000]) {
       await mobile.setViewport({ width, height: width === 568 ? 320 : 844 })
       // Let the resize event land first: it closes an open menu by design.
-      await mobile.evaluate(() => new Promise(requestAnimationFrame))
+      await until(
+        () => mobile.evaluate((w) => innerWidth === w, width),
+        'viewport ' + width,
+        5000,
+      )
+      await mobile.evaluate(
+        () =>
+          new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+      )
       await mobile.click('#preferences')
+      assert.ok(await mobile.evaluate(() => document.querySelector('#modes')!.matches(':popover-open')))
       // Measure in one frame so a settling layout cannot skew the comparison.
       const [action, trigger, menu, icon] = await mobile.evaluate(() =>
         ['#control', '#preferences', '#modes', '#preferences svg'].map((s) => {

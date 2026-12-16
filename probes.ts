@@ -44,7 +44,7 @@ export async function launchViewer() {
     },
   }
 }
-async function until<T>(
+export async function until<T>(
   check: () => Promise<T>,
   label: string,
   timeout: number,

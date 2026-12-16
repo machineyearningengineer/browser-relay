@@ -102,12 +102,15 @@ window.addEventListener('focus', activity)
 const closeModes = () =>
   $('#modes').matches(':popover-open') && $('#modes').hidePopover()
 addEventListener('resize', closeModes)
+addEventListener('scroll', closeModes)
 // The menu opens above the bar, flush with its trigger.
 $('#modes').onbeforetoggle = (e) => {
   if ((e as ToggleEvent).newState !== 'open') return
   const r = $('#preferences').getBoundingClientRect()
-  $('#modes').style.right = innerWidth - r.right + 'px'
-  $('#modes').style.bottom = innerHeight - r.top + 6 + 'px'
+  // The viewport without scrollbars: classic scrollbars would offset the menu.
+  const { clientWidth, clientHeight } = document.documentElement
+  $('#modes').style.right = clientWidth - r.right + 'px'
+  $('#modes').style.bottom = clientHeight - r.top + 6 + 'px'
 }
 $('#modes').onchange = () => {
   $('#modes').hidePopover()
