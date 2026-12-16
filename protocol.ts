@@ -33,6 +33,9 @@ export interface Result extends Status {
   image?: string
   site?: string
   approval?: string
+  // A click after which nothing changed within 2 s: no navigation, DOM change,
+  // focus move, new tab or control state change.
+  effect?: 'none'
 }
 export type Action = {
   op: string

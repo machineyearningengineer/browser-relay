@@ -74,7 +74,13 @@ impl Agent {
             _ => bail!("Unsupported browser operation"),
         };
         self.call(request)?;
-        Ok(self.state["tree"].as_str().unwrap_or("").to_owned())
+        // A tree for inspect; "none" for a click that changed nothing.
+        let out = &self.state;
+        Ok(out["tree"]
+            .as_str()
+            .or(out["effect"].as_str())
+            .unwrap_or("")
+            .to_owned())
     }
 }
 

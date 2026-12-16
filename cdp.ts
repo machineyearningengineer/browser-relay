@@ -407,6 +407,62 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
       .trim()
   if (plain(typed) !== plain(text)) throw Error('Fill failed')
 }
+// Watch the node's document so a click that changes nothing (a dead Submit)
+// is told apart from one that worked. Focus moving onto the clicked element
+// doesn't count; navigation, a new tab or any page error counts as a change.
+const WATCH = `function () {
+  const d = this.ownerDocument
+  const s = { n: 0, t: this, f: d.activeElement, u: d.location.href }
+  s.c = this.checked; s.v = this.value; s.o = this.open
+  s.m = new MutationObserver((r) => { s.n += r.length })
+  s.m.observe(d, { subtree: true, childList: true, attributes: true, characterData: true })
+  return s
+}`
+const SEEN = `function () {
+  const t = this.t, d = t.ownerDocument, a = d.activeElement
+  const moved = a !== this.f && !t.contains(a) && !(a && a.contains(t))
+  return this.n > 0 || moved || d.location.href !== this.u || !t.isConnected ||
+    t.checked !== this.c || t.value !== this.v || t.open !== this.o
+}`
+async function watch(send: Send, backendNodeId: number) {
+  const start = { target: page.targetId, tabs: pages.size }
+  const objectId = await send('DOM.resolveNode', { backendNodeId })
+    .then(({ object }) =>
+      send('Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        functionDeclaration: WATCH,
+      }),
+    )
+    .then(({ result }) => result.objectId as string | undefined)
+    .catch(() => undefined)
+  if (!objectId) return
+  // Poll for up to 2 s; a change ends the wait at once.
+  return async (polls = 20) => {
+    try {
+      for (let i = 0; i < polls; i++) {
+        if (page.targetId !== start.target || pages.size !== start.tabs)
+          return true
+        const { result } = await send('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: SEEN,
+          returnByValue: true,
+        })
+        if (result.value !== false) return true
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      return false
+    } catch {
+      return true
+    } finally {
+      await send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: 'function(){this.m.disconnect()}',
+      })
+        .then(() => send('Runtime.releaseObject', { objectId }))
+        .catch(() => {})
+    }
+  }
+}
 // Click the centre of a node, refusing before input if something else covers it.
 // Nothing reaches the page until point(), so every failure before it is Refused.
 async function click(send: Send, backendNodeId: number) {
@@ -731,7 +787,14 @@ async function operate(a: DriverAction, human: boolean) {
     return fillField(send, backendNodeId, a)
     return
   }
-  await click(send, backendNodeId)
+  const changed = await watch(send, backendNodeId)
+  try {
+    await click(send, backendNodeId)
+  } catch (e) {
+    await changed?.(0)
+    throw e
+  }
+  if (changed && !(await changed())) return { effect: 'none' }
 }
 emit({
   protocol: 1,

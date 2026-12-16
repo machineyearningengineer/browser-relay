@@ -11,8 +11,11 @@ import { connect } from './sdk.js'
 // Long forms put Submit below the fold. Chrome's own hit test misread scrolled
 // pages, so every such click failed before input and looked like a dead submit.
 // Scroll both ways: down to Far, back up to Up, then down to a covered button.
+// A click that changes nothing says so, so a dead Submit isn't taken as sent.
 const page =
   '<button onclick="document.title=\'up\'">Up</button>' +
+  '<button>Dead</button><input type="checkbox" aria-label="Tick">' +
+  '<button onclick="setTimeout(()=>document.body.append(\'late\'),600)">Slow</button>' +
   '<div style="height:3000px">Top</div>' +
   '<button onclick="document.title=\'far\'">Far</button>' +
   '<div style="height:1500px"></div>' +
@@ -48,8 +51,14 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
     return a.act(s, 'click', { selector })
   }
   const title = async () => (await a.inspect()).tree!.match(/RootWebArea "([^"]*)"/)![1]
-  await click('Far')
+  assert.equal((await click('Far')).effect, undefined)
   assert.equal(await title(), 'far')
+  // A dead button reports that nothing changed; a toggle or late change doesn't.
+  assert.equal((await click('Dead')).effect, 'none')
+  const s = await a.inspect()
+  const tick = s.tree!.match(/(@e\d+) checkbox "Tick"/)![1]
+  assert.equal((await a.act(s, 'click', { selector: tick })).effect, undefined)
+  assert.equal((await click('Slow')).effect, undefined)
   await click('Up')
   assert.equal(await title(), 'up')
   await assert.rejects(click('Hidden'), /Refused before acting: Covered/)
