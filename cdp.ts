@@ -316,6 +316,18 @@ async function point(send: Send, x: number, y: number) {
       clickCount: 1,
     })
 }
+const HIT = `function () {
+  const r = this.getBoundingClientRect()
+  const x = r.left + r.width / 2, y = r.top + r.height / 2
+  let h = document.elementFromPoint(x, y)
+  while (h && h.shadowRoot) {
+    const d = h.shadowRoot.elementFromPoint(x, y)
+    if (!d || d === h) break
+    h = d
+  }
+  for (let n = h; n; n = n.parentNode || n.host) if (n === this) return true
+  return false
+}`
 async function onNode<T>(
   send: Send,
   backendNodeId: number,
@@ -396,6 +408,7 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
   if (plain(typed) !== plain(text)) throw Error('Fill failed')
 }
 // Click the centre of a node, refusing before input if something else covers it.
+// Nothing reaches the page until point(), so every failure before it is Refused.
 async function click(send: Send, backendNodeId: number) {
   const box = await send('DOM.getBoxModel', { backendNodeId }).catch(() => {
     throw new Refused('Not visible')
@@ -403,24 +416,14 @@ async function click(send: Send, backendNodeId: number) {
   const q = box.model.content
   const x = Math.floor((q[0] + q[4]) / 2),
     y = Math.floor((q[1] + q[5]) / 2)
-  const hit = await send('DOM.getNodeForLocation', { x, y })
-  if (hit.backendNodeId !== backendNodeId) {
-    // A label or icon inside a button is a valid hit. An overlapping sibling isn't.
-    await send('DOM.getDocument', { depth: 0 })
-    const {
-      nodeIds: [parent, child],
-    } = await send('DOM.pushNodesByBackendIdsToFrontend', {
-      backendNodeIds: [backendNodeId, hit.backendNodeId],
-    })
-    if (
-      !parent ||
-      !child ||
-      !(
-        await send('DOM.querySelectorAll', { nodeId: parent, selector: '*' })
-      ).nodeIds.includes(child)
-    )
-      throw new Refused('Covered by another element; close it or scroll')
-  }
+  // Hit-test in the node's own frame and viewport, the space input lands in.
+  // A label or icon inside a button is a valid hit. An overlapping sibling isn't.
+  const hit = await onNode<boolean>(send, backendNodeId, HIT).catch((e) => {
+    throw e instanceof Refused
+      ? e
+      : new Refused('Could not check what is under it')
+  })
+  if (!hit) throw new Refused('Covered by another element; close it or scroll')
   await point(send, x, y)
   return { left: q[0], top: q[1], right: q[4], bottom: q[5] }
 }
