@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import {
   existsSync,
+  lstatSync,
   realpathSync,
   statSync,
   readFileSync,
   writeFileSync,
   renameSync,
 } from 'node:fs'
-import { join, relative, isAbsolute, basename } from 'node:path'
+import { join, relative, isAbsolute, basename, dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 
 import { fileURLToPath } from 'node:url'
@@ -148,6 +149,8 @@ async function activate(targetId: string, notify = true) {
     }),
     nextSend('Page.bringToFront'),
   ])
+  // Its destruction may have been handled while it was not yet the page.
+  if (!pages.has(targetId)) throw Error('Tab closed')
   page = tab(targetId)
   active = nextSend
   id = next
@@ -172,11 +175,33 @@ events.on('Target.targetDestroyed', ({ targetId }) => {
   if (!pages.delete(targetId) || !page) return
   if (targetId === closing) closing = undefined
   else if (targetId === page.targetId) {
-    const last = [...pages.keys()].at(-1)
-    if (last) void activate(last)
+    if (pages.size) void fallback(new Set())
     else void browser.close().finally(() => process.exit())
   } else emit({ changed: true })
 })
+// Missing, under a directory that really is inside the uploads root: wait.
+// Never wait outside it, so timing reveals nothing about other files.
+function syncing(file: string) {
+  try {
+    if (lstatSync(file, { throwIfNoEntry: false })) return false
+    let dir = dirname(file)
+    while (!lstatSync(dir, { throwIfNoEntry: false })) dir = dirname(dir)
+    const rel = relative(root, realpathSync(dir))
+    return !rel.startsWith('..') && !isAbsolute(rel)
+  } catch {
+    return false
+  }
+}
+// The active tab closed: attach to the newest remaining tab, trying each once.
+async function fallback(tried: Set<string>) {
+  const next = [...pages.keys()].findLast((k) => !tried.has(k))
+  if (!next) {
+    process.stderr.write('No remaining tab could be attached\n')
+    process.exit(1)
+  }
+  tried.add(next)
+  await activate(next).catch(() => fallback(tried))
+}
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
   filter: [{ type: 'page' }],
@@ -732,11 +757,17 @@ async function operate(a: DriverAction, human: boolean) {
   if (!('selector' in a)) throw Error('Unsupported')
   const backendNodeId = await target(send, a.selector)
   if (a.op === 'upload') {
+    const lexical = root && !isAbsolute(a.file) && join(root, a.file)
+    if (!lexical || relative(root, lexical).startsWith('..'))
+      throw new Refused('Invalid upload')
+    // A file staged elsewhere may still be syncing into the root.
+    for (let i = 0; i < 50 && syncing(lexical); i++)
+      await new Promise((r) => setTimeout(r, 100))
     let path = ''
     try {
-      path = realpathSync(join(root, a.file))
+      path = realpathSync(lexical)
     } catch {}
-    const rel = root && path && relative(root, path)
+    const rel = path && relative(root, path)
     if (
       !rel ||
       isAbsolute(a.file) ||
@@ -818,6 +849,7 @@ emit({
     'key',
   ],
 })
+browser.ready()
 for await (const line of createInterface({ input: process.stdin })) {
   const msg = JSON.parse(line)
   if (msg.stream !== undefined) {

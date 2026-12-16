@@ -36,7 +36,9 @@ export async function launch(
     output = child.stdio[4] as import('node:stream').Readable
   let serial = 0,
     buffer = '',
-    closing = false
+    closing = false,
+    // A cold start of a large profile on a busy machine can exceed 8 s.
+    limit = 25000
   function stop() {
     for (const entry of pending.values()) {
       clearTimeout(entry.timer)
@@ -78,8 +80,8 @@ export async function launch(
         if (closing || pending.size >= 64) return reject(Error('Unavailable'))
         const timer = setTimeout(() => {
           pending.delete(id)
-          reject(Error('CDP timeout'))
-        }, 8000)
+          reject(Error('CDP timeout: ' + method))
+        }, limit)
         pending.set(id, {
           resolve: (value) => resolve(value as Commands[M]['returnType']),
           reject,
@@ -98,6 +100,9 @@ export async function launch(
     session,
     events,
     attach,
+    ready() {
+      limit = 8000
+    },
     async newCDPSession(page: { targetId: string }) {
       const other = await attach(page.targetId)
       let receive: (data: { sessionId: number; data: string }) => void
