@@ -1,0 +1,141 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { WebSocketServer } from 'ws'
+import { serve } from './relay.js'
+import { client, mcp } from './client.js'
+
+// Stands in for ssh: commands run against REMOTE_HOME, -R forwards a Unix socket.
+const fakeSsh = `#!${process.execPath}
+import { spawnSync } from 'node:child_process'
+import { connect, createServer } from 'node:net'
+import { writeFileSync } from 'node:fs'
+const args = process.argv.slice(2), rest = []
+let forward, control
+for (let i = 0; i < args.length; i++) {
+  if (['-o', '-i'].includes(args[i])) i++
+  else if (args[i] === '-S') control = args[++i]
+  else if (args[i] === '-R') forward = args[++i]
+  else if (!args[i].startsWith('-')) rest.push(args[i])
+}
+if (forward) {
+  const [remote, local] = forward.split(':')
+  createServer((s) => s.pipe(connect(local)).pipe(s)).listen(remote, () =>
+    writeFileSync(control, ''),
+  )
+  process.on('SIGTERM', () => process.exit())
+} else {
+  const r = spawnSync('sh', ['-c', rest[1]], {
+    env: { ...process.env, HOME: process.env.REMOTE_HOME },
+    stdio: 'inherit',
+  })
+  process.exit(r.status ?? 1)
+}
+`
+
+function duplex(env: NodeJS.ProcessEnv, session: string) {
+  const cli = fileURLToPath(new URL('./cli.js', import.meta.url))
+  const child = spawn(
+    process.execPath,
+    [cli, 'duplex', '--session', session, '--ssh', 'desk'],
+    { env, stdio: ['ignore', 'ignore', 'pipe'] },
+  )
+  let err = ''
+  child.stderr.setEncoding('utf8').on('data', (d) => (err += d))
+  return {
+    child,
+    ready: async () => {
+      while (!err.includes('Remote agent command'))
+        await Promise.race([
+          once(child.stderr, 'data'),
+          once(child, 'exit').then(() => {
+            throw Error(err)
+          }),
+        ])
+      return err
+    },
+    exit: async () => {
+      await once(child, 'exit')
+      return err
+    },
+  }
+}
+
+test(
+  'duplex publishes a named identity, replaces its own stale socket and never a remote browser',
+  { timeout: 30000 },
+  async (t) => {
+    const root = mkdtempSync('/tmp/br-dx-')
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const [local, remote, bin] = ['l', 'r', 'b'].map((d) => join(root, d))
+    for (const d of [local, remote, bin]) mkdirSync(d)
+    writeFileSync(join(bin, 'ssh'), fakeSsh)
+    chmodSync(join(bin, 'ssh'), 0o755)
+    const env = {
+      ...process.env,
+      HOME: local,
+      REMOTE_HOME: remote,
+      PATH: bin + ':' + process.env.PATH,
+    }
+    mkdirSync(join(local, '.browser-relay', 'mac'), { recursive: true })
+    const stop = await serve(join(local, '.browser-relay', 'mac'))
+    t.after(stop)
+
+    // A tunnel that dropped left its socket and marker behind.
+    const named = join(remote, '.browser-relay', 'mac')
+    mkdirSync(named, { recursive: true })
+    writeFileSync(join(named, 'duplex'), '')
+    writeFileSync(join(named, 'agent.sock'), '')
+    const run = duplex(env, 'mac')
+    assert.match(await run.ready(), /browser-relay mcp --session mac\n/)
+    const c = await client(join(named, 'agent.sock'))
+    const status = await c.call({ op: 'status' })
+    assert.equal(status.identity, 'mac')
+    assert.equal(status.protocol, 1)
+    c.close()
+    run.child.kill('SIGTERM')
+    await run.exit()
+    assert.ok(!existsSync(named), 'the remote session is removed on exit')
+
+    // The remote host's own browser keeps its name.
+    const own = join(remote, '.browser-relay', 'jobs')
+    mkdirSync(join(own, 'profile'), { recursive: true })
+    mkdirSync(join(local, '.browser-relay', 'jobs'))
+    writeFileSync(join(local, '.browser-relay', 'jobs', 'agent.sock'), '')
+    const refused = duplex(env, 'jobs')
+    assert.match(await refused.exit(), /Could not reserve jobs/)
+    assert.ok(existsSync(join(own, 'profile')))
+  },
+)
+
+test('MCP refuses a browser host on another protocol', async (t) => {
+  const root = mkdtempSync('/tmp/br-pv-')
+  const path = join(root, 'agent.sock')
+  const http = createServer().listen(path)
+  const wss = new WebSocketServer({ server: http })
+  wss.on('connection', (ws) =>
+    ws.on('message', (raw) => {
+      const { id } = JSON.parse(raw.toString())
+      ws.send(JSON.stringify({ id, result: { protocol: 2, operations: [] } }))
+    }),
+  )
+  t.after(() => {
+    wss.close()
+    http.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  await once(http, 'listening')
+  await assert.rejects(mcp(path), /versions differ/)
+})

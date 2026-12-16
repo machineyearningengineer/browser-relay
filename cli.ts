@@ -98,8 +98,6 @@ async function main() {
     const { sessions } = await import('./sdk.js')
     return console.log(JSON.stringify(await sessions()))
   }
-  if ((cmd === 'serve' || v.passkeys) && v.session.startsWith('duplex-'))
-    throw Error('Reserved reverse session name')
   if (
     cmd === 'approve'
       ? !v.site || !process.stdin.isTTY || !process.stdout.isTTY || v.ssh
@@ -324,8 +322,15 @@ async function main() {
     if (reverse && !existsSync(path))
       throw Error('Start the local browser first')
     const remoteDir = '.browser-relay/' + v.session
+    // The remote session keeps this name, so the agent host can list and pin it.
+    // It may only replace an earlier duplex: never a browser of the remote host.
+    // A dropped tunnel leaves its socket behind, which would block the forward.
     const reserve = reverse
-      ? ' && mktemp -d "$HOME/.browser-relay/duplex-XXXXXXXX"'
+      ? ' && mkdir -p "$HOME/' +
+        remoteDir +
+        '" && cd "$HOME/' +
+        remoteDir +
+        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock && pwd'
       : ' && printf %s "$HOME/' + remoteDir + '"'
 
     const setup = spawnSync(
@@ -335,7 +340,13 @@ async function main() {
     )
     setup.stdout = setup.stdout?.trim()
     if (setup.status !== 0 || !/^\/[\w./-]+$/.test(setup.stdout))
-      throw Error('Could not resolve remote browser directory')
+      throw Error(
+        reverse
+          ? 'Could not reserve ' +
+              v.session +
+              ' on the remote host. Another browser may use that name.'
+          : 'Could not resolve remote browser directory',
+      )
     const remote = join(setup.stdout, role + '.sock')
     if (!reverse) path = join(tmp, 'relay.sock')
     const forward = reverse
@@ -358,18 +369,16 @@ async function main() {
     if (stopping || !existsSync(join(tmp, 'ctl')))
       throw Error('SSH forwarding failed')
     if (reverse) {
-      const name = setup.stdout.split('/').pop() ?? ''
-      if (!/^duplex-[a-zA-Z0-9]{8}$/.test(name))
-        throw Error('Bad remote session')
+      const name = v.session
       clean.push(() =>
         spawnSync(
           'ssh',
           [
             ...opts,
             v.ssh!,
-            'cd "$HOME/.browser-relay/' +
-              name +
-              '" && rm -f agent.sock && cd .. && rmdir ' +
+            'cd "$HOME/' +
+              remoteDir +
+              '" && rm -f agent.sock duplex && cd .. && rmdir ' +
               name,
           ],
           { timeout: 5000 },
