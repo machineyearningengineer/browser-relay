@@ -295,6 +295,10 @@ function connect() {
         else countdown()
       } else $('#notice').textContent = 'Hand back manually when ready.'
     }
+    if (active && typeof msg.result?.copied === 'string')
+      navigator.clipboard
+        .writeText(msg.result.copied)
+        .catch(() => ($('#feedback').textContent = 'Copy did not reach your clipboard.'))
     if (msg.error) {
       $('#stage').removeAttribute('data-pending')
       forget()
@@ -413,8 +417,11 @@ canvas.onwheel = (e) => {
   }
 }
 let escaped = -Infinity
+const mac = /Mac|iP/.test(navigator.platform)
 canvas.onkeydown = (e) => {
-  if (!active || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return
+  if (!active || e.isComposing) return
+  // Paste stays with the browser: its paste event carries the clipboard text.
+  if ((mac ? e.metaKey : e.ctrlKey) && e.code === 'KeyV') return
   e.preventDefault()
   // Keys, Tab included, go to the page; Escape twice leaves it for the controls.
   // A held key repeats; only a second press counts.
@@ -422,8 +429,11 @@ canvas.onkeydown = (e) => {
     if (e.timeStamp - escaped < 600) return $('#control').focus()
     escaped = e.timeStamp
   }
-  if (e.key.length === 1) send('text', { text: e.key })
-  else if (!['Shift', 'CapsLock'].includes(e.key)) send('key', { key: e.key })
+  if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Dead', 'Process', 'Unidentified'].includes(e.key))
+    return
+  const modifiers =
+    +e.altKey | (+e.ctrlKey << 1) | (+e.metaKey << 2) | (+e.shiftKey << 3)
+  send('key', { key: e.key, code: e.code, modifiers, mac })
 }
 canvas.onpaste = (e) => {
   if (active) {

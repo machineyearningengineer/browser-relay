@@ -45,7 +45,7 @@ export type DriverAction =
   | { op: 'check_resume'; final?: boolean }
   | { op: 'tab' | 'close'; index: number }
   | { op: 'goto'; url: string }
-  | { op: 'key'; key: string }
+  | { op: 'key'; key: string; code?: string; modifiers?: number; mac?: boolean }
   | { op: 'text'; text: string }
   | { op: 'scroll'; dx?: number; dy: number }
   | { op: 'point'; x: number; y: number }

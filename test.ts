@@ -67,6 +67,17 @@ test(
     const mobile = await browser.newPage()
     await mobile.setViewport({ width: 390, height: 844 })
     mobile.setDefaultTimeout(5000)
+    // This viewer claims the other platform, so Cmd and Ctrl must be translated.
+    const viewerMac = process.platform !== 'darwin'
+    await page.evaluateOnNewDocument((mac) => {
+      Object.defineProperty(navigator, 'platform', {
+        get: () => (mac ? 'MacIntel' : 'Win32'),
+      })
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async (t: string) => void ((window as any).copied = t) },
+      })
+    }, viewerMac)
+    const primary = { modifiers: viewerMac ? 4 : 2 }
     for (const p of [page, mobile]) {
       await p.goto('file://' + ui.file)
       await p.waitForSelector('#shade', { hidden: true })
@@ -109,7 +120,7 @@ test(
     // Escape twice leaves the page for the controls under it.
     await page.evaluate(() => document.querySelector('canvas')!.focus())
     // Holding Escape repeats the key; that is still one press.
-    await page.keyboard.press('Escape', 3)
+    await page.keyboard.press('Escape', { repeats: 3 })
     assert.equal(await page.evaluate(() => document.activeElement!.tagName), 'CANVAS')
     await delay(600)
     await page.keyboard.press('Escape')
@@ -124,7 +135,16 @@ test(
       area.x + area.width * 0.39,
       area.y + area.height * 0.55,
     )
-    await page.keyboard.type(' Chen')
+    // Shortcuts reach the page: select all, type over it, then copy it back.
+    await page.keyboard.press('a', primary)
+    await page.keyboard.type('Sam Chen')
+    await page.keyboard.press('a', primary)
+    await page.keyboard.press('c', primary)
+    await until(
+      () => page.evaluate(() => (window as any).copied === 'Sam Chen'),
+      'copied text',
+      5000,
+    )
     await page.mouse.click(
       area.x + area.width * 0.25,
       area.y + area.height * 0.65,
@@ -200,7 +220,8 @@ test(
       c.call({ op: 'click', epoch: fresh, selector: 'button' }),
     )
     const data = await second.call({ op: 'inspect', epoch: fresh })
-    assert.match(data.tree, /Chen/)
+    assert.match(data.tree, /Sam Chen/)
+    assert.doesNotMatch(data.tree, /Alex/)
     assert.match(data.tree, /Sent/)
     assert.equal(sends, 1)
     await second.call({ op: 'handoff', epoch: fresh })
