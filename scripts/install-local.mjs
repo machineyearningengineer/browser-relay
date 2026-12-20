@@ -4,7 +4,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -78,10 +78,11 @@ function layout(home) {
   if (!st) return {}
   if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`${home} is not a real directory. Point BROWSER_RELAY_HOME at a real directory`)
   const names = readdirSync(home)
-  if (names.some(name => !MANAGED.includes(name))) {
+  const extra = names.filter(name => !MANAGED.includes(name))
+  if (extra.length) {
     if (!names.includes('versions') && isPackage(home))
-      throw new Error(`${home} holds an install from before versions/. Remove it, then install again: session data lives in ~/.browser-relay and stays`)
-    throw new Error(`${home} holds files that are not a Browser Relay install. Set BROWSER_RELAY_HOME to a new or empty directory`)
+      throw new Error(`${home} holds an install from before versions/. Move it away, then install again (docs/INSTALL.md); sessions in ~/.browser-relay stay`)
+    throw new Error(`${home} holds ${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ', …' : ''}, so it is not a Browser Relay install. Move those away, or set BROWSER_RELAY_HOME to a new or empty directory`)
   }
   const versions = join(home, 'versions')
   const vst = lstat(versions)
@@ -89,7 +90,7 @@ function layout(home) {
   if (vst) {
     const entries = readdirSync(versions)
     if (entries.length && !entries.some(name => isPackage(join(versions, name))))
-      throw new Error(`${home} holds files that are not a Browser Relay install. Set BROWSER_RELAY_HOME to a new or empty directory`)
+      throw new Error(`${versions} holds no Browser Relay version, so it is not a Browser Relay install. Set BROWSER_RELAY_HOME to a new or empty directory`)
   }
   return { current: linkVersion(home, join(home, 'current'), ['']), previous: linkVersion(home, join(home, 'previous'), ['']) }
 }
@@ -163,10 +164,14 @@ function publishLocked({ home, bin, name, build, restore, listProcesses, check, 
     const now = lstat(path)
     if (seen === undefined ? now : !now?.isSymbolicLink() || readlinkSync(path) !== seen)
       throw new Error(`${path} changed while installing. Run the install again`)
+    // Undoing checks the link still holds what this run wrote; anything else is kept.
+    const ours = () => {
+      if (to ? target(path) !== to : lstat(path)) throw new Error(`${path} changed after the switch; kept it`)
+    }
     if (seen === undefined) {
       if (!to) return
       symlinkSync(to, path)
-      undo.push(() => { if (target(path) === to) rmSync(path) })
+      undo.push(() => { ours(); rmSync(path) })
       return
     }
     // A copy of the replaced link exists before anything changes, so undoing is a rename.
@@ -177,7 +182,7 @@ function publishLocked({ home, bin, name, build, restore, listProcesses, check, 
       made.push(next)
       renameSync(next, path)
     } else rmSync(path)
-    undo.push(() => renameSync(backup, path))
+    undo.push(() => { ours(); renameSync(backup, path) })
   }
 
   try {
@@ -201,14 +206,15 @@ function publishLocked({ home, bin, name, build, restore, listProcesses, check, 
     verify(binLink)
     undo.length = 0
 
-    const older = readdirSync(versions).filter(entry => ![dest, keep].includes(join(versions, entry))).sort()
-    // Read-only and best effort, and only process ids are reported: anything started before
-    // this install from its tree or bin link runs older code.
+    const older = readdirSync(versions).filter(entry => ![dest, keep].includes(join(versions, entry)) && isPackage(join(versions, entry))).sort()
+    // Read-only and best effort, and only process ids are reported: a Browser Relay command
+    // or a Node or shell running one, started from an older tree or the bin link.
     let stale = []
-    if (fresh) {
+    if (active !== dest) {
       try {
-        const ours = arg => arg === binLink || ((arg.startsWith(versions + sep) || arg.startsWith(current + sep)) && !arg.startsWith(dest + sep))
-        stale = listProcesses().map(line => line.trim().split(/\s+/)).filter(([pid, ...args]) => /^\d+$/.test(pid) && args.slice(0, 2).some(ours)).map(([pid]) => Number(pid))
+        const old = arg => arg === binLink || ((arg.startsWith(versions + sep) || arg.startsWith(current + sep)) && !arg.startsWith(dest + sep))
+        const runs = ([exe, script = '']) => old(exe) || (RUNTIMES.includes(basename(exe)) && old(script))
+        stale = listProcesses().map(line => line.trim().split(/\s+/)).filter(([pid, ...args]) => /^\d+$/.test(pid) && runs(args)).map(([pid]) => Number(pid))
       } catch {}
     }
     return { dest, stale, older }
@@ -227,6 +233,8 @@ function publishLocked({ home, bin, name, build, restore, listProcesses, check, 
     try { rmdirSync(stage) } catch { console.error(`Kept ${stage}`) }
   }
 }
+
+const RUNTIMES = ['node', 'sh', 'bash', 'dash', 'zsh']
 
 function psLines() {
   return execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n').map(line => line.trim()).filter(Boolean)
@@ -255,7 +263,12 @@ function main() {
       name: release,
       build: stage => renameSync(source, stage),
       restore: stage => renameSync(stage, source),
-      check: dir => checkRelease(dir, release, files),
+      // A version already installed is reused only if it still matches this release file for
+      // file. When the release is new, build has moved it, so there is nothing to compare.
+      check: dir => {
+        checkRelease(dir, release, files)
+        if (lstat(source)) sameFiles(dir, source, files)
+      },
       verify: command => runVersion(command, release),
       before: () => {
         refuseForeign(home, bin)
@@ -325,6 +338,12 @@ export function checkRelease(dir, release, files) {
   if (release !== undefined && version !== release) throw new Error(`${dir} does not hold ${release}. Remove it, then install again`)
 }
 
+export function sameFiles(dir, source, files) {
+  for (const file of files)
+    if (!readFileSync(join(dir, file)).equals(readFileSync(join(source, file))))
+      throw new Error(`${dir}/${file} differs from the release. Remove ${dir}, then install again`)
+}
+
 // The bin link must be one this installer made, or absent.
 export function refuseForeign(home, bin) {
   linkVersion(home, join(bin, 'browser-relay'), BIN_SUFFIXES)
@@ -353,7 +372,8 @@ export function refuseDowngrade(home, release) {
 function report(name, dest, bin, stale, older) {
   console.log(`installed ${name} at ${dest}`)
   console.log(`bin: ${join(bin, 'browser-relay')}`)
-  if (older.length) console.log(`Older versions you can remove from ${dirname(dest)}: ${older.join(', ')}`)
+  if (older.length)
+    console.log(`Older versions in ${dirname(dest)}: ${older.join(', ')}. Remove one only when no other link or running process uses it`)
   if (stale.length)
     console.log(`Started before this update, still on older code (not stopped; a supervised serve switches once idle, restart the rest): pid ${stale.join(', ')}`)
 }

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 const lstat = path => { try { return lstatSync(path) } catch { return undefined } }
-import { MARK, checkRelease, publish, refuseDowngrade, refuseForeign } from './install-local.mjs'
+import { MARK, checkRelease, publish, refuseDowngrade, refuseForeign, sameFiles } from './install-local.mjs'
 
 // A stub build writes the files the real package step produces; no npm or cargo runs.
 const stub = (dest, version = '0.1.0') => {
@@ -88,9 +88,14 @@ test('reports the ids of processes started before the update, without touching t
       `104 node ${join(env.home, 'versions', 'b', 'dist', 'cli.js')} serve`,
       '105 node /elsewhere/other.js',
       `106 node /elsewhere/other.js --token=secret ${join(env.home, 'versions', 'a', 'dist', 'cli.js')}`,
+      `107 vim ${join(env.home, 'versions', 'a', 'dist', 'cli.js')}`,
+      `108 ${join(env.home, 'versions', 'a', 'bin', 'node')} ${join(env.home, 'versions', 'a', 'dist', 'cli.js')} serve`,
     ]
     const { stale } = install(env, 'b', { listProcesses: () => running })
-    assert.deepEqual(stale, [101, 102, 103])
+    assert.deepEqual(stale, [101, 102, 103, 108])
+    // Switching back to a version already installed checks too.
+    const back = install(env, 'a', { listProcesses: () => [`109 node ${join(env.home, 'versions', 'b', 'dist', 'cli.js')}`] })
+    assert.deepEqual(back.stale, [109])
   } finally { env.cleanup() }
 })
 
@@ -211,7 +216,8 @@ test('nothing in versions/ is removed, nor a sibling staging directory', () => {
     mkdirSync(`${env.home}.staging-c`)
     writeFileSync(join(`${env.home}.staging-c`, 'keep'), '')
     install(env, 'b')
-    install(env, 'c')
+    const { older } = install(env, 'c')
+    assert.deepEqual(older, ['a'])
     assert.deepEqual(versions(env), ['a', 'b', 'c', 'notes'])
     assert.ok(existsSync(join(`${env.home}.staging-c`, 'keep')))
   } finally { env.cleanup() }
@@ -459,5 +465,28 @@ test('a marked version whose version cannot be read blocks the release installer
     assert.throws(() => refuseDowngrade(env.home, '0.4.0'), /Cannot read .*0\.9\.0.*Remove/)
     writeFileSync(join(newer, 'package.json'), JSON.stringify({ name: 'browser-relay', version: '0.9.0' }))
     assert.throws(() => refuseDowngrade(env.home, '0.4.0'), /from 0.9.0 to 0.4.0/)
+  } finally { env.cleanup() }
+})
+
+test('undoing never replaces a file another tool put at a link after the switch', () => {
+  const env = sandbox()
+  const binLink = join(env.bin, 'browser-relay')
+  try {
+    install(env, 'a')
+    const verify = () => { rmSync(binLink); writeFileSync(binLink, 'theirs'); throw new Error('does not run') }
+    assert.throws(() => install(env, 'b', { verify }), /Could not undo everything.*changed after the switch/)
+    assert.equal(readFileSync(binLink, 'utf8'), 'theirs')
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'a'))
+  } finally { env.cleanup() }
+})
+
+test('a version already installed must match the release file for file', () => {
+  const env = sandbox()
+  try {
+    const [a, b] = [join(env.temp, 'a'), join(env.temp, 'b')]
+    for (const dir of [a, b]) { mkdirSync(join(dir, 'bin'), { recursive: true }); writeFileSync(join(dir, 'bin', 'core'), 'binary') }
+    sameFiles(a, b, ['bin/core'])
+    writeFileSync(join(a, 'bin', 'core'), '')
+    assert.throws(() => sameFiles(a, b, ['bin/core']), /bin\/core differs from the release/)
   } finally { env.cleanup() }
 })

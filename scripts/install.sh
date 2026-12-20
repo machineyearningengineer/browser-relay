@@ -15,9 +15,6 @@ REPO=machineyearningengineer/browser-relay
 VERSION=${BROWSER_RELAY_VERSION:-latest}
 ROOT=${BROWSER_RELAY_HOME:-$HOME/.local/share/browser-relay}
 BIN_DIR=${BIN_DIR:-$HOME/.local/bin}
-# Absolute, so the links the installer writes do not depend on where this ran.
-case $ROOT in /*) ;; *) ROOT=$PWD/$ROOT ;; esac
-case $BIN_DIR in /*) ;; *) BIN_DIR=$PWD/$BIN_DIR ;; esac
 
 fail() {
   echo "$*" >&2
@@ -44,13 +41,18 @@ case "$(uname -s)-$(uname -m)" in
 esac
 ARCHIVE=browser-relay-$PLATFORM.tar.gz
 
+# Physical paths, as the kernel resolves them, so this script and the installer agree.
+case $(basename "$ROOT") in . | ..) fail "Set BROWSER_RELAY_HOME to a directory name, not . or .." ;; esac
+mkdir -p "$(dirname "$ROOT")" "$BIN_DIR"
+ROOT=$(CDPATH= cd -- "$(dirname "$ROOT")" && pwd -P)/$(basename "$ROOT")
+BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd -P)
+
 # Fail fast before downloading. install-local.mjs checks the link itself under the install
-# lock, along with the downgrade check.
+# lock, along with the downgrade check, and runs the installed command before it finishes.
 if [ -e "$BIN_DIR/browser-relay" ] && [ ! -L "$BIN_DIR/browser-relay" ]; then
   fail "$BIN_DIR/browser-relay is not a link this installer made. Move it away first"
 fi
 
-mkdir -p "$(dirname "$ROOT")" "$BIN_DIR"
 # Stage beside the install so the final rename stays on one filesystem.
 TMP=$(mktemp -d "$(dirname "$ROOT")/.browser-relay-install.XXXXXXXX")
 trap 'rm -rf "$TMP"' EXIT INT TERM
@@ -89,7 +91,6 @@ if [ "$VERSION" != latest ] && [ "$VERSION" != "$release" ]; then
 fi
 
 BROWSER_RELAY_HOME=$ROOT BIN_DIR=$BIN_DIR "$pkg/bin/node" "$pkg/scripts/install-local.mjs" --from "$pkg" --name "$release"
-[ "$("$BIN_DIR/browser-relay" --version)" = "browser-relay $release" ] || fail "The installed command does not run"
 case ":$PATH:" in
   *":$BIN_DIR:"*) echo "Next: browser-relay serve" ;;
   *) echo "Add $BIN_DIR to your PATH, then run: browser-relay serve" ;;
