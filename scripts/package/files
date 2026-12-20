@@ -4,6 +4,7 @@ package.json
 package-lock.json
 LICENSE
 scripts/install-local.mjs
+scripts/package/files
 dist/viewer.html
 dist/auth/approval.js
 dist/auth/client.js
