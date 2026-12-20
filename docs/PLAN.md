@@ -269,22 +269,24 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   Auth (HTTP message signatures, Cloudflare signed agents) to be let in as a
   declared agent instead of hiding. Off by default; needs the operator's own
   registration with Cloudflare.
-- **CAPTCHA (D8).** In order:
-  1. avoid challenges: proxy and fingerprint hygiene above, or a signed
-     agent;
-  2. click checkbox challenges (Turnstile, reCAPTCHA v2) with real input,
-     on by default;
-  3. a vendor solver plug-in (CapSolver, 2Captcha or similar), **off by
-     default**; adding a vendor key turns it on. It runs isolated from the
-     agent, sends the vendor only the challenge (never cookies or page
-     text), counts cost against latch's cap when latch is present, never
-     retries on its own, and is locked off in a strict install;
-  4. the person in the viewer (shipped).
-  Relay enforces the setting on cloud backends too: Browserbase solves by
-  default, Kernel does not, and Browser Use's current feature page does not
-  list Turnstile. We promise no solve rate, for the vendor or for a vision
-  model. We don't build a puzzle solver: vendors already chase that target.
-  For comparison, OpenAI's Operator hands CAPTCHAs to the person.
+- **CAPTCHA (D8): our own, no external services.** In order, steps 1-3 on
+  by default:
+  1. **Avoid.** Proxy and fingerprint hygiene above, or a signed agent.
+     Most checks never show a puzzle to a browser that looks real.
+  2. **Click.** Relay detects checkbox challenges (Turnstile, reCAPTCHA v2,
+     hCaptcha) and clicks them with real input inside the challenge frame.
+  3. **Agent tries.** For a puzzle, `browser_status` reports the challenge
+     and Relay returns a screenshot cropped to it; the agent's own model
+     picks tiles or drags with ordinary input. Two attempts, then step 4,
+     so a looping agent cannot lock the account out. No keys, no third
+     party; the cost is the agent's own tokens.
+  4. **The person** takes over in the viewer (shipped: Take over, Return
+     control, `browser_handoff`), through the one inbox when latch is
+     present.
+  `strict` skips steps 2 and 3. On cloud backends the provider's built-in
+  solving is off unless the person turns it on for that backend (Browserbase
+  solves by default). We promise no solve rate. For comparison, OpenAI's
+  Operator hands CAPTCHAs to the person.
 
 ### R10. Passkeys (D6)
 
@@ -332,7 +334,8 @@ The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
    (lane A).
 2. R3 and the built-in half of R4.
 3. Seam client (R4) once SEAM.md v1 has schemas and fixtures.
-4. R6 and R9 (proxy and fingerprint hygiene first; CAPTCHA plug-in last).
+4. R6 and R9 (proxy and fingerprint hygiene first, then CAPTCHA steps 2
+   and 3).
 5. R10: password manager in the profile first; agent passkey (opt-in)
    after C0 and C4; the forwarding spike any time.
 6. R5 last, after P5.
@@ -361,5 +364,5 @@ code. Hand lane B any change the model shows is needed.
 - Claiming guaranteed purchase approval for sites without an adapter.
 - Forwarding WebAuthn outside Chrome's remote-desktop policy path (R10).
 - A Chromium fork for stealth (D9); attach a cloud browser instead.
-- An in-house CAPTCHA solver (D8).
+- External CAPTCHA-solving services such as CapSolver or 2Captcha (D8).
 - Running a browser fleet; Relay attaches to one.
