@@ -50,9 +50,10 @@ keys and OAuth for the same agent.
   `mac-chrome` and a pin to a sleeping host fails closed. Still open: the real
   host pin and a real run through the agent host's own `servers.json`.
 - Open: #33 generated passwords the agent never sees; #15 approval test
-  flake, which now fails CI on `main` (run 49781529394) and on this plan's
-  PR (run 50649366675): the HTTPS approval fixture never reaches "Signed
-  in". Lane J owns it.
+  flake, which fails CI intermittently on `main` (run 49781529394) and on
+  this plan's PR (run 50649366675; a later run passed): the HTTPS approval
+  fixture never reaches "Signed in". Lane J owns it; until it lands, this
+  known failure does not block other Relay PRs (LANES.md).
 - A default session already exists (`cli.ts:22`); sessions split their
   profile into `profile` and `native-profile` (`cdp.ts:110`).
 - Browser choice can still fall back to the headless shell on a desktop
