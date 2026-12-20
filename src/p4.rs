@@ -611,6 +611,9 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
     let mut count = 0;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
+        if !path.to_string_lossy().ends_with(".itf.json") {
+            continue;
+        }
         let trace: itf::Trace<itf::Value> = serde_json::from_str(&fs::read_to_string(&path)?)?;
         let mut p4 = P4::default();
         for (n, state) in trace.states.into_iter().enumerate() {
