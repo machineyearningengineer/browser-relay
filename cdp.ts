@@ -16,6 +16,7 @@ import type { DriverAction } from './protocol.js'
 import { launch, navigate } from './pipe.js'
 import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
+import { profile } from './layout.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -63,6 +64,8 @@ const shell =
     '/usr/bin/chromium-headless-shell',
   ].find(existsSync)
 const marker = join(dir, 'engine')
+// One profile per Identity; refuses a browser that does not own it.
+const profileDir = profile(dir, native)
 let engine = process.env.BROWSER_RELAY_ENGINE || 'auto'
 if (native) engine = 'chrome'
 else if (executablePath) engine = 'custom'
@@ -107,7 +110,7 @@ requireThat(
 )
 const browser = await launch(
   realpathSync(binary),
-  join(dir, native ? 'native-profile' : 'profile'),
+  profileDir,
   native || headed,
 )
 if (engine === 'shell' || engine === 'full') {

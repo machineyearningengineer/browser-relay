@@ -15,6 +15,7 @@ import { spawnSync, spawn } from 'node:child_process'
 import { client, mcp } from './client.js'
 import { viewer } from './view.js'
 import { serve, executable } from './relay.js'
+import { checkName } from './layout.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -62,8 +63,7 @@ async function main() {
     return console.log(
       'browser-relay serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
     )
-  if (!/^[a-zA-Z0-9_-]{1,48}$/.test(v.session))
-    throw Error('Invalid session name')
+  checkName(v.session)
   if (
     ![
       'serve',

@@ -4,9 +4,10 @@ import type { Result, Purpose, Status } from './protocol.js'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { client } from './client.js'
+import { checkName, validName } from './layout.js'
 
 export async function connect(name = 'default') {
-  if (!/^[A-Za-z0-9_-]{1,48}$/.test(name)) throw Error('Invalid session')
+  checkName(name)
   const c = await client(join(homedir(), '.browser-relay', name, 'agent.sock'))
   const status = () => c.call({ op: 'status' })
   return {
@@ -132,7 +133,7 @@ export async function sessions() {
     engine: string
   }[] = []
   const dirs = entries.filter(
-    (d) => d.isDirectory() && /^[A-Za-z0-9_-]{1,48}$/.test(d.name),
+    (d) => d.isDirectory() && validName(d.name),
   )
   for (let i = 0; i < dirs.length; i += 8) {
     await Promise.all(

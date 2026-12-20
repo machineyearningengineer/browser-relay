@@ -10,6 +10,7 @@ import { once } from 'node:events'
 
 import type { Socket, Server, ListenOptions } from 'node:net'
 import { TLSSocket } from 'node:tls'
+import { validName } from './layout.js'
 interface Route {
   dir: string
   host: string
@@ -74,7 +75,7 @@ function settings(
     !Number.isInteger(port) ||
     port < 1 ||
     port > 65535 ||
-    !/^[a-zA-Z0-9_-]{1,48}$/.test(session) ||
+    !validName(session) ||
     !['agent', 'viewer', 'approval'].includes(role)
   )
     throw Error('Expected private IPv4, port, session and role')
