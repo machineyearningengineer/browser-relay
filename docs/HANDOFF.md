@@ -64,7 +64,11 @@ browser-relay view --session demo --pair-origin https://viewer.example.internal 
 
 Use the exact origin with no trailing slash. A private VPN HTTPS proxy such as [Tailscale Serve](https://tailscale.com/kb/1312/serve) can provide this route. Network setup is separate. The relay binds loopback only.
 
-In the desktop viewer, click the phone icon (**Pair device**) and scan the private QR within 60 seconds. The fragment carries a single-use invite. The paired browser keeps a session key in session storage. Re-pairing revokes the old device. **Revoke access** or stop the viewer to disconnect it. Do not share a screenshot of a QR. Only one paired device is supported per viewer process. A second device must take control before it can act.
+In the desktop viewer, click the phone icon (**Pair device**) and scan the private QR within 60 seconds. Or run `browser-relay pair --session demo` on the host: it prints a QR and a link that work once within 15 minutes, using the origin `browser-relay up` set up or `--pair-origin`. The fragment carries a single-use invite. Do not share a screenshot of a QR or the link.
+
+Several devices can be paired at once, each with its own key. A paired browser keeps its key in local storage, so it stays paired across visits. The host keeps only hashes of keys and invites, in `~/.browser-relay/<session>/devices.json`. A second device must take control before it can act.
+
+To revoke a device, for example a lost phone: open the device list from the phone icon on the host viewer or any paired device, and click **Revoke**. Or on the host run `browser-relay devices --session demo` and `browser-relay revoke --session demo --device ID` (`--device all` revokes every device and pending invite). A revoked device is disconnected within seconds. Then pair a new device the same way.
 
 ## Passkeys
 

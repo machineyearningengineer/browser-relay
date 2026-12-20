@@ -441,6 +441,21 @@
     dialog button {
       display: inline-flex;
     }
+    dialog img:not([src]) {
+      display: none;
+    }
+    #devices {
+      list-style: none;
+      padding: 0;
+      text-align: left;
+    }
+    #devices li {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      margin: 4px 0;
+    }
     [popover]:not(:popover-open) {
       display: none;
     }
@@ -582,10 +597,11 @@
       ><button id="resume">Hand back now</button>
     </div>
     <dialog>
-      <p>Scan on a trusted device within 60 seconds.</p>
+      <p id="scan" hidden>Scan on a trusted device within 60 seconds.</p>
       <img width="280" height="280" alt="Private pairing code" />
-      <p>Pairing a new device revokes the previous one.</p>
-      <button id="revoke">Revoke access</button>
+      <p>Paired devices</p>
+      <ul id="devices"></ul>
+      <button id="revoke" hidden>Revoke all</button>
       <button id="dismiss">Done</button>
     </dialog>
     <div id="navigation" popover>
@@ -622,8 +638,8 @@
         aria-describedby="keys"
       ></canvas>
       <p id="keys" hidden>
-        While you have control, keys go to the page. Press Escape twice to
-        reach Return control.
+        While you have control, keys go to the page. Press Escape twice to reach
+        Return control.
       </p>
       <div id="shade">Connecting to the browser…</div>
       <div id="bar">
@@ -653,5 +669,7 @@
       /><button>Insert</button><button type="button" id="enter">Enter</button>
     </form>
   </main>
-  <script type="module"><!--viewer--></script>
+  <script type="module">
+    <!--viewer-->
+  </script>
 </html>

@@ -16,8 +16,11 @@ const $ = <S extends string>(s: S) =>
     document.querySelector(s) as ElementFor<S>,
   canvas = $('canvas'),
   ctx = canvas.getContext('2d')!
-let secret = location.hash.slice(1) || sessionStorage.relay
+// A paired device keeps its token in localStorage, so it stays paired across visits.
+let secret =
+  location.hash.slice(1) || sessionStorage.relay || localStorage.relay
 if (secret) sessionStorage.relay = secret
+let local = false
 history.replaceState(null, '', '/')
 let ws: WebSocket,
   session: Partial<import('./protocol.js').Status> & { mine?: boolean } = {},
@@ -224,6 +227,7 @@ function connect() {
     $('#shade').textContent = 'Connection lost. Reconnecting…'
 
     if (event.code === 4003) {
+      if (localStorage.relay === secret) delete localStorage.relay
       $('#shade').textContent =
         'Invite expired or revoked. Pair this device again.'
       return
@@ -244,11 +248,38 @@ function connect() {
       return
     }
     const msg = JSON.parse(data.toString())
-    if (msg.pairing) $('#pair').hidden = false
-    if (msg.paired) sessionStorage.relay = secret = msg.paired
+    if (msg.pairing) local = true
+    if (msg.pairing || msg.device) $('#pair').hidden = false
+    if (msg.paired)
+      sessionStorage.relay = localStorage.relay = secret = msg.paired
+    if (msg.error) $('#feedback').textContent = msg.error
+    if (msg.devices) {
+      $('#devices').replaceChildren(
+        ...msg.devices.map(
+          (d: { id: string; label: string; paired: number }) => {
+            const item = document.createElement('li'),
+              name = document.createElement('span'),
+              revoke = document.createElement('button')
+            name.textContent =
+              d.label +
+              (d.id === msg.you ? ' (this device)' : '') +
+              ' · ' +
+              new Date(d.paired).toLocaleDateString()
+            revoke.textContent = 'Revoke'
+            revoke.onclick = () => ws.send('revoke ' + d.id)
+            item.append(name, revoke)
+            return item
+          },
+        ),
+      )
+      if (!msg.devices.length) $('#devices').textContent = 'None'
+      $('#revoke').hidden = !local
+      if (!$('dialog').open) $('dialog').showModal()
+    }
     if (msg.qr) {
       $('dialog img').src = msg.qr
-      $('dialog').showModal()
+      $('#scan').hidden = false
+      if (!$('dialog').open) $('dialog').showModal()
       setTimeout(() => {
         if ($('dialog img').src === msg.qr) $('dialog').close()
       }, 60000)
@@ -298,7 +329,10 @@ function connect() {
     if (active && typeof msg.result?.copied === 'string')
       navigator.clipboard
         .writeText(msg.result.copied)
-        .catch(() => ($('#feedback').textContent = 'Copy did not reach your clipboard.'))
+        .catch(
+          () =>
+            ($('#feedback').textContent = 'Copy did not reach your clipboard.'),
+        )
     if (msg.error) {
       $('#stage').removeAttribute('data-pending')
       forget()
@@ -331,13 +365,13 @@ function connect() {
     }
   }
 }
-$('#pair').onclick = () => ws.send('pair')
-$('#revoke').onclick = () => {
-  ws.send('revoke')
-  $('dialog').close()
-}
+$('#pair').onclick = () => ws.send(local ? 'pair' : 'devices')
+$('#revoke').onclick = () => ws.send('revoke')
 $('#dismiss').onclick = () => $('dialog').close()
-$('dialog').onclose = () => $('dialog img').removeAttribute('src')
+$('dialog').onclose = () => {
+  $('dialog img').removeAttribute('src')
+  $('#scan').hidden = true
+}
 $('#control').onclick = () => {
   $('#feedback').textContent = ''
   send(session.mine ? 'release' : 'take')
@@ -429,7 +463,18 @@ canvas.onkeydown = (e) => {
     if (e.timeStamp - escaped < 600) return $('#control').focus()
     escaped = e.timeStamp
   }
-  if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Dead', 'Process', 'Unidentified'].includes(e.key))
+  if (
+    [
+      'Shift',
+      'Control',
+      'Alt',
+      'Meta',
+      'CapsLock',
+      'Dead',
+      'Process',
+      'Unidentified',
+    ].includes(e.key)
+  )
     return
   const modifiers =
     +e.altKey | (+e.ctrlKey << 1) | (+e.metaKey << 2) | (+e.shiftKey << 3)

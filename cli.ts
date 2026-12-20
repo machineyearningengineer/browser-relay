@@ -32,6 +32,7 @@ const { positionals, values: v } = parseArgs({
     ssh: { type: 'string' },
     identity: { type: 'string' },
     'pair-origin': { type: 'string' },
+    device: { type: 'string' },
     port: { type: 'string' },
     'exit-on-close': { type: 'boolean' },
     'viewer-socket': { type: 'string' },
@@ -62,7 +63,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
+      'browser-relay up|down|doctor|pair|devices|revoke|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all]',
     )
   checkName(v.session)
   if (
@@ -70,6 +71,9 @@ async function main() {
       'up',
       'down',
       'doctor',
+      'pair',
+      'devices',
+      'revoke',
       'serve',
       'list',
       'terminal',
@@ -121,6 +125,50 @@ async function main() {
     for (const c of checks) console.log(c.level.padEnd(5) + c.text)
     if (checks.some((c) => c.level === 'fail')) process.exitCode = 1
     return
+  }
+  if (cmd === 'pair' || cmd === 'devices' || cmd === 'revoke') {
+    const allowed = {
+      pair: ['session', 'pair-origin'],
+      devices: ['session'],
+      revoke: ['session', 'device'],
+    }[cmd]
+    if (
+      Object.keys(v).some((k) => !allowed.includes(k)) ||
+      (cmd === 'revoke' && !/^([0-9a-f]{8}|all)$/.test(v.device ?? ''))
+    )
+      throw Error(
+        'Use pair [--pair-origin HTTPS_ORIGIN], devices, or revoke --device ID|all',
+      )
+    const dir = join(homedir(), '.browser-relay', v.session)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
+    const store = deviceStore(dir)
+    if (cmd === 'devices') {
+      for (const d of store.list())
+        console.log(
+          d.id +
+            '  ' +
+            d.label +
+            '  paired ' +
+            new Date(d.paired).toISOString(),
+        )
+      return
+    }
+    if (cmd === 'revoke') {
+      const n = store.revoke(v.device === 'all' ? undefined : v.device)
+      if (!n && v.device !== 'all') throw Error('No device ' + v.device)
+      return console.log(
+        `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`,
+      )
+    }
+    const origin = pairOrigin(dir, v['pair-origin'])
+    const url = origin + '/#' + store.invite(CLI_INVITE)
+    const { default: qr } = await import('qrcode')
+    console.log(await qr.toString(url, { type: 'terminal', small: true }))
+    return console.log(
+      url +
+        '\nScan or open this once on the device to pair, within 15 minutes. Anyone with it can pair, so keep it private.',
+    )
   }
   if (
     cmd === 'approve'
@@ -435,6 +483,7 @@ async function main() {
     const ui = await viewer(path, v['exit-on-close'] ? stop : undefined, {
       origin: v['pair-origin'],
       port: network ? 0 : Number(v.port || 0),
+      devices: v['pair-origin'] ? dir : undefined,
     })
     clean.push(ui.close)
     if (v['no-open']) console.log(ui.file)
