@@ -15,6 +15,9 @@ REPO=machineyearningengineer/browser-relay
 VERSION=${BROWSER_RELAY_VERSION:-latest}
 ROOT=${BROWSER_RELAY_HOME:-$HOME/.local/share/browser-relay}
 BIN_DIR=${BIN_DIR:-$HOME/.local/bin}
+# Absolute, so the links the installer writes do not depend on where this ran.
+case $ROOT in /*) ;; *) ROOT=$PWD/$ROOT ;; esac
+case $BIN_DIR in /*) ;; *) BIN_DIR=$PWD/$BIN_DIR ;; esac
 
 fail() {
   echo "$*" >&2
@@ -41,14 +44,9 @@ case "$(uname -s)-$(uname -m)" in
 esac
 ARCHIVE=browser-relay-$PLATFORM.tar.gz
 
-# Fail fast before downloading. install-local.mjs checks again under the install lock,
-# along with the downgrade check.
-if [ -L "$BIN_DIR/browser-relay" ]; then
-  case $(readlink "$BIN_DIR/browser-relay") in
-    "$ROOT"/versions/*/bin/browser-relay | "$ROOT"/versions/*/dist/cli.js) ;;
-    *) fail "$BIN_DIR/browser-relay belongs to another install. Update it with the tool that installed it (for Homebrew: brew upgrade browser-relay)" ;;
-  esac
-elif [ -e "$BIN_DIR/browser-relay" ]; then
+# Fail fast before downloading. install-local.mjs checks the link itself under the install
+# lock, along with the downgrade check.
+if [ -e "$BIN_DIR/browser-relay" ] && [ ! -L "$BIN_DIR/browser-relay" ]; then
   fail "$BIN_DIR/browser-relay is not a link this installer made. Move it away first"
 fi
 
