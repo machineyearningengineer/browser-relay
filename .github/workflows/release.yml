@@ -1,11 +1,22 @@
 name: Release
 
-# A v* tag builds, tests and publishes the release. A manual run only builds
-# and tests the archives, so it can check a release without publishing one.
+# A v* tag builds, tests and publishes the release. A manual run, or a pull
+# request that changes packaging, only builds and tests the archives.
 on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/archive.sh
+      - scripts/install.sh
+      - scripts/install-local.mjs
+      - scripts/launcher.sh
+      - scripts/package.sh
+      - scripts/package/**
+      - scripts/package.d/**
+      - scripts/render-homebrew-formula.sh
   workflow_dispatch:
 
 permissions:
@@ -67,11 +78,18 @@ jobs:
         if: matrix.platform != 'darwin-x64'
         run: |
           home=$(mktemp -d)
-          env -i HOME="$home" PATH=/usr/bin:/bin sh -c '
-            ! command -v node && ! command -v cargo
+          env -i HOME="$home" PATH=/usr/bin:/bin sh -ec '
+            if command -v node || command -v cargo; then echo "Node or Cargo is on PATH" >&2; exit 1; fi
             BROWSER_RELAY_TARBALL=out/browser-relay-${{ matrix.platform }}.tar.gz \
-            BROWSER_RELAY_SUMS=out/SHA256SUMS.txt sh scripts/install.sh
+              BROWSER_RELAY_SUMS=out/SHA256SUMS.txt sh scripts/install.sh
             "$HOME/.local/bin/browser-relay" --version'
+      - name: Check the cross-built archive is x86_64
+        if: matrix.platform == 'darwin-x64'
+        run: |
+          mkdir check && tar -xzf out/browser-relay-darwin-x64.tar.gz -C check
+          for f in bin/node bin/browser-relay-core bin/browser-relay-luau; do
+            [ "$(lipo -archs "check/browser-relay/$f")" = x86_64 ] || { echo "$f is not x86_64" >&2; exit 1; }
+          done
       - name: Keep only this platform's checksum
         run: mv out/SHA256SUMS.txt out/SHA256SUMS-${{ matrix.platform }}.txt
       - uses: actions/upload-artifact@v4
@@ -81,7 +99,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     permissions:

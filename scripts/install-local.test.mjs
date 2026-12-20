@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { publish } from './install-local.mjs'
+import { publish, refuseDowngrade, refuseForeign } from './install-local.mjs'
 
 // A stub build writes the files the real package step produces; no npm or cargo runs.
 const stub = dest => {
@@ -113,5 +113,86 @@ test('a package with a launcher links the bin to it, so its bundled Node runs', 
       },
     })
     assert.equal(readlinkSync(join(env.bin, 'browser-relay')), join(dest, 'bin', 'browser-relay'))
+  } finally { env.cleanup() }
+})
+
+test('a linked versions directory is refused before anything is pruned', () => {
+  const env = sandbox()
+  try {
+    const outside = join(env.temp, 'outside')
+    mkdirSync(join(outside, 'keep'), { recursive: true })
+    mkdirSync(env.home, { recursive: true })
+    symlinkSync(outside, join(env.home, 'versions'))
+    assert.throws(() => install(env, 'a'), /is a link/)
+    assert.deepEqual(readdirSync(outside), ['keep'])
+  } finally { env.cleanup() }
+})
+
+test('an incomplete version is not reused', () => {
+  const env = sandbox()
+  try {
+    install(env, 'a')
+    mkdirSync(join(env.home, 'versions', 'b'))
+    assert.throws(() => install(env, 'b'), /incomplete/)
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'a'))
+  } finally { env.cleanup() }
+})
+
+test('one install at a time', () => {
+  const env = sandbox()
+  try {
+    mkdirSync(`${env.home}.lock`, { recursive: true })
+    assert.throws(() => install(env, 'a'), /Another install is running/)
+    assert.equal(existsSync(env.home), false)
+  } finally { env.cleanup() }
+})
+
+test('a bin link that cannot be made leaves current as it was', () => {
+  const env = sandbox()
+  try {
+    install(env, 'a')
+    rmSync(env.bin, { recursive: true })
+    writeFileSync(env.bin, 'not a directory')
+    assert.throws(() => install(env, 'b'))
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'a'))
+  } finally { env.cleanup() }
+})
+
+test('a process list that fails does not fail the install', () => {
+  const env = sandbox()
+  try {
+    const { stale } = install(env, 'a', { listProcesses: () => { throw new Error('no ps') } })
+    assert.deepEqual(stale, [])
+  } finally { env.cleanup() }
+})
+
+test('the release installer refuses a downgrade, unreadable versions and foreign commands', () => {
+  const env = sandbox()
+  const pkg = version => dest => { stub(dest); writeFileSync(join(dest, 'package.json'), JSON.stringify({ version })) }
+  try {
+    refuseDowngrade(env.home, '0.1.0')
+    install(env, '0.3.0', { build: pkg('0.3.0') })
+    refuseDowngrade(env.home, '0.3.0')
+    refuseDowngrade(env.home, '0.10.0')
+    assert.throws(() => refuseDowngrade(env.home, '0.2.9'), /Refusing to downgrade/)
+    writeFileSync(join(env.home, 'versions', '0.3.0', 'package.json'), '{"version":')
+    assert.throws(() => refuseDowngrade(env.home, '0.4.0'), /Cannot read the installed version/)
+
+    refuseForeign(env.home, env.bin)
+    rmSync(join(env.bin, 'browser-relay'))
+    symlinkSync('/opt/homebrew/bin/browser-relay', join(env.bin, 'browser-relay'))
+    assert.throws(() => refuseForeign(env.home, env.bin), /belongs to another install/)
+    rmSync(join(env.bin, 'browser-relay'))
+    writeFileSync(join(env.bin, 'browser-relay'), '')
+    assert.throws(() => refuseForeign(env.home, env.bin), /not a link/)
+  } finally { env.cleanup() }
+})
+
+test('a legacy flat install is checked for downgrade too', () => {
+  const env = sandbox()
+  try {
+    stub(env.home)
+    writeFileSync(join(env.home, 'package.json'), JSON.stringify({ version: '0.5.0' }))
+    assert.throws(() => refuseDowngrade(env.home, '0.4.0'), /from 0.5.0 to 0.4.0/)
   } finally { env.cleanup() }
 })

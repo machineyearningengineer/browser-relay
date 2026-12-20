@@ -32,15 +32,6 @@ digest() {
   printf '%s\n' "${sum%% *}"
 }
 valid() { printf '%s\n' "$1" | awk 'NR != 1 || !/^[0-9]+\.[0-9]+\.[0-9]+$/ {exit 1}'; }
-# Succeeds when $1 is an older version than $2.
-older() {
-  awk -v a="$1" -v b="$2" 'BEGIN {
-    split(a, x, "."); split(b, y, ".")
-    for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 < y[i] + 0)
-    exit 1
-  }'
-}
-
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) PLATFORM=darwin-arm64 ;;
   Darwin-x86_64) PLATFORM=darwin-x64 ;;
@@ -50,6 +41,8 @@ case "$(uname -s)-$(uname -m)" in
 esac
 ARCHIVE=browser-relay-$PLATFORM.tar.gz
 
+# Fail fast before downloading. install-local.mjs checks again under the install lock,
+# along with the downgrade check.
 if [ -L "$BIN_DIR/browser-relay" ]; then
   case $(readlink "$BIN_DIR/browser-relay") in
     "$ROOT"/*) ;;
@@ -95,13 +88,6 @@ release=${info#browser-relay }
 valid "$release" && [ "$info" = "browser-relay $release" ] || fail "Unrecognized release: $info"
 if [ "$VERSION" != latest ] && [ "$VERSION" != "$release" ]; then
   fail "Expected $VERSION, the archive holds $release"
-fi
-
-if [ -f "$ROOT/current/package.json" ]; then
-  current=$(awk -F'"' '/"version":/ { print $4; exit }' "$ROOT/current/package.json")
-  if valid "$current" && older "$release" "$current"; then
-    fail "Refusing to downgrade Browser Relay from $current to $release. The previous version stays in $ROOT/previous"
-  fi
 fi
 
 BROWSER_RELAY_HOME=$ROOT BIN_DIR=$BIN_DIR "$pkg/bin/node" "$pkg/scripts/install-local.mjs" --from "$pkg" --name "$release"
