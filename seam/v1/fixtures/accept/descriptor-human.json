@@ -1,0 +1,8 @@
+{
+  "description": "The person takes over.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"at_ms\":1800000000000,\"epoch\":4,\"identity\":\"work\",\"op\":\"takeover\",\"origin\":\"https://shop.example\",\"type\":\"human\",\"url\":\"about:blank\"}",
+  "message": "Descriptor"
+}

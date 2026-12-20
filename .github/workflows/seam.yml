@@ -1,0 +1,61 @@
+name: Seam
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: seam-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: relay
+          persist-credentials: false
+      - name: Read seam.lock
+        id: lock
+        run: |
+          field() { awk -v key="$1" '$1 == key { print $2 }' relay/seam.lock; }
+          repository=$(field repository)
+          commit=$(field commit)
+          digest=$(field digest)
+          [[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "seam.lock: bad repository" >&2; exit 1; }
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "seam.lock: bad commit" >&2; exit 1; }
+          [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo "seam.lock: bad digest" >&2; exit 1; }
+          {
+            echo "repository=$repository"
+            echo "commit=$commit"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lock.outputs.repository }}
+          ref: ${{ steps.lock.outputs.commit }}
+          path: latch
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Rebuild the export at the pinned commit
+        working-directory: latch
+        run: cargo run --locked --quiet --package xtask -- seam export --out "$RUNNER_TEMP/seam"
+      - name: Compare every vendored byte with the export
+        env:
+          DIGEST: ${{ steps.lock.outputs.digest }}
+        run: |
+          diff --recursive --no-dereference "$RUNNER_TEMP/seam" relay/seam
+          actual=$(sha256sum < relay/seam/SHA256SUMS | cut -d' ' -f1)
+          [[ $actual == "$DIGEST" ]] || { echo "seam/SHA256SUMS is $actual, seam.lock says $DIGEST" >&2; exit 1; }
+          cd relay/seam && sha256sum --check --strict --quiet SHA256SUMS
+      - name: Regenerate the types and run both fixture runners at the pinned commit
+        working-directory: latch
+        run: cargo run --locked --quiet --package xtask -- seam check --locked
+      - name: Run the fixtures on the vendored copy (Node 24)
+        run: node relay/seam/v1/ts/check-fixtures.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run the fixtures on the vendored copy (Node 22, the oldest Relay supports)
+        run: node relay/seam/v1/ts/check-fixtures.mjs

@@ -1,0 +1,10 @@
+{
+  "description": "One byte over 1 MiB.",
+  "expect": {
+    "error": "parse.too_large",
+    "stage": "parse",
+    "state": "connection_closed_no_operation"
+  },
+  "input_oversize": 1048577,
+  "message": "Handshake"
+}

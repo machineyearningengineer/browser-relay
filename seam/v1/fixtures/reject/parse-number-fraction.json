@@ -1,0 +1,10 @@
+{
+  "description": "12.0 is not an integer on the wire.",
+  "expect": {
+    "error": "parse.bad_number",
+    "stage": "parse",
+    "state": "message_refused"
+  },
+  "input": "{\"approval_id\":\"apr-1\",\"at_ms\":1800000002000,\"epoch\":4,\"operation_id\":\"op-7\",\"outcome\":{\"type\":\"done\"},\"seq\":12.0}",
+  "message": "Receipt"
+}

@@ -1,0 +1,31 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.core",
+        "seam.money"
+      ],
+      "generation": "seam/v1",
+      "nonce": "RiojKyPLoM-TldtbNBdEkImOiMiZRo_VTHGnkOUunZQ",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "No capability in common.",
+  "expect": {
+    "error": "meaning.no_common_capability",
+    "stage": "meaning",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.sync\"],\"generation\":\"seam/v1\",\"lease\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhZ2VudCI6ImNsYXVkZS1jb2RlIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMzYwMDAwMCwiaWRlbnRpdGllcyI6WyJ3b3JrIl0sImlzc3VlZF9hdF9tcyI6MTc5OTk5OTk0MDAwMCwibGVhc2VfaWQiOiJsZWFzZS0xIiwicGFyZW50X2xlYXNlX2lkIjoibGVhc2UtMCIsInNjb3BlcyI6WyJhY3QiLCJvYnNlcnZlIl0sInNlc3Npb25fa2V5IjoiYzlQVFhSRVNCeUwzYi1ndGZkbFBRM3ltUVk2NU44aXZ0ZTFFRjRNbm5kSSIsInR5cGUiOiJzZXNzaW9uX2xlYXNlIn0\",\"payload_type\":\"session_lease\",\"sig\":\"_YZgA6uVo4p3qFL0HZdEOaCOn4W5bgoXu-GzqMwERiwcWD6MA-uZ-zeCAyRGhqTm-nsGnNNy9SsIgsX6TOvVDg\"},\"proof\":\"iVLC8qOsrt-TviUbToRX79Lop9V5Owe3hNpAnOFU7IwZ8VsFt9gJVCBNAzYphvftmJYTMLbwjGc3Fu9bYM66CQ\",\"scope\":\"act\",\"tool\":{\"name\":\"claude-code-latch\",\"version\":\"0.2.0\"},\"type\":\"auth\"}",
+  "message": "Handshake"
+}

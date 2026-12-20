@@ -1,0 +1,31 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "hYBalff_m2GVN-LktY6bLB-8UQNoj7AOHnIB5vfXIBg",
+      "capabilities": [
+        "seam.core",
+        "seam.money"
+      ],
+      "generation": "seam/v1",
+      "nonce": "RiojKyPLoM-TldtbNBdEkImOiMiZRo_VTHGnkOUunZQ",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "A Unix-socket binding carries no value, even when the proof signs one.",
+  "expect": {
+    "error": "auth.bad_signature",
+    "stage": "auth",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.core\"],\"generation\":\"seam/v1\",\"lease\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhZ2VudCI6ImNsYXVkZS1jb2RlIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMzYwMDAwMCwiaWRlbnRpdGllcyI6WyJ3b3JrIl0sImlzc3VlZF9hdF9tcyI6MTc5OTk5OTk0MDAwMCwibGVhc2VfaWQiOiJsZWFzZS0xIiwicGFyZW50X2xlYXNlX2lkIjoibGVhc2UtMCIsInNjb3BlcyI6WyJhY3QiLCJvYnNlcnZlIl0sInNlc3Npb25fa2V5IjoiYzlQVFhSRVNCeUwzYi1ndGZkbFBRM3ltUVk2NU44aXZ0ZTFFRjRNbm5kSSIsInR5cGUiOiJzZXNzaW9uX2xlYXNlIn0\",\"payload_type\":\"session_lease\",\"sig\":\"_YZgA6uVo4p3qFL0HZdEOaCOn4W5bgoXu-GzqMwERiwcWD6MA-uZ-zeCAyRGhqTm-nsGnNNy9SsIgsX6TOvVDg\"},\"proof\":\"EhfyU1PM1MNLd0ImzDgRKrmsBCwntRnP6gKFGOxRvY79SmbzdUkAt1Lm1MF06cW3XFTCkm7ku2C_D2nXKxZSDg\",\"scope\":\"act\",\"tool\":{\"name\":\"claude-code-latch\",\"version\":\"0.2.0\"},\"type\":\"auth\"}",
+  "message": "Handshake"
+}

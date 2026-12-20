@@ -1,0 +1,10 @@
+{
+  "description": "33 levels of nesting.",
+  "expect": {
+    "error": "parse.too_deep",
+    "stage": "parse",
+    "state": "message_refused"
+  },
+  "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+  "message": "Descriptor"
+}

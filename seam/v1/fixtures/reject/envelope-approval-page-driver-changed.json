@@ -1,0 +1,27 @@
+{
+  "context": {
+    "consumed": [],
+    "held": {
+      "class": "submit",
+      "decision_id": "dec-2",
+      "epoch": 4,
+      "operation_id": "op-8",
+      "origin": "https://api.shop.example",
+      "request_id": "req-2",
+      "ticket": "t-4-20"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000,
+    "payload_type": "approval"
+  },
+  "description": "An approval for a page-initiated request is void once the driver changes.",
+  "expect": {
+    "error": "meaning.stale_ticket",
+    "stage": "meaning",
+    "state": "operation_refused"
+  },
+  "input": "{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhcHByb3ZhbF9pZCI6ImFwci0yIiwiZGVjaXNpb25faWQiOiJkZWMtMiIsImVwb2NoIjo0LCJleHBpcmVzX2F0X21zIjoxODAwMDAwMDMwMDAwLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsIm9wZXJhdGlvbl9pZCI6Im9wLTgiLCJvcmlnaW4iOiJodHRwczovL2FwaS5zaG9wLmV4YW1wbGUiLCJvdXRjb21lIjoiYXBwcm92ZWQiLCJyZXF1ZXN0X2lkIjoicmVxLTIiLCJ0aWNrZXQiOiJ0LTQtMTkiLCJ0eXBlIjoiYXBwcm92YWwifQ\",\"payload_type\":\"approval\",\"sig\":\"es7sC0rrJmM_3v-sFII7Id6PqNQeZYoRM6y8GEl7EKfrA_hbGcO1sT16xmAAoiYZ2c2ekjnztMR9wo8HRl7oAg\"}",
+  "message": "Envelope"
+}

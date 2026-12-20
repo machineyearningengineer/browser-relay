@@ -1,0 +1,10 @@
+{
+  "description": "The binding appears twice; parsers disagree on which one wins.",
+  "expect": {
+    "error": "parse.duplicate_key",
+    "stage": "parse",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"binding\":\"unix\",\"binding\":\"tls-exporter\",\"capabilities\":[\"seam.core\",\"seam.money\"],\"generation\":\"seam/v1\",\"nonce\":\"RiojKyPLoM-TldtbNBdEkImOiMiZRo_VTHGnkOUunZQ\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"hello\"}",
+  "message": "Handshake"
+}

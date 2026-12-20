@@ -1,0 +1,10 @@
+{
+  "description": "A refusal names its reason.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"approval_id\":\"apr-1\",\"at_ms\":1800000002000,\"epoch\":4,\"operation_id\":\"op-7\",\"outcome\":{\"type\":\"refused\"},\"seq\":12}",
+  "message": "Receipt"
+}

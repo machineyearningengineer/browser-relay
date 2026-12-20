@@ -1,0 +1,10 @@
+{
+  "description": "The nonce is required.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"binding\":\"unix\",\"capabilities\":[\"seam.core\",\"seam.money\"],\"generation\":\"seam/v1\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"hello\"}",
+  "message": "Handshake"
+}

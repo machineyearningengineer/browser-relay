@@ -1,0 +1,1056 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/machineyearningengineer/latch/seam/v1/seam.schema.json",
+  "title": "seam/v1",
+  "description": "The latch and Browser Relay seam, protocol generation seam/v1. This schema is the contract; docs/SEAM.md explains it. Profile: JSON Schema 2020-12; every object closed; every union a oneOf of objects tagged by a type const; optional means absent and null is never valid; every string and array bounded; integers at most 2^53 - 1; bytes are canonical unpadded base64url; every property is a $ref to a named definition except a union variant's type tag.",
+  "$defs": {
+    "AccessibleName": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "The target element's accessible name, truncated by the relay host. Never a field value."
+    },
+    "ActionOp": {
+      "description": "Input the driver dispatches.",
+      "enum": [
+        "click",
+        "key",
+        "type",
+        "fill",
+        "upload",
+        "navigate"
+      ]
+    },
+    "AdapterEvidence": {
+      "description": "What a site adapter read from the page before dispatch.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adapter",
+        "amount",
+        "currency"
+      ],
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/AdapterId"
+        },
+        "amount": {
+          "$ref": "#/$defs/MinorUnits"
+        },
+        "currency": {
+          "$ref": "#/$defs/Currency"
+        },
+        "destination": {
+          "$ref": "#/$defs/Party"
+        },
+        "account": {
+          "$ref": "#/$defs/Party"
+        }
+      }
+    },
+    "AdapterId": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$",
+      "description": "The site adapter that read the evidence."
+    },
+    "AgentName": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "description": "The agent a lease is issued to, as the provider names it."
+    },
+    "Approval": {
+      "description": "A person's single-use, signed answer to a gate. Carried as a signed envelope payload. Binds the epoch, ticket and expiry, and the adapter evidence when a site adapter read it; the relay host revalidates it immediately before dispatch.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "approval_id",
+        "request_id",
+        "decision_id",
+        "operation_id",
+        "origin",
+        "epoch",
+        "ticket",
+        "outcome",
+        "issued_at_ms",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "approval"
+        },
+        "approval_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "request_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "decision_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "operation_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "ticket": {
+          "$ref": "#/$defs/Ticket"
+        },
+        "outcome": {
+          "$ref": "#/$defs/ApprovalOutcome"
+        },
+        "evidence": {
+          "$ref": "#/$defs/AdapterEvidence"
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
+    "ApprovalOutcome": {
+      "description": "What the person decided.",
+      "enum": [
+        "approved",
+        "denied"
+      ]
+    },
+    "AriaRole": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^[a-z]{1,32}$",
+      "description": "The target element's ARIA role."
+    },
+    "Capabilities": {
+      "description": "Capabilities a peer supports, or the negotiated intersection.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Capability"
+      },
+      "maxItems": 64,
+      "uniqueItems": true
+    },
+    "Capability": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used."
+    },
+    "ChannelBinding": {
+      "description": "What the handshake proof binds besides the nonce: unix (a local or SSH-forwarded Unix socket; nothing else) or tls-exporter (the pinned TLS connection's exporter value).",
+      "enum": [
+        "unix",
+        "tls-exporter"
+      ]
+    },
+    "ConsequenceClass": {
+      "description": "What an operation can cause (SEAM C3). Anything not classified with confidence is unknown.",
+      "enum": [
+        "read",
+        "navigate",
+        "input",
+        "submit",
+        "login",
+        "pay",
+        "send",
+        "delete",
+        "unknown"
+      ]
+    },
+    "Currency": {
+      "type": "string",
+      "maxLength": 3,
+      "pattern": "^[A-Z]{3}$",
+      "description": "An ISO 4217 currency code."
+    },
+    "Decision": {
+      "description": "The provider's signed decision for one operation. Carried as a signed envelope payload. The relay host rejects it if any bound field differs from the operation it holds.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "decision_id",
+        "operation_id",
+        "origin",
+        "class",
+        "epoch",
+        "verdict",
+        "issued_at_ms",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "decision"
+        },
+        "decision_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "operation_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "class": {
+          "$ref": "#/$defs/ConsequenceClass"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "ticket": {
+          "$ref": "#/$defs/Ticket"
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict"
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
+    "DenyReason": {
+      "description": "Why a provider denied an operation.",
+      "enum": [
+        "policy",
+        "not_granted",
+        "cap_exceeded",
+        "revoked",
+        "level"
+      ]
+    },
+    "Descriptor": {
+      "description": "What the relay host reports for everything that happens in a browser (SEAM C3), in four variants with different attribution.",
+      "oneOf": [
+        {
+          "description": "Input the driver dispatches. Sent before dispatch.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "operation_id",
+            "identity",
+            "op",
+            "class",
+            "origin",
+            "url",
+            "epoch",
+            "ticket",
+            "at_ms"
+          ],
+          "properties": {
+            "type": {
+              "const": "action"
+            },
+            "operation_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "identity": {
+              "$ref": "#/$defs/IdentityName"
+            },
+            "op": {
+              "$ref": "#/$defs/ActionOp"
+            },
+            "class": {
+              "$ref": "#/$defs/ConsequenceClass"
+            },
+            "origin": {
+              "$ref": "#/$defs/Origin"
+            },
+            "url": {
+              "$ref": "#/$defs/Url"
+            },
+            "target": {
+              "$ref": "#/$defs/Target"
+            },
+            "field_names": {
+              "$ref": "#/$defs/FieldNames"
+            },
+            "epoch": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "ticket": {
+              "$ref": "#/$defs/Ticket"
+            },
+            "evidence": {
+              "$ref": "#/$defs/AdapterEvidence"
+            },
+            "at_ms": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "A read, screenshot, snapshot or status. No ticket; attributed to the connection.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "identity",
+            "op",
+            "connection_id",
+            "at_ms"
+          ],
+          "properties": {
+            "type": {
+              "const": "observe"
+            },
+            "identity": {
+              "$ref": "#/$defs/IdentityName"
+            },
+            "op": {
+              "$ref": "#/$defs/ObserveOp"
+            },
+            "connection_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "origin": {
+              "$ref": "#/$defs/Origin"
+            },
+            "url": {
+              "$ref": "#/$defs/Url"
+            },
+            "at_ms": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "A request or navigation the page makes by itself. Attributed to the epoch's current driver and carries that driver's ticket, so a decision or approval for it is void once the driver changes.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "operation_id",
+            "identity",
+            "op",
+            "class",
+            "origin",
+            "url",
+            "epoch",
+            "ticket",
+            "at_ms"
+          ],
+          "properties": {
+            "type": {
+              "const": "page"
+            },
+            "operation_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "identity": {
+              "$ref": "#/$defs/IdentityName"
+            },
+            "op": {
+              "$ref": "#/$defs/PageOp"
+            },
+            "class": {
+              "$ref": "#/$defs/ConsequenceClass"
+            },
+            "origin": {
+              "$ref": "#/$defs/Origin"
+            },
+            "url": {
+              "$ref": "#/$defs/Url"
+            },
+            "method": {
+              "$ref": "#/$defs/HttpMethod"
+            },
+            "initiator": {
+              "$ref": "#/$defs/Origin"
+            },
+            "epoch": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "ticket": {
+              "$ref": "#/$defs/Ticket"
+            },
+            "at_ms": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "What a person does in the viewer. Attributed to the person; never sent for agent policy.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "identity",
+            "op",
+            "epoch",
+            "at_ms"
+          ],
+          "properties": {
+            "type": {
+              "const": "human"
+            },
+            "identity": {
+              "$ref": "#/$defs/IdentityName"
+            },
+            "op": {
+              "$ref": "#/$defs/HumanOp"
+            },
+            "origin": {
+              "$ref": "#/$defs/Origin"
+            },
+            "url": {
+              "$ref": "#/$defs/Url"
+            },
+            "epoch": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "at_ms": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        }
+      ]
+    },
+    "Envelope": {
+      "description": "A signed message. sig is Ed25519 over the domain-separated signing input (SEAM Wire); payload is the exact signed bytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "payload_type",
+        "kid",
+        "payload",
+        "sig"
+      ],
+      "properties": {
+        "payload_type": {
+          "$ref": "#/$defs/PayloadType"
+        },
+        "kid": {
+          "$ref": "#/$defs/KeyId"
+        },
+        "payload": {
+          "$ref": "#/$defs/Payload"
+        },
+        "sig": {
+          "$ref": "#/$defs/Signature"
+        }
+      }
+    },
+    "ErrorTag": {
+      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability.",
+      "enum": [
+        "parse.too_large",
+        "parse.malformed",
+        "parse.duplicate_key",
+        "parse.bad_number",
+        "parse.too_deep",
+        "schema.invalid",
+        "auth.unknown_key",
+        "auth.bad_signature",
+        "auth.wrong_payload_type",
+        "auth.not_yet_valid",
+        "auth.expired",
+        "auth.scope",
+        "meaning.version_mismatch",
+        "meaning.no_common_capability",
+        "meaning.wrong_operation",
+        "meaning.stale_epoch",
+        "meaning.stale_ticket",
+        "meaning.expired",
+        "meaning.replay"
+      ]
+    },
+    "ErrorText": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "A short human-readable explanation. Never contains a secret, grant or field value."
+    },
+    "FieldName": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "A form field's name or label. Field values are never sent."
+    },
+    "FieldNames": {
+      "description": "Names of the form fields an action fills.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FieldName"
+      },
+      "maxItems": 64,
+      "uniqueItems": true
+    },
+    "GateKind": {
+      "description": "ask: a person approves or denies. human_step: a person must do this step themselves.",
+      "enum": [
+        "ask",
+        "human_step"
+      ]
+    },
+    "Generation": {
+      "type": "string",
+      "maxLength": 12,
+      "pattern": "^seam/v[1-9][0-9]{0,3}$",
+      "description": "A protocol generation. This contract is seam/v1."
+    },
+    "Generations": {
+      "description": "Protocol generations a peer supports.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Generation"
+      },
+      "maxItems": 4,
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "Handshake": {
+      "description": "The only messages accepted on an agent connection before version negotiation finishes (SEAM C1). Anything else closes the connection.",
+      "oneOf": [
+        {
+          "description": "Relay host to client: the first frame on every connection.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "generation",
+            "tool",
+            "capabilities",
+            "nonce",
+            "binding"
+          ],
+          "properties": {
+            "type": {
+              "const": "hello"
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "tool": {
+              "$ref": "#/$defs/Tool"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/Capabilities"
+            },
+            "nonce": {
+              "$ref": "#/$defs/Nonce"
+            },
+            "binding": {
+              "$ref": "#/$defs/ChannelBinding"
+            }
+          }
+        },
+        {
+          "description": "Client to relay host: the session lease and the session key's proof over the handshake transcript.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "generation",
+            "tool",
+            "capabilities",
+            "scope",
+            "lease",
+            "proof"
+          ],
+          "properties": {
+            "type": {
+              "const": "auth"
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "tool": {
+              "$ref": "#/$defs/Tool"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/Capabilities"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "lease": {
+              "$ref": "#/$defs/Envelope"
+            },
+            "proof": {
+              "$ref": "#/$defs/Signature"
+            }
+          }
+        },
+        {
+          "description": "Relay host to client: the connection is bound to this agent, lease and epoch.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "connection_id",
+            "agent",
+            "lease_id",
+            "scope",
+            "capabilities",
+            "epoch"
+          ],
+          "properties": {
+            "type": {
+              "const": "welcome"
+            },
+            "connection_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "agent": {
+              "$ref": "#/$defs/AgentName"
+            },
+            "lease_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/Capabilities"
+            },
+            "epoch": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "Either side: the handshake failed and the connection closes.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tag"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "tag": {
+              "$ref": "#/$defs/ErrorTag"
+            },
+            "message": {
+              "$ref": "#/$defs/ErrorText"
+            },
+            "supported": {
+              "$ref": "#/$defs/Generations"
+            }
+          }
+        }
+      ]
+    },
+    "HttpMethod": {
+      "type": "string",
+      "maxLength": 16,
+      "pattern": "^[A-Z]{1,16}$",
+      "description": "An HTTP request method."
+    },
+    "HumanOp": {
+      "description": "What a person does in the viewer.",
+      "enum": [
+        "click",
+        "key",
+        "type",
+        "navigate",
+        "takeover",
+        "handback"
+      ]
+    },
+    "Id": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "An opaque identifier assigned by the side that creates the object."
+    },
+    "IdentityName": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "description": "A named browser (Identity), such as mac-chrome."
+    },
+    "IdentityNames": {
+      "description": "Identities a session lease covers.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/IdentityName"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "KeyId": {
+      "type": "string",
+      "maxLength": 43,
+      "minLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+      "description": "base64url(SHA-256(raw 32-byte Ed25519 public key)), unpadded."
+    },
+    "MinorUnits": {
+      "type": "string",
+      "maxLength": 19,
+      "pattern": "^(0|[1-9][0-9]{0,18})$",
+      "description": "An amount in ISO 4217 minor units as a decimal string (at most 19 digits, so it fits u64)."
+    },
+    "Nonce": {
+      "type": "string",
+      "maxLength": 43,
+      "minLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+      "description": "32 random bytes, canonical unpadded base64url."
+    },
+    "ObserveOp": {
+      "description": "A read that changes nothing.",
+      "enum": [
+        "status",
+        "screenshot",
+        "snapshot",
+        "read",
+        "events"
+      ]
+    },
+    "Origin": {
+      "type": "string",
+      "maxLength": 270,
+      "pattern": "^https?://([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?|\\[[0-9a-f:.]{2,45}\\])(:[0-9]{1,5})?$",
+      "description": "A web origin: lowercase scheme and host, optional port, no path."
+    },
+    "PageOp": {
+      "description": "Something the page does by itself, seen through CDP's Fetch domain or target auto-attach.",
+      "enum": [
+        "navigation",
+        "request",
+        "websocket",
+        "worker"
+      ]
+    },
+    "Party": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "A destination or account as the site adapter read it from the page."
+    },
+    "Payload": {
+      "type": "string",
+      "maxLength": 1398100,
+      "pattern": "^([A-Za-z0-9_-]{4})*([A-Za-z0-9_-]{2}[AEIMQUYcgkosw048]|[A-Za-z0-9_-][AQgw])?$",
+      "description": "The exact signed bytes, canonical unpadded base64url. The receiver verifies these bytes before it decodes them."
+    },
+    "PayloadType": {
+      "description": "What a signed envelope carries. It is part of the signed bytes.",
+      "enum": [
+        "session_lease",
+        "decision",
+        "approval"
+      ]
+    },
+    "PublicKey": {
+      "type": "string",
+      "maxLength": 43,
+      "minLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+      "description": "A raw 32-byte Ed25519 public key, canonical unpadded base64url."
+    },
+    "Receipt": {
+      "description": "The result of one operation. The relay host resends it until the provider acks it; the provider de-duplicates by operation_id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation_id",
+        "epoch",
+        "seq",
+        "outcome",
+        "at_ms"
+      ],
+      "properties": {
+        "operation_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "seq": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "outcome": {
+          "$ref": "#/$defs/ReceiptOutcome"
+        },
+        "approval_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "evidence": {
+          "$ref": "#/$defs/AdapterEvidence"
+        },
+        "at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
+    "ReceiptOutcome": {
+      "description": "How an operation ended. done means the driver finished; only adapter evidence read afterwards settles money.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "done"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "reason"
+          ],
+          "properties": {
+            "type": {
+              "const": "refused"
+            },
+            "reason": {
+              "$ref": "#/$defs/RefusalReason"
+            }
+          }
+        },
+        {
+          "description": "No reply after dispatching: the safe direction, which a person reconciles.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "unknown"
+            }
+          }
+        }
+      ]
+    },
+    "RefusalReason": {
+      "description": "Why an operation was refused before dispatching (Action lifecycle).",
+      "enum": [
+        "denied",
+        "hidden",
+        "approval_denied",
+        "approval_expired",
+        "revalidation_failed",
+        "revoked",
+        "epoch_changed",
+        "takeover",
+        "cap_exceeded",
+        "provider_unreachable",
+        "dispatch_not_acked"
+      ]
+    },
+    "Scope": {
+      "description": "What a connection may do: act (any operation, each authorized under C3) or observe (status and events only).",
+      "enum": [
+        "act",
+        "observe"
+      ]
+    },
+    "Scopes": {
+      "description": "Scopes a session lease allows.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Scope"
+      },
+      "maxItems": 2,
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "SessionLease": {
+      "description": "A session lease: the provider delegates an agent's authority to one session key (SEAM C0, C1). Carried as a signed envelope payload.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "lease_id",
+        "agent",
+        "identities",
+        "scopes",
+        "session_key",
+        "issued_at_ms",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "session_lease"
+        },
+        "lease_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "parent_lease_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentName"
+        },
+        "identities": {
+          "$ref": "#/$defs/IdentityNames"
+        },
+        "scopes": {
+          "$ref": "#/$defs/Scopes"
+        },
+        "session_key": {
+          "$ref": "#/$defs/PublicKey"
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
+    "Sha256": {
+      "type": "string",
+      "maxLength": 43,
+      "minLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+      "description": "A SHA-256 digest, canonical unpadded base64url."
+    },
+    "Signature": {
+      "type": "string",
+      "maxLength": 86,
+      "minLength": 86,
+      "pattern": "^[A-Za-z0-9_-]{85}[AQgw]$",
+      "description": "A 64-byte Ed25519 signature, canonical unpadded base64url."
+    },
+    "Target": {
+      "description": "The element an action acts on.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/AriaRole"
+        },
+        "name": {
+          "$ref": "#/$defs/AccessibleName"
+        }
+      }
+    },
+    "Ticket": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
+      "description": "The driver ticket the relay host issued for the current epoch."
+    },
+    "Tool": {
+      "description": "Which program speaks for this side.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/ToolName"
+        },
+        "version": {
+          "$ref": "#/$defs/ToolVersion"
+        }
+      }
+    },
+    "ToolName": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "The name of the program on this side, so an error can say which one to update."
+    },
+    "ToolVersion": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9A-Za-z.+-]{1,64}$",
+      "description": "The program's release version."
+    },
+    "Uint53": {
+      "description": "A non-negative integer that JavaScript represents exactly (at most 2^53 - 1). Larger values, such as money, are decimal strings.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "format": "uint64"
+    },
+    "Url": {
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^(https?://([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?|\\[[0-9a-f:.]{2,45}\\])(:[0-9]{1,5})?(/[!\"$-:<->@-~]*)?|about:blank)$",
+      "description": "The sanitized URL a descriptor reports: its origin (exactly the descriptor's origin, default port omitted) and a path, or about:blank. No userinfo, path parameters, query or fragment; printable ASCII only. The path is the one a site recipe or adapter template allows; otherwise only \"/\". A WebSocket reports its handshake URL, wss as https and ws as http."
+    },
+    "Verdict": {
+      "description": "The provider's answer for one operation.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "allow"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "request_id",
+            "kind"
+          ],
+          "properties": {
+            "type": {
+              "const": "gate"
+            },
+            "request_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "kind": {
+              "$ref": "#/$defs/GateKind"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "reason"
+          ],
+          "properties": {
+            "type": {
+              "const": "deny"
+            },
+            "reason": {
+              "$ref": "#/$defs/DenyReason"
+            }
+          }
+        },
+        {
+          "description": "Remove the tool from the agent's list and deny its dispatch.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "hide"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

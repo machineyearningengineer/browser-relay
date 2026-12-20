@@ -1,0 +1,8 @@
+{
+  "description": "An unknown outcome; 2^53 - 1 is the largest integer.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"approval_id\":\"apr-1\",\"at_ms\":0,\"epoch\":4,\"operation_id\":\"op-7\",\"outcome\":{\"type\":\"unknown\"},\"seq\":9007199254740991}",
+  "message": "Receipt"
+}

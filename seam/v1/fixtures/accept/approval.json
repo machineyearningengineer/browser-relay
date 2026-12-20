@@ -1,0 +1,8 @@
+{
+  "description": "A single-use approval with the adapter evidence it was granted for.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"approval_id\":\"apr-1\",\"decision_id\":\"dec-1\",\"epoch\":4,\"evidence\":{\"account\":\"card ending 4242\",\"adapter\":\"stripe-checkout\",\"amount\":\"4999\",\"currency\":\"USD\",\"destination\":\"Example Shop LLC\"},\"expires_at_ms\":1800000030000,\"issued_at_ms\":1799999999000,\"operation_id\":\"op-7\",\"origin\":\"https://shop.example\",\"outcome\":\"approved\",\"request_id\":\"req-1\",\"ticket\":\"t-4-19\",\"type\":\"approval\"}",
+  "message": "Approval"
+}

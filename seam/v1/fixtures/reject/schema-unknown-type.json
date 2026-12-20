@@ -1,0 +1,10 @@
+{
+  "description": "An unknown handshake variant before negotiation closes the connection.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"type\":\"ping\"}",
+  "message": "Handshake"
+}

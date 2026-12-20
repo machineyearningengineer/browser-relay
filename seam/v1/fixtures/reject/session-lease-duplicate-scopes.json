@@ -1,0 +1,10 @@
+{
+  "description": "Scopes are a set.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"agent\":\"claude-code\",\"expires_at_ms\":1800003600000,\"identities\":[\"work\"],\"issued_at_ms\":1799999940000,\"lease_id\":\"lease-1\",\"parent_lease_id\":\"lease-0\",\"scopes\":[\"act\",\"act\"],\"session_key\":\"c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI\",\"type\":\"session_lease\"}",
+  "message": "SessionLease"
+}

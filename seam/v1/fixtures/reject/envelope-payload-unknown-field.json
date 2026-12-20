@@ -1,0 +1,34 @@
+{
+  "context": {
+    "consumed": [],
+    "held": {
+      "class": "pay",
+      "decision_id": "dec-1",
+      "epoch": 4,
+      "evidence": {
+        "account": "card ending 4242",
+        "adapter": "stripe-checkout",
+        "amount": "4999",
+        "currency": "USD",
+        "destination": "Example Shop LLC"
+      },
+      "operation_id": "op-7",
+      "origin": "https://shop.example",
+      "request_id": "req-1",
+      "ticket": "t-4-19"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000,
+    "payload_type": "decision"
+  },
+  "description": "A signed payload is still schema-checked.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "operation_refused"
+  },
+  "input": "{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjbGFzcyI6InBheSIsImRlY2lzaW9uX2lkIjoiZGVjLTEiLCJlcG9jaCI6NCwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDAzMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJub3RlIjoieCIsIm9wZXJhdGlvbl9pZCI6Im9wLTciLCJvcmlnaW4iOiJodHRwczovL3Nob3AuZXhhbXBsZSIsInRpY2tldCI6InQtNC0xOSIsInR5cGUiOiJkZWNpc2lvbiIsInZlcmRpY3QiOnsia2luZCI6ImFzayIsInJlcXVlc3RfaWQiOiJyZXEtMSIsInR5cGUiOiJnYXRlIn19\",\"payload_type\":\"decision\",\"sig\":\"t26TioE2_L96TcIlG4KOfGJ_wpjrhby_p92IKOGnRFUzFyYhJs29h9VUsz-Wm0vuPl78JKudXtypf-HfprVTDA\"}",
+  "message": "Envelope"
+}

@@ -1,0 +1,10 @@
+{
+  "description": "Optional means absent; null is never valid.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"class\":\"pay\",\"decision_id\":\"dec-1\",\"epoch\":4,\"expires_at_ms\":1800000030000,\"issued_at_ms\":1799999999000,\"operation_id\":\"op-7\",\"origin\":\"https://shop.example\",\"ticket\":null,\"type\":\"decision\",\"verdict\":{\"type\":\"allow\"}}",
+  "message": "Decision"
+}

@@ -1,0 +1,141 @@
+{
+  "description": "Ed25519 conformance vectors as hex: key, msg, sig. Seam verification accepts exactly the valid ones: canonical key and R outside the small-order subgroup, S below L, cofactorless equation.",
+  "vectors": [
+    {
+      "description": "An ordinary RFC 8032 signature.",
+      "key": "806f7e3ec5305fb60ea304831a4682eb7cd26d3dbdd4588786ecb9f7adba92d0",
+      "msg": "6c617463682d7365616d2f763120636f6e666f726d616e6365",
+      "name": "valid",
+      "sig": "ae6552c0f939c671f9531490e0d26f63af7cd3d4a0c8c3da7a288d108aca36453aa526d4bd79c7c0282363238284ca283b97829bb3f6a5d6e36236030e3c6d02",
+      "valid": true
+    },
+    {
+      "description": "A key with a small-order component is not itself of small order; the cofactorless equation holds.",
+      "key": "a2ed9eccc6236538dc2c5c9bf98722344ac5b84c2236aa1986f26f71a4e86485",
+      "msg": "6d697865642d6f726465722d6b65792d35",
+      "name": "mixed-order-key",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae574965a072353290804c7c3a0539fdaa48b55d8c79b59ad1364d831aa1254500",
+      "valid": true
+    },
+    {
+      "description": "A key of small order: one signature verifies for many messages.",
+      "key": "0100000000000000000000000000000000000000000000000000000000000000",
+      "msg": "736d616c6c2d6f726465722d6b65792d302d3334",
+      "name": "small-order-key-0",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "A key of small order: one signature verifies for many messages.",
+      "key": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+      "msg": "736d616c6c2d6f726465722d6b65792d312d3133",
+      "name": "small-order-key-1",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "A key of small order: one signature verifies for many messages.",
+      "key": "0000000000000000000000000000000000000000000000000000000000000080",
+      "msg": "736d616c6c2d6f726465722d6b65792d322d31",
+      "name": "small-order-key-2",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "A key of small order: one signature verifies for many messages.",
+      "key": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+      "msg": "736d616c6c2d6f726465722d6b65792d332d3134",
+      "name": "small-order-key-3",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "A key of small order: one signature verifies for many messages.",
+      "key": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "msg": "736d616c6c2d6f726465722d6b65792d342d37",
+      "name": "small-order-key-4",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "A key of small order: one signature verifies for many messages.",
+      "key": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+      "msg": "736d616c6c2d6f726465722d6b65792d352d31",
+      "name": "small-order-key-5",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "A key of small order: one signature verifies for many messages.",
+      "key": "0000000000000000000000000000000000000000000000000000000000000000",
+      "msg": "736d616c6c2d6f726465722d6b65792d362d35",
+      "name": "small-order-key-6",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "A key of small order: one signature verifies for many messages.",
+      "key": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+      "msg": "736d616c6c2d6f726465722d6b65792d372d36",
+      "name": "small-order-key-7",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "R is the identity, so S = k*a reveals the secret scalar to anyone holding two such signatures.",
+      "key": "cb8d3af924f33ebaf08624599f3a3bd479fb8cba1e21546ed3e84a98699038db",
+      "msg": "736d616c6c2d6f726465722d722d3135",
+      "name": "small-order-r",
+      "sig": "010000000000000000000000000000000000000000000000000000000000000053c950566259c36d2d4938290b658c4bcc39bd98454718ab949d5a37713d5e02",
+      "valid": false
+    },
+    {
+      "description": "The identity encoded with y = p + 1.",
+      "key": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "msg": "6e6f6e2d63616e6f6e6963616c2d6b65792d31",
+      "name": "non-canonical-key",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "The identity encoded with the sign bit set although x is 0.",
+      "key": "0100000000000000000000000000000000000000000000000000000000000080",
+      "msg": "6e6f6e2d63616e6f6e6963616c2d6b65792d7369676e2d6269742d35",
+      "name": "non-canonical-key-sign-bit",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    },
+    {
+      "description": "R is the identity encoded with y = p + 1.",
+      "key": "cb8d3af924f33ebaf08624599f3a3bd479fb8cba1e21546ed3e84a98699038db",
+      "msg": "6e6f6e2d63616e6f6e6963616c2d722d39",
+      "name": "non-canonical-r",
+      "sig": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f51fbb134b9e6369c16859b3b6eb5562a2062c101f328a6ff4749bdc2259fdf0d",
+      "valid": false
+    },
+    {
+      "description": "S + L in place of S: a second encoding of a valid signature.",
+      "key": "cb8d3af924f33ebaf08624599f3a3bd479fb8cba1e21546ed3e84a98699038db",
+      "msg": "6c617463682d7365616d2f763120636f6e666f726d616e63653a2073202b206c",
+      "name": "s-not-reduced",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae746f368bf07be3759622936fc8ab62e3305fd7fa42cd2fab497ecf4ab7179814",
+      "valid": false
+    },
+    {
+      "description": "Valid only under the cofactored equation 8SB = 8R + 8kA; seam verification is cofactorless.",
+      "key": "cb8d3af924f33ebaf08624599f3a3bd479fb8cba1e21546ed3e84a98699038db",
+      "msg": "6c617463682d7365616d2f763120636f6e666f726d616e63653a20636f666163746f726564",
+      "name": "cofactored-only",
+      "sig": "0986cbb2a0936e2b3ed907814b9993c7fcec3e9d0ecb703acfab94c5edaae53243f83ec42905e6290b118fb10e15ac407dfc1515f62ac298a403fd68f54be008",
+      "valid": false
+    },
+    {
+      "description": "A key whose y has no x on the curve.",
+      "key": "0200000000000000000000000000000000000000000000000000000000000000",
+      "msg": "6c617463682d7365616d2f763120636f6e666f726d616e63653a206f6666206375727665",
+      "name": "key-off-curve",
+      "sig": "f015522c02c6edb75e408a317608b71bafff4267dfa8efb13a090ce7b3a806ae5dbbc79c849563efae07f26b34835839f12f2f5fd222731c4affbeea93cd5c05",
+      "valid": false
+    }
+  ]
+}
