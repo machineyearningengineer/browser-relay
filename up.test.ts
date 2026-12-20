@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,7 +16,8 @@ import { agents, doctor, down, service, up, type Host } from './up.js'
 // A temporary home and recorded commands: no real service, agent or setting is touched.
 function fake(
   platform: NodeJS.Platform,
-  answer: (command: string, args: string[]) => number = () => 0,
+  answer: (command: string, args: string[]) => number = (_, args) =>
+    args[1] === 'get' ? 1 : 0,
   tools = ['systemctl', 'claude'],
 ) {
   const home = mkdtempSync(join(tmpdir(), 'relay-up-'))
@@ -29,7 +31,10 @@ function fake(
     env: { XDG_RUNTIME_DIR: '/run/user/501' },
     run: (command, args) => {
       calls.push([command, ...args].join(' '))
-      return { status: answer(command, args), stdout: '' }
+      const status = answer(command, args)
+      // What claude and codex print for a server they do not have.
+      const stdout = args[1] === 'get' && status === 1 ? `No MCP server named "${args[2]}"` : ''
+      return { status, stdout }
     },
     which: (command) => (tools.includes(command) ? '/usr/bin/' + command : undefined),
     log: (line) => lines.push(line),
@@ -40,9 +45,10 @@ function fake(
 test('the systemd unit runs the stable command and restarts on the idle switch', () => {
   const { host, cleanup } = fake('linux')
   try {
-    const unit = service({ ...host, command: '/home/u/50%/browser-relay' }, 'jobs')
-    assert.equal(unit.path, join(host.home, '.config', 'systemd', 'user', 'browser-relay-jobs.service'))
-    assert.match(unit.text, /^ExecStart="\/home\/u\/50%%\/browser-relay" "serve" "--session" "jobs"$/m)
+    const unit = service({ ...host, command: '/home/u/50%$x/browser-relay' }, '-jobs')
+    assert.equal(unit.path, join(host.home, '.config', 'systemd', 'user', 'browser-relay--jobs.service'))
+    assert.match(unit.text, /^ExecStart="\/home\/u\/50%%\$\$x\/browser-relay" "serve" "--session=-jobs"$/m)
+    assert.match(unit.text, /^# Made by browser-relay up/)
     assert.match(unit.text, /^Restart=on-failure$/m)
     assert.doesNotMatch(unit.text, /versions\//)
   } finally {
@@ -60,6 +66,8 @@ test('the launchd agent keeps a session alive after a non-zero exit', () => {
     )
     assert.match(unit.text, /<key>SuccessfulExit<\/key>\s*<false\/>/)
     assert.match(unit.text, /<string>\/a&amp;b<\/string>/)
+    for (const bad of ['/a\nb', '/a\u0000b', '/a\ud800b'])
+      assert.throws(() => service({ ...host, env: { BROWSER_RELAY_FULL: bad } }, 'default'), /control character/)
   } finally {
     cleanup()
   }
@@ -97,6 +105,10 @@ test('up refuses a versioned command and a missing user session', () => {
       () => up({ ...host, command: '/x/share/browser-relay/versions/0.1.0/bin/browser-relay' }, 'default'),
       /installed browser-relay command/,
     )
+    assert.throws(
+      () => up({ ...host, command: '/opt/homebrew/Cellar/browser-relay/0.1.0/bin/browser-relay' }, 'default'),
+      /installed browser-relay command/,
+    )
     assert.throws(() => up(host, 'default'), /enable-linger/)
     assert.throws(() => up(host, 'a__b'), /Invalid session/)
     assert.equal(existsSync(service(host, 'default').path), false)
@@ -131,7 +143,7 @@ test('agents are added once and existing entries are kept', () => {
     const config = JSON.parse(readFileSync(path, 'utf8'))
     assert.deepEqual(config.mcpServers['browser-jobs'], {
       command: '/home/u/.local/bin/browser-relay',
-      args: ['mcp', '--session', 'jobs'],
+      args: ['mcp', '--session=jobs'],
     })
     assert.deepEqual(config.mcpServers.other, { command: 'x' })
     agents(host, 'jobs')
@@ -168,6 +180,123 @@ test('doctor reports open session directories, two profiles and a missing servic
     assert.match(text, /^fail Session work: .*two profiles/m)
     assert.match(text, /^warn No service for the default session/m)
     assert.match(text, /^warn Phone viewer: loopback only/m)
+  } finally {
+    cleanup()
+  }
+})
+
+test('up and down leave alone a unit they did not make, and down keeps it when stop fails', () => {
+  let stop = 0
+  const { host, calls, cleanup } = fake('linux', (_, args) =>
+    args[1] === 'get' ? 1 : args.includes('disable') ? stop : 0,
+  )
+  try {
+    const path = service(host, 'jobs').path
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, '[Service]\nExecStart=/mine\n')
+    assert.throws(() => up(host, 'jobs'), /not made by browser-relay up/)
+    assert.throws(() => down(host, 'jobs'), /not made by browser-relay up/)
+    assert.equal(readFileSync(path, 'utf8'), '[Service]\nExecStart=/mine\n')
+    assert.ok(!calls.some((c) => c.includes('disable')))
+
+    rmSync(path)
+    up(host, 'jobs')
+    stop = 1
+    assert.throws(() => down(host, 'jobs'), /Could not stop/)
+    assert.ok(existsSync(path), 'a unit that did not stop stays')
+    stop = 0
+    down(host, 'jobs')
+    assert.ok(!existsSync(path))
+  } finally {
+    cleanup()
+  }
+})
+
+test('launchd: an unchanged loaded agent is started if stopped; down checks bootout', () => {
+  let bootout = 1
+  const { host, calls, lines, cleanup } = fake('darwin', (command, args) =>
+    args[1] === 'get' ? 1 : args[0] === 'bootout' ? bootout : 0,
+  )
+  try {
+    const unit = service(host, 'default')
+    mkdirSync(join(unit.path, '..'), { recursive: true })
+    writeFileSync(unit.path, unit.text)
+    up(host, 'default')
+    assert.ok(calls.includes(`launchctl kickstart gui/501/${unit.name}`))
+    assert.ok(lines.includes(`Service ${unit.name} unchanged, running`))
+    assert.throws(() => down(host, 'default'), /Could not stop/)
+    assert.ok(existsSync(unit.path))
+    bootout = 0
+    down(host, 'default')
+    assert.ok(!existsSync(unit.path))
+  } finally {
+    cleanup()
+  }
+})
+
+test('up refuses a session reserved by duplex from another host', () => {
+  const { host, calls, cleanup } = fake('linux')
+  try {
+    mkdirSync(join(host.home, '.browser-relay', 'mac'), { recursive: true })
+    writeFileSync(join(host.home, '.browser-relay', 'mac', 'duplex'), '')
+    assert.throws(() => up(host, 'mac'), /duplex of a browser on another host/)
+    assert.equal(existsSync(service(host, 'mac').path), false)
+    assert.deepEqual(calls, [])
+  } finally {
+    cleanup()
+  }
+})
+
+test('agents are added only when the agent says the entry is missing', () => {
+  const { host, calls, lines, cleanup } = fake('linux', (_, args) => (args[1] === 'get' ? 2 : 0), ['codex'])
+  try {
+    agents(host, 'default')
+    assert.ok(!calls.some((c) => c.includes('mcp add')))
+    assert.match(lines[0], /could not tell/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('Cursor settings: never through a link, over a held lock, or for an inherited name', () => {
+  const { host, lines, cleanup } = fake('linux', () => 0, [])
+  try {
+    const cursor = join(host.home, '.cursor')
+    mkdirSync(cursor)
+    const path = join(cursor, 'mcp.json')
+    const real = join(host.home, 'real.json')
+    writeFileSync(real, '{}')
+    symlinkSync(real, path)
+    agents(host, 'default')
+    assert.match(lines.at(-1)!, /not a regular file/)
+    assert.equal(readFileSync(real, 'utf8'), '{}')
+    rmSync(path)
+
+    writeFileSync(path, '{"mcpServers":{}}')
+    mkdirSync(path + '.browser-relay.lock')
+    agents(host, 'default')
+    assert.match(lines.at(-1)!, /another browser-relay/)
+    assert.equal(readFileSync(path, 'utf8'), '{"mcpServers":{}}')
+    rmSync(path + '.browser-relay.lock', { recursive: true })
+
+    writeFileSync(path, '{"mcpServers":[]}')
+    agents(host, 'default')
+    assert.match(lines.at(-1)!, /not an MCP settings file/)
+    writeFileSync(path, '{"mcpServers":{}}')
+    agents(host, 'constructor')
+    assert.ok(JSON.parse(readFileSync(path, 'utf8')).mcpServers['browser-constructor'])
+  } finally {
+    cleanup()
+  }
+})
+
+test('doctor does not show a browser override that is not an executable file', () => {
+  const { host, cleanup } = fake('linux', () => 0, [])
+  try {
+    const checks = doctor({ ...host, env: { BROWSER_RELAY_FULL: '/nope/secret-token' } }, new Set())
+    const text = checks.map((c) => c.level + ' ' + c.text).join('\n')
+    assert.match(text, /^fail BROWSER_RELAY_FULL is set but does not name an executable file$/m)
+    assert.doesNotMatch(text, /secret-token/)
   } finally {
     cleanup()
   }

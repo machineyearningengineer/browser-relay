@@ -60,31 +60,31 @@ export function profile(dir: string, chrome: boolean) {
   const one = join(dir, 'profile')
   const legacy = join(dir, 'native-profile')
   const name = basename(dir)
+  const saved = owner(dir)
+  const chromium = () =>
+    Error(`Session ${name} belongs to Chromium. Choose a new session name for --passkeys.`)
+  const installed = () =>
+    Error(
+      `Session ${name} belongs to installed Chrome. Start it with --passkeys, or choose a new session name.`,
+    )
   if (exists(legacy)) {
     if (exists(one))
       throw Error(
         `Session ${name} has two profiles, profile and native-profile. Run browser-relay doctor.`,
       )
-    if (!chrome)
-      throw Error(
-        `Session ${name} belongs to installed Chrome. Start it with --passkeys, or choose a new session name.`,
-      )
-    renameSync(legacy, one)
+    if (!chrome) throw installed()
+    if (saved && saved !== 'chrome') throw chromium()
+    // Claim before moving: a crash in between leaves a Chrome-owned session.
     setOwner(dir, 'chrome')
+    renameSync(legacy, one)
     return one
   }
-  const saved = owner(dir)
   if (chrome) {
     // A profile without an owner predates the engine marker: Chromium made it.
-    if (exists(one) && saved !== 'chrome')
-      throw Error(
-        `Session ${name} belongs to Chromium. Choose a new session name for --passkeys.`,
-      )
+    // A Chromium owner without a profile still owns the session.
+    if ((saved && saved !== 'chrome') || (!saved && exists(one))) throw chromium()
     if (!saved) setOwner(dir, 'chrome')
-  } else if (saved === 'chrome')
-    throw Error(
-      `Session ${name} belongs to installed Chrome. Start it with --passkeys, or choose a new session name.`,
-    )
+  } else if (saved === 'chrome') throw installed()
   return one
 }
 

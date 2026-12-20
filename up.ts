@@ -6,14 +6,17 @@ import {
   accessSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
+  rmdirSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { browsers, inspect, validName } from './layout.js'
@@ -28,7 +31,7 @@ export type Host = {
   run: (
     command: string,
     args: string[],
-  ) => { status: number | null; stdout: string }
+  ) => { status: number | null; stdout: string; stderr?: string }
   which: (command: string) => string | undefined
   log: (line: string) => void
 }
@@ -44,9 +47,13 @@ export function localHost(): Host {
     run: (command, args) => {
       const result = spawnSync(command, args, {
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
+        stdio: ['ignore', 'pipe', 'pipe'],
       })
-      return { status: result.status, stdout: result.stdout ?? '' }
+      return {
+        status: result.status,
+        stdout: result.stdout ?? '',
+        stderr: result.stderr ?? '',
+      }
     },
     which: (command) => {
       for (const dir of (process.env.PATH || '').split(':')) {
@@ -68,13 +75,27 @@ const passed = [
   'BROWSER_RELAY_MOCK_KEYCHAIN',
 ]
 
+// The first line of every file `up` writes. Other files there are left alone.
+const MADE = 'Made by browser-relay up; browser-relay down removes it.'
+
+// Unit files are line-based and plists are XML: neither can carry these.
+const unsafe =
+  /[\u0000-\u001f\u007f\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+
 export function service(host: Host, session: string) {
   const env: Record<string, string> = {
     // The launcher finds its bundled Node; a versioned path here would go stale.
     PATH: '/usr/local/bin:/usr/bin:/bin',
   }
   for (const key of passed) if (host.env[key]) env[key] = host.env[key]!
-  const args = [host.command, 'serve', '--session', session]
+  // One word, so a name starting with - is never read as an option.
+  const args = [host.command, 'serve', '--session=' + session]
+  for (const word of [host.home, ...args, ...Object.values(env)])
+    if (unsafe.test(word))
+      throw Error(
+        'A path or setting for the service holds a control character: ' +
+          JSON.stringify(word),
+      )
   if (host.platform === 'darwin') {
     const label = 'io.github.machineyearningengineer.browser-relay.' + session
     const xml = (s: string) =>
@@ -90,6 +111,7 @@ export function service(host: Host, session: string) {
       path: join(host.home, 'Library', 'LaunchAgents', label + '.plist'),
       // Exit 75 (idle switch to a newer install) is a failure, so launchd restarts it.
       text: `<?xml version="1.0" encoding="UTF-8"?>
+<!-- ${MADE} -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -119,9 +141,12 @@ ${Object.entries(env)
 `,
     }
   }
-  // systemd: quote every word, and double % so specifiers never expand.
-  const quote = (s: string) =>
-    '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%') + '"'
+  // systemd: quote every word, and double % so specifiers never expand, and $
+  // in ExecStart so variables never expand.
+  const quote = (s: string, exec = false) => {
+    const q = s.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%')
+    return '"' + (exec ? q.replaceAll('$', '$$$$') : q) + '"'
+  }
   const name = 'browser-relay-' + session + '.service'
   const config = host.env.XDG_CONFIG_HOME || join(host.home, '.config')
   return {
@@ -129,11 +154,12 @@ ${Object.entries(env)
     name,
     path: join(config, 'systemd', 'user', name),
     // Exit 75 (idle switch to a newer install) is a failure, so systemd restarts it.
-    text: `[Unit]
+    text: `# ${MADE}
+[Unit]
 Description=Browser Relay session ${session}
 
 [Service]
-ExecStart=${args.map(quote).join(' ')}
+ExecStart=${args.map((a) => quote(a, true)).join(' ')}
 ${Object.entries(env)
   .map(([k, v]) => 'Environment=' + quote(k + '=' + v))
   .join('\n')}
@@ -146,10 +172,49 @@ WantedBy=default.target
   }
 }
 
-function writeAtomic(path: string, text: string, mode = 0o600) {
+// Write beside path under a name no one else uses, then rename over it. With
+// `expect`, give up if path no longer holds that text (undefined: absent).
+function writeAtomic(path: string, text: string, mode: number, expect?: string | null) {
   mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path + '.tmp', text, { mode })
-  renameSync(path + '.tmp', path)
+  const temp = `${path}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`
+  writeFileSync(temp, text, { mode, flag: 'wx' })
+  try {
+    if (expect !== null && read(path) !== expect) return false
+    renameSync(temp, path)
+    return true
+  } finally {
+    rmSync(temp, { force: true })
+  }
+}
+
+// A regular file's text, undefined when absent; anything else is refused.
+function read(path: string) {
+  let stat
+  try {
+    stat = lstatSync(path)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw e
+  }
+  if (!stat.isFile()) throw Error(`${path} is not a regular file; left as is`)
+  return readFileSync(path, 'utf8')
+}
+
+// The unit file's text if up made it, undefined if absent. Refuses a file up did not make.
+function ours(path: string) {
+  const text = read(path)
+  if (text !== undefined && !text.includes(MADE))
+    throw Error(
+      `${path} was not made by browser-relay up, so it is left as is. Move it away to let up manage this session.`,
+    )
+  return text
+}
+
+function duplexed(host: Host, session: string) {
+  if (existsSync(join(host.home, '.browser-relay', session, 'duplex')))
+    throw Error(
+      `Session ${session} is the duplex of a browser on another host. A local service would replace it. Choose another session name.`,
+    )
 }
 
 function systemd(host: Host) {
@@ -166,12 +231,13 @@ function systemd(host: Host) {
 
 export function up(host: Host, session: string) {
   if (!validName(session)) throw Error('Invalid session name')
-  if (/\/versions\/[^/]+\/(bin|dist)\//.test(host.command))
+  if (/\/versions\/[^/]+\/(bin|dist)\/|\/Cellar\//.test(host.command))
     throw Error(
       'Run up through the installed browser-relay command, so the service follows upgrades',
     )
+  duplexed(host, session)
   const unit = service(host, session)
-  const old = existsSync(unit.path) ? readFileSync(unit.path, 'utf8') : undefined
+  const old = ours(unit.path)
   const changed = old !== unit.text
   if (unit.kind === 'systemd') {
     const systemctl = systemd(host)
@@ -180,7 +246,8 @@ export function up(host: Host, session: string) {
         'No systemd user session. On a server run: sudo loginctl enable-linger $USER, then log in again. Or run browser-relay serve yourself.',
       )
     if (changed) {
-      writeAtomic(unit.path, unit.text, 0o644)
+      if (!writeAtomic(unit.path, unit.text, 0o644, old))
+        throw Error(`${unit.path} changed while up ran; run up again`)
       if (systemctl('daemon-reload').status !== 0)
         throw Error('systemctl --user daemon-reload failed')
     }
@@ -198,17 +265,22 @@ export function up(host: Host, session: string) {
     const domain = 'gui/' + host.uid
     const loaded =
       host.run('launchctl', ['print', domain + '/' + unit.name]).status === 0
-    if (changed) writeAtomic(unit.path, unit.text, 0o644)
+    if (changed && !writeAtomic(unit.path, unit.text, 0o644, old))
+      throw Error(`${unit.path} changed while up ran; run up again`)
     if (!loaded) {
       if (host.run('launchctl', ['bootstrap', domain, unit.path]).status !== 0)
         throw Error('Could not start ' + unit.name)
       host.log('Started ' + unit.name)
-    } else
+    } else if (changed)
       host.log(
-        changed
-          ? `Updated ${unit.path}. It applies after browser-relay down, then up (closes open tabs)`
-          : `Service ${unit.name} unchanged, running`,
+        `Updated ${unit.path}. It applies after browser-relay down, then up (closes open tabs)`,
       )
+    else {
+      // Loaded is not running: kickstart without -k starts it only if stopped.
+      if (host.run('launchctl', ['kickstart', domain + '/' + unit.name]).status !== 0)
+        throw Error('Could not start ' + unit.name)
+      host.log(`Service ${unit.name} unchanged, running`)
+    }
   }
   agents(host, session)
 }
@@ -216,16 +288,24 @@ export function up(host: Host, session: string) {
 export function down(host: Host, session: string) {
   if (!validName(session)) throw Error('Invalid session name')
   const unit = service(host, session)
+  const text = ours(unit.path)
   if (unit.kind === 'systemd') {
     const systemctl = systemd(host)
-    if (existsSync(unit.path)) {
-      systemctl('disable', '--now', unit.name)
+    if (text !== undefined) {
+      if (systemctl('disable', '--now', unit.name).status !== 0)
+        throw Error(`Could not stop ${unit.name}; kept ${unit.path}`)
       rmSync(unit.path)
-      systemctl('daemon-reload')
+      if (systemctl('daemon-reload').status !== 0)
+        host.log('systemctl --user daemon-reload failed; run it yourself')
     }
   } else {
-    host.run('launchctl', ['bootout', 'gui/' + host.uid + '/' + unit.name])
-    rmSync(unit.path, { force: true })
+    const target = 'gui/' + host.uid + '/' + unit.name
+    if (
+      host.run('launchctl', ['print', target]).status === 0 &&
+      host.run('launchctl', ['bootout', target]).status !== 0
+    )
+      throw Error(`Could not stop ${unit.name}; kept ${unit.path}`)
+    if (text !== undefined) rmSync(unit.path)
   }
   host.log(
     `Stopped ${unit.name}. Session data in ~/.browser-relay/${session} and agent settings stay.`,
@@ -235,15 +315,22 @@ export function down(host: Host, session: string) {
 // MCP settings for the agents found here. An existing entry is never replaced.
 export function agents(host: Host, session: string) {
   const name = session === 'default' ? 'browser' : 'browser-' + session
-  const args = session === 'default' ? ['mcp'] : ['mcp', '--session', session]
+  const args = session === 'default' ? ['mcp'] : ['mcp', '--session=' + session]
   const entry = { command: host.command, args }
   let found = 0
   for (const cli of ['claude', 'codex']) {
     if (!host.which(cli)) continue
     found++
     const label = cli === 'claude' ? 'Claude Code' : 'Codex'
-    if (host.run(cli, ['mcp', 'get', name]).status === 0) {
+    const got = host.run(cli, ['mcp', 'get', name])
+    if (got.status === 0) {
       host.log(`${label}: kept its existing ${name} server`)
+      continue
+    }
+    // Add only when the agent says the entry is missing: `add` may replace one.
+    const said = (got.stdout + (got.stderr ?? '')).toLowerCase()
+    if (got.status !== 1 || !said.includes(`no mcp server named`)) {
+      host.log(`${label}: could not tell whether ${name} is set up; add it yourself`)
       continue
     }
     const scope = cli === 'claude' ? ['--scope', 'user'] : []
@@ -265,39 +352,56 @@ export function agents(host: Host, session: string) {
   const cursor = join(host.home, '.cursor')
   if (existsSync(cursor)) {
     found++
-    const path = join(cursor, 'mcp.json')
-    let config: { mcpServers?: Record<string, unknown> } = {}
-    if (existsSync(path)) {
-      try {
-        config = JSON.parse(readFileSync(path, 'utf8'))
-      } catch {
-        host.log(`Cursor: ${path} is not valid JSON, left as is`)
-        config = undefined!
-      }
-    }
-    if (config) {
-      const current = config.mcpServers?.[name]
-      if (!current) {
-        config.mcpServers = { ...config.mcpServers, [name]: entry }
-        writeAtomic(
-          path,
-          JSON.stringify(config, null, 2) + '\n',
-          existsSync(path) ? statSync(path).mode & 0o777 : 0o600,
-        )
-        host.log(`Cursor: added the ${name} server`)
-      } else
-        host.log(
-          JSON.stringify(current) === JSON.stringify(entry)
-            ? `Cursor: ${name} server unchanged`
-            : `Cursor: kept its existing ${name} server`,
-        )
-    }
+    host.log('Cursor: ' + cursorEntry(join(cursor, 'mcp.json'), name, entry))
   }
   if (!found)
     host.log(
       'No agent found. Add this MCP server to yours: ' +
         JSON.stringify({ mcpServers: { [name]: entry } }),
     )
+}
+
+// Add one server to Cursor's mcp.json, one writer at a time, and never over an
+// edit made meanwhile or through a link.
+function cursorEntry(path: string, name: string, entry: object) {
+  const lock = path + '.browser-relay.lock'
+  try {
+    mkdirSync(lock)
+  } catch {
+    return `another browser-relay is changing ${path}; left as is`
+  }
+  try {
+    let text
+    try {
+      text = read(path)
+    } catch (e) {
+      return (e as Error).message
+    }
+    let config: Record<string, unknown> = {}
+    try {
+      if (text !== undefined) config = JSON.parse(text)
+    } catch {
+      return `${path} is not valid JSON, left as is`
+    }
+    const servers = config?.mcpServers ?? {}
+    if (
+      !config || typeof config !== 'object' || Array.isArray(config) ||
+      !servers || typeof servers !== 'object' || Array.isArray(servers)
+    )
+      return `${path} is not an MCP settings file, left as is`
+    if (Object.hasOwn(servers, name))
+      return JSON.stringify((servers as Record<string, unknown>)[name]) ===
+        JSON.stringify(entry)
+        ? `${name} server unchanged`
+        : `kept its existing ${name} server`
+    config.mcpServers = { ...servers, [name]: entry }
+    const mode = text === undefined ? 0o600 : statSync(path).mode & 0o777
+    return writeAtomic(path, JSON.stringify(config, null, 2) + '\n', mode, text)
+      ? `added the ${name} server`
+      : `${path} changed meanwhile, left as is; run up again`
+  } finally {
+    rmdirSync(lock)
+  }
 }
 
 type Check = { level: 'ok' | 'warn' | 'fail'; text: string }
@@ -311,9 +415,21 @@ export function doctor(host: Host, live: Set<string>) {
     major > 22 || (major === 22 && minor >= 13) ? 'ok' : 'fail',
     'Node ' + process.versions.node + (major >= 22 ? '' : ': needs 22.13 or newer'),
   )
+  // Overrides are shown only once they name an executable file.
+  const runnable = (path?: string) => {
+    try {
+      accessSync(path!, constants.X_OK)
+      return statSync(path!).isFile() && !unsafe.test(path!)
+    } catch {
+      return false
+    }
+  }
+  for (const key of ['BROWSER_RELAY_FULL', 'BROWSER_RELAY_SHELL'])
+    if (host.env[key] && !runnable(host.env[key]))
+      add('fail', `${key} is set but does not name an executable file`)
   const found = browsers(host.env)
-  if (found.full || found.shell)
-    add('ok', 'Browser: ' + (found.full ?? found.shell))
+  const browser = [found.full, found.shell].find(runnable)
+  if (browser) add('ok', 'Browser: ' + browser)
   else
     add(
       'fail',
@@ -335,7 +451,13 @@ export function doctor(host: Host, live: Set<string>) {
       add('fail', `Session ${name}: its socket path is too long; use a shorter home or name`)
   }
 
-  const unit = service(host, 'default')
+  let unit
+  try {
+    unit = service(host, 'default')
+  } catch (e) {
+    add('fail', (e as Error).message)
+    return checks
+  }
   if (!existsSync(unit.path))
     add('warn', 'No service for the default session. Run: browser-relay up')
   else if (live.has('default')) add('ok', `Service ${unit.name} is running`)

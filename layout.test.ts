@@ -52,6 +52,16 @@ test('a Chromium profile never opens in installed Chrome', (t) => {
   assert.equal(profile(dir, false), join(dir, 'profile'))
 })
 
+test('a Chromium owner keeps its session even before a profile exists', (t) => {
+  const dir = session(t)
+  writeFileSync(join(dir, 'engine'), 'full\n')
+  assert.throws(() => profile(dir, true), /belongs to Chromium/)
+  mkdirSync(join(dir, 'native-profile'))
+  assert.throws(() => profile(dir, true), /belongs to Chromium/)
+  assert.ok(existsSync(join(dir, 'native-profile')), 'a refused start moves nothing')
+  assert.equal(engine(dir), 'full')
+})
+
 test('a new session is claimed by the first browser that starts it', (t) => {
   const chrome = session(t, 'a')
   assert.equal(profile(chrome, true), join(chrome, 'profile'))

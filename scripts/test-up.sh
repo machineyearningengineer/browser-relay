@@ -29,6 +29,8 @@ cp -a "$out" "$work/release"
 cp "$root/scripts/install.sh" "$work/install.sh"
 cp -a "$(dirname "$chrome")" "$work/chrome"
 chmod -R a+rX "$work"
+# The userns grant is per path: give it to the copy the service runs.
+"$root/scripts/allow-chromium-userns.sh" "$work/chrome/$(basename "$chrome")"
 
 useradd -m -s /bin/sh "$user"
 uid=$(id -u "$user")
@@ -60,7 +62,11 @@ for _ in $(seq 60); do
   sleep 0.5
 done
 echo "$status"
-case $status in *'"identity":"default"'*) ;; *) as systemctl --user status browser-relay-default.service || true; fail "The service did not start" ;; esac
+case $status in *'"identity":"default"'*) ;; *)
+    as systemctl --user status browser-relay-default.service || true
+    journalctl _UID="$uid" --no-pager -n 60 || true
+    fail "The service did not start" ;;
+esac
 
 again=$(as browser-relay up)
 echo "$again"
