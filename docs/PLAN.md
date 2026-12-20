@@ -1,6 +1,7 @@
 # Browser Relay plan (draft)
 
-Status: draft v3, 2026-12-20, after Astra's xhigh review and a blind review. Shared interface
+Status: draft v4, 2026-12-20, after Astra's xhigh review and a blind review; v4 adds
+reach (R9) and passkeys (R10) from Owen's decisions D6-D9 in SEAM.md. Shared interface
 with latch: `latch/docs/SEAM.md`. Latch's own plan: `latch/docs/PLAN.md`.
 
 ## What Browser Relay is
@@ -70,11 +71,16 @@ plus CDP on the host, and verify storage parity per type before claiming it.
 | Agent scope by default | All current and future Identities | Better: nothing until granted |
 | Approval per action | None | Better: by consequence, alone or with latch |
 | Live sign-in | Yes, delivered automatically, routed to an awake device | Gap: viewer only today; parity needs delivery through the one inbox (C4) |
-| Passkeys / WebAuthn | Chromium WebAuthn patches | Different: handoff for sites that accept it, or Chrome on the authenticator's machine; no forwarding of arbitrary remote ceremonies |
+| Passkeys / WebAuthn | Chromium WebAuthn patches | Different, no fork: an agent passkey per Identity used only after approval; forwarding to your own Chrome through Chrome's remote-desktop WebAuthn API where policy allows (R10) |
 | Device-bound (DBSC) logins | Stay local; routed to an awake peer | Parity target: one notification opens live sign-in on the host |
 | Watch and take over agents | Read-only snapshots | Better: shipped |
 | Its own daily browser | Chromium fork | Skip: your Chrome plus an extension |
 | Install | Desktop app download | Parity needed: prebuilt release (R1) |
+
+Browser Use's cloud (a C++ Chromium fork, home-IP proxies, a CAPTCHA solver,
+live takeover, 1Password fill) is the other bar. Per agent we can match it
+without a fork (R9, R10); for thousands of browsers at once, Relay attaches
+to a cloud browser instead of becoming one.
 
 ## Workstreams
 
@@ -124,6 +130,13 @@ accessibility snapshots.
 
 - Per-agent grants (SEAM C0): `browser-relay grant <agent>` with its own
   key, expiry and revoke; a key per Identity.
+- Three policy levels, the same as latch (SEAM C3, D7): `strict`, `default`
+  and `trusted`. `trusted` turns off, per Identity: gates, the block on
+  copying out of password fields (`cdp.ts:648`), http(s)-only navigation,
+  inspect-only handback, the 120-second per-handoff limit (made
+  configurable) and secret placeholders (the agent may read a stored password
+  if the person allows it). Never off: no replay of a lost reply, and one
+  driver per epoch. Only a person raises the level, in the viewer or inbox.
 - Built-in consequence policy enforced in the host for every operation,
   including each step of `browser_run`, forms, keys, uploads and redirects,
   plus page-initiated navigations and requests through CDP's Fetch domain.
@@ -169,6 +182,20 @@ Replace manual `cert.pem` exchange with SPAKE2+ code or QR pairing. Managed
 duplex with reconnect and version checks. Lost-device recovery: revoke a
 device from any other paired device. The hosted route stays unbuilt (D4).
 
+- **Any browser as a backend.** An Identity can attach to a remote CDP
+  WebSocket (Kernel, Browser Use cloud, Browserbase, a boat.dev VM) instead
+  of launching Chrome. Epochs, tickets, policy, takeover and receipts work
+  the same. Today Relay only launches Chrome over a pipe (`cdp.ts`). Loading
+  a synced login jar into a third party's browser sends cookies to that
+  provider, so it is off by default and opted into per Identity. Relay runs
+  one session per browser; fleets of thousands are the provider's job.
+- **Standby.** After an idle period (default 10 minutes) Relay stops that
+  Identity's Chrome, keeps the profile and records open tabs. The next agent
+  call or viewer connection starts it again and restores the tabs; unsaved
+  form state is lost and the receipt says so. Cloud backends use the
+  provider's standby instead. With login sync (R5) an always-on host or VM
+  keeps the logins, so the Mac can sleep (the #20 problem).
+
 ### R7. Assurance
 
 - Quint P4 (lane C) models the actor as it is today: takeover changes
@@ -188,14 +215,83 @@ device from any other paired device. The hosted route stays unbuilt (D4).
 - An honest comparison with Executor Browse, like latch's comparison table.
 - Remove "hosted route" wording or mark it clearly as not built.
 
+### R9. Reach: proxies, fingerprint, CAPTCHA (D6, D8, D9)
+
+- **Proxy per Identity.** Each Identity runs its own Chrome process (R2), so
+  it gets `--proxy-server`; several contexts in one browser use
+  `Target.createBrowserContext` with `proxyServer`. Proxy credentials come
+  from the secret store and are answered through `Fetch.authRequired`, never
+  put in argv. Timezone, locale and `Accept-Language` follow the exit
+  country. `doctor` shows the exit IP per Identity. Bring your own provider;
+  Relay sells nothing.
+- **Fingerprint without a fork.** The industry split: hosted vendors fork
+  Chromium in C++; self-hosted tools win by being a real headed Chrome on real
+  hardware with a home IP and a small CDP footprint. A fork means rebasing
+  every Chrome release and multi-hour builds; we don't (D9). Instead:
+  - keep never calling `Runtime.enable` (true today) and add a test that
+    fails if any code path does;
+  - run Relay's page scripts in an isolated world
+    (`Page.createIsolatedWorld`), not the page's main world;
+  - in headed mode, size the real window instead of
+    `Emulation.setDeviceMetricsOverride`, so screen and viewport agree;
+  - headed Chrome is the default on desktop hosts; headless shell stays for
+    servers and tests;
+  - verify `isTrusted` on dispatched input in our build;
+  - a nightly detection suite (public bot-detection pages plus our own
+    fixtures) records a score per release, so regressions show.
+  Chrome 136+ refuses remote debugging on the default profile, so Identities
+  stay separate profiles and logins arrive by sign-in or sync (R5).
+  When someone needs fork-grade stealth, attach a cloud browser (R6).
+- **Signed agent (optional).** An Identity can sign its requests with Web Bot
+  Auth (HTTP message signatures, Cloudflare signed agents) to be let in as a
+  declared agent instead of hiding. Off by default; needs the operator's own
+  registration with Cloudflare.
+- **CAPTCHA (D8).** First the person solves it in the viewer (shipped). Then an
+  optional solver plug-in (CapSolver, 2Captcha or similar), **off by
+  default**, enabled per Identity and per site, its cost counted against
+  latch's cap when latch is present, and locked off in a strict install. We
+  don't build a solver: it's a moving target vendors already chase, and many
+  sites' terms forbid solving. The docs say so.
+
+### R10. Passkeys (D6)
+
+Paths A (Chrome on the authenticator's machine, `duplex --passkeys`) and B
+(the site's own approval link) stay. A ties the browser to the Mac, so it
+stops when the Mac sleeps; B needs each site's cooperation, which few have.
+Two additions:
+- **Agent passkey per Identity (default).** Relay creates one extra passkey
+  per Identity and site through CDP's WebAuthn virtual authenticator, with
+  user verification. The person adds it to their account once, during live
+  sign-in, and can delete it on the site at any time. The private key is
+  stored encrypted with that Identity's secrets and is loaded into the
+  authenticator only after an approval naming agent, Identity, origin and
+  action (one inbox, C4); it is removed after one assertion or 60 seconds.
+  `WebAuthn.credentialAsserted` goes in the receipt. The person's own iCloud
+  or Google passkeys never leave their devices. Limits: sites that demand
+  attestation or a platform authenticator refuse it, and the docs list
+  them. The lane proves the approval window against a test site.
+- **Forward to your own Chrome (spike first).** Chrome's
+  `webAuthenticationProxy` extension API in the agent's Chrome hands each
+  request to the viewer. The viewer runs in the person's Chrome with its
+  origin listed in the enterprise policy
+  `WebAuthenticationRemoteDesktopAllowedOrigins`, calls WebAuthn with the
+  `remoteDesktopClientOverride` extension, and returns the assertion. An
+  iPhone then works through Chrome's own QR flow next to the Mac. Needs a
+  managed-Chrome policy on the person's machine; Chrome only (not Safari, not
+  a plain phone page). The W3C explainer says this override weakens
+  phishing resistance, so the viewer shows the requesting origin and agent,
+  and it is off unless `trusted`. Spike: confirm platform support (the policy
+  is documented for Windows; macOS and Linux unverified) before building.
+
 ## Order
 
 1. Now, in parallel: R1 and R2 (lane B), Quint P4 (lane C), latch OIDC
    (lane A).
 2. R3 and the built-in half of R4.
 3. Seam client (R4) once SEAM.md v1 has schemas and fixtures.
-4. R6.
-5. R5 last, after P5.
+4. R6 and R9 (proxy and fingerprint hygiene first; CAPTCHA plug-in last).
+5. R10 agent passkey after C0 and C4; the forwarding spike any time.
+6. R5 last, after P5.
 
 ## Lane briefs (for parallel threads)
 
@@ -219,4 +315,7 @@ code. Hand lane B any change the model shows is needed.
 - A Chromium fork for daily browsing.
 - Copying whole profile directories.
 - Claiming guaranteed purchase approval for sites without an adapter.
-- Forwarding arbitrary WebAuthn ceremonies from a remote browser.
+- Forwarding WebAuthn outside Chrome's remote-desktop policy path (R10).
+- A Chromium fork for stealth (D9); attach a cloud browser instead.
+- An in-house CAPTCHA solver (D8).
+- Running a browser fleet; Relay attaches to one.
