@@ -79,6 +79,7 @@ echo "$status"
 case $status in *'"identity":"default"'*) ;; *)
     as systemctl --user status browser-relay-default.service || true
     journalctl _UID="$uid" --no-pager -n 30 || true
+    as systemctl --user show-environment | grep '^XDG_' || true
     fail "The service did not start" ;;
 esac
 
