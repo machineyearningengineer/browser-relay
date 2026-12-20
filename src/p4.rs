@@ -347,9 +347,13 @@ impl P4 {
         purpose: &str,
     ) -> Result<()> {
         let mut a = json!({"op":op,"epoch":self.epoch(current)?});
-        // An agent learns `next` from the last status it read; a stale agent replays an old one.
+        // An agent learns `next` from the last status it read. A stale agent resubmits the
+        // last ticket it spent, which survives restarts, or a made-up one if none was spent.
+        let last = &self.session()?.last;
         a["ticket"] = if fresh {
-            self.session()?.last["next"].clone()
+            last["next"].clone()
+        } else if last["ticket"].is_string() {
+            last["ticket"].clone()
         } else {
             json!(STALE)
         };
@@ -585,6 +589,8 @@ fn model_scenarios_replay_against_the_actor() -> Result<()> {
         "crashUnknownReceiptTest",
         "approverFlowTest",
         "misattributedReceiptTest",
+        "successfulMutationTest",
+        "queuedInputDrainTest",
     ] {
         runner::run_test(
             P4::default(),
@@ -608,14 +614,21 @@ fn model_scenarios_replay_against_the_actor() -> Result<()> {
 #[test]
 fn committed_traces_replay_against_the_actor() -> Result<()> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/p4/traces");
-    let mut count = 0;
+    let (mut count, mut pinned) = (0, false);
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if !path.to_string_lossy().ends_with(".itf.json") {
             continue;
         }
         let trace: itf::Trace<itf::Value> = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        // An empty or one-state trace would replay nothing.
+        anyhow::ensure!(
+            trace.states.len() > 1,
+            "{}: a trace needs Init and at least one action",
+            path.display()
+        );
         let mut p4 = P4::default();
+        let mut actual = None;
         for (n, state) in trace.states.into_iter().enumerate() {
             let itf::Value::Record(mut rec) = state.value else {
                 anyhow::bail!("{}: state {n} is not a record", path.display());
@@ -625,18 +638,41 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
                     .with_context(|| format!("{}: state {n} has no {name}", path.display()))
             };
             let act = Act::deserialize(field(&mut rec, "act")?)?;
+            anyhow::ensure!(
+                (n == 0) == matches!(act, Act::Init),
+                "{}: state {n} must {}be Init",
+                path.display(),
+                if n == 0 { "" } else { "not " }
+            );
             let expected = P4State::from_spec(field(&mut rec, "s")?)?;
             p4.run(act)?;
-            let actual = p4.snapshot()?;
+            let snap = p4.snapshot()?;
             anyhow::ensure!(
-                actual == expected,
-                "{}: state {n} differs\nmodel: {expected:#?}\nactor: {actual:#?}",
+                snap == expected,
+                "{}: state {n} differs\nmodel: {expected:#?}\nactor: {snap:#?}",
                 path.display()
             );
+            actual = Some(snap);
+        }
+        // The pinned regression must still end where it was saved: a person's point
+        // completed the crashed agent click's receipt. Lane B1's fix replaces this trace.
+        if path.ends_with("misattributedReceiptTest.itf.json") {
+            let end = actual.context("Nothing replayed")?;
+            anyhow::ensure!(
+                (end.last_state, end.last_ticket) == (Receipt::Completed, 1),
+                "{}: ends with {:?} for ticket {}",
+                path.display(),
+                end.last_state,
+                end.last_ticket
+            );
+            pinned = true;
         }
         count += 1;
     }
-    anyhow::ensure!(count > 0, "No committed traces");
+    anyhow::ensure!(
+        count > 0 && pinned,
+        "The misattributedReceiptTest trace is missing"
+    );
     Ok(())
 }
 

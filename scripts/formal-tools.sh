@@ -96,11 +96,14 @@ install_fuzz() {
 run_fuzz() {
   install_fuzz
   corpus=$(mktemp -d)
-  trap 'rm -rf "$corpus"' EXIT
+  # Session directories go here too, so a crash that skips the harness's cleanup
+  # leaves nothing behind.
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$corpus" "$scratch"' EXIT
   # The toolchain's own bin first, so cargo-fuzz never picks up another rustc.
   toolchain=$(dirname "$(rustup which --toolchain "$nightly" rustc)")
   cd "$root"
-  PATH="$toolchain:$home/cargo/bin:$PATH" cargo fuzz run actor "$corpus" fuzz/seeds/actor \
+  TMPDIR="$scratch" PATH="$toolchain:$home/cargo/bin:$PATH" cargo fuzz run actor "$corpus" fuzz/seeds/actor \
     -- -dict=fuzz/actor.dict -max_len=2048 -max_total_time="${1:-60}" -timeout=10
 }
 

@@ -199,12 +199,19 @@ impl Harness {
             s.purpose.as_deref(),
             None | Some("authentication" | "verification" | "question")
         ));
-        if let Ok(bytes) = fs::read(s.dir.join("last.json")) {
-            let disk: V = serde_json::from_slice(&bytes).expect("receipt is JSON");
-            assert_eq!(
-                disk,
-                json!({"ticket": s.last["ticket"], "state": s.last["state"]})
-            );
+        match fs::read(s.dir.join("last.json")) {
+            Ok(bytes) => {
+                let disk: V = serde_json::from_slice(&bytes).expect("receipt is JSON");
+                assert_eq!(
+                    disk,
+                    json!({"ticket": s.last["ticket"], "state": s.last["state"]})
+                );
+            }
+            // Only a session that has never recorded a receipt may lack the file.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                assert!(s.last["state"].is_null(), "receipt missing on disk")
+            }
+            Err(e) => panic!("receipt unreadable: {e}"),
         }
     }
 }

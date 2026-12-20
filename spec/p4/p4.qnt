@@ -2,8 +2,9 @@
 /**
  * P4: the session actor in src/main.rs (`Session`), as of commit d6ab147.
  *
- * Owner: lane C. Version: 1. Change this model, src/p4.rs and the actor tests
- * in the same pull request as any change to the behaviour modelled here.
+ * Owner: lane C. Version: 1. Change this model, src/p4.rs, the actor tests and
+ * any affected trace in spec/p4/traces in the same pull request as any change to
+ * the behaviour modelled here.
  *
  * What is modelled, one action per actor entry point:
  *   connect / disconnect     Event::Join / Event::Gone
@@ -553,6 +554,53 @@ module p4 {
       .then(doApprover("release", true))
       .expect(s.control == Agent and s.driver == 1 and s.replies == List(
         { to: 2, reply: Answered }, { to: 1, reply: Answered }))
+
+  // Two agent mutations succeed, each spending the ticket the last reply issued. A stale
+  // agent resubmits the spent ticket (the adapter sends the real one) and is refused,
+  // before and after a restart.
+  run successfulMutationTest =
+    init
+      .then(doConnect("a1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .then(doReply("ok"))
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doReply("ok"))
+      .expect(s.lastState == Completed and s.lastTicket == 1 and s.lastNext == 2 and s.observed)
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .expect(s.lastState == Pending and s.lastTicket == 2)
+      .then(doReply("ok"))
+      .expect(s.lastState == Completed and s.lastTicket == 2 and s.lastNext == 3)
+      .then(doAgent("a1", "click", true, false, false, ""))
+      .expect(s.replies == List({ to: 1, reply: Rejected(EStaleTicket) }) and s.pending == Idle)
+      .then(restart)
+      .expect(s.control == Agent and s.lastState == Completed and s.lastNext == 0)
+      .then(doConnect("a1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .then(doReply("ok"))
+      .then(doAgent("a1", "click", true, false, false, ""))
+      .expect(s.replies == List({ to: 2, reply: Rejected(EStaleTicket) }) and s.lastTicket == 2)
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doReply("ok"))
+      .expect(s.lastState == Completed and s.lastTicket == 4)
+
+  // A controlling person's inputs queue behind the one in flight and drain in order,
+  // one per driver reply; a tab switch then rotates the epoch.
+  run queuedInputDrainTest =
+    init
+      .then(doConnect("v1"))
+      .then(doViewer("take", true))
+      .then(doViewer("point", true))
+      .expect(s.toDriver == List(Action({ op: "point", human: true })))
+      .then(doViewer("point", true))
+      .then(doViewer("tab", true))
+      .expect(s.keys.length() == 2 and s.replies == List())
+      .then(doReply("ok"))
+      .expect(s.keys.length() == 1 and s.toDriver == List(Action({ op: "point", human: true }))
+        and s.replies == List({ to: 1, reply: Answered }))
+      .then(doReply("ok"))
+      .expect(s.keys.length() == 0 and s.toDriver == List(Action({ op: "tab", human: true })))
+      .then(doReply("ok"))
+      .expect(s.keys.length() == 0 and s.pending == Idle and s.epoch == 3 and s.control == Human(1))
 
   // Regression for the receiptAttributed violation (lane B1 issue).
   run misattributedReceiptTest =

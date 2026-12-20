@@ -6,12 +6,15 @@ endpoint, disconnects and crashes. It is P4 in latch's `docs/SEAM.md`.
 
 - **Owner:** lane C. **Version:** 1.
 - **Rule:** a pull request that changes modelled behaviour updates `p4.qnt`,
-  [src/p4.rs](../../src/p4.rs) and the actor tests together. Lanes G and H2 own
-  their changes to it.
+  [src/p4.rs](../../src/p4.rs), the actor tests and every saved trace in
+  [traces](traces) that the change affects, together. A saved trace that no longer
+  replays is regenerated from its scenario in the same pull request, or removed with
+  the reason in the description. Lanes G and H2 own their changes to it.
 
 ## Properties
 
-`SAFETY` in the model, checked by simulation and by the scenarios:
+`SAFETY` in the model, checked on every state of 10000 random traces by `quint run`
+(the scenarios assert their own outcomes, not `SAFETY`):
 
 | Property | Meaning |
 |---|---|
@@ -40,7 +43,7 @@ and does not check it.
 
 | Check | Where | Bound |
 |---|---|---|
-| Scenarios | `quint test` | 6 named runs |
+| Scenarios | `quint test` | 8 named runs, including two successful mutations with a spent ticket resubmitted before and after a restart, and queued inputs draining |
 | Safety by simulation | `quint run --invariant SAFETY` | 10000 random traces of 30 steps, new seed each run |
 | Trace replay against Rust | `cargo test --features p4` (Quint Connect) | 100 random traces of 20 steps, every scenario, every saved trace |
 | Actor properties | `cargo test --features p4` (proptest) | 1000 random scripts of up to 60 lines, plus caps, tickets, purposes and backpressure |
@@ -71,7 +74,10 @@ are `Session::driver_event`; `restart` drops the session and calls `Session::new
 the same directory. After every step the adapter drains the driver pipe and each
 peer's channel, reads `last.json` and the paused marker, and compares them with the
 model state. Epochs and tickets are UUIDs in Rust and counters in the model; the
-adapter numbers them in order of first appearance. Driver errors, refusals,
+adapter numbers them in order of first appearance. An agent request with a stale
+ticket resubmits the last ticket actually spent, so an actor that accepted a spent
+ticket would fail replay. A saved trace must start with `Init` and hold at least one
+action, and the pinned regression must end with ticket 1's receipt `Completed`. Driver errors, refusals,
 disconnects and restarts are the fault-injection points.
 
 ## Limits
@@ -85,6 +91,9 @@ disconnects and restarts are the fault-injection points.
   smaller encoding of the state (fewer nested records, bounded counters) and is
   left for a later version.
 - Status replies, acks, frame delivery, the transition history and the ACP tag are
-  not modelled. The property tests and the fuzz target cover them.
+  not modelled. The property tests cover the history cap and backpressure; the fuzz
+  target drops every peer's receiver, so it does not check frame delivery, acks or
+  the ACP tag.
+- Replies are compared by recipient and kind; request ids are not compared.
 - The browser driver, the TypeScript client and the luau watchdog are outside the
   model.
