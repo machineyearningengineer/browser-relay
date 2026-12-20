@@ -1,0 +1,222 @@
+# Browser Relay plan (draft)
+
+Status: draft v3, 2026-12-20, after Astra's xhigh review and a blind review. Shared interface
+with latch: `latch/docs/SEAM.md`. Latch's own plan: `latch/docs/PLAN.md`.
+
+## What Browser Relay is
+
+Browser Relay answers: **where does the browser live, and who is driving right
+now?** One browser stays on an always-on host. An agent drives it; a person can
+watch, take the wheel and hand back. Logins stay in that browser, not with the
+agent.
+
+It must stay a first-class primitive on its own, with no latch installed.
+Alone it holds its own logins and passwords (the host profile plus the OS
+secret store), syncs selected logins to its host, pairs devices, applies a
+built-in consequence policy and asks for approval in its viewer. With latch it
+gains one approval inbox and one revoke across every tool, spend caps, and API
+keys and OAuth for the same agent.
+
+### Alone, locally and remotely
+
+| Where | What runs | What the person does |
+|---|---|---|
+| One machine | `browser-relay up`: a supervised host service, a default session, MCP wired | Paste one line |
+| Agent elsewhere, browser on an always-on host | Pinned-TLS `share` or `--ssh`; the agent host pins an Identity (#25) | Pair once with a code or QR |
+| Person on a phone | Viewer: watch, tap to take control, hand back | Sign in once; approve risky steps |
+| Laptop shut | The browser lives on the always-on host, so agents keep their logins | Nothing |
+
+## Where it stands (verified on `origin/main` 28b43d5)
+
+- One Rust actor per session; TypeScript CDP driver; epoch and action-ticket
+  protocol; never replays; unknown outcomes reported after disconnect.
+- Viewer: tap to take control, control bar, keyboard passthrough, handback
+  grants inspect only.
+- Approval and passkey handoff (`auth/`), `duplex --passkeys`, pinned-TLS
+  `share --direct/--listen`, `--ssh`, Luau `browser_run`, MCP, SDK.
+- Install: `npm run install-local` from a checkout (#17). It needs Node
+  22.13+, Rust and a C++ compiler, keeps versioned installs with `previous`
+  for rollback, and a supervised `serve` switches to a new version once idle
+  (#29). No prebuilt release yet.
+- An Identity today is the session directory's name (`src/main.rs:192-195`);
+  it has no key of its own yet.
+- The phone viewer needs a private HTTPS origin behind a reverse proxy, and
+  supports one paired device per viewer (`docs/HANDOFF.md`, "Pair a phone").
+- Policy is enforced at the input layer only (`pipe.ts:142-169`).
+- #20: naming and pinning a duplex browser shipped (#25); Job Harness pins
+  `mac-chrome` and a pin to a sleeping host fails closed. Still open: the real
+  host pin and a real run through the agent host's own `servers.json`.
+- Open: #33 generated passwords the agent never sees; #15 approval test
+  flake.
+- The local checkout is behind `origin/main`; work from `origin/main`.
+
+## What we learn from Executor Browse
+
+Executor Browse ships a Chromium fork, a Chrome extension, the `sq` CLI and
+end-to-end encrypted iroh sync of cookies, localStorage, IndexedDB and OPFS
+between paired devices, plus a headless agent browser and live sign-in.
+
+Why a fork: its unification contract patches Chromium's native storage so
+every storage type can be read and written, adds silent agent tabs, and
+patches WebAuthn. A fork buys complete storage access and a daily browser;
+it costs a browser to maintain. We get most of the value from an extension
+plus CDP on the host, and verify storage parity per type before claiming it.
+
+| Feature | Executor | Relay target |
+|---|---|---|
+| Sync logins between devices | Yes | Parity, selected sites only, strict off switch (R5, D1) |
+| Identities with their own key | Yes | Gap: names shipped (#25); a key per Identity is still to build (R4) |
+| Pairing | One-time code, 15 min | Parity plus QR, SPAKE2+ |
+| Agent scope by default | All current and future Identities | Better: nothing until granted |
+| Approval per action | None | Better: by consequence, alone or with latch |
+| Live sign-in | Yes, delivered automatically, routed to an awake device | Gap: viewer only today; parity needs delivery through the one inbox (C4) |
+| Passkeys / WebAuthn | Chromium WebAuthn patches | Different: handoff for sites that accept it, or Chrome on the authenticator's machine; no forwarding of arbitrary remote ceremonies |
+| Device-bound (DBSC) logins | Stay local; routed to an awake peer | Parity target: one notification opens live sign-in on the host |
+| Watch and take over agents | Read-only snapshots | Better: shipped |
+| Its own daily browser | Chromium fork | Skip: your Chrome plus an extension |
+| Install | Desktop app download | Parity needed: prebuilt release (R1) |
+
+## Workstreams
+
+### R1. Install and first run (lane B, start now)
+
+- Release workflow copied from latch's `release.yml`: one tarball per
+  platform that **bundles the Node runtime**, so users need no Node, Rust or
+  C++. A Homebrew tap, an install script and a "paste this into your agent"
+  line. No Apple Developer account (D3): install through brew or the script.
+- Upgrade and rollback reuse the existing versioned layout and `previous`.
+- `browser-relay up`: starts the supervised host service, creates a default
+  session (no `--session demo` on every command), shows a pairing QR, and
+  writes the agent's MCP config. Running it twice changes nothing.
+- `browser-relay doctor`: missing Chrome, ports, permissions, phone HTTPS,
+  sync setting.
+- Phone viewer: `up` uses Tailscale Serve when present for the private
+  HTTPS origin; otherwise it stays loopback-only and says exactly what is
+  missing. Support several paired devices, each revocable.
+- Headless Linux hosts: Chrome installed or named by `doctor`; passwords
+  encrypted at rest with a key from the service manager's credential store
+  when no libsecret is running.
+- Recovery: lose the phone, revoke it from the host or another paired
+  device, pair again.
+- Fresh-VM test of Relay alone: paste one line, pair a phone, sign in once,
+  approve the first risky step.
+
+### R2. Login flow on the host (lane B, start now; highest leverage)
+
+- Each Identity: its own host-local profile and isolated browser process,
+  under its own OS user where possible.
+- A person signs in once through the viewer or `duplex --passkeys`. The agent
+  gets scoped access. Revocation is tested end to end.
+- Close #20: Owen chooses the real host pin; a desk run applies through
+  `mac-chrome` with no manual commands. Test that an offline pinned host
+  fails closed.
+- No copying from the everyday browser yet. This proves custody first.
+
+### R3. Generated passwords (#33)
+
+Generate in the driver, fill the password and its confirm field, store in the
+OS secret store (Keychain or libsecret), and refill later on sign-in. The
+agent gets an opaque receipt, never the value. Tests assert the value is
+absent from context, tool arguments, logs, argv, screenshots and
+accessibility snapshots.
+
+### R4. Built-in policy and seam client (built-in now; latch after SEAM.md)
+
+- Per-agent grants (SEAM C0): `browser-relay grant <agent>` with its own
+  key, expiry and revoke; a key per Identity.
+- Built-in consequence policy enforced in the host for every operation,
+  including each step of `browser_run`, forms, keys, uploads and redirects,
+  plus page-initiated navigations and requests through CDP's Fetch domain.
+  Uncertain steps are `unknown` and become human steps. Same defaults as
+  latch PLAN L4, so behaviour does not change when latch is added.
+- Seam client (lane D): custody provider interface; proof of possession on
+  the agent socket; action descriptors before dispatch; revalidate
+  single-use gate approvals; one inbox; obey latch revoke; send `done`,
+  `refused` and `unknown` receipts.
+- Pass `ACP_SESSION_TAG` and Job Harness metadata into receipts (SEAM C7).
+- The same relay test suite runs with the built-in provider and with latch.
+
+### R5. Login sync (lane F, after R2, Quint P5 and SEAM v1)
+
+- Chrome extension from the Chrome Web Store (D5): per-site opt-in ("Sync
+  this login"), narrow host permissions, partitioned cookies handled
+  explicitly.
+- Cookies for the selected origins by default; other storage only through a
+  checked-in site recipe; unknown storage rejected; import bound to the
+  origins it came from (SEAM C2).
+- Encrypt each jar to the relay host's key for that Identity; stored
+  encrypted on the host; atomic replace with rollback, tested after a
+  logout; no whole profiles.
+- `sync = off`, global or per Identity, enforced by the host, which refuses
+  every incoming jar; it also stops export, drops queued transfers, stops
+  restoring stored jars and offers to delete them; a strict install locks it
+  off (D1).
+- Verify storage parity per type (cookies, localStorage, IndexedDB, OPFS)
+  before claiming it.
+- DBSC and passkey sites never sync; they use live sign-in.
+- IP-bound sessions may need a fresh login; detect and fall back to live
+  sign-in.
+- Revocation semantics from P5: removing a device or site, stale offline
+  copies, logout propagation, and the difference between cutting the agent
+  and signing out at the site.
+- Chrome app-bound encryption protects cookies on disk from other programs; it
+  does not limit an extension that has permission. Treat the extension as a
+  custodian.
+
+### R6. Remote route
+
+Replace manual `cert.pem` exchange with SPAKE2+ code or QR pairing. Managed
+duplex with reconnect and version checks. Lost-device recovery: revoke a
+device from any other paired device. The hosted route stays unbuilt (D4).
+
+### R7. Assurance
+
+- Quint P4 (lane C) models the actor as it is today: takeover changes
+  ownership at once but waits for admitted actions before human input;
+  handback grants inspect only; `done`, `refused` and `unknown` receipts;
+  never replay; explicit fairness or timeout for "eventually handback".
+  State the bounds. Map each model action to one protocol-test driver call
+  with Quint Connect.
+- #15: find the root cause, then require 20 consecutive CI passes.
+- Fuzz the agent-socket JSON parsing in the Rust core; property tests on the
+  actor state machine.
+
+### R8. Docs
+
+- README keeps "How it works" to three steps; AGENT-SETUP drops `--session`
+  boilerplate once a default exists.
+- An honest comparison with Executor Browse, like latch's comparison table.
+- Remove "hosted route" wording or mark it clearly as not built.
+
+## Order
+
+1. Now, in parallel: R1 and R2 (lane B), Quint P4 (lane C), latch OIDC
+   (lane A).
+2. R3 and the built-in half of R4.
+3. Seam client (R4) once SEAM.md v1 has schemas and fixtures.
+4. R6.
+5. R5 last, after P5.
+
+## Lane briefs (for parallel threads)
+
+**Lane B.** Repository: browser-relay, worktree from `origin/main`. Read
+DESIGN.md, PROTOCOL.md, INSTALL.md, SECURITY.md, this file and SEAM.md. Own
+R1 and R2: release workflow with bundled Node, brew tap, install script,
+`up`, `doctor`, default session, host-local Identity profiles, relay's own
+QR pairing for several devices with revoke and recovery, offline-pin failure
+test, Relay-alone fresh-VM test. Defer the shared SPAKE2+ mechanism and
+anything else in SEAM.md. Start only after these plans are merged to
+`main`. Coordinate with lane C before changing actor behaviour.
+
+**Lane C.** Repository: browser-relay, worktree from `origin/main`. Read
+PROTOCOL.md, HANDOFF.md, `src/main.rs` (actor, about lines 366-398 and 510)
+and this file. Own the Quint P4 spec and its test adapter only. Model current
+behaviour; report any mismatch as an issue rather than changing production
+code. Hand lane B any change the model shows is needed.
+
+## Not doing
+
+- A Chromium fork for daily browsing.
+- Copying whole profile directories.
+- Claiming guaranteed purchase approval for sites without an adapter.
+- Forwarding arbitrary WebAuthn ceremonies from a remote browser.
