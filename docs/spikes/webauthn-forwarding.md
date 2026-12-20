@@ -63,8 +63,9 @@ received a credential made by the viewer's authenticator in another Chrome,
 and the RP's signature check passed. On Chromium 156 and Chrome for Testing
 159 stable, the policy loads (Machine, Mandatory, OK) but the viewer is
 refused: `NotAllowedError: This origin is not permitted to use the
-'remoteDesktopClientOverride' extension.` Chrome 160 was not tested
-(Chrome for Testing publishes no build of it now).
+'remoteDesktopClientOverride' extension.` Chrome 160 was not run; its
+latest Chrome for Testing build (160.0.8195.19) does not contain the
+feature below, so it should refuse like 159.
 
 | Criterion | 156 (Debian) | 159 stable | 161 beta | 162 canary |
 |---|---|---|---|---|
@@ -72,7 +73,7 @@ refused: `NotAllowedError: This origin is not permitted to use the
 | 2 Proxy attaches | pass | pass | pass | pass |
 | 3 Forwarded create | **fail** | **fail** | pass | pass |
 | 4 Forwarded get, RP verifies | **fail** | **fail** | pass | pass |
-| 5 Policy is the gate | n/a | n/a | pass | pass |
+| 5 Policy is the gate | n/a | n/a | not run | pass |
 | 6 Cancel and error | pass | pass | pass | pass |
 
 ### Why older Chrome refuses
@@ -84,14 +85,19 @@ in `chrome/browser/webauthn/chrome_web_authentication_delegate_base.cc`:
   `enterprise_util::IsProfileAffiliated(profile)` is true. A personal
   profile on an unmanaged machine is never affiliated, so the origin list is
   ignored however it is set.
-- **From 161** (`HEAD`, 162), the feature
+- **From 161** (read at `HEAD`, which is 162; 161 is covered by the
+  feature string in its binary and a passing run), the feature
   `WebAuthnRemoteDesktopAllowedOriginsMachinePolicy` replaces that with "the
   pref must come from policy" (`IsManagedPreference`); affiliation is
   checked only for cloud user policy. A machine policy file on Linux, or a
-  configuration profile on a Mac, is enough. The feature string is in the
-  161 and 162 binaries and absent from 159; it is on by default in both
-  (the 162 run passes with no flags; `--disable-features=` that name brings
-  back the refusal).
+  configuration profile on a Mac, is enough. It is a kill switch,
+  `FEATURE_ENABLED_BY_DEFAULT` in `device/fido/public/features.cc` ("enabled
+  by default in M160. Remove in or after M163"), and has no entry in
+  `testing/variations/fieldtrial_testing_config.json`. Its name is in the
+  161 and 162 binaries and absent from 159 and 160.0.8195.19. The 162 run
+  passes with no flags; `--disable-features=` that name brings back the
+  refusal. Because it is a kill switch, Google could turn it off remotely
+  for real Chrome installs.
 - `WebAuthenticationRemoteProxiedRequestsAllowed`,
   `--webauthn-remote-desktop-support` and
   `--webauthn-remote-proxied-requests-allowed-additional-origin` do not help
@@ -189,8 +195,11 @@ It needs no Relay code.
    iCloud Keychain). Note the username.
 3. **Install the policy as a profile.** Save this as
    `relay-webauthn-spike.mobileconfig`, open it, then approve it in System
-   Settings → General → Device Management. The origin is a test value: use
-   `https://example.com` only for this check and remove the profile after.
+   Settings → General → Device Management. The origin is a test value.
+   While the profile is installed, `https://example.com`, a site you do not
+   control, may make WebAuthn calls for any site from **every** Chrome
+   profile on this Mac, your real one included. Install it, run steps 4 and
+   5, and remove it straight away.
 
    ```xml
    <?xml version="1.0" encoding="UTF-8"?>
@@ -213,8 +222,10 @@ It needs no Relay code.
    </dict></plist>
    ```
 
-   For Chrome Beta or Canary the payload type is the same
-   (`com.google.Chrome`). A `defaults write` is not enough: it lands as a
+   If step 4 shows no row in Chrome Beta or Canary, change both
+   `com.google.Chrome` payload types to that channel's bundle ID
+   (`com.google.Chrome.beta` or `com.google.Chrome.canary`) and reinstall.
+   A `defaults write` is not enough: it lands as a
    user-level, recommended preference.
 4. **Confirm it loaded.** `chrome://policy` → Reload policies. The row
    `WebAuthenticationRemoteDesktopAllowedOrigins` must show Status OK,
