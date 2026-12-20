@@ -45,7 +45,7 @@ ARCHIVE=browser-relay-$PLATFORM.tar.gz
 # along with the downgrade check.
 if [ -L "$BIN_DIR/browser-relay" ]; then
   case $(readlink "$BIN_DIR/browser-relay") in
-    "$ROOT"/versions/*/bin/browser-relay | "$ROOT"/versions/*/dist/cli.js | "$ROOT"/dist/cli.js) ;;
+    "$ROOT"/versions/*/bin/browser-relay | "$ROOT"/versions/*/dist/cli.js) ;;
     *) fail "$BIN_DIR/browser-relay belongs to another install. Update it with the tool that installed it (for Homebrew: brew upgrade browser-relay)" ;;
   esac
 elif [ -e "$BIN_DIR/browser-relay" ]; then

@@ -25,6 +25,8 @@ mkdir "$dest/bin"
 cp "$bins/browser-relay-core" "$bins/browser-relay-luau" "$dest/bin"
 cp scripts/launcher.sh "$dest/bin/browser-relay"
 chmod 755 "$dest/bin/browser-relay"
+# Marks the directory as a package the installer made and may remove when pruning.
+echo 'Made by browser-relay scripts/package.sh. The installer removes this directory when it is no longer current or previous.' >"$dest/.browser-relay-package"
 grep -v '^#' scripts/package/files | while IFS= read -r file; do
   [ -n "$file" ] || continue
   mkdir -p "$dest/$(dirname "$file")"

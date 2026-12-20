@@ -38,7 +38,7 @@ The command installs dependencies, builds the runtime and Rust helpers, and pack
 
 After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them. A `serve` run by systemd or launchd switches to the new version by itself once idle: agent control, no action in flight and nobody connected but watchers. It exits with status 75 and its service manager starts it again, so it must restart on failure. A browser paused for a person keeps running. Restart other sessions yourself; a restart loses open tabs. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
 
-An install from the old layout (`~/.local/share/browser-relay` holding `dist/` directly) is migrated automatically: the old directory moves to `versions/legacy`, which becomes `previous`.
+The installer removes only packages it made, which carry a `.browser-relay-package` file. It refuses a `BROWSER_RELAY_HOME` that holds anything else, such as a checkout. An install from before `versions/` (`~/.local/share/browser-relay` holding `dist/` directly) is refused; `npm run install-local` from a checkout of the main branch moves it.
 
 The browser binaries stay separate. The installed runtime holds only production dependencies.
 

@@ -3,13 +3,14 @@ import { chmodSync, existsSync, lstatSync, renameSync, mkdirSync, mkdtempSync, r
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { checkRelease, publish, refuseDowngrade, refuseForeign } from './install-local.mjs'
+import { MARK, checkRelease, publish, refuseDowngrade, refuseForeign } from './install-local.mjs'
 
 // A stub build writes the files the real package step produces; no npm or cargo runs.
 const stub = (dest, version = '0.1.0') => {
   mkdirSync(join(dest, 'dist'), { recursive: true })
   writeFileSync(join(dest, 'dist', 'cli.js'), '#!/usr/bin/env node\n')
   writeFileSync(join(dest, 'package.json'), JSON.stringify({ name: 'browser-relay', version }))
+  writeFileSync(join(dest, MARK), '')
 }
 
 function sandbox() {
@@ -57,22 +58,6 @@ test('a third version prunes everything except the new and the previous one', ()
     assert.deepEqual(versions(env), ['b', 'c'])
     assert.equal(link(env, 'current'), join(env.home, 'versions', 'c'))
     assert.equal(link(env, 'previous'), join(env.home, 'versions', 'b'))
-  } finally { env.cleanup() }
-})
-
-test('a plain package directory is migrated to versions/legacy and becomes previous', () => {
-  const env = sandbox()
-  try {
-    stub(env.home)
-    writeFileSync(join(env.home, 'old-marker'), 'old')
-    install(env, 'new')
-    assert.deepEqual(versions(env), ['legacy', 'new'])
-    assert.equal(readFileSync(join(env.home, 'versions', 'legacy', 'old-marker'), 'utf8'), 'old')
-    assert.equal(link(env, 'previous'), join(env.home, 'versions', 'legacy'))
-    assert.equal(link(env, 'current'), join(env.home, 'versions', 'new'))
-    assert.equal(existsSync(join(env.home, 'dist')), false)
-    install(env, 'newer')
-    assert.deepEqual(versions(env), ['new', 'newer'])
   } finally { env.cleanup() }
 })
 
@@ -198,15 +183,6 @@ test('the release installer refuses a downgrade, unreadable versions and foreign
   } finally { env.cleanup() }
 })
 
-test('a legacy flat install is checked for downgrade too', () => {
-  const env = sandbox()
-  try {
-    stub(env.home)
-    writeFileSync(join(env.home, 'package.json'), JSON.stringify({ name: 'browser-relay', version: '0.5.0' }))
-    assert.throws(() => refuseDowngrade(env.home, '0.4.0'), /from 0.5.0 to 0.4.0/)
-  } finally { env.cleanup() }
-})
-
 test('a home that is not a Browser Relay install is refused and nothing in it is removed', () => {
   const env = sandbox()
   try {
@@ -233,30 +209,6 @@ test('pruning removes only Browser Relay packages and never a sibling staging di
     install(env, 'c')
     assert.deepEqual(versions(env), ['b', 'c', 'notes'])
     assert.ok(existsSync(join(`${env.home}.staging-c`, 'keep')))
-  } finally { env.cleanup() }
-})
-
-test('a legacy install survives a bin directory that refuses the link, and a retry keeps it', () => {
-  const env = sandbox()
-  try {
-    stub(env.home)
-    writeFileSync(join(env.home, 'old-marker'), 'old')
-    writeFileSync(env.bin, 'not a directory')
-    assert.throws(() => install(env, 'new'))
-    assert.equal(readFileSync(join(env.home, 'old-marker'), 'utf8'), 'old')
-    assert.equal(existsSync(join(env.home, 'versions')), false)
-    assert.deepEqual(readdirSync(join(env.temp, 'share')), ['browser-relay'])
-    rmSync(env.bin)
-    // Fails after the migration, when the bin link replaces a directory: the migration is undone.
-    mkdirSync(join(env.bin, 'browser-relay', 'x'), { recursive: true })
-    assert.throws(() => install(env, 'new'))
-    assert.equal(readFileSync(join(env.home, 'old-marker'), 'utf8'), 'old')
-    assert.deepEqual(readdirSync(env.home).sort(), ['dist', 'old-marker', 'package.json'])
-    assert.deepEqual(readdirSync(join(env.temp, 'share')), ['browser-relay'])
-    rmSync(join(env.bin, 'browser-relay'), { recursive: true })
-    install(env, 'new')
-    assert.equal(readFileSync(join(env.home, 'versions', 'legacy', 'old-marker'), 'utf8'), 'old')
-    assert.equal(link(env, 'previous'), join(env.home, 'versions', 'legacy'))
   } finally { env.cleanup() }
 })
 
@@ -415,5 +367,42 @@ test('without current, the version the bin link runs stays and still blocks a do
     assert.equal(link(env, 'previous'), join(env.home, 'versions', '0.2.0'))
     rmSync(join(env.home, 'current'))
     assert.throws(() => refuseDowngrade(env.home, '0.2.5', join(env.temp, 'elsewhere')), /from 0.3.0 to 0.2.5/)
+  } finally { env.cleanup() }
+})
+
+test('a flat install from before versions/ is refused and left as it is', () => {
+  const env = sandbox()
+  try {
+    stub(env.home)
+    writeFileSync(join(env.home, 'old-marker'), 'old')
+    assert.throws(() => install(env, 'new'), /from before versions/)
+    assert.deepEqual(readdirSync(env.home).sort(), [MARK, 'dist', 'old-marker', 'package.json'])
+    assert.deepEqual(readdirSync(join(env.temp, 'share')), ['browser-relay'])
+  } finally { env.cleanup() }
+})
+
+test('a package an older installer made, without the mark, is never pruned', () => {
+  const env = sandbox()
+  try {
+    install(env, 'old', { build: dest => { stub(dest); rmSync(join(dest, MARK)) } })
+    install(env, 'b')
+    install(env, 'c')
+    assert.deepEqual(versions(env), ['b', 'c', 'old'])
+  } finally { env.cleanup() }
+})
+
+test('a failed link switch gives a handed-in directory back', () => {
+  const env = sandbox()
+  try {
+    install(env, 'a')
+    const source = join(env.temp, 'release')
+    stub(source)
+    writeFileSync(join(source, 'notes.txt'), 'mine')
+    rmSync(join(env.bin, 'browser-relay'))
+    mkdirSync(join(env.bin, 'browser-relay', 'x'), { recursive: true })
+    assert.throws(() => install(env, 'b', { build: stage => renameSync(source, stage), restore: stage => renameSync(stage, source) }))
+    assert.equal(readFileSync(join(source, 'notes.txt'), 'utf8'), 'mine')
+    assert.deepEqual(versions(env), ['a'])
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'a'))
   } finally { env.cleanup() }
 })
