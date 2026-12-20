@@ -1,8 +1,10 @@
 # Browser Relay plan (draft)
 
-Status: draft v5, 2026-12-20. v4 added reach (R9) and passkeys (R10) from
-Owen's decisions D6-D9 in SEAM.md; v5 folds in Astra's xhigh review of v4. Shared interface
-with latch: `latch/docs/SEAM.md`. Latch's own plan: `latch/docs/PLAN.md`.
+Status: draft v6, 2026-12-20. v4 added reach (R9) and passkeys (R10) from
+Owen's decisions D6-D9 in SEAM.md; v5 folded in Astra's xhigh review of v4;
+v6 folds in Astra's review of plan readiness. Shared interface with latch:
+`latch/docs/SEAM.md`. Who builds what, and in what order:
+`latch/docs/LANES.md`. Latch's own plan: `latch/docs/PLAN.md`.
 
 ## What Browser Relay is
 
@@ -48,7 +50,15 @@ keys and OAuth for the same agent.
   `mac-chrome` and a pin to a sleeping host fails closed. Still open: the real
   host pin and a real run through the agent host's own `servers.json`.
 - Open: #33 generated passwords the agent never sees; #15 approval test
-  flake.
+  flake, which now fails CI on `main` (run 49781529394) and on this plan's
+  PR (run 50649366675): the HTTPS approval fixture never reaches "Signed
+  in". Lane J owns it.
+- A default session already exists (`cli.ts:22`); sessions split their
+  profile into `profile` and `native-profile` (`cdp.ts:110`).
+- Browser choice can still fall back to the headless shell on a desktop
+  (`cdp.ts:43-112`).
+- Relay keeps only the latest action (`protocol.ts:24-28`), as `pending`,
+  `completed`, `refused` or `unknown`.
 - The local checkout is behind `origin/main`; work from `origin/main`.
 
 ## What we learn from Executor Browse
@@ -84,16 +94,23 @@ to a cloud browser instead of becoming one.
 
 ## Workstreams
 
-### R1. Install and first run (lane B, start now)
+### R1. Install and first run (lane B1; final acceptance B2)
 
 - Release workflow copied from latch's `release.yml`: one tarball per
   platform that **bundles the Node runtime**, so users need no Node, Rust or
   C++. A Homebrew tap, an install script and a "paste this into your agent"
   line. No Apple Developer account (D3): install through brew or the script.
 - Upgrade and rollback reuse the existing versioned layout and `previous`.
-- `browser-relay up`: starts the supervised host service, creates a default
-  session (no `--session demo` on every command), shows a pairing QR, and
-  writes the agent's MCP config. Running it twice changes nothing.
+- Releases: B1 builds and tests release artifacts and opens the Homebrew
+  tap PR (the tap's update workflow is latch-only today); publishing them is
+  a live check for Owen.
+- `browser-relay up`: provisions and supervises the host service for the
+  existing `default` session, shows a pairing QR, and writes the agent's
+  MCP config for the agents it finds. Running it twice changes nothing.
+- One profile per Identity: resolve the `profile` and `native-profile`
+  split into one documented layout, migrating existing sessions.
+- Identity names reject `__`, so latch's route `browser-<name>` never
+  collides (latch PLAN L4).
 - `browser-relay doctor`: missing Chrome, ports, permissions, phone HTTPS,
   sync setting.
 - Phone viewer: `up` uses Tailscale Serve when present for the private
@@ -104,18 +121,20 @@ to a cloud browser instead of becoming one.
   when no libsecret is running.
 - Recovery: lose the phone, revoke it from the host or another paired
   device, pair again.
-- Fresh-VM test of Relay alone: paste one line, pair a phone, sign in once,
-  approve the first risky step.
+- Fresh-VM test of Relay alone. B1: paste one line, pair a software device,
+  sign in once on a synthetic site. B2, after lane G's policy: approve the
+  first risky step, migrate from one paired device to several, and upgrade
+  while idle. A real phone is a live check.
 
-### R2. Login flow on the host (lane B, start now; highest leverage)
+### R2. Login flow on the host (lane B1; highest leverage)
 
 - Each Identity: its own host-local profile and isolated browser process,
   under its own OS user where possible.
-- A person signs in once through the viewer or `duplex --passkeys`. The agent
-  gets scoped access. Revocation is tested end to end.
-- Close #20: Owen chooses the real host pin; a desk run applies through
-  `mac-chrome` with no manual commands. Test that an offline pinned host
-  fails closed.
+- A person signs in once through the viewer or `duplex --passkeys`. Scoped
+  agent grants and their revoke tests come with lane G (R4).
+- Test that an offline pinned host fails closed. Closing #20 needs live
+  checks by Owen: choose the real host pin (henny-linux#61), sign in on
+  that host, and run one desk application through `mac-chrome`.
 - No copying from the everyday browser yet. This proves custody first.
 
 ### R3. Generated passwords (#33, lane G)
@@ -126,44 +145,66 @@ agent gets an opaque receipt, never the value. Tests assert the value is
 absent from context, tool arguments, logs, argv, screenshots and
 accessibility snapshots.
 
-### R4. Built-in policy (lane G) and seam client (lane D, after SEAM.md)
+### R4. Built-in policy (lane G) and seam client (lane D2)
 
 - Per-agent grants (SEAM C0): `browser-relay grant <agent>` with its own
-  key, expiry and revoke; a key per Identity.
+  key, expiry and revoke; a key per Identity. Every agent-socket connection
+  runs SEAM C1's handshake, including the SDK, the Luau runner, status and
+  event subscriptions.
+- A durable operation log with `operation_id` and the states in SEAM's
+  Action lifecycle, replacing the single latest-action record; on restart,
+  anything in `dispatching` becomes `unknown`.
+- Descriptor variants `action`, `observe`, `page` and `human` (SEAM C3).
+- A gated operation inside `browser_run` waits under the 120-second handoff
+  timer, not the 15-second watchdog (`luau/src/main.rs:20`); calls, not
+  only events, can be cancelled.
 - Three policy levels, the same as latch (SEAM C3, D7): `strict`, `default`
   and `trusted`, a scoped, expiring relaxation a person approves. `trusted`
-  can turn off, per Identity: gates, http(s)-only navigation, inspect-only
-  handback and the 120-second per-handoff limit (made configurable).
+  can turn off, per Identity: gates, http(s)-only navigation and the
+  120-second per-handoff limit (made configurable).
   Password powers are separate switches: typing into password fields (on
   today, `cdp.ts:529`), copying out of them (blocked today, `cdp.ts:648`) and
   revealing a password Relay stores for the Identity. Revealing puts the
-  password in the agent's transcript for good; the approval says so. Never
-  off: authentication and revoke, no replay of a lost reply, one driver per
-  epoch with fresh inspection after handback (`src/main.rs`), receipts. Only
-  a person raises the level, in the viewer or inbox.
+  password in the agent's transcript for good; the approval says so; every
+  other surface still redacts it. Never off: authentication and revoke, no
+  replay of a lost reply, one driver per epoch with fresh inspection after
+  handback (`src/main.rs`), receipts. Only a person raises the level, in the
+  viewer or inbox.
 - Built-in consequence policy enforced in the host for every operation,
   including each step of `browser_run`, forms, keys, uploads and redirects,
   plus page-initiated navigations and requests through CDP's Fetch domain.
-  Uncertain steps are `unknown` and become human steps. Same defaults as
-  latch PLAN L4, so behaviour does not change when latch is added.
-- Seam client (lane D): custody provider interface; proof of possession on
-  the agent socket; action descriptors before dispatch; revalidate
-  single-use gate approvals; one inbox; obey latch revoke; send `done`,
-  `refused` and `unknown` receipts.
-- Pass `ACP_SESSION_TAG` and Job Harness metadata into receipts (SEAM C7).
-- The same relay test suite runs with the built-in provider and with latch.
+  Uncertain steps are `unknown` and become human steps. Defaults are SEAM
+  C3's policy matrix, the same vectors latch runs, so behaviour does not
+  change when latch is added. A Luau script gets no decision of its own;
+  each operation inside it is checked.
+- Linux secret store contract: libsecret when running, otherwise the
+  service manager's credential store (R1), with the same tests.
+- Seam client (lane D2): the provider channel, both topologies, capability
+  negotiation that fails closed, descriptors, revalidated single-use gates,
+  dispatch intents, heartbeat and revocation-log sync, receipts resent until
+  acked (SEAM C1, C5, Action lifecycle).
+- Pass `ACP_SESSION_TAG` and the allowlisted Job Harness keys into receipts
+  (SEAM C6, C7). Job Harness keeps launching Relay directly (lane D3).
+- The shared acceptance suite (SEAM Wire) passes with the built-in provider
+  (G) and with a real latch (D2).
 
-### R5. Login sync (lane F, after R2, Quint P5 and SEAM v1)
+### R5. Login sync (lane F1; latch side F2)
 
-- Chrome extension from the Chrome Web Store (D5): per-site opt-in ("Sync
-  this login"), narrow host permissions, partitioned cookies handled
-  explicitly.
-- Cookies for the selected origins by default; other storage only through a
-  checked-in site recipe; unknown storage rejected; import bound to the
-  origins it came from (SEAM C2).
-- Encrypt each jar to the relay host's key for that Identity; stored
-  encrypted on the host; atomic replace with rollback, tested after a
-  logout; no whole profiles.
+- First milestone: atomic jar replace with rollback on the host, tested
+  after a logout.
+- Chrome extension (D5): per-site opt-in ("Sync this login"), narrow host
+  permissions, partitioned cookies handled explicitly. Tests use the
+  unpacked extension; Web Store publication is a live check.
+- Only sites with a checked-in recipe sync; anything else uses live sign-in
+  (SEAM C2). Import is bound to the recipe's origins, and an existing valid
+  session is never overwritten unless the person asks.
+- Transport: the extension sends each jar over HTTPS to the paired host's
+  endpoint (pinned TLS or Tailscale Serve, the same as the viewer),
+  authenticated by its device key. The jar is encrypted end to end to that
+  Identity's host key, so the transport only delivers it. Offline, the
+  extension queues encrypted jars for at most 24 hours; a removed device's
+  jars are refused and its queue is wiped at next contact.
+- Stored encrypted on the host; no whole profiles.
 - `sync = off`, global or per Identity, enforced by the host, which refuses
   every incoming jar; it also stops export, drops queued transfers, stops
   restoring stored jars and offers to delete them; a strict install locks it
@@ -180,7 +221,7 @@ accessibility snapshots.
   does not limit an extension that has permission. Treat the extension as a
   custodian.
 
-### R6. Remote route and browser backends (lane H)
+### R6. Remote route and browser backends (lanes H1, H2)
 
 Replace manual `cert.pem` exchange with SPAKE2+ code or QR pairing. Managed
 duplex with reconnect and version checks. Lost-device recovery: revoke a
@@ -198,8 +239,9 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   Provider keys and connection URLs are bearer secrets: they stay in host
   custody (secret store or latch) and never reach the agent, argv or logs.
   Work needed: `pipe.ts` mixes framing, process lifetime, downloads and
-  screencasting, and `cdp.ts` discovers every page. Split the transport
-  (pipe or WebSocket) from the browser lifecycle; use a dedicated browser
+  screencasting, and `cdp.ts` discovers every page. Lane H1 first splits the
+  transport (pipe or WebSocket) from the browser lifecycle with no change in
+  behaviour; H2 does the rest: use a dedicated browser
   context and attach only to its targets. At attach Relay asks the backend
   what it supports and turns off, one by one, what it cannot do: viewer,
   takeover, proxy settings, file transfer, passkeys, jar loading, standby.
@@ -218,26 +260,27 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   always-on host or VM keeps the logins, so the Mac can sleep (the #20
   problem).
 
-### R7. Assurance
+### R7. Assurance (lane C; #15 is lane J)
 
 - Quint P4 (lane C) models the actor as it is today: takeover changes
   ownership at once but waits for admitted actions before human input;
   handback grants inspect only; `done`, `refused` and `unknown` receipts;
   never replay; explicit fairness or timeout for "eventually handback".
   State the bounds. Map each model action to one protocol-test driver call
-  with Quint Connect.
-- #15: find the root cause, then require 20 consecutive CI passes.
+  with Quint Connect, and meet SEAM's five model requirements. Lanes G and
+  H2 update P4 when they change the actor.
+- #15 (lane J): find the root cause, then require 20 consecutive CI passes.
 - Fuzz the agent-socket JSON parsing in the Rust core; property tests on the
   actor state machine.
 
-### R8. Docs
+### R8. Docs (lane B1; then each lane for what it changes)
 
 - README keeps "How it works" to three steps; AGENT-SETUP drops `--session`
   boilerplate once a default exists.
 - An honest comparison with Executor Browse, like latch's comparison table.
 - Remove "hosted route" wording or mark it clearly as not built.
 
-### R9. Reach: proxies, fingerprint, CAPTCHA (lane H; D6, D8, D9)
+### R9. Reach: proxies, fingerprint, CAPTCHA (lane H2; D6, D8, D9)
 
 - **Proxy per Identity.** Each Identity runs its own Chrome process (R2), so
   it gets `--proxy-server`; several contexts in one browser use
@@ -258,7 +301,8 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   - in headed mode, size the real window instead of
     `Emulation.setDeviceMetricsOverride`, so screen and viewport agree;
   - headed Chrome is the default on desktop hosts; headless shell stays for
-    servers and tests;
+    servers and tests (today `cdp.ts:43-112` can still pick the shell on a
+    desktop);
   - verify `isTrusted` on dispatched input in our build;
   - a nightly detection suite (public bot-detection pages plus our own
     fixtures) records a score per release, so regressions show.
@@ -283,12 +327,13 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   4. **The person** takes over in the viewer (shipped: Take over, Return
      control, `browser_handoff`), through the one inbox when latch is
      present.
-  `strict` skips steps 2 and 3. On cloud backends the provider's built-in
+  `strict` skips steps 2 and 3. Tests use the challenge providers'
+  published test site keys and local fixtures. On cloud backends the provider's built-in
   solving is off unless the person turns it on for that backend (Browserbase
   solves by default). We promise no solve rate. For comparison, OpenAI's
   Operator hands CAPTCHAs to the person.
 
-### R10. Passkeys (lane I, forwarding spike now; D6)
+### R10. Passkeys (lanes I1, I2; forwarding spike X; D6)
 
 The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
 - **A and B stay the defaults.** A, Chrome on the authenticator's machine
@@ -311,9 +356,9 @@ The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
   `credentialAsserted` event, which carries the private key; raw CDP
   traffic is excluded from diagnostics and recordings. Never loaded into a
   third-party browser. Limit: sites that require hardware attestation refuse
-  it. It becomes a default only after tests show one approval allows exactly
-  one assertion, including concurrent requests, cancellation, a crash
-  mid-ceremony and revoke.
+  it. Lane I1 first runs SEAM's agent-passkey feasibility gate; only a
+  passing result starts I2. If no mechanism enforces one assertion per
+  approval, the agent passkey stays off, and that is a valid finish.
 - **Export** (Bitwarden JSON or CLI, FIDO CXF) hands over the private key:
   a one-off migration a person runs, never routine signing.
 - **Forward to your own Chrome (separate spike).** `webAuthenticationProxy`
@@ -326,44 +371,17 @@ The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
   authenticated end to end, cancellable, and confirmed by the person, who
   sees the requesting origin and agent. The W3C explainer says this
   override gives up phishing resistance, so it has its own switch. Chrome
-  only.
+  only. The spike (lane X) runs in a disposable Linux Chrome with the policy
+  file and a software authenticator, and writes up its result; a negative
+  result is a valid finish. Setting the policy on Owen's Mac is a live
+  check.
 
-## Order
+## Order and lanes
 
-1. Now, in parallel: R1 and R2 (lane B), Quint P4 (lane C), latch OIDC
-   (lane A).
-2. R3 and the built-in half of R4.
-3. Seam client (R4) once SEAM.md v1 has schemas and fixtures.
-4. R6 and R9 (proxy and fingerprint hygiene first, then CAPTCHA steps 2
-   and 3).
-5. R10: password manager in the profile first; agent passkey (opt-in)
-   after C0 and C4; the forwarding spike any time.
-6. R5 last, after P5.
-
-## Lane briefs (for parallel threads)
-
-**Lane B.** Repository: browser-relay, worktree from `origin/main`. Read
-DESIGN.md, PROTOCOL.md, INSTALL.md, SECURITY.md, this file and SEAM.md. Own
-R1 and R2: release workflow with bundled Node, brew tap, install script,
-`up`, `doctor`, default session, host-local Identity profiles, relay's own
-QR pairing for several devices with revoke and recovery, offline-pin failure
-test, Relay-alone fresh-VM test. Defer the shared SPAKE2+ mechanism and
-anything else in SEAM.md. Start only after these plans are merged to
-`main`. Coordinate with lane C before changing actor behaviour.
-
-**Lane C.** Repository: browser-relay, worktree from `origin/main`. Read
-PROTOCOL.md, HANDOFF.md, `src/main.rs` (actor, about lines 366-398 and 510)
-and this file. Own the Quint P4 spec and its test adapter only. Model current
-behaviour; report any mismatch as an issue rather than changing production
-code. Hand lane B any change the model shows is needed.
-
-**Lanes G, H and I** start after lane B merges. G owns R3 and the
-built-in half of R4 (policy levels, password switches, Fetch coverage). H
-owns R6 and R9 and first splits `pipe.ts` into transport and browser
-lifecycle; G waits for that split before changing `cdp.ts`. I owns R10:
-password manager in the profile first, the agent passkey after C0 and C4.
-The forwarding spike is a short separate thread that can start now: a
-throwaway prototype and a written result, no production code.
+`latch/docs/LANES.md` is the only order and file-ownership list. Relay's
+lanes: B1, B2, C, G, H1, H2, I1, I2, J, X, D2 and F1; S1 and S2 add the
+contract pin and shared suite here. Each lane's brief is its row there plus
+the sections above.
 
 ## Not doing
 
