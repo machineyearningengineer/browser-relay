@@ -118,7 +118,7 @@ to a cloud browser instead of becoming one.
   fails closed.
 - No copying from the everyday browser yet. This proves custody first.
 
-### R3. Generated passwords (#33)
+### R3. Generated passwords (#33, lane G)
 
 Generate in the driver, fill the password and its confirm field, store in the
 OS secret store (Keychain or libsecret), and refill later on sign-in. The
@@ -126,7 +126,7 @@ agent gets an opaque receipt, never the value. Tests assert the value is
 absent from context, tool arguments, logs, argv, screenshots and
 accessibility snapshots.
 
-### R4. Built-in policy and seam client (built-in now; latch after SEAM.md)
+### R4. Built-in policy (lane G) and seam client (lane D, after SEAM.md)
 
 - Per-agent grants (SEAM C0): `browser-relay grant <agent>` with its own
   key, expiry and revoke; a key per Identity.
@@ -180,7 +180,7 @@ accessibility snapshots.
   does not limit an extension that has permission. Treat the extension as a
   custodian.
 
-### R6. Remote route
+### R6. Remote route and browser backends (lane H)
 
 Replace manual `cert.pem` exchange with SPAKE2+ code or QR pairing. Managed
 duplex with reconnect and version checks. Lost-device recovery: revoke a
@@ -237,7 +237,7 @@ device from any other paired device. The hosted route stays unbuilt (D4).
 - An honest comparison with Executor Browse, like latch's comparison table.
 - Remove "hosted route" wording or mark it clearly as not built.
 
-### R9. Reach: proxies, fingerprint, CAPTCHA (D6, D8, D9)
+### R9. Reach: proxies, fingerprint, CAPTCHA (lane H; D6, D8, D9)
 
 - **Proxy per Identity.** Each Identity runs its own Chrome process (R2), so
   it gets `--proxy-server`; several contexts in one browser use
@@ -288,7 +288,7 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   solves by default). We promise no solve rate. For comparison, OpenAI's
   Operator hands CAPTCHAs to the person.
 
-### R10. Passkeys (D6)
+### R10. Passkeys (lane I, forwarding spike now; D6)
 
 The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
 - **A and B stay the defaults.** A, Chrome on the authenticator's machine
@@ -356,6 +356,14 @@ PROTOCOL.md, HANDOFF.md, `src/main.rs` (actor, about lines 366-398 and 510)
 and this file. Own the Quint P4 spec and its test adapter only. Model current
 behaviour; report any mismatch as an issue rather than changing production
 code. Hand lane B any change the model shows is needed.
+
+**Lanes G, H and I** start after lane B merges. G owns R3 and the
+built-in half of R4 (policy levels, password switches, Fetch coverage). H
+owns R6 and R9 and first splits `pipe.ts` into transport and browser
+lifecycle; G waits for that split before changing `cdp.ts`. I owns R10:
+password manager in the profile first, the agent passkey after C0 and C4.
+The forwarding spike is a short separate thread that can start now: a
+throwaway prototype and a written result, no production code.
 
 ## Not doing
 
