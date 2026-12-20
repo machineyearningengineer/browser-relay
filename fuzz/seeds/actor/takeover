@@ -1,0 +1,8 @@
+v1
+r1{"id":1,"op":"take","epoch":"$E"}
+r1{"id":2,"op":"point","epoch":"$E"}
+r1{"id":3,"op":"point","epoch":"$E"}
+d0{"frame":"AA==","epoch":"$E","tabs":[]}
+d0{"result":{}}
+g1
+x0

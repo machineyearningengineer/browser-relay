@@ -1,0 +1,41 @@
+name: P4
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: p4-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The P4 model of the session actor, replayed against Rust (spec/p4/README.md).
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: Model checks
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          quint typecheck spec/p4/p4.qnt
+          quint test spec/p4/p4.qnt
+          quint run spec/p4/p4.qnt --invariant SAFETY --max-steps 30 --max-samples 10000 --n-threads 4
+      - run: cargo clippy --locked --features p4 --all-targets -- -D warnings
+      - name: Replay and property tests
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          cargo test --locked --features p4 p4::
+      - name: Fuzz the actor
+        run: sh scripts/formal-tools.sh fuzz-run 60
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore

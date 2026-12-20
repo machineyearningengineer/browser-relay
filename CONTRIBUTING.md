@@ -11,6 +11,16 @@ npm run browsers
 npm test
 ```
 
+Changes to the session actor also run the P4 model checks. They install pinned Quint, Java and cargo-fuzz under target/formal; [spec/p4](spec/p4/README.md) explains them.
+
+```sh
+sh scripts/formal-tools.sh quint
+eval "$(sh scripts/formal-tools.sh env)"
+quint test spec/p4/p4.qnt
+cargo test --locked --features p4 p4::
+sh scripts/formal-tools.sh fuzz-run 60
+```
+
 The test installer downloads pinned Chrome for Testing and headless shell builds into the ignored bin directory. On other platforms supply bin/chrome and bin/chrome-headless-shell.
 
 Use synthetic pages, temporary profiles and disposable authenticators. The tests cover takeover, late reads, ticket replay, crash recovery, a second driver, a private device invitation and a cooperating passkey test site. Do not test with other people's sessions. When adding a driver, document capabilities and run takeover and disconnect tests with it. Keep driver-specific behavior behind the [protocol](docs/PROTOCOL.md).

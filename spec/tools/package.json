@@ -1,0 +1,8 @@
+{
+  "name": "browser-relay-formal-tools",
+  "private": true,
+  "description": "Pinned Quint for spec/p4. Install with scripts/formal-tools.sh.",
+  "dependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}

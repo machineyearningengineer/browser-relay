@@ -1,0 +1,9 @@
+a0
+v1
+r0{"id":1,"op":"inspect","epoch":"$E"}
+d0{"result":{}}
+r0{"id":2,"op":"handoff","epoch":"$E","wait":true,"purpose":"authentication"}
+p2
+r2{"id":3,"op":"device_approval","epoch":"$E"}
+d0{"result":{}}
+r2{"id":4,"op":"release","epoch":"$E"}

@@ -273,6 +273,9 @@ device from any other paired device. The hosted route stays unbuilt (D4).
 - #15 (lane J): find the root cause, then require 20 consecutive CI passes.
 - Fuzz the agent-socket JSON parsing in the Rust core; property tests on the
   actor state machine.
+- Built (lane C): the model, replay, property tests and fuzz target are in
+  [spec/p4](../spec/p4/README.md), which states the bounds, the known violation
+  and what is not yet checked (Apalache).
 
 ### R8. Docs (lane B1; then each lane for what it changes)
 
