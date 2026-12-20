@@ -80,7 +80,7 @@ expected=$(awk -v f="$ARCHIVE" '$2 == f || $2 == "*"f { print $1 }' "$TMP/SHA256
 [ -n "$expected" ] && [ "$(digest "$TMP/$ARCHIVE")" = "$expected" ] || fail "Checksum mismatch for $ARCHIVE"
 tar -xzf "$TMP/$ARCHIVE" -C "$TMP"
 pkg=$TMP/browser-relay
-for file in bin/node bin/browser-relay bin/browser-relay-core dist/cli.js scripts/install-local.mjs; do
+for file in bin/node bin/browser-relay bin/browser-relay-core bin/browser-relay-luau dist/cli.js scripts/install-local.mjs; do
   [ -f "$pkg/$file" ] && [ ! -L "$pkg/$file" ] || fail "The archive is missing $file"
 done
 info=$("$pkg/bin/browser-relay" --version) || fail "The bundled runtime does not start on this system"

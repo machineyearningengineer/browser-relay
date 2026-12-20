@@ -3,40 +3,44 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-// Each link is made beside its path first, so a failure to create one changes nothing.
-const prepare = (path, target) => {
-  rmSync(`${path}.tmp`, { force: true })
-  symlinkSync(target, `${path}.tmp`)
-  return () => renameSync(`${path}.tmp`, path) // rename replaces the link itself in one step
-}
-const link = (path, target) => prepare(path, target)()
-
-const target = path => {
-  try { return readlinkSync(path) } catch { return undefined }
-}
 const lstat = path => {
   try { return lstatSync(path) } catch (error) { if (error.code === 'ENOENT') return undefined; throw error }
 }
+const target = path => {
+  try { return readlinkSync(path) } catch { return undefined }
+}
 
-// A directory this installer made: a real directory holding Browser Relay's package.json.
-export function isRelay(dir) {
-  if (!lstat(dir)?.isDirectory()) return false
+// A new link beside path, under a name nobody else uses. symlink fails rather than
+// replace anything, so this run only ever removes links it made itself.
+let serial = 0
+function tempLink(path, to) {
+  const tmp = `${path}.${process.pid}-${++serial}.tmp`
+  symlinkSync(to, tmp)
+  return tmp
+}
+
+// A package this installer, or the older one before it, made: a real directory with a
+// real package.json naming browser-relay and a real dist/cli.js, and no source checkout
+// files. Only these are ever migrated or removed.
+export function isPackage(dir) {
+  if (!lstat(dir)?.isDirectory() || !lstat(join(dir, 'package.json'))?.isFile()) return false
+  if (!lstat(join(dir, 'dist'))?.isDirectory() || !lstat(join(dir, 'dist', 'cli.js'))?.isFile()) return false
+  for (const source of ['.git', 'cli.ts', 'tsconfig.json', 'Cargo.toml', 'src']) if (lstat(join(dir, source))) return false
   try { return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).name === 'browser-relay' } catch { return false }
 }
 
-// A version to reuse must be a Browser Relay package this installer filled.
+// A version to reuse must be a package this installer filled.
 export function checkVersion(dest) {
-  if (!isRelay(dest) || !lstat(join(dest, 'dist', 'cli.js'))?.isFile())
-    throw new Error(`${dest} is incomplete or not a Browser Relay package. Remove it, then install again`)
+  if (!isPackage(dest)) throw new Error(`${dest} is incomplete or not a Browser Relay package. Remove it, then install again`)
 }
 
 // Installs only into an empty directory, a flat package (migrated to versions/legacy) or a
-// versions/ layout that already holds a Browser Relay package. Anything else is someone else's.
+// versions/ layout that already holds a package. Anything else is someone else's.
 function layout(home) {
   const st = lstat(home)
   if (!st) return 'empty'
@@ -51,8 +55,8 @@ function layout(home) {
   if (!readdirSync(home).length) return 'empty'
   if (vst?.isDirectory()) {
     const names = readdirSync(versions)
-    if (!names.length || names.some(name => isRelay(join(versions, name)))) return 'versions'
-  } else if (!vst && isRelay(home)) return 'legacy'
+    if (!names.length || names.some(name => isPackage(join(versions, name)))) return 'versions'
+  } else if (!vst && isPackage(home)) return 'legacy'
   throw new Error(`${home} holds files that are not a Browser Relay install. Set BROWSER_RELAY_HOME to a new or empty directory`)
 }
 
@@ -68,16 +72,18 @@ function lock(path) {
     const who = !pid ? 'Another install is running' : alive ? `Another install (pid ${pid}) is running` : `An install (pid ${pid}) stopped without finishing`
     throw new Error(`${who}. If none is running, remove ${path}`)
   }
-  writeFileSync(join(path, 'pid'), String(process.pid))
-  return () => rmSync(path, { recursive: true, force: true })
+  const unlock = () => rmSync(path, { recursive: true, force: true })
+  try { writeFileSync(join(path, 'pid'), String(process.pid)) } catch (error) { unlock(); throw error }
+  return unlock
 }
 
 // Packages the checkout with the old `npm run package -- DEST` step, then swaps links.
-// `build(dest)` must create the new directory dest; tests pass a stub. A version already
+// `build(dest)` must create the new directory dest; tests pass a stub. `restore(dest)`
+// gives back a directory build moved in, if the install then fails. A version already
 // installed is reused, not rebuilt, so files under running processes are never replaced.
 // One install at a time per home and per bin directory: `before()` runs under both locks,
 // before anything changes.
-export function publish({ home, bin, name, build, listProcesses = psLines, check = checkVersion, before = () => {} }) {
+export function publish({ home, bin, name, build, restore, listProcesses = psLines, check = checkVersion, before = () => {} }) {
   mkdirSync(dirname(home), { recursive: true })
   mkdirSync(bin, { recursive: true })
   const unlockHome = lock(`${home}.lock`)
@@ -85,12 +91,12 @@ export function publish({ home, bin, name, build, listProcesses = psLines, check
     const unlockBin = lock(join(bin, '.browser-relay.lock'))
     try {
       before()
-      return publishLocked({ home, bin, name, build, listProcesses, check })
+      return publishLocked({ home, bin, name, build, restore, listProcesses, check })
     } finally { unlockBin() }
   } finally { unlockHome() }
 }
 
-function publishLocked({ home, bin, name, build, listProcesses, check }) {
+function publishLocked({ home, bin, name, build, restore, listProcesses, check }) {
   const kind = layout(home)
   const versions = join(home, 'versions')
   const dest = join(versions, name)
@@ -100,16 +106,19 @@ function publishLocked({ home, bin, name, build, listProcesses, check }) {
   const fresh = !lstat(dest)
   // A unique directory beside home: same filesystem for the renames, never shared.
   const stage = mkdtempSync(`${home}.staging-`)
+  const pkg = join(stage, 'pkg')
+  const made = []
+  const backups = []
   const undo = []
+  const failures = []
   try {
-    const pkg = join(stage, 'pkg')
     if (fresh) build(pkg)
     check(fresh ? pkg : dest)
     // A package has a launcher that finds its bundled Node; older ones need Node on PATH.
     const command = existsSync(join(fresh ? pkg : dest, 'bin', 'browser-relay')) ? join(dest, 'bin', 'browser-relay') : join(dest, 'dist', 'cli.js')
-    // The bin link is prepared first: a bin directory that refuses it stops the install here.
-    const commitBin = prepare(binLink, command)
-    undo.push(() => rmSync(`${binLink}.tmp`, { force: true }))
+    // The bin link is made first: a bin directory that refuses it stops the install here.
+    const newBin = tempLink(binLink, command)
+    made.push(newBin)
 
     // Migrate a flat package directory into versions/legacy, undone on any later failure.
     let migrated
@@ -127,29 +136,37 @@ function publishLocked({ home, bin, name, build, listProcesses, check }) {
     mkdirSync(versions, { recursive: true })
     if (fresh) {
       renameSync(pkg, dest)
-      undo.push(() => rmSync(dest, { recursive: true, force: true }))
+      // Kept if a link could not be put back, since it may still point here.
+      undo.push(() => { if (!failures.length) rmSync(dest, { recursive: true, force: true }) })
     }
 
-    // Every link goes back to exactly what it was, absent ones included.
-    const saved = [current, previous, binLink].map(path => [path, target(path)])
-    undo.push(() => {
-      for (const [path, was] of saved) {
-        rmSync(`${path}.tmp`, { force: true })
-        if (was) link(path, was)
-        else rmSync(path, { force: true })
-      }
+    // The package in use: current, or the one the bin link runs if current is gone.
+    const binPackage = ownPackage(home, binLink)
+    const active = target(current) ?? binPackage ?? migrated
+    const keep = active && active !== dest ? active : target(previous)
+    // Every new link, and a copy of every link it replaces, exists before anything
+    // changes, so undoing takes only renames.
+    const switches = [[previous, keep], [current, dest], [binLink, command]].map(([path, to]) => {
+      const next = path === binLink ? newBin : to ? tempLink(path, to) : undefined
+      if (next !== newBin && next) made.push(next)
+      const was = target(path)
+      const backup = was ? tempLink(path, was) : undefined
+      if (backup) backups.push(backup)
+      return { path, next, backup }
     })
-    const old = target(current) ?? migrated
-    const keep = old && old !== dest ? old : target(previous)
-    const steps = [keep ? prepare(previous, keep) : () => rmSync(previous, { force: true }), prepare(current, dest), commitBin]
-    for (const step of steps) step()
+    for (const { path, next, backup } of switches) {
+      if (next) renameSync(next, path) // replaces the link itself in one step
+      else rmSync(path, { force: true })
+      // Registered once done: a rename that fails changed nothing.
+      undo.push(() => (backup ? renameSync(backup, path) : rmSync(path, { force: true })))
+    }
     undo.length = 0
 
-    // Only Browser Relay packages are removed: anything else in versions/ stays, and a link
-    // there is never followed.
-    const kept = new Set([name, keep && keep.split('/').pop()])
+    // Only packages are removed: anything else in versions/ stays, and a link there is
+    // never followed. The package the bin link ran stays this time too.
+    const kept = new Set([dest, keep, binPackage].filter(Boolean).map(dir => dir.split('/').pop()))
     for (const entry of readdirSync(versions))
-      if (!kept.has(entry) && isRelay(join(versions, entry))) rmSync(join(versions, entry), { recursive: true, force: true })
+      if (!kept.has(entry) && isPackage(join(versions, entry))) rmSync(join(versions, entry), { recursive: true, force: true })
 
     // Read-only and best effort: anything started before this install from its tree or bin
     // link runs older code.
@@ -161,12 +178,18 @@ function publishLocked({ home, bin, name, build, listProcesses, check }) {
     }
     return { dest, stale }
   } catch (error) {
-    for (const step of undo.reverse()) try { step() } catch {}
+    for (const step of undo.reverse()) try { step() } catch (e) { failures.push(e.message) }
+    if (failures.length)
+      error.message += `. Could not undo everything (${failures.join('; ')}): check ${home} and ${binLink}; earlier links are saved beside them as *.tmp`
     throw error
   } finally {
+    for (const tmp of [...made, ...(failures.length ? [] : backups)]) if (lstat(tmp)?.isSymbolicLink()) rmSync(tmp)
+    if (lstat(pkg)) {
+      if (restore) try { restore(pkg) } catch {}
+      else rmSync(pkg, { recursive: true, force: true })
+    }
     // A legacy install that could not be put back stays in the staging directory.
-    rmSync(join(stage, 'pkg'), { recursive: true, force: true })
-    try { rmdirSync(stage) } catch { console.error(`Kept ${stage}: it holds the earlier install`) }
+    try { rmdirSync(stage) } catch { console.error(`Kept ${stage}: it holds files from the earlier install`) }
   }
 }
 
@@ -186,13 +209,17 @@ function main() {
   const [flag, from, flag2, release] = process.argv.slice(2)
   if (flag === '--from') {
     if (flag2 !== '--name' || !SEMVER.test(release ?? '')) throw new Error('Use --from DIR --name MAJOR.MINOR.PATCH')
-    // The release lists its own files; an earlier copy of this version must hold them all.
-    const files = packageFiles(resolve(from))
+    // The release lists its own files. It is checked where it is, before it is moved, and
+    // moved back if the install fails.
+    const source = resolve(from)
+    const files = packageFiles(source)
+    checkRelease(source, release, files)
     const { dest, stale } = publish({
       home,
       bin,
       name: release,
-      build: stage => renameSync(resolve(from), stage),
+      build: stage => renameSync(source, stage),
+      restore: stage => renameSync(stage, source),
       check: dir => checkRelease(dir, release, files),
       before: () => {
         refuseForeign(home, bin)
@@ -211,6 +238,7 @@ function main() {
     home,
     bin,
     name,
+    before: () => refuseForeign(home, bin),
     build: stage => {
       run('npm', ['ci', '--no-audit', '--no-fund'])
       run('npm', ['run', 'build'])
@@ -229,13 +257,14 @@ function installedVersion(dir) {
   return version
 }
 
-const EXECUTABLES = ['bin/node', 'bin/browser-relay', 'bin/browser-relay-core']
+const EXECUTABLES = ['bin/node', 'bin/browser-relay', 'bin/browser-relay-core', 'bin/browser-relay-luau']
 
 export function packageFiles(dir) {
   const list = readFileSync(join(dir, 'scripts', 'package', 'files'), 'utf8')
   return [...EXECUTABLES, 'scripts/package/files', ...list.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'))]
 }
 
+// Every listed file, every production dependency and the executable bits.
 export function checkRelease(dir, release, files) {
   checkVersion(dir)
   for (const file of files) {
@@ -243,16 +272,27 @@ export function checkRelease(dir, release, files) {
     if (!st?.isFile()) throw new Error(`${dir} is missing ${file}. Remove it, then install again`)
     if (EXECUTABLES.includes(file) && !(st.mode & 0o100)) throw new Error(`${dir}/${file} is not executable. Remove ${dir}, then install again`)
   }
-  if (installedVersion(dir) !== release) throw new Error(`${dir} does not hold ${release}. Remove it, then install again`)
+  const { version, dependencies = {} } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+  for (const name of Object.keys(dependencies))
+    if (!lstat(join(dir, 'node_modules', name, 'package.json'))?.isFile()) throw new Error(`${dir} is missing the ${name} dependency. Remove it, then install again`)
+  if (version !== release) throw new Error(`${dir} does not hold ${release}. Remove it, then install again`)
 }
 
 // The package a bin link runs: exactly versions/X/bin/browser-relay, versions/X/dist/cli.js
-// (X a real directory) or a flat install's dist/cli.js. Anything else is not this install's.
+// or a flat install's dist/cli.js, in a package of this home, with no link along the way
+// leading out of it. Anything else is not this install's.
 function ownPackage(home, path) {
-  const rel = relative(home, resolve(dirname(path), readlinkSync(path)))
-  if (rel === join('dist', 'cli.js')) return home
-  const match = /^versions\/([^/]+)\/(?:bin\/browser-relay|dist\/cli\.js)$/.exec(rel.split('\\').join('/'))
-  if (match && match[1] !== '..' && lstat(join(home, 'versions', match[1]))?.isDirectory()) return join(home, 'versions', match[1])
+  const to = target(path)
+  if (to === undefined) return
+  const full = resolve(dirname(path), to)
+  const rel = relative(home, full).split(sep).join('/')
+  const match = /^versions\/([^/]+)\/(?:bin\/browser-relay|dist\/cli\.js)$/.exec(rel)
+  const dir = rel === 'dist/cli.js' ? home : match && !['.', '..'].includes(match[1]) ? join(home, 'versions', match[1]) : undefined
+  if (!dir || !isPackage(dir)) return
+  try {
+    if (!realpathSync(full).startsWith(realpathSync(dir) + sep)) return
+  } catch { return }
+  return dir
 }
 
 // The bin link must be one this installer made, or absent.
@@ -262,20 +302,20 @@ export function refuseForeign(home, bin) {
   if (!stat) return
   if (!stat.isSymbolicLink()) throw new Error(`${path} is not a link this installer made. Move it away first`)
   if (!ownPackage(home, path))
-    throw new Error(`${path} belongs to another install. Update it with the tool that installed it (for Homebrew: brew upgrade browser-relay)`)
+    throw new Error(`${path} belongs to another install, or runs a version that is gone. Update it with the tool that installed it (for Homebrew: brew upgrade browser-relay), or remove the link`)
 }
 
-// Fails closed: an install whose version cannot be read is not overwritten. Both current
-// and the package the bin link runs count, so a missing current does not hide a newer one.
+// Fails closed: an install whose version cannot be read is not overwritten. Every package
+// this home holds counts, so a missing current or another BIN_DIR does not hide a newer one.
 export function refuseDowngrade(home, release, bin) {
   const dirs = new Set()
   if (lstat(join(home, 'current'))) dirs.add(join(home, 'current'))
-  else if (existsSync(join(home, 'dist', 'cli.js'))) dirs.add(home)
-  const binLink = bin && join(bin, 'browser-relay')
-  if (binLink && lstat(binLink)?.isSymbolicLink()) {
-    const own = ownPackage(home, binLink)
-    if (own) dirs.add(own)
-  }
+  if (isPackage(home)) dirs.add(home)
+  const binPackage = bin && ownPackage(home, join(bin, 'browser-relay'))
+  if (binPackage) dirs.add(binPackage)
+  const versions = join(home, 'versions')
+  if (lstat(versions)?.isDirectory())
+    for (const entry of readdirSync(versions)) if (isPackage(join(versions, entry))) dirs.add(join(versions, entry))
   for (const dir of dirs) {
     let installed
     try {
@@ -285,7 +325,7 @@ export function refuseDowngrade(home, release, bin) {
     }
     const [a, b] = [installed, release].map(v => v.split(/[-+]/)[0].split('.').map(Number))
     const order = a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
-    if (order > 0) throw new Error(`Refusing to downgrade Browser Relay from ${installed} to ${release}. The previous version stays in ${join(home, 'previous')}`)
+    if (order > 0) throw new Error(`Refusing to downgrade Browser Relay from ${installed} to ${release}. Remove ${home} first to install an older version`)
   }
 }
 

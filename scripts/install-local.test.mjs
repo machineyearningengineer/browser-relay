@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, renameSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -186,6 +186,7 @@ test('the release installer refuses a downgrade, unreadable versions and foreign
     assert.throws(() => refuseDowngrade(env.home, '0.2.9'), /Refusing to downgrade/)
     writeFileSync(join(env.home, 'versions', '0.3.0', 'package.json'), '{"version":')
     assert.throws(() => refuseDowngrade(env.home, '0.4.0'), /Cannot read the installed version/)
+    pkg('0.3.0')(join(env.home, 'versions', '0.3.0'))
 
     refuseForeign(env.home, env.bin)
     rmSync(join(env.bin, 'browser-relay'))
@@ -265,7 +266,7 @@ test('a failed link switch puts back every link, absent ones included', () => {
     // First install: the bin link cannot replace a directory, so current must not appear.
     mkdirSync(join(env.bin, 'browser-relay', 'x'), { recursive: true })
     assert.throws(() => install(env, 'a'))
-    assert.equal(existsSync(join(env.home, 'current')), false)
+    assert.throws(() => lstatSync(join(env.home, 'current')), /ENOENT/)
     assert.deepEqual(readdirSync(join(env.home, 'versions')), [])
     rmSync(join(env.bin, 'browser-relay'), { recursive: true })
 
@@ -306,13 +307,113 @@ test('a release is checked against its own file list and executable bits', () =>
     const dir = join(env.temp, 'pkg')
     stub(dir, '0.4.0')
     mkdirSync(join(dir, 'bin'))
-    for (const file of ['node', 'browser-relay', 'browser-relay-core']) writeFileSync(join(dir, 'bin', file), '', { mode: 0o755 })
-    const files = ['bin/node', 'bin/browser-relay', 'bin/browser-relay-core', 'dist/cli.js', 'dist/cdp.js']
+    for (const file of ['node', 'browser-relay', 'browser-relay-core', 'browser-relay-luau']) writeFileSync(join(dir, 'bin', file), '', { mode: 0o755 })
+    const files = ['bin/node', 'bin/browser-relay', 'bin/browser-relay-core', 'bin/browser-relay-luau', 'dist/cli.js', 'dist/cdp.js']
     assert.throws(() => checkRelease(dir, '0.4.0', files), /missing dist\/cdp.js/)
     writeFileSync(join(dir, 'dist', 'cdp.js'), '')
+    checkRelease(dir, '0.4.0', files)
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'browser-relay', version: '0.4.0', dependencies: { ws: '^8' } }))
+    assert.throws(() => checkRelease(dir, '0.4.0', files), /missing the ws dependency/)
+    mkdirSync(join(dir, 'node_modules', 'ws'), { recursive: true })
+    writeFileSync(join(dir, 'node_modules', 'ws', 'package.json'), '{}')
     checkRelease(dir, '0.4.0', files)
     assert.throws(() => checkRelease(dir, '0.4.1', files), /does not hold 0.4.1/)
     chmodSync(join(dir, 'bin', 'browser-relay-core'), 0o644)
     assert.throws(() => checkRelease(dir, '0.4.0', files), /not executable/)
+  } finally { env.cleanup() }
+})
+
+test('a source checkout is never taken for an install, nor a package.json that is a link', () => {
+  const env = sandbox()
+  try {
+    stub(env.home)
+    mkdirSync(join(env.home, '.git'))
+    writeFileSync(join(env.home, 'cli.ts'), 'work in progress')
+    assert.throws(() => install(env, 'a'), /not a Browser Relay install/)
+    assert.equal(readFileSync(join(env.home, 'cli.ts'), 'utf8'), 'work in progress')
+    assert.equal(existsSync(join(env.home, 'versions')), false)
+
+    const other = sandbox()
+    try {
+      install(other, 'a')
+      const real = join(other.temp, 'manifest.json')
+      writeFileSync(real, JSON.stringify({ name: 'browser-relay' }))
+      mkdirSync(join(other.home, 'versions', 'mine', 'dist'), { recursive: true })
+      writeFileSync(join(other.home, 'versions', 'mine', 'dist', 'cli.js'), '')
+      symlinkSync(real, join(other.home, 'versions', 'mine', 'package.json'))
+      install(other, 'b')
+      install(other, 'c')
+      assert.deepEqual(versions(other), ['b', 'c', 'mine'])
+    } finally { other.cleanup() }
+  } finally { env.cleanup() }
+})
+
+test('a directory handed in to install is given back when the install fails', () => {
+  const env = sandbox()
+  try {
+    const source = join(env.temp, 'checkout')
+    stub(source)
+    writeFileSync(join(source, 'notes.txt'), 'mine')
+    assert.throws(() => install(env, 'a', {
+      build: stage => renameSync(source, stage),
+      restore: stage => renameSync(stage, source),
+      check: () => { throw new Error('not a release') },
+    }), /not a release/)
+    assert.equal(readFileSync(join(source, 'notes.txt'), 'utf8'), 'mine')
+  } finally { env.cleanup() }
+})
+
+test('files that happen to share a temporary name are left alone', () => {
+  const env = sandbox()
+  try {
+    install(env, 'a')
+    for (const path of [join(env.home, 'current.tmp'), join(env.home, 'previous.tmp'), join(env.bin, 'browser-relay.tmp')]) writeFileSync(path, 'keep')
+    install(env, 'b')
+    for (const path of [join(env.home, 'current.tmp'), join(env.home, 'previous.tmp'), join(env.bin, 'browser-relay.tmp')])
+      assert.equal(readFileSync(path, 'utf8'), 'keep')
+    assert.deepEqual(readdirSync(env.home).filter(name => name.endsWith('.tmp')).sort(), ['current.tmp', 'previous.tmp'])
+  } finally { env.cleanup() }
+})
+
+test('another product or a package whose dist leads elsewhere is not this install', () => {
+  const env = sandbox()
+  try {
+    install(env, 'a')
+    const binLink = join(env.bin, 'browser-relay')
+    const other = join(env.home, 'versions', 'other')
+    mkdirSync(join(other, 'dist'), { recursive: true })
+    writeFileSync(join(other, 'dist', 'cli.js'), '')
+    writeFileSync(join(other, 'package.json'), JSON.stringify({ name: 'other-product', version: '9.0.0' }))
+    rmSync(binLink)
+    symlinkSync(join(other, 'dist', 'cli.js'), binLink)
+    assert.throws(() => refuseForeign(env.home, env.bin), /belongs to another install/)
+
+    const outside = join(env.temp, 'outside')
+    mkdirSync(outside)
+    writeFileSync(join(outside, 'cli.js'), '')
+    const sneaky = join(env.home, 'versions', 'sneaky')
+    mkdirSync(join(sneaky, 'dist'), { recursive: true })
+    writeFileSync(join(sneaky, 'dist', 'cli.js'), '')
+    writeFileSync(join(sneaky, 'package.json'), JSON.stringify({ name: 'browser-relay', version: '0.1.0' }))
+    mkdirSync(join(sneaky, 'bin'))
+    symlinkSync(join(outside, 'cli.js'), join(sneaky, 'bin', 'browser-relay'))
+    rmSync(binLink)
+    symlinkSync(join(sneaky, 'bin', 'browser-relay'), binLink)
+    assert.throws(() => refuseForeign(env.home, env.bin), /belongs to another install/)
+  } finally { env.cleanup() }
+})
+
+test('without current, the version the bin link runs stays and still blocks a downgrade', () => {
+  const env = sandbox()
+  const pkg = version => dest => stub(dest, version)
+  try {
+    install(env, '0.1.0', { build: pkg('0.1.0') })
+    install(env, '0.2.0', { build: pkg('0.2.0') })
+    rmSync(join(env.home, 'current'))
+    install(env, '0.3.0', { build: pkg('0.3.0') })
+    assert.deepEqual(versions(env), ['0.2.0', '0.3.0'])
+    assert.equal(link(env, 'previous'), join(env.home, 'versions', '0.2.0'))
+    rmSync(join(env.home, 'current'))
+    assert.throws(() => refuseDowngrade(env.home, '0.2.5', join(env.temp, 'elsewhere')), /from 0.3.0 to 0.2.5/)
   } finally { env.cleanup() }
 })
