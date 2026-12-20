@@ -70,3 +70,6 @@ jobs:
       - name: Install and start from the archive
         timeout-minutes: 3
         run: BROWSER_RELAY_FULL="$(realpath bin/chrome)" scripts/test-install.sh "$RUNNER_TEMP/release"
+      - name: Run as a service for a new user
+        timeout-minutes: 4
+        run: sudo BROWSER_RELAY_FULL="$(realpath bin/chrome)" scripts/test-up.sh "$RUNNER_TEMP/release"

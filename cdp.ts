@@ -11,12 +11,11 @@ import {
 import { join, relative, isAbsolute, basename, dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 
-import { fileURLToPath } from 'node:url'
 import type { DriverAction } from './protocol.js'
 import { launch, navigate } from './pipe.js'
 import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
-import { profile } from './layout.js'
+import { browsers, profile } from './layout.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -46,23 +45,7 @@ if (native && (autoURL || executablePath))
   throw Error('Native sessions require installed Chrome and explicit handback')
 // Choose under the service lock. An automatic restart keeps the last successful build.
 const headed = process.env.BROWSER_RELAY_HEADED === '1'
-const full =
-  process.env.BROWSER_RELAY_FULL ||
-  [
-    fileURLToPath(new URL('../bin/chrome', import.meta.url)),
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-  ].find(existsSync)
-const shell =
-  process.env.BROWSER_RELAY_SHELL ||
-  [
-    fileURLToPath(new URL('../bin/chrome-headless-shell', import.meta.url)),
-    '/usr/bin/chrome-headless-shell',
-    '/usr/bin/chromium-headless-shell',
-  ].find(existsSync)
+const { full, shell } = browsers()
 const marker = join(dir, 'engine')
 // One profile per Identity; refuses a browser that does not own it.
 const profileDir = profile(dir, native)

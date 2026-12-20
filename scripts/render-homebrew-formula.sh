@@ -51,9 +51,10 @@ class BrowserRelay < Formula
 
   def caveats
     <<~EOS
-      Homebrew replaces the whole install on upgrade, so a supervised browser
-      keeps the old version until it restarts. After brew upgrade, restart
-      your browser-relay serve services.
+      Run browser-relay up to start the default session as a service and
+      add it to your agents. Homebrew replaces the whole install on upgrade,
+      so a running service keeps the old version until it restarts: after
+      brew upgrade, run browser-relay down, then browser-relay up.
     EOS
   end
 

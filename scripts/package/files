@@ -36,3 +36,5 @@ dist/view.js
 dist/view.d.ts
 dist/viewer.js
 dist/viewer.d.ts
+dist/up.js
+dist/up.d.ts

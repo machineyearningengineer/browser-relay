@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 // An Identity is its session directory's name. Latch routes it as browser-<name>
 // and joins route parts with `__`, so a name must never contain `__`.
@@ -105,4 +106,30 @@ export function inspect(dir: string) {
     problems.push((e as Error).message)
   }
   return problems
+}
+
+// The browsers a session may start, in order of preference. bin/ beside the
+// package holds pinned test browsers (scripts/browsers.sh).
+export function browsers(env: NodeJS.ProcessEnv = process.env) {
+  const local = (name: string) =>
+    fileURLToPath(new URL('../bin/' + name, import.meta.url))
+  return {
+    full:
+      env.BROWSER_RELAY_FULL ||
+      [
+        local('chrome'),
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser',
+        '/usr/bin/google-chrome',
+      ].find(existsSync),
+    shell:
+      env.BROWSER_RELAY_SHELL ||
+      [
+        local('chrome-headless-shell'),
+        '/usr/bin/chrome-headless-shell',
+        '/usr/bin/chromium-headless-shell',
+      ].find(existsSync),
+  }
 }
