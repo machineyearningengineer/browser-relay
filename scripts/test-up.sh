@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fresh-user service test. Creates a Linux user with a systemd user session,
 # installs the archive that scripts/archive.sh built in OUT as that user, then
-# checks browser-relay up (twice), status, doctor and down. Set
+# checks browser-relay up (twice), status, doctor and down, that Identity
+# names with __ are refused, and that an offline session fails closed. Set
 # BROWSER_RELAY_FULL to a Chromium the test may copy and use. Run it as root on
 # a disposable Linux VM only: it creates and deletes a user.
 #
@@ -79,6 +80,20 @@ case $status in *'"identity":"default"'*) ;; *)
     journalctl _UID="$uid" --no-pager -n 30 || true
     fail "The service did not start" ;;
 esac
+
+# Identity names never contain __: the duplex route joins its parts with it.
+if out=$(as browser-relay status --session a__b 2>&1); then fail "A name with __ was accepted"; fi
+case $out in *'without __'*) ;; *) echo "$out"; fail "A name with __ was not refused clearly" ;; esac
+
+# A session whose browser went away fails closed, even with the default
+# browser running: its stale socket answers nothing and nothing else is tried.
+node=$home/.local/share/browser-relay/current/bin/node
+as mkdir -m 700 -p "$home/.browser-relay/mac"
+as "$node" -e 'require("net").createServer().listen(process.argv[1], () => process.exit(0))' "$home/.browser-relay/mac/agent.sock"
+[ -S "$home/.browser-relay/mac/agent.sock" ] || fail "Could not leave a stale socket"
+if out=$(as browser-relay status --session mac 2>&1); then echo "$out"; fail "An offline session answered"; fi
+case $out in *'"identity"'*) echo "$out"; fail "An offline session reached another browser" ;; esac
+as rm -r "$home/.browser-relay/mac"
 
 again=$(as browser-relay up)
 echo "$again"
