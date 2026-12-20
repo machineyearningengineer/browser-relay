@@ -480,13 +480,82 @@ test('undoing never replaces a file another tool put at a link after the switch'
   } finally { env.cleanup() }
 })
 
-test('a version already installed must match the release file for file', () => {
+test('a version already installed must match the release file for file, dependencies included', () => {
   const env = sandbox()
   try {
     const [a, b] = [join(env.temp, 'a'), join(env.temp, 'b')]
-    for (const dir of [a, b]) { mkdirSync(join(dir, 'bin'), { recursive: true }); writeFileSync(join(dir, 'bin', 'core'), 'binary') }
-    sameFiles(a, b, ['bin/core'])
+    for (const dir of [a, b]) {
+      mkdirSync(join(dir, 'bin'), { recursive: true })
+      mkdirSync(join(dir, 'node_modules', 'dep'), { recursive: true })
+      writeFileSync(join(dir, 'bin', 'core'), 'binary', { mode: 0o755 })
+      writeFileSync(join(dir, 'node_modules', 'dep', 'package.json'), '{}')
+      writeFileSync(join(dir, 'node_modules', 'dep', 'index.js'), 'module.exports = 1')
+    }
+    // A browser downloaded into the installed version is not in the release, and is fine.
+    mkdirSync(join(a, 'bin', '160.0'))
+    sameFiles(a, b)
     writeFileSync(join(a, 'bin', 'core'), '')
-    assert.throws(() => sameFiles(a, b, ['bin/core']), /bin\/core differs from the release/)
+    assert.throws(() => sameFiles(a, b), /bin\/core differs from the release/)
+    writeFileSync(join(a, 'bin', 'core'), 'binary')
+    chmodSync(join(a, 'bin', 'core'), 0o644)
+    assert.throws(() => sameFiles(a, b), /bin\/core differs from the release/)
+    chmodSync(join(a, 'bin', 'core'), 0o755)
+    rmSync(join(a, 'node_modules', 'dep', 'index.js'))
+    assert.throws(() => sameFiles(a, b), /dep\/index.js differs from the release/)
+  } finally { env.cleanup() }
+})
+
+test('links an earlier install wrote through a linked parent of home still count as this install', () => {
+  const env = sandbox()
+  try {
+    // ~/.local/share is a link: links written with that spelling, then an install that
+    // passes the physical path, as scripts/install.sh does.
+    mkdirSync(join(env.temp, 'real'))
+    symlinkSync(join(env.temp, 'real'), join(env.temp, 'share'))
+    install(env, 'a')
+    assert.ok(link(env, 'current').startsWith(join(env.temp, 'share') + '/'))
+    const physical = { ...env, home: join(env.temp, 'real', 'browser-relay') }
+    refuseForeign(physical.home, env.bin)
+    const { dest } = install(physical, 'b')
+    assert.equal(dest, join(physical.home, 'versions', 'b'))
+    assert.equal(readlinkSync(join(physical.home, 'previous')), join(physical.home, 'versions', 'a'))
+    // And the other way round.
+    install(env, 'c')
+    assert.equal(link(env, 'previous'), join(env.home, 'versions', 'b'))
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'c'))
+  } finally { env.cleanup() }
+})
+
+test('an older version that cannot be read is left out of the report, after a finished switch', { skip: process.getuid?.() === 0 }, () => {
+  const env = sandbox()
+  try {
+    install(env, 'a')
+    install(env, 'b')
+    install(env, 'c')
+    chmodSync(join(env.home, 'versions', 'a', 'dist'), 0)
+    const { older } = install(env, 'd')
+    assert.deepEqual(older, ['b'])
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'd'))
+  } finally {
+    chmodSync(join(env.home, 'versions', 'a', 'dist'), 0o755)
+    env.cleanup()
+  }
+})
+
+test('stale processes are found under paths with spaces, and a malformed row is skipped', () => {
+  const env = sandbox()
+  env.home = join(env.temp, 'Application Support', 'browser-relay')
+  try {
+    install(env, 'a')
+    const old = join(env.home, 'versions', 'a', 'dist', 'cli.js')
+    const running = [
+      '201',
+      `202 ${join(env.home, 'versions', 'a', 'bin', 'node')} ${old} serve`,
+      `203 /usr/bin/node ${old}`,
+      `204 /opt/My Tools/node ${old}`,
+      `205 node /elsewhere/other.js ${old}`,
+      'garbage',
+    ]
+    assert.deepEqual(install(env, 'b', { listProcesses: () => running }).stale, [202, 203, 204])
   } finally { env.cleanup() }
 })

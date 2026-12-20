@@ -44,8 +44,9 @@ ARCHIVE=browser-relay-$PLATFORM.tar.gz
 # Physical paths, as the kernel resolves them, so this script and the installer agree.
 case $(basename "$ROOT") in . | ..) fail "Set BROWSER_RELAY_HOME to a directory name, not . or .." ;; esac
 mkdir -p "$(dirname "$ROOT")" "$BIN_DIR"
-ROOT=$(CDPATH= cd -- "$(dirname "$ROOT")" && pwd -P)/$(basename "$ROOT")
-BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd -P)
+PARENT=$(CDPATH= cd -P -- "$(dirname "$ROOT")" && pwd -P) || fail "Cannot open $(dirname "$ROOT")"
+ROOT=$PARENT/$(basename "$ROOT")
+BIN_DIR=$(CDPATH= cd -P -- "$BIN_DIR" && pwd -P) || fail "Cannot open $BIN_DIR"
 
 # Fail fast before downloading. install-local.mjs checks the link itself under the install
 # lock, along with the downgrade check, and runs the installed command before it finishes.

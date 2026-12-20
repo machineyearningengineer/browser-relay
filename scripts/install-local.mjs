@@ -40,6 +40,9 @@ export function isPackage(dir) {
   try { return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).name === 'browser-relay' } catch { return false }
 }
 
+// For listing only: a version that cannot be read is not counted.
+const seemsPackage = dir => { try { return isPackage(dir) } catch { return false } }
+
 // A version to reuse must be a package this installer filled.
 export function checkVersion(dest) {
   if (!isPackage(dest)) throw new Error(`${dest} is incomplete or not a Browser Relay package. Remove it, then install again`)
@@ -48,8 +51,14 @@ export function checkVersion(dest) {
 const MANAGED = ['versions', 'current', 'previous']
 const BIN_SUFFIXES = ['/bin/browser-relay', '/dist/cli.js']
 
+const sameDir = (a, b) => {
+  if (a === b) return true
+  try { return realpathSync(a) === realpathSync(b) } catch { return false }
+}
+
 // Where a link this installer manages points, or { } when it is absent. It must name
-// versions/<name><suffix> of this home plainly (no . or ..), and if that exists, resolve to
+// <home>/versions/<name><suffix> plainly (no . or ..), where <home> may be spelled through
+// links (an install made before the path was resolved), and if that exists, resolve to
 // exactly that path with no link on the way. A link to a version that is gone is still ours.
 function linkVersion(home, path, suffixes) {
   const st = lstat(path)
@@ -58,16 +67,17 @@ function linkVersion(home, path, suffixes) {
   const seen = readlinkSync(path)
   const foreign = new Error(`${path} belongs to another install, or runs a version that is damaged. Update it with the tool that installed it (for Homebrew: brew upgrade browser-relay), or remove the link`)
   if (seen.split('/').some(part => part === '.' || part === '..')) throw foreign
-  const prefix = join(home, 'versions') + sep
   const full = resolve(dirname(path), seen)
-  if (!full.startsWith(prefix)) throw foreign
-  const name = full.slice(prefix.length).split(sep)[0]
+  const suffix = suffixes.find(end => full.endsWith(end))
+  if (suffix === undefined) throw foreign
+  const named = full.slice(0, full.length - suffix.length)
+  const name = basename(named)
+  if (!name || basename(dirname(named)) !== 'versions' || !sameDir(dirname(dirname(named)), home)) throw foreign
   const dir = join(home, 'versions', name)
-  if (!suffixes.some(suffix => full === dir + suffix)) throw foreign
   if (!lstat(dir)) return { seen, gone: true }
   let real
   try { real = realpathSync(path) } catch { throw foreign }
-  if (!isPackage(dir) || real !== join(realpathSync(home), 'versions', name) + full.slice(dir.length)) throw foreign
+  if (!isPackage(dir) || real !== join(realpathSync(home), 'versions', name) + suffix) throw foreign
   return { seen, dir }
 }
 
@@ -89,7 +99,7 @@ function layout(home) {
   if (vst && (vst.isSymbolicLink() || !vst.isDirectory())) throw new Error(`${versions} is a link or a file. Point BROWSER_RELAY_HOME at a real directory`)
   if (vst) {
     const entries = readdirSync(versions)
-    if (entries.length && !entries.some(name => isPackage(join(versions, name))))
+    if (entries.length && !entries.some(name => seemsPackage(join(versions, name))))
       throw new Error(`${versions} holds no Browser Relay version, so it is not a Browser Relay install. Set BROWSER_RELAY_HOME to a new or empty directory`)
   }
   return { current: linkVersion(home, join(home, 'current'), ['']), previous: linkVersion(home, join(home, 'previous'), ['']) }
@@ -206,15 +216,22 @@ function publishLocked({ home, bin, name, build, restore, listProcesses, check, 
     verify(binLink)
     undo.length = 0
 
-    const older = readdirSync(versions).filter(entry => ![dest, keep].includes(join(versions, entry)) && isPackage(join(versions, entry))).sort()
+    // Reported only: one that cannot be read is left out.
+    const older = readdirSync(versions).filter(entry => ![dest, keep].includes(join(versions, entry)) && seemsPackage(join(versions, entry))).sort()
     // Read-only and best effort, and only process ids are reported: a Browser Relay command
     // or a Node or shell running one, started from an older tree or the bin link.
     let stale = []
     if (active !== dest) {
       try {
-        const old = arg => arg === binLink || ((arg.startsWith(versions + sep) || arg.startsWith(current + sep)) && !arg.startsWith(dest + sep))
-        const runs = ([exe, script = '']) => old(exe) || (RUNTIMES.includes(basename(exe)) && old(script))
-        stale = listProcesses().map(line => line.trim().split(/\s+/)).filter(([pid, ...args]) => /^\d+$/.test(pid) && runs(args)).map(([pid]) => Number(pid))
+        // Paths may hold spaces, so each is matched at the start of the rest of the command.
+        const old = rest => rest === binLink || rest.startsWith(binLink + ' ') ||
+          ((rest.startsWith(versions + sep) || rest.startsWith(current + sep)) && !rest.startsWith(dest + sep))
+        const runs = command => old(command) ||
+          [...command.matchAll(/ +/g)].some(m => RUNTIMES.includes(basename(command.slice(0, m.index))) && old(command.slice(m.index + m[0].length)))
+        for (const line of listProcesses()) {
+          const row = /^\s*(\d+)\s+(.*\S)/.exec(line)
+          if (row && runs(row[2])) stale.push(Number(row[1]))
+        }
       } catch {}
     }
     return { dest, stale, older }
@@ -246,8 +263,11 @@ function run(command, args, options = {}) {
 }
 
 function main() {
-  const home = resolve(process.env.BROWSER_RELAY_HOME ?? join(homedir(), '.local', 'share', 'browser-relay'))
-  const bin = resolve(process.env.BIN_DIR ?? join(homedir(), '.local', 'bin'))
+  // Physical paths, as scripts/install.sh passes them, so both write links the same way.
+  const physical = path => { try { return realpathSync(path) } catch { return path } }
+  const given = resolve(process.env.BROWSER_RELAY_HOME ?? join(homedir(), '.local', 'share', 'browser-relay'))
+  const home = join(physical(dirname(given)), basename(given))
+  const bin = physical(resolve(process.env.BIN_DIR ?? join(homedir(), '.local', 'bin')))
   // scripts/install.sh: --from an unpacked release beside home, --name its version.
   const [flag, from, flag2, release] = process.argv.slice(2)
   if (flag === '--from') {
@@ -263,11 +283,11 @@ function main() {
       name: release,
       build: stage => renameSync(source, stage),
       restore: stage => renameSync(stage, source),
-      // A version already installed is reused only if it still matches this release file for
-      // file. When the release is new, build has moved it, so there is nothing to compare.
+      // A version already installed is reused only if it still holds this release file for
+      // file, dependencies included. When the release is new, build has moved it, so there is nothing to compare.
       check: dir => {
         checkRelease(dir, release, files)
-        if (lstat(source)) sameFiles(dir, source, files)
+        if (lstat(source)) sameFiles(dir, source)
       },
       verify: command => runVersion(command, release),
       before: () => {
@@ -338,10 +358,19 @@ export function checkRelease(dir, release, files) {
   if (release !== undefined && version !== release) throw new Error(`${dir} does not hold ${release}. Remove it, then install again`)
 }
 
-export function sameFiles(dir, source, files) {
-  for (const file of files)
-    if (!readFileSync(join(dir, file)).equals(readFileSync(join(source, file))))
-      throw new Error(`${dir}/${file} differs from the release. Remove ${dir}, then install again`)
+// Every file, link and executable bit of the release, node_modules included, must be in dir
+// as it is in source. Files dir has beyond those (a downloaded browser) are left alone.
+export function sameFiles(dir, source) {
+  for (const entry of readdirSync(source, { recursive: true, withFileTypes: true })) {
+    const file = join(entry.parentPath ?? entry.path, entry.name).slice(source.length + 1)
+    const want = lstatSync(join(source, file))
+    const have = lstat(join(dir, file))
+    const same = !have ? false
+      : want.isSymbolicLink() ? have.isSymbolicLink() && readlinkSync(join(dir, file)) === readlinkSync(join(source, file))
+      : want.isDirectory() ? have.isDirectory()
+      : have.isFile() && (have.mode & 0o111) === (want.mode & 0o111) && readFileSync(join(dir, file)).equals(readFileSync(join(source, file)))
+    if (!same) throw new Error(`${dir}/${file} differs from the release. Remove ${dir}, then install again`)
+  }
 }
 
 // The bin link must be one this installer made, or absent.
