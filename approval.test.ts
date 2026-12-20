@@ -320,8 +320,53 @@ function checkApproval(dedicated) {
       },
     })
     assert.equal(signedIn, false)
+    const diag = () =>
+      device.evaluate(() => {
+        const w = window as any
+        const b = document.querySelector('button')!
+        return JSON.stringify({
+          t: Math.round(performance.now()),
+          events: w.__events,
+          disabled: b.disabled,
+          text: b.textContent,
+          ready: document.readyState,
+          vis: document.visibilityState,
+          focus: document.hasFocus(),
+          res: performance
+            .getEntriesByType('resource')
+            .map((e) => e.name.slice(-12) + '@' + Math.round(e.startTime) + '-' + Math.round((e as PerformanceResourceTiming).responseEnd)),
+          nav: Math.round((performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming)?.loadEventEnd ?? -1),
+        })
+      })
+    await device.evaluate(() => {
+      const w = window as any
+      w.__events = []
+      const log = (m) => w.__events.push(Math.round(performance.now()) + ' ' + m)
+      for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click'])
+        document.addEventListener(type, (e) => log(type + ':' + (e.target as Element).tagName + ':' + (e.target as HTMLButtonElement).disabled), true)
+      document.addEventListener('visibilitychange', () => log('vis:' + document.visibilityState))
+      window.addEventListener('focus', () => log('focus'))
+      window.addEventListener('blur', () => log('blur'))
+      const get = navigator.credentials.get.bind(navigator.credentials)
+      navigator.credentials.get = async (...a) => {
+        log('get:start focus=' + document.hasFocus())
+        try { const r = await get(...a); log('get:done'); return r } catch (e) { log('get:err ' + e); throw e }
+      }
+      const f = window.fetch
+      window.fetch = async (...a) => {
+        log('fetch:start ' + (a[1] as any)?.method)
+        try { const r = await f(...a); log('fetch:' + r.status); return r } catch (e) { log('fetch:err ' + e); throw e }
+      }
+    })
+    console.log('DIAG before', await diag())
     await device.click('button')
-    await visible(device, 'Signed in')
+    try {
+      await visible(device, 'Signed in')
+      console.log('DIAG ok', await diag())
+    } catch (error) {
+      console.log('DIAG FAIL', await diag().catch((e) => String(e)))
+      throw error
+    }
     const replay = await fetch(origin + local, {
       method: 'POST',
       headers: { Origin: origin, 'Content-Type': 'application/json' },
