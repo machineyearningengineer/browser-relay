@@ -101,3 +101,17 @@ test('reports processes started before the update, without touching them', () =>
     assert.deepEqual(stale, running.slice(0, 3))
   } finally { env.cleanup() }
 })
+
+test('a package with a launcher links the bin to it, so its bundled Node runs', () => {
+  const env = sandbox()
+  try {
+    const { dest } = install(env, '0.2.0', {
+      build: dest => {
+        stub(dest)
+        mkdirSync(join(dest, 'bin'))
+        writeFileSync(join(dest, 'bin', 'browser-relay'), '#!/bin/sh\n')
+      },
+    })
+    assert.equal(readlinkSync(join(env.bin, 'browser-relay')), join(dest, 'bin', 'browser-relay'))
+  } finally { env.cleanup() }
+})

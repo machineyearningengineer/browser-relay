@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { dirname, delimiter } from 'node:path'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
@@ -34,6 +35,10 @@ export async function serve(
   const child = spawn(binary, [dir, driver, uploads, executablePath], {
     env: {
       ...process.env,
+      // The driver starts with `#!/usr/bin/env node`: find this Node, bundled or not.
+      PATH: [dirname(process.execPath), process.env.PATH]
+        .filter(Boolean)
+        .join(delimiter),
       BROWSER_RELAY_ENGINE: engine,
       BROWSER_RELAY_NATIVE: native ? '1' : '0',
       // systemd or launchd starts it again, so it may stop for a newer install.

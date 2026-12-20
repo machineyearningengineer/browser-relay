@@ -1,0 +1,114 @@
+name: Release
+
+# A v* tag builds, tests and publishes the release. A manual run only builds
+# and tests the archives, so it can check a release without publishing one.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag, package.json and Cargo.toml agree
+        run: |
+          pkg=$(node -p "require('./package.json').version")
+          crate=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          [ "$pkg" = "$crate" ] || { echo "package.json $pkg differs from Cargo.toml $crate" >&2; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "${GITHUB_REF_NAME#v}" = "$pkg" ] || { echo "Tag $GITHUB_REF_NAME differs from $pkg" >&2; exit 1; }
+          fi
+
+  build:
+    needs: versions
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            os: macos-15
+          - platform: darwin-x64
+            os: macos-15
+            target: x86_64-apple-darwin
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: npm ci
+      - run: npm run build
+      - name: Build the Rust helpers
+        shell: bash
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=."
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --locked --target "${{ matrix.target }}"
+            echo "BIN_SOURCE=target/${{ matrix.target }}/release" >> "$GITHUB_ENV"
+          else
+            cargo build --release --locked
+          fi
+      - run: scripts/archive.sh ${{ matrix.platform }} out
+      - name: Install the archive with no Node, Rust or compiler on PATH
+        if: matrix.platform != 'darwin-x64'
+        run: |
+          home=$(mktemp -d)
+          env -i HOME="$home" PATH=/usr/bin:/bin sh -c '
+            ! command -v node && ! command -v cargo
+            BROWSER_RELAY_TARBALL=out/browser-relay-${{ matrix.platform }}.tar.gz \
+            BROWSER_RELAY_SUMS=out/SHA256SUMS.txt sh scripts/install.sh
+            "$HOME/.local/bin/browser-relay" --version'
+      - name: Keep only this platform's checksum
+        run: mv out/SHA256SUMS.txt out/SHA256SUMS-${{ matrix.platform }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+      - name: Combine checksums and render the Homebrew formula
+        run: |
+          cat artifacts/SHA256SUMS-*.txt | sort -k2 > artifacts/SHA256SUMS.txt
+          rm artifacts/SHA256SUMS-*.txt
+          cp scripts/install.sh artifacts/install.sh
+          (cd artifacts && sha256sum install.sh >> SHA256SUMS.txt)
+          mkdir formula
+          scripts/render-homebrew-formula.sh "$GITHUB_REF_NAME" artifacts/SHA256SUMS.txt > formula/browser-relay.rb
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* --title "$GITHUB_REF_NAME" --generate-notes
+      # The tap PR (machineyearningengineer/homebrew-tap) is opened by hand from
+      # this artifact until the tap's own update workflow covers Browser Relay.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: formula/browser-relay.rb

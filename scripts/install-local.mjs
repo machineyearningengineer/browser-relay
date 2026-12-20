@@ -1,7 +1,7 @@
 // Build this checkout into versions/<version>-<sha>, point current, previous and the bin link at it,
 // then keep only current and previous. Nothing running is stopped; supervised services switch once idle.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -53,7 +53,9 @@ export function publish({ home, bin, name, build, listProcesses = psLines }) {
   else rmSync(previous, { force: true })
   link(current, dest)
   mkdirSync(bin, { recursive: true })
-  link(join(bin, 'browser-relay'), join(dest, 'dist', 'cli.js'))
+  // A package has a launcher that finds its bundled Node; older ones need Node on PATH.
+  const launcher = join(dest, 'bin', 'browser-relay')
+  link(join(bin, 'browser-relay'), existsSync(launcher) ? launcher : join(dest, 'dist', 'cli.js'))
 
   const kept = new Set([name, keep && keep.split('/').pop()])
   for (const entry of readdirSync(versions)) if (!kept.has(entry)) rmSync(join(versions, entry), { recursive: true, force: true })
@@ -78,6 +80,14 @@ function run(command, args, options = {}) {
 function main() {
   const home = resolve(process.env.BROWSER_RELAY_HOME ?? join(homedir(), '.local', 'share', 'browser-relay'))
   const bin = resolve(process.env.BIN_DIR ?? join(homedir(), '.local', 'bin'))
+  // scripts/install.sh: --from an unpacked release beside home, --name its version.
+  const [flag, from, flag2, release] = process.argv.slice(2)
+  if (flag === '--from') {
+    if (flag2 !== '--name' || !/^\d+\.\d+\.\d+$/.test(release ?? '')) throw new Error('Use --from DIR --name MAJOR.MINOR.PATCH')
+    const { dest, stale } = publish({ home, bin, name: release, build: stage => renameSync(resolve(from), stage) })
+    report(release, dest, bin, stale)
+    return
+  }
   const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
   const sha = execFileSync('git', ['-C', root, 'rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8' }).trim()
   const dirty = execFileSync('git', ['-C', root, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
@@ -94,6 +104,10 @@ function main() {
       run('npm', ['run', 'package', '--', stage])
     },
   })
+  report(name, dest, bin, stale)
+}
+
+function report(name, dest, bin, stale) {
   console.log(`installed ${name} at ${dest}`)
   console.log(`bin: ${join(bin, 'browser-relay')}`)
   if (stale.length) {
@@ -102,4 +116,5 @@ function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+// Compare real paths: Node resolves links such as macOS /tmp in import.meta.url.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main()

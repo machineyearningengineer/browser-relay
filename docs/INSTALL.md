@@ -1,8 +1,30 @@
 # Install Browser Relay
 
-Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install Chrome or Chromium. For a custom location, set `BROWSER_RELAY_FULL` to the executable. The optional headless shell uses `BROWSER_RELAY_SHELL`.
+Install Chrome or Chromium. For a custom location, set `BROWSER_RELAY_FULL` to the executable. The optional headless shell uses `BROWSER_RELAY_SHELL`.
 
-Install, and later update, from a checkout with one command:
+## From a release
+
+A release archive bundles Node, so a machine needs neither Node nor Rust. On macOS or Linux, x64 or arm64:
+
+```sh
+curl -fsSL https://github.com/machineyearningengineer/browser-relay/releases/latest/download/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+browser-relay serve --session demo
+```
+
+The script checks the archive against the release's `SHA256SUMS.txt` before it installs anything. Run it again to update; it refuses to install an older version over a newer one. Set `BROWSER_RELAY_VERSION` to pin a version. To install an archive you already have, set `BROWSER_RELAY_TARBALL` to the archive and `BROWSER_RELAY_SUMS` to its checksum file.
+
+With Homebrew:
+
+```sh
+brew install machineyearningengineer/tap/browser-relay
+```
+
+Homebrew owns that copy. The install script refuses to replace a `browser-relay` it did not install, so use one or the other.
+
+## From a checkout
+
+Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install, and later update, from a checkout with one command:
 
 ```sh
 git clone https://github.com/machineyearningengineer/browser-relay

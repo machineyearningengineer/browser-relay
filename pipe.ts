@@ -24,6 +24,13 @@ export async function launch(
       '--disable-background-networking',
       '--disable-sync',
       '--disable-blink-features=AutomationControlled',
+      // Tests and disposable profiles: never touch the OS keychain or keyring,
+      // which would prompt on a desktop and fail on a fresh VM.
+      ...(process.env.BROWSER_RELAY_MOCK_KEYCHAIN === '1'
+        ? process.platform === 'darwin'
+          ? ['--use-mock-keychain']
+          : ['--password-store=basic']
+        : []),
       '--user-data-dir=' + profile,
       'about:blank',
     ],
