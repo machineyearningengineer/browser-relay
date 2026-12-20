@@ -17,21 +17,31 @@ jobs:
       - name: Read seam.lock
         id: lock
         run: |
-          field() { awk -v key="$1" '$1 == key { print $2 }' relay/seam.lock; }
-          repository=$(field repository)
-          commit=$(field commit)
-          digest=$(field digest)
-          [[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "seam.lock: bad repository" >&2; exit 1; }
+          # Exactly one "key value" record for each key, nothing else.
+          awk '
+            BEGIN { want["repository"]; want["commit"]; want["digest"] }
+            /^#/ || NF == 0 { next }
+            NF != 2 || !($1 in want) || seen[$1]++ { print "seam.lock: bad line " NR ": " $0 > "/dev/stderr"; bad = 1 }
+            { value[$1] = $2 }
+            END {
+              for (k in want) if (!seen[k]) { print "seam.lock: no " k > "/dev/stderr"; bad = 1 }
+              if (bad) exit 1
+              print value["repository"]; print value["commit"]; print value["digest"]
+            }
+          ' relay/seam.lock > "$RUNNER_TEMP/lock"
+          { read -r repository; read -r commit; read -r digest; } < "$RUNNER_TEMP/lock"
+          # The contract has one publisher; a PR cannot point the pin elsewhere.
+          [[ $repository == machineyearningengineer/latch ]] || { echo "seam.lock: repository must be machineyearningengineer/latch" >&2; exit 1; }
           [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "seam.lock: bad commit" >&2; exit 1; }
           [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo "seam.lock: bad digest" >&2; exit 1; }
           {
-            echo "repository=$repository"
             echo "commit=$commit"
             echo "digest=$digest"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - name: Check out latch at the pinned commit (fails if the commit is gone from latch)
+        uses: actions/checkout@v4
         with:
-          repository: ${{ steps.lock.outputs.repository }}
+          repository: machineyearningengineer/latch
           ref: ${{ steps.lock.outputs.commit }}
           path: latch
           persist-credentials: false
@@ -45,9 +55,17 @@ jobs:
         env:
           DIGEST: ${{ steps.lock.outputs.digest }}
         run: |
+          actual=$(sha256sum < "$RUNNER_TEMP/seam/SHA256SUMS" | cut -d' ' -f1)
+          [[ $actual == "$DIGEST" ]] || { echo "the export's SHA256SUMS is $actual, seam.lock says $DIGEST" >&2; exit 1; }
+          # Committed bytes: every tree entry (mode, blob id, path) under seam/ must be
+          # latch's at the pin plus the export's SHA256SUMS. Attributes such as
+          # working-tree-encoding cannot hide a changed blob from this.
+          sums=$(git hash-object --no-filters "$RUNNER_TEMP/seam/SHA256SUMS")
+          { git -C latch ls-tree -r --full-tree HEAD -- seam; printf '100644 blob %s\tseam/SHA256SUMS\n' "$sums"; } | LC_ALL=C sort > "$RUNNER_TEMP/expected.tree"
+          git -C relay ls-tree -r --full-tree HEAD -- seam | LC_ALL=C sort > "$RUNNER_TEMP/vendored.tree"
+          diff "$RUNNER_TEMP/expected.tree" "$RUNNER_TEMP/vendored.tree"
+          # Checked-out bytes, which the fixture runs below read.
           diff --recursive --no-dereference "$RUNNER_TEMP/seam" relay/seam
-          actual=$(sha256sum < relay/seam/SHA256SUMS | cut -d' ' -f1)
-          [[ $actual == "$DIGEST" ]] || { echo "seam/SHA256SUMS is $actual, seam.lock says $DIGEST" >&2; exit 1; }
           cd relay/seam && sha256sum --check --strict --quiet SHA256SUMS
       - name: Regenerate the types and run both fixture runners at the pinned commit
         working-directory: latch
