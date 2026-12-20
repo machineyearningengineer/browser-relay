@@ -21,7 +21,7 @@ jobs:
           awk '
             BEGIN { want["repository"]; want["commit"]; want["digest"] }
             /^#/ || NF == 0 { next }
-            NF != 2 || !($1 in want) || seen[$1]++ { print "seam.lock: bad line " NR ": " $0 > "/dev/stderr"; bad = 1 }
+            NF != 2 || !($1 in want) || seen[$1]++ { print "seam.lock: bad line " NR > "/dev/stderr"; bad = 1 }
             { value[$1] = $2 }
             END {
               for (k in want) if (!seen[k]) { print "seam.lock: no " k > "/dev/stderr"; bad = 1 }
@@ -44,7 +44,17 @@ jobs:
           repository: machineyearningengineer/latch
           ref: ${{ steps.lock.outputs.commit }}
           path: latch
+          fetch-depth: 0
           persist-credentials: false
+      - name: Require the pin to be on a latch branch
+        # GitHub serves any commit in latch's fork network by its SHA, so a pin
+        # could name a fork's unreviewed commit. Only collaborators push latch
+        # branches; check before any latch code runs.
+        working-directory: latch
+        run: |
+          branches=$(git for-each-ref --contains HEAD --format='%(refname:short)' refs/remotes/origin)
+          [[ -n $branches ]] || { echo "seam.lock: the pinned commit is on no latch branch" >&2; exit 1; }
+          echo "pinned commit is on: $branches"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
