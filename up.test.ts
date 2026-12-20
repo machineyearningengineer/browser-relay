@@ -185,6 +185,36 @@ test('doctor reports open session directories, two profiles and a missing servic
   }
 })
 
+test('doctor and up flag service-manager directories that belong to someone else', () => {
+  const { host, lines, cleanup } = fake('linux', () => 0, ['systemctl'])
+  try {
+    const own = join(host.home, 'state')
+    mkdirSync(own)
+    const shown = [
+      'XDG_CONFIG_HOME=/root/.config',
+      'XDG_RUNTIME_DIR=/',
+      `XDG_DATA_HOME=${own}`,
+      `XDG_CACHE_HOME=${join(host.home, '.cache')}`,
+      'PATH=/usr/bin',
+    ].join('\n')
+    const mine: Host = {
+      ...host,
+      uid: process.getuid!(),
+      run: (command, args) => ({ status: 0, stdout: args.includes('show-environment') ? shown : '' }),
+    }
+    const text = doctor(mine, new Set())
+      .map((c) => c.level + ' ' + c.text)
+      .join('\n')
+    assert.match(text, /^fail .*XDG_CONFIG_HOME=\/root\/.config, .*unset-environment XDG_CONFIG_HOME$/m)
+    assert.match(text, /^fail .*XDG_RUNTIME_DIR=\/, .*set-environment XDG_RUNTIME_DIR=\/run\/user\/\d+$/m)
+    assert.doesNotMatch(text, /XDG_DATA_HOME|XDG_CACHE_HOME/)
+    up(mine, 'default')
+    assert.equal(lines.filter((l) => l.startsWith('Warning: The service manager sets')).length, 2)
+  } finally {
+    cleanup()
+  }
+})
+
 test('up and down leave alone a unit they did not make, and down keeps it when stop fails', () => {
   let stop = 0
   const { host, calls, cleanup } = fake('linux', (_, args) =>

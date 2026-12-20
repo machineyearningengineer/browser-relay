@@ -229,6 +229,35 @@ function systemd(host: Host) {
       : host.run('systemctl', ['--user', ...args])
 }
 
+// The user manager hands its environment to the service. A directory meant for
+// another user, left in /etc/environment for example, stops Chrome starting.
+function foreignDirs(host: Host, shown: string) {
+  const problems: string[] = []
+  for (const line of shown.split('\n')) {
+    const match = /^(XDG_(?:CONFIG|CACHE|DATA|STATE)_HOME|XDG_RUNTIME_DIR)=(.*)$/.exec(line)
+    if (!match) continue
+    const [, key, path] = match
+    let usable = false
+    try {
+      usable = statSync(path).uid === host.uid
+      accessSync(path, constants.W_OK)
+    } catch (e) {
+      // A directory not made yet is fine inside the home.
+      usable =
+        (e as NodeJS.ErrnoException).code === 'ENOENT' &&
+        path.startsWith(host.home + '/')
+    }
+    if (!usable)
+      problems.push(
+        `The service manager sets ${key}=${path}, which is not yours to write. Remove it from /etc/environment, then run: ` +
+          (key === 'XDG_RUNTIME_DIR'
+            ? `systemctl --user set-environment XDG_RUNTIME_DIR=/run/user/${host.uid}`
+            : `systemctl --user unset-environment ${key}`),
+      )
+  }
+  return problems
+}
+
 export function up(host: Host, session: string) {
   if (!validName(session)) throw Error('Invalid session name')
   if (/\/versions\/[^/]+\/(bin|dist)\/|\/Cellar\//.test(host.command))
@@ -241,10 +270,12 @@ export function up(host: Host, session: string) {
   const changed = old !== unit.text
   if (unit.kind === 'systemd') {
     const systemctl = systemd(host)
-    if (!host.which('systemctl') || systemctl('show-environment').status !== 0)
+    const shown = host.which('systemctl') && systemctl('show-environment')
+    if (!shown || shown.status !== 0)
       throw Error(
         'No systemd user session. On a server run: sudo loginctl enable-linger $USER, then log in again. Or run browser-relay serve yourself.',
       )
+    for (const problem of foreignDirs(host, shown.stdout)) host.log('Warning: ' + problem)
     if (changed) {
       if (!writeAtomic(unit.path, unit.text, 0o644, old))
         throw Error(`${unit.path} changed while up ran; run up again`)
@@ -473,6 +504,9 @@ export function doctor(host: Host, live: Set<string>) {
         'warn',
         'The service stops when you log out. To keep it: sudo loginctl enable-linger $USER',
       )
+    const shown = systemd(host)('show-environment')
+    if (shown.status === 0)
+      for (const problem of foreignDirs(host, shown.stdout)) add('fail', problem)
   }
 
   // The phone viewer needs a private HTTPS origin.

@@ -49,6 +49,18 @@ as env BROWSER_RELAY_TARBALL="$work/release/browser-relay-$platform.tar.gz" \
   BROWSER_RELAY_SUMS="$work/release/SHA256SUMS.txt" sh "$work/install.sh"
 as mkdir -p "$home/.cursor"
 
+# doctor must notice a service manager that hands the user another user's
+# directories. GitHub runners do that for real: /etc/environment names the
+# runner's own XDG_CONFIG_HOME and XDG_RUNTIME_DIR, and Chromium then aborts.
+as systemctl --user set-environment XDG_CONFIG_HOME=/root/.config
+report=$(as browser-relay doctor 2>&1 || true)
+case $report in *'XDG_CONFIG_HOME=/root/.config, which is not yours'*) ;; *)
+    echo "$report"; fail "doctor did not notice a foreign XDG_CONFIG_HOME" ;; esac
+for key in XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME; do
+  as systemctl --user unset-environment "$key"
+done
+as systemctl --user set-environment XDG_RUNTIME_DIR="/run/user/$uid"
+
 as browser-relay up
 unit=$home/.config/systemd/user/browser-relay-default.service
 cat "$unit"
@@ -64,7 +76,7 @@ done
 echo "$status"
 case $status in *'"identity":"default"'*) ;; *)
     as systemctl --user status browser-relay-default.service || true
-    journalctl _UID="$uid" --no-pager -n 60 || true
+    journalctl _UID="$uid" --no-pager -n 30 || true
     fail "The service did not start" ;;
 esac
 
