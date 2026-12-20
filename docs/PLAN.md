@@ -1,7 +1,7 @@
 # Browser Relay plan (draft)
 
-Status: draft v4, 2026-12-20, after Astra's xhigh review and a blind review; v4 adds
-reach (R9) and passkeys (R10) from Owen's decisions D6-D9 in SEAM.md. Shared interface
+Status: draft v5, 2026-12-20. v4 added reach (R9) and passkeys (R10) from
+Owen's decisions D6-D9 in SEAM.md; v5 folds in Astra's xhigh review of v4. Shared interface
 with latch: `latch/docs/SEAM.md`. Latch's own plan: `latch/docs/PLAN.md`.
 
 ## What Browser Relay is
@@ -71,7 +71,7 @@ plus CDP on the host, and verify storage parity per type before claiming it.
 | Agent scope by default | All current and future Identities | Better: nothing until granted |
 | Approval per action | None | Better: by consequence, alone or with latch |
 | Live sign-in | Yes, delivered automatically, routed to an awake device | Gap: viewer only today; parity needs delivery through the one inbox (C4) |
-| Passkeys / WebAuthn | Chromium WebAuthn patches | Different, no fork: an agent passkey per Identity used only after approval; forwarding to your own Chrome through Chrome's remote-desktop WebAuthn API where policy allows (R10) |
+| Passkeys / WebAuthn | Chromium WebAuthn patches | Different, no fork: the person picks where each passkey lives (device, password manager in the profile, or an opt-in agent passkey); forwarding through Chrome's remote-desktop WebAuthn API is a spike (R10) |
 | Device-bound (DBSC) logins | Stay local; routed to an awake peer | Parity target: one notification opens live sign-in on the host |
 | Watch and take over agents | Read-only snapshots | Better: shipped |
 | Its own daily browser | Chromium fork | Skip: your Chrome plus an extension |
@@ -131,12 +131,16 @@ accessibility snapshots.
 - Per-agent grants (SEAM C0): `browser-relay grant <agent>` with its own
   key, expiry and revoke; a key per Identity.
 - Three policy levels, the same as latch (SEAM C3, D7): `strict`, `default`
-  and `trusted`. `trusted` turns off, per Identity: gates, the block on
-  copying out of password fields (`cdp.ts:648`), http(s)-only navigation,
-  inspect-only handback, the 120-second per-handoff limit (made
-  configurable) and secret placeholders (the agent may read a stored password
-  if the person allows it). Never off: no replay of a lost reply, and one
-  driver per epoch. Only a person raises the level, in the viewer or inbox.
+  and `trusted`, a scoped, expiring relaxation a person approves. `trusted`
+  can turn off, per Identity: gates, http(s)-only navigation, inspect-only
+  handback and the 120-second per-handoff limit (made configurable).
+  Password powers are separate switches: typing into password fields (on
+  today, `cdp.ts:529`), copying out of them (blocked today, `cdp.ts:648`) and
+  revealing a password Relay stores for the Identity. Revealing puts the
+  password in the agent's transcript for good; the approval says so. Never
+  off: authentication and revoke, no replay of a lost reply, one driver per
+  epoch with fresh inspection after handback (`src/main.rs`), receipts. Only
+  a person raises the level, in the viewer or inbox.
 - Built-in consequence policy enforced in the host for every operation,
   including each step of `browser_run`, forms, keys, uploads and redirects,
   plus page-initiated navigations and requests through CDP's Fetch domain.
@@ -182,19 +186,37 @@ Replace manual `cert.pem` exchange with SPAKE2+ code or QR pairing. Managed
 duplex with reconnect and version checks. Lost-device recovery: revoke a
 device from any other paired device. The hosted route stays unbuilt (D4).
 
-- **Any browser as a backend.** An Identity can attach to a remote CDP
-  WebSocket (Kernel, Browser Use cloud, Browserbase, a boat.dev VM) instead
-  of launching Chrome. Epochs, tickets, policy, takeover and receipts work
-  the same. Today Relay only launches Chrome over a pipe (`cdp.ts`). Loading
-  a synced login jar into a third party's browser sends cookies to that
-  provider, so it is off by default and opted into per Identity. Relay runs
-  one session per browser; fleets of thousands are the provider's job.
+- **Any browser as a backend.** Each Identity has a `backend`. The default
+  and primary is `local`: headed Chrome launched by Relay over inherited
+  pipes, as today. Others:
+  - `cdp`: any browser-level CDP WebSocket URL (a boat.dev VM, your own
+    server). Relay borrows it and never stops it.
+  - provider adapters (Kernel, Browserbase, Browser Use): Relay owns the
+    session through the provider's API: create, attach, reconnect, stop and
+    delete. Browser Use keeps SDK-created sessions billable after a
+    disconnect, so Relay always stops what it created.
+  Provider keys and connection URLs are bearer secrets: they stay in host
+  custody (secret store or latch) and never reach the agent, argv or logs.
+  Work needed: `pipe.ts` mixes framing, process lifetime, downloads and
+  screencasting, and `cdp.ts` discovers every page. Split the transport
+  (pipe or WebSocket) from the browser lifecycle; use a dedicated browser
+  context and attach only to its targets. At attach Relay asks the backend
+  what it supports and turns off, one by one, what it cannot do: viewer,
+  takeover, proxy settings, file transfer, passkeys, jar loading, standby.
+  Relay refuses a backend that cannot enforce policy or give the driver
+  exclusive input. A reconnect rotates the epoch and never resends a
+  mutation. Loading a synced login jar into a third party's browser is a
+  separate grant (SEAM C2, D1), off by default. Agent passkeys never go to a
+  third-party browser. Relay runs one session per browser; fleets of
+  thousands are the provider's job.
 - **Standby.** After an idle period (default 10 minutes) Relay stops that
   Identity's Chrome, keeps the profile and records open tabs. The next agent
-  call or viewer connection starts it again and restores the tabs; unsaved
-  form state is lost and the receipt says so. Cloud backends use the
-  provider's standby instead. With login sync (R5) an always-on host or VM
-  keeps the logins, so the Mac can sleep (the #20 problem).
+  call or viewer connection starts it again and restores the tabs, except
+  sensitive URLs and pages reached by a POST; unsaved form state is lost and
+  the receipt says so. Cloud backends use the provider's standby, whose
+  limits vary (Kernel's depends on the connection). With login sync (R5) an
+  always-on host or VM keeps the logins, so the Mac can sleep (the #20
+  problem).
 
 ### R7. Assurance
 
@@ -220,8 +242,9 @@ device from any other paired device. The hosted route stays unbuilt (D4).
 - **Proxy per Identity.** Each Identity runs its own Chrome process (R2), so
   it gets `--proxy-server`; several contexts in one browser use
   `Target.createBrowserContext` with `proxyServer`. Proxy credentials come
-  from the secret store and are answered through `Fetch.authRequired`, never
-  put in argv. Timezone, locale and `Accept-Language` follow the exit
+  from the secret store and are answered through `Fetch.authRequired` only
+  when the challenge comes from the proxy, never a site's own challenge, and
+  never put in argv. Timezone, locale and `Accept-Language` follow the exit
   country. `doctor` shows the exit IP per Identity. Bring your own provider;
   Relay sells nothing.
 - **Fingerprint without a fork.** The industry split: hosted vendors fork
@@ -246,42 +269,62 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   Auth (HTTP message signatures, Cloudflare signed agents) to be let in as a
   declared agent instead of hiding. Off by default; needs the operator's own
   registration with Cloudflare.
-- **CAPTCHA (D8).** First the person solves it in the viewer (shipped). Then an
-  optional solver plug-in (CapSolver, 2Captcha or similar), **off by
-  default**, enabled per Identity and per site, its cost counted against
-  latch's cap when latch is present, and locked off in a strict install. We
-  don't build a solver: it's a moving target vendors already chase, and many
-  sites' terms forbid solving. The docs say so.
+- **CAPTCHA (D8).** In order:
+  1. avoid challenges: proxy and fingerprint hygiene above, or a signed
+     agent;
+  2. click checkbox challenges (Turnstile, reCAPTCHA v2) with real input,
+     on by default;
+  3. a vendor solver plug-in (CapSolver, 2Captcha or similar), **off by
+     default**; adding a vendor key turns it on. It runs isolated from the
+     agent, sends the vendor only the challenge (never cookies or page
+     text), counts cost against latch's cap when latch is present, never
+     retries on its own, and is locked off in a strict install;
+  4. the person in the viewer (shipped).
+  Relay enforces the setting on cloud backends too: Browserbase solves by
+  default, Kernel does not, and Browser Use's current feature page does not
+  list Turnstile. We promise no solve rate, for the vendor or for a vision
+  model. We don't build a puzzle solver: vendors already chase that target.
+  For comparison, OpenAI's Operator hands CAPTCHAs to the person.
 
 ### R10. Passkeys (D6)
 
-Paths A (Chrome on the authenticator's machine, `duplex --passkeys`) and B
-(the site's own approval link) stay. A ties the browser to the Mac, so it
-stops when the Mac sleeps; B needs each site's cooperation, which few have.
-Two additions:
-- **Agent passkey per Identity (default).** Relay creates one extra passkey
-  per Identity and site through CDP's WebAuthn virtual authenticator, with
-  user verification. The person adds it to their account once, during live
-  sign-in, and can delete it on the site at any time. The private key is
-  stored encrypted with that Identity's secrets and is loaded into the
-  authenticator only after an approval naming agent, Identity, origin and
-  action (one inbox, C4); it is removed after one assertion or 60 seconds.
-  `WebAuthn.credentialAsserted` goes in the receipt. The person's own iCloud
-  or Google passkeys never leave their devices. Limits: sites that demand
-  attestation or a platform authenticator refuse it, and the docs list
-  them. The lane proves the approval window against a test site.
-- **Forward to your own Chrome (spike first).** Chrome's
-  `webAuthenticationProxy` extension API in the agent's Chrome hands each
-  request to the viewer. The viewer runs in the person's Chrome with its
-  origin listed in the enterprise policy
-  `WebAuthenticationRemoteDesktopAllowedOrigins`, calls WebAuthn with the
-  `remoteDesktopClientOverride` extension, and returns the assertion. An
-  iPhone then works through Chrome's own QR flow next to the Mac. Needs a
-  managed-Chrome policy on the person's machine; Chrome only (not Safari, not
-  a plain phone page). The W3C explainer says this override weakens
-  phishing resistance, so the viewer shows the requesting origin and agent,
-  and it is off unless `trusted`. Spike: confirm platform support (the policy
-  is documented for Windows; macOS and Linux unverified) before building.
+The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
+- **A and B stay the defaults.** A, Chrome on the authenticator's machine
+  (`duplex --passkeys`), stops when the Mac sleeps. B, the site's own
+  approval link, needs each site's cooperation.
+- **Password manager in the profile.** The person installs Bitwarden or
+  1Password in that Identity's profile, unlocks it and scopes it to one
+  vault. The vault answers WebAuthn itself, so no key is exported. Docs
+  cover unlock and user verification, and `doctor` shows which Identities
+  have one.
+- **Agent passkey (experimental, opt-in).** Relay creates a separate passkey
+  per Identity and site with CDP's virtual authenticator (CTAP2, `internal`
+  or cross-platform transport, user verification on), and the person adds
+  it to their account once during live sign-in. The private key is stored
+  encrypted with that Identity's secrets and loaded only for an approved
+  ceremony, bound to challenge, RP ID, origin, account, agent, epoch and
+  expiry (one inbox, C4). Ceremonies are serialized, the signature counter
+  is persisted, and the authenticator is removed afterwards. Receipts hold
+  an opaque credential reference, RP ID, approval ID and outcome, never the
+  `credentialAsserted` event, which carries the private key; raw CDP
+  traffic is excluded from diagnostics and recordings. Never loaded into a
+  third-party browser. Limit: sites that require hardware attestation refuse
+  it. It becomes a default only after tests show one approval allows exactly
+  one assertion, including concurrent requests, cancellation, a crash
+  mid-ceremony and revoke.
+- **Export** (Bitwarden JSON or CLI, FIDO CXF) hands over the private key:
+  a one-off migration a person runs, never routine signing.
+- **Forward to your own Chrome (separate spike).** `webAuthenticationProxy`
+  in the agent's Chrome hands each request to the viewer. The viewer, on a
+  dedicated HTTPS origin listed in the Chrome policy
+  `WebAuthenticationRemoteDesktopAllowedOrigins` (Chrome 136+ on Windows,
+  macOS, Linux, ChromeOS and Android; ignored under a managed account that
+  is not affiliated; a machine policy on a personal Mac), calls WebAuthn with
+  `remoteDesktopClientOverride` and returns the result. Requests are
+  authenticated end to end, cancellable, and confirmed by the person, who
+  sees the requesting origin and agent. The W3C explainer says this
+  override gives up phishing resistance, so it has its own switch. Chrome
+  only.
 
 ## Order
 
@@ -290,7 +333,8 @@ Two additions:
 2. R3 and the built-in half of R4.
 3. Seam client (R4) once SEAM.md v1 has schemas and fixtures.
 4. R6 and R9 (proxy and fingerprint hygiene first; CAPTCHA plug-in last).
-5. R10 agent passkey after C0 and C4; the forwarding spike any time.
+5. R10: password manager in the profile first; agent passkey (opt-in)
+   after C0 and C4; the forwarding spike any time.
 6. R5 last, after P5.
 
 ## Lane briefs (for parallel threads)
