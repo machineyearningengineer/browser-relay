@@ -1,0 +1,121 @@
+{"WebAuthenticationRemoteDesktopAllowedOrigins":["https://viewer.test:8443"]}
+
+### 1 viewer chrome://policy
+Status
+Status
+Status
+WebAuthenticationRemoteDesktopAllowedOrigins
+["https://viewer.test:8443"]
+Machine
+Mandatory
+OK
+AllowWebAuthnWithBrokenTlsCerts
+BlockThirdPartyCookies
+BookmarkBarEnabled
+CloudManagementEnrollmentMandatory
+CloudManagementEnrollmentToken
+CloudUserPolicyOverridesCloudMachinePolicy
+CookiesAllowedForUrls
+CookiesBlockedForUrls
+CookiesSessionOnlyForUrls
+DefaultCookiesSetting
+DisableAuthNegotiateCnameLookup
+EditBookmarksEnabled
+
+### 1 viewer version
+Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/162.0.0.0 Safari/537.36
+
+### 2 logs after load
+[
+  {
+    "from": "ext",
+    "m": "attached"
+  },
+  {
+    "from": "viewer@other.test:8443",
+    "m": "viewer up"
+  }
+]
+
+### 3 create
+rejected: NotAllowedError: This origin is not permitted to use the 'remoteDesktopClientOverride' extension.
+
+### 3 viewer credentials
+[]
+
+### 4 get
+rejected: NotAllowedError: This origin is not permitted to use the 'remoteDesktopClientOverride' extension.
+
+### 6 error (unknown credential)
+rejected: NotAllowedError: This origin is not permitted to use the 'remoteDesktopClientOverride' extension.
+
+### 6 abort
+rejected: AbortError
+
+### all logs
+[
+  {
+    "from": "ext",
+    "m": "attached"
+  },
+  {
+    "from": "viewer@other.test:8443",
+    "m": "viewer up"
+  },
+  {
+    "from": "ext",
+    "m": "create request 888459390: {\"attestation\":\"none\",\"authenticatorSelection\":{\"residentKey\":\"required\",\"userVerification\":\"preferred\"},\"challenge\":\"JkvcOwnckaNd0Hk1b4CgiHeXjrJW024panzqWSOZGEA\",\"excludeCredentials\":[],\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"pubKeyCredParams\":[{\"alg\":-7,\"type\":\"public-key\"}],\"rp\":{\"id\":\"rp.test\",\"name\":\"RP\"},\"user\":{\"displayName\":\"Agent\",\"id\":\"AQID\",\"name\":\"agent@rp.test\"}}"
+  },
+  {
+    "from": "viewer@other.test:8443",
+    "m": "got create 888459390; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@other.test:8443",
+    "m": "create 888459390 failed NotAllowedError: This origin is not permitted to use the 'remoteDesktopClientOverride' extension."
+  },
+  {
+    "from": "ext",
+    "m": "create 888459390 completed with error {\"name\":\"NotAllowedError\",\"message\":\"This origin is not permitted to use the 'remoteDesktopClientOverride' extension.\"}"
+  },
+  {
+    "from": "ext",
+    "m": "get request 2075824592: {\"allowCredentials\":[],\"challenge\":\"FSfj-dplsqWLpXTJXiMicxH9KO_sBvJdMeQGr6Rc3A4\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "viewer@other.test:8443",
+    "m": "got get 2075824592; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@other.test:8443",
+    "m": "get 2075824592 failed NotAllowedError: This origin is not permitted to use the 'remoteDesktopClientOverride' extension."
+  },
+  {
+    "from": "ext",
+    "m": "get 2075824592 completed with error {\"name\":\"NotAllowedError\",\"message\":\"This origin is not permitted to use the 'remoteDesktopClientOverride' extension.\"}"
+  },
+  {
+    "from": "ext",
+    "m": "get request -1100558085: {\"allowCredentials\":[{\"id\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"transports\":[\"usb\",\"nfc\",\"ble\",\"hybrid\",\"internal\",\"smart-card\"],\"type\":\"public-key\"}],\"challenge\":\"dodDBK6atUIV00IPF6yYzlfnH87t81-leZjAE_ptS3c\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "viewer@other.test:8443",
+    "m": "got get -1100558085; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@other.test:8443",
+    "m": "get -1100558085 failed NotAllowedError: This origin is not permitted to use the 'remoteDesktopClientOverride' extension."
+  },
+  {
+    "from": "ext",
+    "m": "get -1100558085 completed with error {\"name\":\"NotAllowedError\",\"message\":\"This origin is not permitted to use the 'remoteDesktopClientOverride' extension.\"}"
+  },
+  {
+    "from": "ext",
+    "m": "get request -787910782: {\"allowCredentials\":[],\"challenge\":\"eSz3iKh0ejsKb6_1kzvKn1mYBoYvs5A9mSLT918Ei0w\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "ext",
+    "m": "onRequestCanceled -787910782"
+  }
+]

@@ -1,0 +1,121 @@
+(no policy file)
+
+### 1 viewer chrome://policy
+Status
+Status
+Status
+AllowWebAuthnWithBrokenTlsCerts
+BlockThirdPartyCookies
+BookmarkBarEnabled
+CloudManagementEnrollmentMandatory
+CloudManagementEnrollmentToken
+CloudUserPolicyOverridesCloudMachinePolicy
+CookiesAllowedForUrls
+CookiesBlockedForUrls
+CookiesSessionOnlyForUrls
+DefaultCookiesSetting
+DisableAuthNegotiateCnameLookup
+EditBookmarksEnabled
+ImportBookmarks
+LegacyCookieScopeEnabled
+LegacyCookieScopeEnabledForDomainList
+LookalikeWarningAllowlistDomains
+ManagedBookmarks
+
+### 1 viewer version
+Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/162.0.0.0 Safari/537.36
+
+### 2 logs after load
+[
+  {
+    "from": "ext",
+    "m": "attached"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "viewer up"
+  }
+]
+
+### 3 create
+rejected: SecurityError: The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed.
+
+### 3 viewer credentials
+[]
+
+### 4 get
+rejected: SecurityError: The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed.
+
+### 6 error (unknown credential)
+rejected: SecurityError: The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed.
+
+### 6 abort
+rejected: AbortError
+
+### all logs
+[
+  {
+    "from": "ext",
+    "m": "attached"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "viewer up"
+  },
+  {
+    "from": "ext",
+    "m": "create request -2117049637: {\"attestation\":\"none\",\"authenticatorSelection\":{\"residentKey\":\"required\",\"userVerification\":\"preferred\"},\"challenge\":\"oTHhh4G6-VOZS579jPWMkw0Ubet7N9IwhbNgsYWYobw\",\"excludeCredentials\":[],\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"pubKeyCredParams\":[{\"alg\":-7,\"type\":\"public-key\"}],\"rp\":{\"id\":\"rp.test\",\"name\":\"RP\"},\"user\":{\"displayName\":\"Agent\",\"id\":\"AQID\",\"name\":\"agent@rp.test\"}}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "got create -2117049637; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "create -2117049637 failed SecurityError: The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed."
+  },
+  {
+    "from": "ext",
+    "m": "create -2117049637 completed with error {\"name\":\"SecurityError\",\"message\":\"The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed.\"}"
+  },
+  {
+    "from": "ext",
+    "m": "get request 147125919: {\"allowCredentials\":[],\"challenge\":\"Uol7KJOPfvt5G7xxcuh_tkZoXoPwGU2p-nuf28fjF4w\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "got get 147125919; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "get 147125919 failed SecurityError: The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed."
+  },
+  {
+    "from": "ext",
+    "m": "get 147125919 completed with error {\"name\":\"SecurityError\",\"message\":\"The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed.\"}"
+  },
+  {
+    "from": "ext",
+    "m": "get request -138750403: {\"allowCredentials\":[{\"id\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"transports\":[\"usb\",\"nfc\",\"ble\",\"hybrid\",\"internal\",\"smart-card\"],\"type\":\"public-key\"}],\"challenge\":\"eTTCURozQseJvjP8QneN8XbKP5OYD7AUjlKj8g3hBrk\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "got get -138750403; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "get -138750403 failed SecurityError: The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed."
+  },
+  {
+    "from": "ext",
+    "m": "get -138750403 completed with error {\"name\":\"SecurityError\",\"message\":\"The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed.\"}"
+  },
+  {
+    "from": "ext",
+    "m": "get request 1654046167: {\"allowCredentials\":[],\"challenge\":\"S1Oe5P2EjwDitIi7zAj6-VplWjHWDtgwyB2b1v-EfwM\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "ext",
+    "m": "onRequestCanceled 1654046167"
+  }
+]

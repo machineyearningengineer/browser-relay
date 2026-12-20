@@ -1,0 +1,4 @@
+{ "manifest_version": 3, "name": "Lane X forwarding spike", "version": "0.1",
+  "permissions": ["webAuthenticationProxy"],
+  "host_permissions": ["https://viewer.test:8443/*"],
+  "background": { "service_worker": "background.js" } }

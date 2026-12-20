@@ -1,0 +1,15 @@
+<!doctype html><title>RP</title><script>
+const post = (p, o) => fetch(p, { method: 'POST', body: JSON.stringify(o) }).then((r) => r.json());
+const chal = async () => Uint8Array.from(atob((await (await fetch('/rp/challenge')).json()).challenge.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+async function doCreate() {
+  const cred = await navigator.credentials.create({ publicKey: { rp: { id: 'rp.test', name: 'RP' }, user: { id: new Uint8Array([1, 2, 3]), name: 'agent@rp.test', displayName: 'Agent' }, challenge: await chal(), pubKeyCredParams: [{ type: 'public-key', alg: -7 }], authenticatorSelection: { residentKey: 'required', userVerification: 'preferred' }, attestation: 'none' } });
+  return post('/rp/register', cred.toJSON());
+}
+async function doGet(opts = {}) {
+  const a = await navigator.credentials.get({ publicKey: { rpId: 'rp.test', challenge: await chal(), userVerification: 'preferred', ...opts } , signal: opts.signal });
+  return post('/rp/verify', a.toJSON());
+}
+async function doAbortGet() { const c = new AbortController(); setTimeout(() => c.abort(), 1500); try { await doGet({ signal: c.signal }); return 'resolved?!'; } catch (e) { return 'rejected: ' + e.name; } }
+async function doBadGet() { try { await doGet({ allowCredentials: [{ type: 'public-key', id: new Uint8Array(16) }] }); return 'resolved?!'; } catch (e) { return 'rejected: ' + e.name + ': ' + e.message; } }
+async function try_(f) { try { return await f(); } catch (e) { return 'rejected: ' + e.name + ': ' + e.message; } }
+</script>RP

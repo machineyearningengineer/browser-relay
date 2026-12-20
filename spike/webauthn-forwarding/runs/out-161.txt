@@ -1,0 +1,177 @@
+{"WebAuthenticationRemoteDesktopAllowedOrigins":["https://viewer.test:8443"]}
+
+### 1 viewer chrome://policy
+Status
+Status
+Status
+WebAuthenticationRemoteDesktopAllowedOrigins
+["https://viewer.test:8443"]
+Machine
+Mandatory
+OK
+AllowWebAuthnWithBrokenTlsCerts
+BlockThirdPartyCookies
+BookmarkBarEnabled
+CloudManagementEnrollmentMandatory
+CloudManagementEnrollmentToken
+CloudUserPolicyOverridesCloudMachinePolicy
+CookiesAllowedForUrls
+CookiesBlockedForUrls
+CookiesSessionOnlyForUrls
+DefaultCookiesSetting
+DisableAuthNegotiateCnameLookup
+EditBookmarksEnabled
+
+### 1 viewer version
+Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/161.0.0.0 Safari/537.36
+
+### 2 logs after load
+[
+  {
+    "from": "ext",
+    "m": "attached"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "viewer up"
+  }
+]
+
+### 3 create
+{
+  "ok": true,
+  "clientData": {
+    "type": "webauthn.create",
+    "challenge": "IISGf8MHP7MPv1OwX9-EsFvd55NfZ3CP7pbGvElrMH4",
+    "origin": "https://rp.test:8443",
+    "crossOrigin": false
+  }
+}
+
+### 3 viewer credentials
+[
+  {
+    "rpId": "rp.test",
+    "isResidentCredential": true,
+    "signCount": 1,
+    "credentialId": "bX0SxjxE31Jnpsc9wHMsXj0RWiNy5qCLogUZqOXjiHo="
+  }
+]
+
+### 4 get
+{
+  "sigOk": true,
+  "rpIdHashOk": true,
+  "idOk": true,
+  "originOk": true,
+  "typeOk": true,
+  "challengeOk": true,
+  "flags": 5,
+  "clientData": {
+    "type": "webauthn.get",
+    "challenge": "1-pEKZqRYMOcFDvug6LrMJO8LZDtRjhVviubuE5HEMs",
+    "origin": "https://rp.test:8443",
+    "crossOrigin": false
+  }
+}
+
+### 6 error (unknown credential)
+rejected: NotAllowedError: The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.
+
+### 6 abort
+rejected: AbortError
+
+### all logs
+[
+  {
+    "from": "ext",
+    "m": "attached"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "viewer up"
+  },
+  {
+    "from": "ext",
+    "m": "create request 730039077: {\"attestation\":\"none\",\"authenticatorSelection\":{\"residentKey\":\"required\",\"userVerification\":\"preferred\"},\"challenge\":\"IISGf8MHP7MPv1OwX9-EsFvd55NfZ3CP7pbGvElrMH4\",\"excludeCredentials\":[],\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"pubKeyCredParams\":[{\"alg\":-7,\"type\":\"public-key\"}],\"rp\":{\"id\":\"rp.test\",\"name\":\"RP\"},\"user\":{\"displayName\":\"Agent\",\"id\":\"AQID\",\"name\":\"agent@rp.test\"}}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "got create 730039077; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "create 730039077 ok; clientExtensionResults={}"
+  },
+  {
+    "from": "ext",
+    "m": "create 730039077 completed with credential"
+  },
+  {
+    "from": "rp",
+    "m": "register",
+    "clientData": {
+      "type": "webauthn.create",
+      "challenge": "IISGf8MHP7MPv1OwX9-EsFvd55NfZ3CP7pbGvElrMH4",
+      "origin": "https://rp.test:8443",
+      "crossOrigin": false
+    }
+  },
+  {
+    "from": "ext",
+    "m": "get request -1157277905: {\"allowCredentials\":[],\"challenge\":\"1-pEKZqRYMOcFDvug6LrMJO8LZDtRjhVviubuE5HEMs\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "got get -1157277905; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "get -1157277905 ok; clientExtensionResults={}"
+  },
+  {
+    "from": "ext",
+    "m": "get -1157277905 completed with credential"
+  },
+  {
+    "from": "rp",
+    "m": "verify",
+    "sigOk": true,
+    "rpIdHashOk": true,
+    "idOk": true,
+    "originOk": true,
+    "typeOk": true,
+    "challengeOk": true,
+    "flags": 5,
+    "clientData": {
+      "type": "webauthn.get",
+      "challenge": "1-pEKZqRYMOcFDvug6LrMJO8LZDtRjhVviubuE5HEMs",
+      "origin": "https://rp.test:8443",
+      "crossOrigin": false
+    }
+  },
+  {
+    "from": "ext",
+    "m": "get request -364657828: {\"allowCredentials\":[{\"id\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"transports\":[\"usb\",\"nfc\",\"ble\",\"hybrid\",\"internal\",\"smart-card\"],\"type\":\"public-key\"}],\"challenge\":\"nUU9HjSywIo_rDO9iss5iu03bBWs64RXZxddqB1HDmk\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "got get -364657828; extensions={\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}}"
+  },
+  {
+    "from": "viewer@viewer.test:8443",
+    "m": "get -364657828 failed NotAllowedError: The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client."
+  },
+  {
+    "from": "ext",
+    "m": "get -364657828 completed with error {\"name\":\"NotAllowedError\",\"message\":\"The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.\"}"
+  },
+  {
+    "from": "ext",
+    "m": "get request -1540884222: {\"allowCredentials\":[],\"challenge\":\"GYLLQ_m01HwmubKOEd7h2r6o4GSAs6Ya1NFDEIYpCSo\",\"extensions\":{\"remoteDesktopClientOverride\":{\"origin\":\"https://rp.test:8443\",\"sameOriginWithAncestors\":true}},\"rpId\":\"rp.test\",\"userVerification\":\"preferred\"}"
+  },
+  {
+    "from": "ext",
+    "m": "onRequestCanceled -1540884222"
+  }
+]

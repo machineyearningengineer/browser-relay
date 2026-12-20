@@ -1,0 +1,22 @@
+<!doctype html><title>Viewer</title><script>
+const B = '/bridge';
+const log = (m) => fetch(B + '/log', { method: 'POST', body: JSON.stringify({ from: 'viewer@' + location.host, m }) });
+(async () => {
+  log('viewer up');
+  for (;;) {
+    const r = await fetch(B + '/next');
+    if (r.status === 204) { await new Promise((ok) => setTimeout(ok, 200)); continue; }
+    const req = await r.json(); const j = JSON.parse(req.json);
+    log(`got ${req.kind} ${req.requestId}; extensions=${JSON.stringify(j.extensions)}`);
+    let out;
+    try {
+      const opts = req.kind === 'create' ? PublicKeyCredential.parseCreationOptionsFromJSON(j) : PublicKeyCredential.parseRequestOptionsFromJSON(j);
+      if (j.extensions && j.extensions.remoteDesktopClientOverride) opts.extensions = { ...(opts.extensions || {}), remoteDesktopClientOverride: j.extensions.remoteDesktopClientOverride };
+      const cred = await navigator.credentials[req.kind]({ publicKey: opts });
+      const rj = cred.toJSON(); out = { requestId: req.requestId, responseJson: JSON.stringify(rj) };
+      log(`${req.kind} ${req.requestId} ok; clientExtensionResults=${JSON.stringify(rj.clientExtensionResults)}`);
+    } catch (e) { out = { requestId: req.requestId, error: { name: e.name, message: e.message } }; log(`${req.kind} ${req.requestId} failed ${e.name}: ${e.message}`); }
+    await fetch(B + '/response', { method: 'POST', body: JSON.stringify(out) });
+  }
+})();
+</script>Viewer

@@ -1,0 +1,4 @@
+FROM --platform=linux/amd64 debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium nodejs libnss3-tools openssl ca-certificates curl unzip && rm -rf /var/lib/apt/lists/*
+RUN for v in 159.0.8154.112 162.0.8228.0; do curl -sSfo /tmp/c.zip https://storage.googleapis.com/chrome-for-testing-public/$v/linux64/chrome-linux64.zip && mkdir -p /opt/cft/$v && unzip -q /tmp/c.zip -d /opt/cft/$v && rm /tmp/c.zip; done
+WORKDIR /spike
