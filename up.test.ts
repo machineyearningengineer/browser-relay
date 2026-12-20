@@ -205,7 +205,7 @@ test('doctor and up flag service-manager directories that belong to someone else
     const text = doctor(mine, new Set())
       .map((c) => c.level + ' ' + c.text)
       .join('\n')
-    assert.match(text, /^fail .*XDG_CONFIG_HOME=\/root\/.config, .*unset-environment XDG_CONFIG_HOME$/m)
+    assert.match(text, /^fail .*XDG_CONFIG_HOME=\/root\/.config, .*set-environment XDG_CONFIG_HOME=\/.*\/\.config$/m)
     assert.match(text, /^fail .*XDG_RUNTIME_DIR=\/, .*set-environment XDG_RUNTIME_DIR=\/run\/user\/\d+$/m)
     assert.doesNotMatch(text, /XDG_DATA_HOME|XDG_CACHE_HOME/)
     up(mine, 'default')

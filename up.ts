@@ -233,6 +233,13 @@ function systemd(host: Host) {
 // another user, left in /etc/environment for example, stops Chrome starting.
 function foreignDirs(host: Host, shown: string) {
   const problems: string[] = []
+  const own: Record<string, string> = {
+    XDG_CONFIG_HOME: join(host.home, '.config'),
+    XDG_CACHE_HOME: join(host.home, '.cache'),
+    XDG_DATA_HOME: join(host.home, '.local', 'share'),
+    XDG_STATE_HOME: join(host.home, '.local', 'state'),
+    XDG_RUNTIME_DIR: '/run/user/' + host.uid,
+  }
   for (const line of shown.split('\n')) {
     const match = /^(XDG_(?:CONFIG|CACHE|DATA|STATE)_HOME|XDG_RUNTIME_DIR)=(.*)$/.exec(line)
     if (!match) continue
@@ -249,10 +256,8 @@ function foreignDirs(host: Host, shown: string) {
     }
     if (!usable)
       problems.push(
-        `The service manager sets ${key}=${path}, which is not yours to write. Remove it from /etc/environment, then run: ` +
-          (key === 'XDG_RUNTIME_DIR'
-            ? `systemctl --user set-environment XDG_RUNTIME_DIR=/run/user/${host.uid}`
-            : `systemctl --user unset-environment ${key}`),
+        // unset-environment cannot drop a value read from /etc/environment.
+        `The service manager sets ${key}=${path}, which is not yours to write. Remove it from /etc/environment, then run: systemctl --user set-environment ${key}=${own[key]}`,
       )
   }
   return problems

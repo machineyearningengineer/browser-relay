@@ -57,12 +57,13 @@ as systemctl --user set-environment XDG_CONFIG_HOME=/root/.config
 report=$(as browser-relay doctor 2>&1 || true)
 case $report in *'XDG_CONFIG_HOME=/root/.config, which is not yours'*) ;; *)
     echo "$report"; fail "doctor did not notice a foreign XDG_CONFIG_HOME" ;; esac
-for key in XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME; do
-  as systemctl --user unset-environment "$key"
-done
-as systemctl --user set-environment XDG_RUNTIME_DIR="/run/user/$uid"
+# unset-environment cannot drop a value that came from /etc/environment.
+as systemctl --user set-environment XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" \
+  XDG_DATA_HOME="$home/.local/share" XDG_STATE_HOME="$home/.local/state" XDG_RUNTIME_DIR="/run/user/$uid"
 
-as browser-relay up
+started=$(as browser-relay up)
+echo "$started"
+case $started in *'service manager sets'*) fail "up still sees another user's directories" ;; esac
 unit=$home/.config/systemd/user/browser-relay-default.service
 cat "$unit"
 grep -q "^ExecStart=\"$home/.local/bin/browser-relay\" \"serve\"" "$unit" || fail "The unit does not run the stable command"
