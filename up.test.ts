@@ -6,9 +6,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -19,7 +21,7 @@ import { agents, doctor, down, service, up, type Host } from './up.js'
 // A temporary home and recorded commands: no real service, agent or setting is touched.
 function fake(
   platform: NodeJS.Platform,
-  answer: (command: string, args: string[]) => number = (_, args) =>
+  answer: (command: string, args: string[], input?: Buffer) => number = (_, args) =>
     args[1] === 'get' ? 1 : 0,
   tools = ['systemctl', 'claude'],
 ) {
@@ -32,9 +34,9 @@ function fake(
     uid: 501,
     command: '/home/u/.local/bin/browser-relay',
     env: { XDG_RUNTIME_DIR: '/run/user/501' },
-    run: (command, args) => {
+    run: (command, args, options) => {
       calls.push([command, ...args].join(' '))
-      const status = answer(command, args)
+      const status = answer(command, args, options?.input)
       // What claude and codex print for a server they do not have.
       const stdout = args[1] === 'get' && status === 1 ? `No MCP server named "${args[2]}"` : ''
       return { status, stdout }
@@ -122,6 +124,143 @@ test('up installs and starts the unit once, then leaves a running service alone'
     assert.ok(lines.includes('Service browser-relay-default.service unchanged, running'))
   } finally {
     cleanup()
+  }
+})
+
+test('up gives the Linux service a password key once, encrypted when systemd can', () => {
+  const ok = (_: string, args: string[]) => (args.includes('is-active') ? 3 : args[1] === 'get' ? 1 : 0)
+  // Without systemd-creds: a private key file, loaded as a plain credential.
+  const plain = fake('linux', ok)
+  try {
+    up(plain.host, 'default')
+    const key = join(plain.host.home, '.config', 'browser-relay', 'default-passwords.key')
+    assert.equal(statSync(key).mode & 0o777, 0o600)
+    assert.equal(statSync(dirname(key)).mode & 0o777, 0o700)
+    const bytes = readFileSync(key)
+    assert.equal(bytes.length, 32)
+    const unit = service(plain.host, 'default')
+    assert.match(unit.text, new RegExp(`^LoadCredential=browser-relay-passwords:${key}$`, 'm'))
+    // A second up never replaces it: that would lose every saved password.
+    up(plain.host, 'default')
+    assert.deepEqual(readFileSync(key), bytes)
+    down(plain.host, 'default')
+    assert.deepEqual(readFileSync(key), bytes)
+  } finally {
+    plain.cleanup()
+  }
+  // With systemd-creds that can encrypt for the user manager: the plain key
+  // goes on its stdin, never into a file.
+  const sealed = fake(
+    'linux',
+    (command, args, input) => {
+      if (command !== 'systemd-creds') return ok(command, args)
+      assert.deepEqual(args.slice(0, 4), ['--user', 'encrypt', '--name=browser-relay-passwords', '-'])
+      assert.equal(input?.length, 32)
+      writeFileSync(args[4], 'sealed')
+      return 0
+    },
+    ['systemctl', 'claude', 'systemd-creds'],
+  )
+  try {
+    up(sealed.host, 'default')
+    const dir = join(sealed.host.home, '.config', 'browser-relay')
+    assert.equal(readFileSync(join(dir, 'default-passwords.cred'), 'utf8'), 'sealed')
+    assert.deepEqual(readdirSync(dir), ['default-passwords.cred'])
+    assert.match(
+      service(sealed.host, 'default').text,
+      new RegExp(`^LoadCredentialEncrypted=browser-relay-passwords:${join(dir, 'default-passwords.cred')}$`, 'm'),
+    )
+  } finally {
+    sealed.cleanup()
+  }
+  // A key published by another up meanwhile is kept, never overwritten.
+  const raced = fake(
+    'linux',
+    (command, args) => {
+      if (command !== 'systemd-creds') return ok(command, args)
+      writeFileSync(join(dirname(args[4]), 'default-passwords.cred'), 'theirs', { mode: 0o600 })
+      writeFileSync(args[4], 'ours')
+      return 0
+    },
+    ['systemctl', 'claude', 'systemd-creds'],
+  )
+  try {
+    assert.throws(() => up(raced.host, 'default'), /EEXIST/)
+    const dir = join(raced.host.home, '.config', 'browser-relay')
+    assert.equal(readFileSync(join(dir, 'default-passwords.cred'), 'utf8'), 'theirs')
+    assert.deepEqual(readdirSync(dir), ['default-passwords.cred'])
+  } finally {
+    raced.cleanup()
+  }
+  // systemd 255 and older cannot encrypt for a user manager: a key file instead.
+  const old = fake('linux', (command, args) => (command === 'systemd-creds' ? 1 : ok(command, args)), [
+    'systemctl',
+    'claude',
+    'systemd-creds',
+  ])
+  try {
+    up(old.host, 'default')
+    assert.ok(existsSync(join(old.host.home, '.config', 'browser-relay', 'default-passwords.key')))
+  } finally {
+    old.cleanup()
+  }
+  // macOS keeps passwords in the Keychain: no key.
+  const mac = fake('darwin', (_, args) => (args[1] === 'get' ? 1 : args[0] === 'print' ? 1 : 0))
+  try {
+    try {
+      up(mac.host, 'default')
+    } catch {}
+    assert.ok(!existsSync(join(mac.host.home, '.config', 'browser-relay')))
+    assert.doesNotMatch(service(mac.host, 'default').text, /Credential/)
+  } finally {
+    mac.cleanup()
+  }
+})
+
+test('up refuses a damaged or exposed password key and never replaces it', () => {
+  const ok = (_: string, args: string[]) => (args.includes('is-active') ? 3 : args[1] === 'get' ? 1 : 0)
+  const unitPath = (home: string) => join(home, '.config', 'systemd', 'user', 'browser-relay-default.service')
+  for (const [bytes, mode, reason] of [
+    [0, 0o600, /damaged/],
+    [32, 0o644, /yours alone|belong to you alone/],
+  ] as const) {
+    const f = fake('linux', ok)
+    try {
+      const dir = join(f.host.home, '.config', 'browser-relay')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const key = join(dir, 'default-passwords.key')
+      writeFileSync(key, Buffer.alloc(bytes))
+      chmodSync(key, mode)
+      assert.throws(() => up(f.host, 'default'), reason)
+      assert.equal(readFileSync(key).length, bytes)
+      assert.ok(!existsSync(unitPath(f.host.home)))
+    } finally {
+      f.cleanup()
+    }
+  }
+  // A lock left by a killed up is cleared; the key is then made once.
+  const stale = fake('linux', ok)
+  try {
+    const dir = join(stale.host.home, '.config', 'browser-relay')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const lock = join(dir, '.default-passwords.lock')
+    writeFileSync(lock, '')
+    utimesSync(lock, new Date(0), new Date(0))
+    up(stale.host, 'default')
+    assert.deepEqual(readdirSync(dir), ['default-passwords.key'])
+  } finally {
+    stale.cleanup()
+  }
+  // Without a user manager up fails before making any key.
+  const none = fake('linux', (_, args) => (args.includes('show-environment') ? 1 : 0), [
+    'systemctl',
+    'systemd-creds',
+  ])
+  try {
+    assert.throws(() => up(none.host, 'default'), /No systemd user session/)
+    assert.ok(!existsSync(join(none.host.home, '.config', 'browser-relay')))
+  } finally {
+    none.cleanup()
   }
 })
 
