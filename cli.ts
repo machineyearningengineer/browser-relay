@@ -44,7 +44,8 @@ const { positionals, values: v } = parseArgs({
     version: { type: 'boolean' },
   },
 })
-const [cmd] = positionals
+const [command] = positionals
+const cmd = command?.startsWith('mcp?') ? 'mcp' : command
 const clean: Array<() => unknown> = []
 // A one-use pairing link for the session in dir, as a terminal QR and as text.
 async function showPair(dir: string, given?: string) {
@@ -522,7 +523,7 @@ async function main() {
     if (v['no-open']) console.log(ui.file)
     else await ui.open()
   } else if (cmd === 'mcp') {
-    await mcp(path)
+    await mcp(path, command.slice(3))
     await stop()
   } else {
     const c = await client(path)

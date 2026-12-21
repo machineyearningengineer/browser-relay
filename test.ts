@@ -266,14 +266,14 @@ test(
       'tools/call',
     ].entries()) {
       proc.stdin.write(
-        JSON.stringify({ id, method, params: { name: 'browser_status' } }) +
+        JSON.stringify({ id, method, params: { name: 'get_status' } }) +
           '\n',
       )
       const [line] = await once(lines, 'line')
       const { result } = JSON.parse(line)
       if (id === 0) assert.ok(result.serverInfo)
       if (id === 1)
-        assert.ok(result.tools.some((x) => x.name === 'browser_inspect'))
+        assert.ok(result.tools.some((x) => x.name === 'inspect_page'))
       if (id === 2) assert.match(result.content[0].text, /paused/)
     }
     // A service restart costs one failed call at most, never the adapter.
@@ -283,7 +283,7 @@ test(
       JSON.stringify({
         id: 3,
         method: 'tools/call',
-        params: { name: 'browser_status' },
+        params: { name: 'get_status' },
       }) + '\n',
     )
     const [line] = await once(lines, 'line')

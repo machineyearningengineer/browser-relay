@@ -20,6 +20,7 @@ export interface Status {
   epoch: string
   engine: string
   operations: string[]
+  keys?: string[]
   slot?: number | null
   last: {
     next?: string

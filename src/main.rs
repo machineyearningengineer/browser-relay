@@ -126,6 +126,7 @@ struct Session {
     last: V,
     ops: Vec<String>,
     engine: String,
+    supported_keys: Option<Vec<String>>,
     slot: Option<usize>,
     purpose: Option<String>,
     acp_session: Option<Uuid>,
@@ -168,6 +169,7 @@ impl Session {
             last,
             ops,
             engine: "custom".into(),
+            supported_keys: None,
             slot: None,
             purpose: None,
             acp_session: None,
@@ -344,6 +346,9 @@ impl Session {
             let mut status = self.status();
             if subscribe {
                 status["history"] = json!(self.history);
+                if let Some(keys) = &self.supported_keys {
+                    status["keys"] = json!(keys);
+                }
             }
             self.reply(id, key, status);
             return Ok(());
@@ -676,6 +681,7 @@ async fn main() -> Result<()> {
         Ok::<(), std::io::Error>(())
     });
     let mut state = Session::new(dir, tx, ops)?;
+    state.supported_keys = serde_json::from_value(hello["keys"].clone())?;
     state.engine = hello["engine"].as_str().unwrap_or("custom").into();
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
     let (events, mut queue) = mpsc::channel(128);

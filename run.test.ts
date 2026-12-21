@@ -10,7 +10,7 @@ import { serve } from './relay.js'
 import { socket } from './client.js'
 
 test(
-  'browser_run chains steps over the adapter connection and returns only the result',
+  'run_workflow chains steps over the adapter connection and returns only the result',
   { timeout: 30000 },
   async (t) => {
     const dir = mkdtempSync('/tmp/relay-run-')
@@ -61,11 +61,11 @@ test(
     }
     await rpc('initialize')
     const { tools } = await rpc('tools/list')
-    assert.ok(tools.some((x) => x.name === 'browser_run'))
+    assert.ok(tools.some((x) => x.name === 'run_workflow'))
 
     // The adapter claims the browser first; the run must reuse that claim.
-    JSON.parse(await tool('browser_inspect'))
-    const result = await tool('browser_run', {
+    JSON.parse(await tool('inspect_page'))
+    const result = await tool('run_workflow', {
       source: `
         local bytes = #browser("inspect")
         browser("goto", "${url}")
@@ -81,14 +81,14 @@ test(
     const [heading, bytes] = result.split('|')
     assert.equal(heading, 'Hello Ada')
     console.log(
-      `browser_run returned ${heading.length} bytes; the three trees it read held ${bytes}`,
+      `run_workflow returned ${heading.length} bytes; the three trees it read held ${bytes}`,
     )
     assert.ok(Number(bytes) > 20 * heading.length)
 
     // The same connection still drives after a fresh inspect.
-    const page = JSON.parse(await tool('browser_inspect'))
+    const page = JSON.parse(await tool('inspect_page'))
     assert.match(page.tree, /Hello Ada/)
-    await tool('browser_click', {
+    await tool('click_element', {
       selector: page.tree.match(/(@e\d+) button "Greet"/)[1],
       epoch: page.epoch,
       ticket: page.last.next,
@@ -101,16 +101,16 @@ test(
         if (state?.mode === 'paused') resolve(state.epoch)
       }),
     )
-    const waiting = tool('browser_run', {
+    const waiting = tool('run_workflow', {
       source:
         'browser("inspect"); return string.match(browser("handoff"), \'heading "([^"]+)"\')',
     })
     const epoch = await paused
-    assert.match(await tool('browser_status'), /paused/)
+    assert.match(await tool('get_status'), /paused/)
     // The run owns the claim: a second run or another action waits its turn.
     for (const [name, args] of [
-      ['browser_run', { source: 'return 1' }],
-      ['browser_inspect', {}],
+      ['run_workflow', { source: 'return 1' }],
+      ['inspect_page', {}],
     ] as const)
       await assert.rejects(tool(name, args), /A workflow is running/)
     const human = new Promise<string>((resolve) =>
@@ -125,18 +125,18 @@ test(
 
     // Errors come back as tool errors and leave the adapter usable.
     await assert.rejects(
-      tool('browser_run', { source: 'return browser("click", "h1")' }),
+      tool('run_workflow', { source: 'return browser("click", "h1")' }),
       /Inspect first/,
     )
     await assert.rejects(
-      tool('browser_run', { source: 'x'.repeat(200000) }),
+      tool('run_workflow', { source: 'x'.repeat(200000) }),
       /64 KiB/,
     )
-    assert.match(await tool('browser_status'), /agent/)
+    assert.match(await tool('get_status'), /agent/)
 
     // Closing stdin mid-run ends the run; it never reconnects on its own.
     rpc('tools/call', {
-      name: 'browser_run',
+      name: 'run_workflow',
       arguments: { source: 'browser("inspect"); return "late"' },
     })
     proc.stdin.end()

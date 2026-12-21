@@ -2,7 +2,27 @@
 
 ## Agent clients
 
-For JavaScript use [sdk.ts](../sdk.ts). Call connect with the session name. Hold the connection for the task. Inspect claims the agent slot, status reads metadata, act takes a snapshot plus an operation and arguments, handoff pauses, close relinquishes the agent slot. The stdio MCP adapter exposes browser_status, browser_inspect, browser_handoff and supported driver methods. Tool schemas come from tools/list.
+For JavaScript use [sdk.ts](../sdk.ts). Call connect with the session name. Hold the connection for the task. Inspect claims the agent slot, status reads metadata, act takes a snapshot plus an operation and arguments, handoff pauses, close relinquishes the agent slot. The stdio MCP adapter exposes get_status, inspect_page, hand_off and supported driver methods. Tool schemas come from tools/list.
+
+### MCP scope and migration
+
+Run `browser-relay 'mcp?toolsets=observe,navigate' --session demo` or `browser-relay 'mcp?read_only=true' --session demo`. Quote the command as one argument. Filters intersect. Unknown or repeated filters fail at startup. Read-only permits only `get_status` because inspection takes the driver slot and a screenshot rotates the next ticket. Each selected action set needs `inspect_page` for the initial claim.
+
+| Toolset | MCP tools |
+|---|---|
+| observe | get_status, inspect_page, capture_screenshot |
+| navigate | open_url, go_back, switch_tab, close_tab |
+| interact | click_element, click_point, scroll_page, press_key, type_text, fill_form, upload_file |
+| control | hand_off |
+| workflow | run_workflow |
+
+Refresh tool discovery when migrating from the old `browser_*` names. Use `fill_form` with one entry for a single fill or select. Only configured uploads and supported driver actions appear. Workflow grants the full Luau action set including navigation, clicks, edits and handoff.
+
+This stdio adapter uses one process per caller. A trusted launcher can map an authenticated caller's grants to a comma-separated list of MCP names in `BROWSER_RELAY_MCP_TOOLS`. Unset allows all, empty allows none. Include `inspect_page` for actions and grant `open_url,click_element,fill_form,hand_off` alongside `run_workflow` for Luau. The adapter accepts no bearer tokens. Keep credentials out of arguments, including URLs, field values and scripts. Use human handoff for authentication. Filters only govern this adapter and cannot restrict a process with independent socket access.
+
+Text results are limited to 16 KiB. Truncated snapshots retain the ticket and mark `truncated`. Encoded screenshots over 1 MiB return an error. Retrieve a fresh snapshot after a failed capture.
+
+### Native sessions
 
 Use `sessions()` to list local sessions without claiming them. After a disconnect, call `connect(name)`, then `session.resume(ticket)` with the original action ticket. Check `receipt` and the fresh `snapshot` before continuing. A missing snapshot means the browser is busy or waiting for handback. An unknown receipt requires reconciliation.
 
@@ -28,13 +48,13 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 | scroll | dy |
 | key, text | key or text respectively |
 
-The MCP adapter adds `browser_form` when the driver supports fill. Its `fields` is a list of up to 50 `{selector, text, op}` entries, where op is fill (the default) or select. Each entry runs as its own fill or select action on the previous result's ticket, so every edit keeps its receipt and only the model round trips between them go away. It stops at the first failure and says which field failed; earlier fields stay filled.
+The MCP adapter adds `fill_form` when the driver supports fill or select. Its `fields` is a list of up to 50 `{selector, text, op}` entries, where op is fill (the default when supported) or select. Each entry runs as its own fill or select action on the previous result's ticket, so every edit keeps its receipt and only the model round trips between them go away. It stops at the first failure and says which field failed; earlier fields stay filled.
 
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A tab switch or close rotates the epoch, so inspect again for fresh indexes. If the service restarts, the MCP adapter reconnects on the next tool call; the call that was in flight still reports a disconnect and is never replayed. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the protocol number, the identity (the session name, which a duplex keeps on the agent host), the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. A viewer `key` carries `key`, `code`, CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) and `mac`, the viewer's platform. The driver swaps Ctrl and Meta when that differs from its own, and copy or cut returns `{ copied }`. An agent names a key such as `Enter` or `PageDown`. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. Each action invalidates references. Alternate drivers can expose a subset. Read their selector semantics before use.
 
 ## MCP Events
 
-The stdio adapter advertises [MCP Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md) through `server/discover` for 2026-07-28. Older clients can keep using `browser_handoff` with `wait: true`.
+The stdio adapter advertises [MCP Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md) through `server/discover` for 2026-07-28. Older clients can keep using `hand_off` with `wait: true`.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"events/list"}
@@ -44,15 +64,15 @@ The stdio adapter advertises [MCP Events](https://github.com/modelcontextprotoco
 
 Use `events/poll` with the same parameters for periodic checks. Save the cursor and pass it on reconnect. A null cursor starts now. The session keeps 64 changes in memory. A restart or expired cursor returns `truncated: true`. Read status and inspect again before acting.
 
-Each payload contains `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). The optional `purpose` on `browser_handoff` accepts `authentication`, `verification` or `question`. It appears on the handoff event and paused status, then clears on takeover. Never include page text or personal information. An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
+Each payload contains `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). The optional `purpose` on `hand_off` accepts `authentication`, `verification` or `question`. It appears on the handoff event and paused status, then clears on takeover. Never include page text or personal information. An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
 
-ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass the UUID in `params._meta["org.job-harness/acp-session"]` on `browser_handoff`. The environment takes precedence. Events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval.
+ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass the UUID in `params._meta["org.job-harness/acp-session"]` on `hand_off`. The environment takes precedence. Events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval.
 
 ## Luau
 
 `browser-relay luau --session NAME` reads UTF-8 Luau source from stdin and writes one JSON object with a string `result`. Return a string. Install the same version on both ends.
 
-The MCP adapter offers the same runner as `browser_run` with a `source` argument when `browser-relay-luau` is installed. It returns only the string the script returns, so a workflow can read several trees and send the model one line. The runner's calls travel over the adapter's own connection through a private per-call socket, so the run keeps the adapter's claim, epoch and events. While a run is in progress the adapter answers only `browser_status`; other browser tools are refused until the run returns. If a run's handoff wait times out, the page stays paused and the adapter keeps the agent slot. Inspect again after the person returns control. A run can consume the adapter's ticket. Inspect again before the next tool action. The Rust runner uses only the agent socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.
+The MCP adapter offers the same runner as `run_workflow` with a `source` argument when `browser-relay-luau` is installed. It returns only the string the script returns, so a workflow can read several trees and send the model one line. The runner's calls travel over the adapter's own connection through a private per-call socket, so the run keeps the adapter's claim, epoch and events. While a run is in progress the adapter answers only `get_status`; other browser tools are refused until the run returns. If a run's handoff wait times out, the page stays paused and the adapter keeps the agent slot. Inspect again after the person returns control. A run can consume the adapter's ticket. Inspect again before the next tool action. The Rust runner uses only the agent socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.
 
 | Call | Result |
 |---|---|
@@ -68,7 +88,7 @@ Limits are 32 browser calls, 64 KiB of source and result each, 16 KiB per argume
 
 ## Driver protocol v1
 
-Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted executable. It receives three arguments in order, session directory, optional upload directory and optional Chromium executable (empty strings when absent). Each implementation owns its own profile folder. The service owns the session lock. Communicate using one JSON object per line over stdin and stdout. Log only non-sensitive diagnostics to stderr. Close the browser on EOF.
+Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted executable. It receives three arguments in order, session directory, optional upload directory and optional Chromium executable (empty strings when absent). Drivers can include a nonempty `keys` array in their greeting to limit the MCP key enum. Each implementation owns its own profile folder. The service owns the session lock. Communicate using one JSON object per line over stdin and stdout. Log only non-sensitive diagnostics to stderr. Close the browser on EOF.
 
 1. Announce readiness with `{"protocol":1,"operations":["inspect","goto"]}`. Include only supported operations. The core requires inspect. Use the defined names and arguments. New primitives require a corresponding client schema.
 2. For `{"action":{"op":"inspect"},"human":false}`, reply once with `{"result":{"tree":"...","tabs":[]}}` or `{"error":true}`. Other actions return an object, usually empty. A screenshot result uses image with base64 JPEG bytes. Never log the input. The server serializes driver actions.
