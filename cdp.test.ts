@@ -18,17 +18,54 @@ import { input, pixels } from './terminal.js'
 import type { Status } from './protocol.js'
 import type { WebSocket } from 'ws'
 
-async function state(ws: WebSocket, mode: string) {
+// ws emits the messages of one read synchronously, so a listener added
+// between awaits misses some. Each viewer socket queues from the start.
+type Inbox = { queue: [Buffer, boolean][]; wake?: () => void }
+const inboxes = new WeakMap<WebSocket, Inbox>()
+function viewer(path: string) {
+  const ws = socket(path)
+  const inbox: Inbox = { queue: [] }
+  ws.on('message', (raw: Buffer, binary: boolean) => {
+    inbox.queue.push([raw, binary])
+    inbox.wake?.()
+  })
+  inboxes.set(ws, inbox)
+  return ws
+}
+// Skips earlier messages. Every frame is acked, or the core sends no more.
+async function next(
+  ws: WebSocket,
+  want: (raw: Buffer, binary: boolean) => boolean,
+  ms: number,
+  missing: string,
+) {
+  const inbox = inboxes.get(ws)!
+  const deadline = Date.now() + ms
   for (;;) {
-    const [raw, binary] = await once(ws, 'message', {
-      signal: AbortSignal.timeout(3500),
-    })
-    if (!binary) {
-      const msg = JSON.parse(raw.toString())
-      if (msg.mode === mode) return msg
+    for (let item; (item = inbox.queue.shift()); ) {
+      if (item[1]) ws.send('{"op":"ack"}')
+      if (want(...item)) return item[0]
     }
+    const left = deadline - Date.now()
+    if (left <= 0) throw Error(missing)
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, left)
+      inbox.wake = () => (clearTimeout(timer), resolve())
+    })
+    inbox.wake = undefined
   }
 }
+async function state(ws: WebSocket, mode: string) {
+  const raw = await next(
+    ws,
+    (raw, binary) => !binary && JSON.parse(raw.toString()).mode === mode,
+    3500,
+    'Missing ' + mode + ' status',
+  )
+  return JSON.parse(raw.toString())
+}
+const frame = (ws: WebSocket) =>
+  next(ws, (_, binary) => binary, 4000, 'Missing frame')
 test(
   'CDP session reconnects, validates targets and keeps one human owner',
   { timeout: 20000 },
@@ -122,23 +159,8 @@ test(
       assert.match(resumed.snapshot!.tree!, /heading "1"/)
       assert.equal((await b.resume('missing')).receipt, 'unknown')
       const path = join(dir, 'viewer.sock')
-      ws = socket(path)
+      ws = viewer(path)
       const watching = await state(ws, 'agent')
-      const frame = (w: WebSocket) =>
-        new Promise<Buffer>((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            w.off('message', listen)
-            reject(Error('Missing frame'))
-          }, 4000)
-          function listen(data: Buffer, binary: boolean) {
-            if (!binary) return
-            clearTimeout(timeout)
-            w.off('message', listen)
-            w.send('{"op":"ack"}')
-            resolve(data)
-          }
-          w.on('message', listen)
-        })
       const jpeg = await frame(ws)
       assert.match(pixels(jpeg, 80, 25, true), /a=T,f=24/)
       assert.match(pixels(jpeg, 80, 25, false), /1337;File=inline=1/)
@@ -150,7 +172,7 @@ test(
       assert.equal((await b.resume()).snapshot, undefined)
       ws.terminate()
       await once(ws, 'close')
-      ws = socket(path)
+      ws = viewer(path)
       const paused = await state(ws, 'paused')
       ws.send(JSON.stringify({ op: 'take', epoch: paused.epoch }))
       const again = await state(ws, 'human')
