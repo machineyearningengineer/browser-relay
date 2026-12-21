@@ -112,7 +112,8 @@ to a cloud browser instead of becoming one.
   line. No Apple Developer account (D3): install through brew or the script.
 - Upgrade and rollback reuse the existing versioned layout and `previous`.
 - Releases: B1 builds and tests release artifacts and opens the Homebrew
-  tap PR (the tap's update workflow is latch-only today); publishing them is
+  tap PR: homebrew-tap#8 adds an updater that writes the formula from each
+  stable release, left unmerged until the first release. Publishing both is
   a live check for Owen.
 - `browser-relay up`: provisions and supervises the host service for the
   existing `default` session, shows a pairing QR, and writes the agent's
