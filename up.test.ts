@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -12,7 +13,7 @@ import {
 } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { agents, doctor, down, service, up, type Host } from './up.js'
 
 // A temporary home and recorded commands: no real service, agent or setting is touched.
@@ -52,6 +53,7 @@ test('the systemd unit runs the stable command and restarts on the idle switch',
     assert.match(unit.text, /^ExecStart="\/home\/u\/50%%\$\$x\/browser-relay" "serve" "--session=-jobs"$/m)
     assert.match(unit.text, /^# Made by browser-relay up/)
     assert.match(unit.text, /^Restart=on-failure$/m)
+    assert.match(unit.text, /^KillMode=mixed$/m)
     assert.doesNotMatch(unit.text, /versions\//)
   } finally {
     cleanup()
@@ -471,6 +473,11 @@ test('down turns off only the route up published, and only while it is all Serve
       !calls.some((c) => c.endsWith(' off')),
       'a route someone else added survives down',
     )
+    assert.ok(existsSync(file), 'down keeps the record while the route stays')
+    // Once the other route goes, a later down takes ours back and forgets it.
+    set({ '/': { Proxy: 'http://127.0.0.1:' + view.port } })
+    down(host, 'default')
+    assert.ok(calls.some((c) => c.endsWith(' off')))
     assert.ok(!existsSync(file), 'down forgets the origin')
   } finally {
     cleanup()
@@ -616,6 +623,56 @@ test('a custom origin is remembered by a later up and kept by down', () => {
     assert.equal(readFileSync(file, 'utf8'), view)
     down(host, 'default')
     assert.equal(readFileSync(file, 'utf8'), view)
+  } finally {
+    cleanup()
+  }
+})
+
+test('a route up cannot record is taken back; a failed off or a renamed host keeps it safe', () => {
+  // up publishes, then cannot write view.json: the route goes too.
+  const unwritable = tailscaleHost({})
+  const dir = join(unwritable.host.home, '.browser-relay', 'default')
+  try {
+    if (process.getuid?.() !== 0) {
+      mkdirSync(dirname(dir), { recursive: true })
+      mkdirSync(dir, { mode: 0o500 })
+      assert.throws(() => up(unwritable.host, 'default'))
+      assert.ok(unwritable.calls.some((c) => c.includes('--bg')))
+      assert.ok(unwritable.calls.some((c) => c.endsWith(' off')))
+    }
+  } finally {
+    if (existsSync(dir)) chmodSync(dir, 0o700)
+    unwritable.cleanup()
+  }
+  // off fails: down keeps the record, so the next down can try again.
+  const { host, calls, lines, cleanup, dns, set } = tailscaleHost({})
+  let fail = true
+  const run = host.run
+  host.run = (command, args, options) =>
+    fail && args.join(' ') === 'serve --https=443 off'
+      ? { status: 1, stdout: '' }
+      : run(command, args, options)
+  try {
+    up(host, 'default')
+    const file = join(host.home, '.browser-relay', 'default', 'view.json')
+    const view = JSON.parse(readFileSync(file, 'utf8'))
+    down(host, 'default')
+    assert.ok(existsSync(file))
+    assert.ok(lines.some((l) => l.startsWith('Could not stop Tailscale Serve')))
+    fail = false
+    down(host, 'default')
+    assert.ok(!existsSync(file))
+    // The host was renamed: a matching route on the new name is not ours.
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(
+      file,
+      JSON.stringify({ origin: 'https://old.tail1.ts.net', port: view.port, served: true }),
+    )
+    set({ '/': { Proxy: 'http://127.0.0.1:' + view.port } })
+    const offs = calls.filter((c) => c.endsWith(' off')).length
+    down(host, 'default')
+    assert.equal(calls.filter((c) => c.endsWith(' off')).length, offs)
+    assert.ok(lines.some((l) => l.startsWith(`This host is now ${dns}`)))
   } finally {
     cleanup()
   }

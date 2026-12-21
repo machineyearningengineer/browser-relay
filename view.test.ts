@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { WebSocket, WebSocketServer } from 'ws'
 import { viewer } from './view.js'
@@ -64,6 +64,33 @@ test(
       }
       return { ws, closed, next }
     }
+
+    // This host: the token from the page it opens, through the loopback address.
+    const local = new WebSocket('ws://127.0.0.1:' + port, {
+      headers: { Origin: 'http://127.0.0.1:' + port },
+    })
+    open.push(local)
+    const localSeen: Record<string, unknown>[] = []
+    local.on('message', (data, binary) => {
+      if (!binary) localSeen.push(JSON.parse(data.toString()))
+    })
+    await once(local, 'open')
+    local.send(/#([0-9a-f]+)/.exec(readFileSync(ui.file, 'utf8'))![1])
+    while (!localSeen.some((m) => 'mode' in m))
+      await new Promise((r) => setTimeout(r, 20))
+    // Revoke all from this host cuts every device and its browser connection.
+    const relayClosed = () =>
+      new Promise<void>((r) =>
+        wss.once('connection', (ws) => ws.once('close', () => r())),
+      )
+    const zWired = relayClosed()
+    const z = await device(store.invite(CLI_INVITE))
+    await z.next('mode')
+    local.send('revoke')
+    assert.equal(await z.closed, 4003)
+    await zWired
+    assert.equal(store.list().length, 0)
+    assert.equal(local.readyState, WebSocket.OPEN)
 
     const invite = store.invite(CLI_INVITE)
     const a = await device(invite)

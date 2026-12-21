@@ -16,6 +16,8 @@ check() {
     process.exit(tree.includes(process.argv[3]) ? 0 : 1)' "$pkg" "$url" "$text"
 }
 browser-relay up
+for _ in $(seq 60); do browser-relay status >/dev/null 2>&1 && break; sleep 0.5; done
+if check; then echo "The page already shows \"$text\" before you sign in; pass text only a signed-in page shows"; exit 1; fi
 printf 'Open the viewer (browser-relay view, or the paired phone), take control, sign in at %s, return control, then press Enter. ' "$url"
 read -r _
 check || { echo "The agent does not see the sign-in"; exit 1; }

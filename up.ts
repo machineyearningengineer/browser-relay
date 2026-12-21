@@ -169,6 +169,8 @@ ${Object.entries(env)
     name,
     path: join(config, 'systemd', 'user', name),
     // Exit 75 (idle switch to a newer install) is a failure, so systemd restarts it.
+    // KillMode=mixed signals only serve on stop: it closes the browser itself, so
+    // the profile keeps its cookies; anything left after it exits is killed.
     text: `# ${MADE}
 [Unit]
 Description=Browser Relay session ${session}
@@ -180,6 +182,7 @@ ${Object.entries(env)
   .join('\n')}
 Restart=on-failure
 RestartSec=2
+KillMode=mixed
 
 [Install]
 WantedBy=default.target
@@ -485,7 +488,7 @@ function phone(
     if (kept.served) {
       // Moving off Tailscale: take back what up published there.
       unpublish(host, session)
-      before = undefined
+      before = read(file)
     }
     port = viewPort(host, session, kept, running)
     host.log(`Phone viewer: forward ${origin} to http://127.0.0.1:${port}`)
@@ -551,38 +554,72 @@ function phone(
   const text = JSON.stringify(view) + '\n'
   const changed = text !== before
   if (changed) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    if (!writeAtomic(file, text, 0o600, before))
-      throw Error(`${file} changed while up ran; run up again`)
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      if (!writeAtomic(file, text, 0o600, before))
+        throw Error(`${file} changed while up ran; run up again`)
+    } catch (e) {
+      // Unrecorded, the route would outlive down: take it back now.
+      if (published) takeBack(host, new URL(origin).host, port)
+      throw e
+    }
   }
   return { origin, changed, running }
 }
 
 // Turn off what up published for this session, only if Tailscale Serve still
-// holds exactly that, and forget its origin. A custom origin stays.
+// holds exactly that at the address up recorded, then forget it. The record
+// stays while the route does, so a later down can try again. A custom origin stays.
 function unpublish(host: Host, session: string) {
   const view = readView(host, session)
   if (!view.served) return
-  rmSync(viewFile(host, session), { force: true })
-  if (!view.port) return
+  const forget = () => rmSync(viewFile(host, session), { force: true })
   const net = tailnet(host)
-  if (!net.dns) return
-  const handlers = served(host, net.dns)
-  if (
-    handlers?.['/']?.Proxy !== 'http://127.0.0.1:' + view.port ||
-    Object.keys(handlers).length !== 1
-  )
-    return host.log(
-      'Tailscale Serve now holds more than the phone viewer; left as is',
+  if (!view.port || !net.dns) {
+    if (net.installed && !net.dns)
+      return host.log(
+        'Tailscale is not connected, so the phone viewer route was left; run down again once it is',
+      )
+    return forget()
+  }
+  if (view.origin !== 'https://' + net.dns) {
+    host.log(
+      `This host is now ${net.dns} on the tailnet, not ${view.origin}; Tailscale Serve left as is. Check it with: tailscale serve status`,
     )
+    return forget()
+  }
+  const result = takeBack(host, net.dns, view.port)
+  if (result === 'kept') return
+  forget()
+}
+
+// Turn off the route at https://DNS/ to PORT if it is all Serve holds there.
+// 'kept' means the route is still there; 'gone' means it no longer is.
+function takeBack(host: Host, dns: string, port: number): 'gone' | 'kept' {
+  const proxy = 'http://127.0.0.1:' + port
+  const handlers = served(host, dns)
+  if (!handlers) {
+    host.log(
+      'Could not read tailscale serve status; run down again, or: tailscale serve --https=443 off',
+    )
+    return 'kept'
+  }
+  if (!Object.values(handlers).some((h) => h.Proxy === proxy)) return 'gone'
+  if (handlers['/']?.Proxy !== proxy || Object.keys(handlers).length !== 1) {
+    host.log('Tailscale Serve now holds more than the phone viewer; left as is')
+    return 'kept'
+  }
   if (
     host.run('tailscale', ['serve', '--https=443', 'off'], {
       timeout: SERVE_TIMEOUT,
     }).status !== 0
-  )
+  ) {
     host.log(
-      'Could not stop Tailscale Serve; run: tailscale serve --https=443 off',
+      'Could not stop Tailscale Serve; run down again, or: tailscale serve --https=443 off',
     )
+    return 'kept'
+  }
+  return 'gone'
 }
 
 export function down(host: Host, session: string) {

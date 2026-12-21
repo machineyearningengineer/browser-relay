@@ -12,7 +12,15 @@ printf 'Push tag %s from %s? [y/N] ' "$version" "$(git -C "$root" rev-parse --sh
 read -r ok
 [ "$ok" = y ] || exit 1
 git -C "$root" tag "$version" && git -C "$root" push origin "$version"
-gh run watch -R "$repo" "$(gh run list -R "$repo" --workflow release.yml --limit 1 --json databaseId -q '.[0].databaseId')"
+sha=$(git -C "$root" rev-parse "$version^{commit}")
+run=
+for _ in $(seq 60); do
+  run=$(gh run list -R "$repo" --workflow release.yml --commit "$sha" --event push --limit 1 --json databaseId -q '.[0].databaseId')
+  [ -n "$run" ] && break
+  sleep 5
+done
+[ -n "$run" ] || { echo "No release run started for $version"; exit 1; }
+gh run watch -R "$repo" --exit-status "$run" || { echo "The release run failed"; exit 1; }
 dir=$(mktemp -d)
 gh release download "$version" -R "$repo" -p SHA256SUMS.txt -D "$dir"
 mkdir -p "$tap/Formula"

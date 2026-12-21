@@ -7,7 +7,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 BROWSER_RELAY_TARBALL=$(realpath "$1") BROWSER_RELAY_SUMS=$(realpath "$2") sh "$here/../install.sh"
 export PATH="$HOME/.local/bin:$PATH"
-file "$HOME/.local/share/browser-relay/current/bin/node"
+case $1 in *darwin-x64*) arch=x86_64 ;; *) arch=arm64 ;; esac
+file "$HOME/.local/share/browser-relay/current/bin/node" | grep -q "$arch" || { echo "The installed Node is not $arch"; exit 1; }
 browser-relay up
 for _ in $(seq 60); do browser-relay status >/dev/null 2>&1 && break; sleep 0.5; done
 browser-relay status | grep -q '"identity":"default"' || { echo "The service did not start"; exit 1; }
