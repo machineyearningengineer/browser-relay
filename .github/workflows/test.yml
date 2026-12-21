@@ -1,9 +1,15 @@
 name: Check
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  workflow_dispatch:
+  # A merge can break main even when each PR was green on its own base.
+  push:
+    branches: [main]
 permissions:
   contents: read
 concurrency:
-  group: check-${{ github.ref }}
+  # Each push to main gets its own run, so a red one names the merge that broke it.
+  group: check-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 jobs:
   test:
