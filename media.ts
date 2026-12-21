@@ -31,6 +31,8 @@ export function media<P extends { isClosed(): boolean }>(
     timer: NodeJS.Timeout | undefined
   return async function reset(page: P | null | undefined, epoch: string) {
     const id = ++version
+    let firstLogged = false
+    console.error(`DIAG-MEDIA ${Date.now()} reset id=${id} page=${!!page} epoch=${epoch?.slice(0, 8)}`)
     const prev = session
     clearTimeout(timer)
     timer = session = undefined
@@ -47,6 +49,10 @@ export function media<P extends { isClosed(): boolean }>(
       cdp.on('Page.screencastFrame', ({ sessionId, data }) => {
         cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
         if (id !== version) return
+        if (!firstLogged) {
+          firstLogged = true
+          console.error(`DIAG-MEDIA ${Date.now()} first frame id=${id} epoch=${epoch?.slice(0, 8)}`)
+        }
         latest = data
         if (!timer)
           timer = setTimeout(function flush() {
@@ -59,13 +65,15 @@ export function media<P extends { isClosed(): boolean }>(
             latest = undefined
           }, 50)
       })
+      console.error(`DIAG-MEDIA ${Date.now()} startScreencast id=${id}`)
       await cdp.send('Page.startScreencast', {
         format: 'jpeg',
         quality: 65,
         maxWidth: 1280,
         maxHeight: 800,
       })
-    } catch {
+    } catch (e) {
+      console.error(`DIAG-MEDIA ${Date.now()} start failed id=${id} ${e}`)
       if (id === version) timer = setTimeout(() => reset(page, epoch), 500)
     }
   }

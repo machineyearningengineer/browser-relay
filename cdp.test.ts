@@ -18,15 +18,27 @@ import { input, pixels } from './terminal.js'
 import type { Status } from './protocol.js'
 import type { WebSocket } from 'ws'
 
+const t0 = Date.now()
+const trace: string[] = []
+const note = (m: string) => trace.push(Date.now() - t0 + ' ' + m)
+function tap(ws: WebSocket, label: string) {
+  ws.on('message', (raw: Buffer, binary: boolean) =>
+    note(label + (binary ? ' BIN ' + raw.length + ' listeners=' + ws.listenerCount('message') : ' TXT ' + raw.toString().slice(0, 160))),
+  )
+  const send = ws.send.bind(ws)
+  ws.send = ((d: any, ...r: any[]) => (note(label + ' SEND ' + String(d).slice(0, 80)), send(d, ...r))) as any
+  return ws
+}
 async function state(ws: WebSocket, mode: string) {
+  note('state(' + mode + ') begin')
   for (;;) {
     const [raw, binary] = await once(ws, 'message', {
       signal: AbortSignal.timeout(3500),
     })
     if (!binary) {
       const msg = JSON.parse(raw.toString())
-      if (msg.mode === mode) return msg
-    }
+      if (msg.mode === mode) { note('state(' + mode + ') end'); return msg }
+    } else note('state(' + mode + ') DROPPED BINARY without ack')
   }
 }
 test(
@@ -122,12 +134,14 @@ test(
       assert.match(resumed.snapshot!.tree!, /heading "1"/)
       assert.equal((await b.resume('missing')).receipt, 'unknown')
       const path = join(dir, 'viewer.sock')
-      ws = socket(path)
+      ws = tap(socket(path), 'ws1')
       const watching = await state(ws, 'agent')
       const frame = (w: WebSocket) =>
         new Promise<Buffer>((resolve, reject) => {
           const timeout = setTimeout(() => {
             w.off('message', listen)
+            note('frame() TIMEOUT')
+            console.log('DIAG TRACE\n' + trace.join('\n'))
             reject(Error('Missing frame'))
           }, 4000)
           function listen(data: Buffer, binary: boolean) {
@@ -137,6 +151,7 @@ test(
             w.send('{"op":"ack"}')
             resolve(data)
           }
+          note('frame() listen')
           w.on('message', listen)
         })
       const jpeg = await frame(ws)

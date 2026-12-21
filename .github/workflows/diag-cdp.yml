@@ -1,0 +1,47 @@
+name: Diagnose Missing frame (temporary)
+on:
+  push:
+    branches: [diag/cdp-missing-frame]
+permissions:
+  contents: read
+jobs:
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: cargo build --locked
+      - run: npm ci
+      - run: npm run browsers
+      - name: Allow sandboxed Chromium
+        run: |
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            for binary in chrome chrome-headless-shell; do
+              exe=$(realpath "bin/$binary")
+              sudo apparmor_parser -r <<PROFILE
+          abi <abi/4.0>,
+          profile relay-$binary "$exe" flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            done
+          fi
+      - name: Full CI test step, three times
+        run: |
+          fails=0
+          for i in 1 2 3; do
+            echo "::group::run $i"
+            npm test -- --test-concurrency=2 --test-timeout=60000 --test-reporter=spec > out.txt 2>&1 || fails=$((fails+1))
+            grep -E '^(✖|✔) CDP session' out.txt || true
+            if grep -q 'Missing frame' out.txt; then echo "MISSING FRAME in run $i"; grep -E 'DIAG' out.txt | tail -150; fi
+            echo "::endgroup::"
+          done
+          echo "failures: $fails"
+          test $fails -eq 0
