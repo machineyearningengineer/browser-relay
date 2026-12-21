@@ -29,35 +29,44 @@ keys and OAuth for the same agent.
 | Person on a phone | Viewer: watch, tap to take control, hand back | Sign in once; approve risky steps |
 | Laptop shut | The browser lives on the always-on host, so agents keep their logins | Nothing |
 
-## Where it stands (verified on `origin/main` 28b43d5)
+## Where it stands (verified on `origin/main` fe5e71a)
 
-- One Rust actor per session; TypeScript CDP driver; epoch and action-ticket
-  protocol; never replays; unknown outcomes reported after disconnect.
+- One Rust actor per session; TypeScript CDP driver, split into a CDP
+  transport (`transport.ts`) and the browser lifecycle (`pipe.ts`, #53);
+  epoch and action-ticket protocol; never replays; unknown outcomes reported
+  after disconnect. A Quint model of the actor (P4) is replayed against Rust
+  in CI (#45, #54).
 - Viewer: tap to take control, control bar, keyboard passthrough, handback
   grants inspect only.
 - Approval and passkey handoff (`auth/`), `duplex --passkeys`, pinned-TLS
-  `share --direct/--listen`, `--ssh`, Luau `run_workflow`, MCP, SDK.
+  `share --direct/--listen`, `--ssh`, Luau `run_workflow`, MCP, SDK. MCP tools
+  are scoped per caller (`read_only`, `toolsets`, `BROWSER_RELAY_MCP_TOOLS`),
+  renamed from `browser_*` and checked before dispatch (#59); long inspections
+  are paged (#61).
 - Install: `npm run install-local` from a checkout (#17). It needs Node
   22.13+, Rust and a C++ compiler, keeps versioned installs with `previous`
   for rollback, and a supervised `serve` switches to a new version once idle
-  (#29). No prebuilt release yet.
-- An Identity today is the session directory's name (`src/main.rs:192-195`);
-  it has no key of its own yet.
-- The phone viewer needs a private HTTPS origin behind a reverse proxy, and
-  supports one paired device per viewer (`docs/HANDOFF.md`, "Pair a phone").
-- Policy is enforced at the input layer only (`pipe.ts:142-169`).
-- #20: naming and pinning a duplex browser shipped (#25); Job Harness pins
-  `mac-chrome` and a pin to a sleeping host fails closed. Still open: the real
-  host pin and a real run through the agent host's own `servers.json`.
-- Open: #33 generated passwords the agent never sees; #15 approval test
-  flake, which fails CI intermittently on `main` (run 49781529394) and on
-  this plan's PR (run 50649366675; a later run passed): the HTTPS approval
-  fixture never reaches "Signed in". Lane J owns it; until it lands, this
-  known failure does not block other Relay PRs (LANES.md).
-- A default session already exists (`cli.ts:22`); sessions split their
-  profile into `profile` and `native-profile` (`cdp.ts:110`).
-- Browser choice can still fall back to the headless shell on a desktop
-  (`cdp.ts:43-112`).
+  (#29). `up`, `down` and `doctor` run a session as a user service (#44).
+  Release archives, the install script and the fresh-VM install job exist
+  (#43), but no release is published yet, so `docs/INSTALL.md` leads with
+  the checkout install and the Homebrew formula does not exist yet.
+- An Identity today is the session directory's name (`src/main.rs:195-199`);
+  it has no key of its own yet. One profile per Identity (`layout.ts:59`,
+  `cdp.ts:51`, #44).
+- The phone viewer needs a private HTTPS origin behind a reverse proxy.
+  Several devices can be paired at once, each with its own key, and revoked
+  (#48; `docs/HANDOFF.md`, "Pair a phone").
+- Policy is enforced at the input layer only (`pipe.ts:101-108`).
+- #20: naming and pinning a duplex browser shipped (#25); Job Harness can pin
+  `mac-chrome` and a pin to a sleeping host fails closed. Owen decided on
+  2026-12-21 (henny-linux#61) that desk agents keep the desk's own browser,
+  `jobs`, by default; `mac-chrome` is an opt-in pin. Still open: the live
+  checks below on the real desk.
+- Open: #33 generated passwords the agent never sees. #15, the approval test
+  flake, is fixed (#40).
+- A default session already exists (`cli.ts:25`).
+- Browser choice can still fall back to the headless shell on a desktop for
+  sessions not named `jobs` (`cdp.ts:63-69`).
 - Relay keeps only the latest action (`protocol.ts:24-28`), as `pending`,
   `completed`, `refused` or `unknown`.
 - The local checkout is behind `origin/main`; work from `origin/main`.
@@ -134,8 +143,11 @@ to a cloud browser instead of becoming one.
 - A person signs in once through the viewer or `duplex --passkeys`. Scoped
   agent grants and their revoke tests come with lane G (R4).
 - Test that an offline pinned host fails closed. Closing #20 needs live
-  checks by Owen: choose the real host pin (henny-linux#61), sign in on
-  that host, and run one desk application through `mac-chrome`.
+  checks by Owen on the desk, which keeps its own browser `jobs` by default
+  (henny-linux#61): `scripts/live/desk.sh` shows desk agents reach `jobs`,
+  then sign in on that browser through the viewer and run one desk
+  application through it. `mac-chrome` stays an opt-in pin, checked with
+  `scripts/live/mac-chrome.sh` and `pin.sh`.
 - No copying from the everyday browser yet. This proves custody first.
 
 ### R3. Generated passwords (#33, lane G)
