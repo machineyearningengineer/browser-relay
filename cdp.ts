@@ -18,6 +18,8 @@ import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
 import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
+import { intercept } from './fetch.js'
+import './fetch-handlers.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -122,6 +124,14 @@ let page!: ReturnType<typeof tab>, id: string
 
 type Send = ReturnType<typeof browser.session>
 let active: Send
+// The URL of the agent's goto in flight: its first document request is the
+// agent's; any other navigation, or a redirect, is the page's.
+let goto: string | undefined
+function agentGoto(url: string) {
+  if (goto === undefined || url !== goto) return false
+  goto = undefined
+  return true
+}
 async function activate(targetId: string, notify = true) {
   const previous = id
   const next = await browser.attach(targetId)
@@ -137,6 +147,10 @@ async function activate(targetId: string, notify = true) {
     }),
     nextSend('Page.bringToFront'),
   ])
+  // Requests the page makes pause for the Fetch handlers (fetch.ts).
+  await intercept(events, nextSend, next, targetId, agentGoto, (line) =>
+    process.stderr.write(line),
+  )
   // Its destruction may have been handled while it was not yet the page.
   if (!pages.has(targetId)) throw Error('Tab closed')
   page = tab(targetId)
@@ -901,7 +915,14 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (a.op === 'goto' && !/^https?:$/.test(URL.parse(a.url)?.protocol ?? ''))
     throw new Refused('Invalid URL')
-  if (a.op === 'goto') return navigate(events, send, id, a.url)
+  if (a.op === 'goto') {
+    goto = new URL(a.url).href
+    try {
+      return await navigate(events, send, id, a.url)
+    } finally {
+      goto = undefined
+    }
+  }
   if (a.op === 'back') {
     const { currentIndex, entries } = await send('Page.getNavigationHistory')
     if (currentIndex > 0)
