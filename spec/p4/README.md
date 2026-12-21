@@ -28,12 +28,14 @@ endpoint, disconnects and crashes. It is P4 in latch's `docs/SEAM.md`.
 | `crashPauses` | A mutation cut off by a crash keeps the agent out until a person reviews. |
 | `markerOnlyWhenNotAgent` | The paused marker is never left behind under agent control. |
 | `receiptDurable` | Memory and disk agree on the receipt. |
+| `receiptAttributed` | A receipt is written only from an agent's own action, even when a person with an input in flight disconnects before the reply. |
 
-`receiptAttributed` is a known violation and is kept out of `SAFETY`: a person who
-disconnects with an input in flight is treated as an agent, and their outcome
-overwrites a crashed agent action's receipt. Scenario `misattributedReceiptTest` and
-the saved trace [traces/misattributedReceiptTest.itf.json](traces/misattributedReceiptTest.itf.json)
-reproduce it against Rust.
+`receiptAttributed` was a known violation until issue #46 was fixed: a person who
+disconnected with an input in flight was treated as an agent, and their outcome
+overwrote a crashed agent action's receipt. The actor now keeps the sender's role from
+admission. Scenario `departedViewerReceiptTest` and the saved trace
+[traces/departedViewerReceiptTest.itf.json](traces/departedViewerReceiptTest.itf.json)
+pin the fix against Rust: the receipt stays `Pending`.
 
 Liveness: the actor has no timeout, so "the agent eventually regains control" holds
 only under weak fairness of a person's release or disconnect. The model states this
@@ -77,7 +79,7 @@ model state. Epochs and tickets are UUIDs in Rust and counters in the model; the
 adapter numbers them in order of first appearance. An agent request with a stale
 ticket resubmits the last ticket actually spent, so an actor that accepted a spent
 ticket would fail replay. A saved trace must start with `Init` and hold at least one
-action, and the pinned regression must end with ticket 1's receipt `Completed`. Driver errors, refusals,
+action, and the pinned regression must end with ticket 1's receipt `Pending`. Driver errors, refusals,
 disconnects and restarts are the fault-injection points.
 
 ## Limits

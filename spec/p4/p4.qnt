@@ -1,6 +1,6 @@
 // -*- mode: Bluespec; -*-
 /**
- * P4: the session actor in src/main.rs (`Session`), as of commit d6ab147.
+ * P4: the session actor in src/main.rs (`Session`), as of commit f2899d8 (issue #46 fixed).
  *
  * Owner: lane C. Version: 1. Change this model, src/p4.rs, the actor tests and
  * any affected trace in spec/p4/traces in the same pull request as any change to
@@ -46,7 +46,8 @@ module p4 {
   type Reply = Answered | Rejected(ErrKind)
   type Out = { to: int, reply: Reply }
   type DriverMsg = Action({ op: str, human: bool }) | Stream({ on: bool, epoch: int })
-  // `human` and `ticket` are ghosts: the role at admission and the ticket spent.
+  // `human` is the sender's role at admission, which the actor keeps (issue #46).
+  // `ticket` is a ghost: the ticket spent.
   type Pend = { peer: int, epoch: int, op: str, human: bool, ticket: int }
   type Inflight = Idle | Busy(Pend)
   type Key = { peer: int, op: str, epoch: int }
@@ -259,8 +260,8 @@ module p4 {
     | Idle => st
     | Busy(p) =>
       val st0 = { ...st, pending: Idle, inflight: st.inflight - 1 }
-      // Rust asks the live peer table: a departed human counts as an agent.
-      val human = roleOf(st0.slots, p.peer) == "viewer" or roleOf(st0.slots, p.peer) == "approver"
+      // The sender's role as admitted: a person who has since left is still a person.
+      val human = p.human
       val failed = outcome != "ok"
       val refused = outcome == "refused" and st0.epoch == p.epoch
       val st1 =
@@ -466,19 +467,15 @@ module p4 {
   val markerOnlyWhenNotAgent = s.control == Agent implies not(s.marker)
   // Memory and disk agree on the receipt.
   val receiptDurable = s.lastState == s.diskState and s.lastTicket == s.diskTicket
+  // A receipt is written only from the outcome of an agent's own action, even when
+  // a person with an input in flight disconnects before the reply (issue #46).
+  val receiptAttributed = not(s.misattributed)
 
   val SAFETY = and {
     oneInFlight, noReplay, inspectBeforeAct, observedThisEpoch, takeoverWaits,
     parkedNotUnderAgent, approverHoldsOnlyForWaiter, crashPauses, markerOnlyWhenNotAgent,
-    receiptDurable,
+    receiptDurable, receiptAttributed,
   }
-
-  // KNOWN VIOLATION, kept out of SAFETY: a receipt is written only from the
-  // outcome of that agent's own action. Rust decides "human" from the live peer
-  // table, so a person who disconnects with an input in flight is treated as an
-  // agent and their outcome overwrites a crashed agent action's receipt.
-  // See run misattributedReceiptTest.
-  val receiptAttributed = not(s.misattributed)
 
   // Scenarios. Each is replayed against Rust by src/p4.rs.
 
@@ -602,8 +599,9 @@ module p4 {
       .then(doReply("ok"))
       .expect(s.keys.length() == 0 and s.pending == Idle and s.epoch == 3 and s.control == Human(1))
 
-  // Regression for the receiptAttributed violation (lane B1 issue).
-  run misattributedReceiptTest =
+  // Regression for issue #46: a person's point whose sender left before the reply
+  // leaves the crashed agent click's receipt pending.
+  run departedViewerReceiptTest =
     init
       .then(doConnect("a1"))
       .then(doAgent("a1", "inspect", true, false, false, ""))
@@ -615,5 +613,5 @@ module p4 {
       .then(doViewer("point", true))
       .then(doDisconnect("v1"))
       .then(doReply("ok"))
-      .expect(s.misattributed and s.lastState == Completed and s.lastTicket == 1)
+      .expect(receiptAttributed and s.lastState == Pending and s.lastTicket == 1 and receiptDurable)
 }
