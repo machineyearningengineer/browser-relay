@@ -77,6 +77,29 @@ test('the launchd agent keeps a session alive after a non-zero exit', () => {
   }
 })
 
+test('the service never inherits the test-only keychain setting', () => {
+  for (const platform of ['linux', 'darwin'] as const) {
+    const { host, cleanup } = fake(platform)
+    try {
+      const env = { BROWSER_RELAY_MOCK_KEYCHAIN: '1', BROWSER_RELAY_FULL: '/opt/chrome' }
+      const unit = service({ ...host, env }, 'default')
+      assert.doesNotMatch(unit.text, /MOCK_KEYCHAIN"|MOCK_KEYCHAIN=|<key>BROWSER_RELAY_MOCK/)
+      assert.match(unit.text, /BROWSER_RELAY_FULL/)
+      // Nor from the service manager's own environment (systemctl --user
+      // import-environment, launchctl setenv).
+      if (platform === 'linux')
+        assert.match(unit.text, /^UnsetEnvironment=BROWSER_RELAY_MOCK_KEYCHAIN$/m)
+      else
+        assert.match(
+          unit.text,
+          /<array>\s*<string>\/usr\/bin\/env<\/string>\s*<string>-u<\/string>\s*<string>BROWSER_RELAY_MOCK_KEYCHAIN<\/string>\s*<string>[^<]*browser-relay<\/string>\s*<string>serve<\/string>/,
+        )
+    } finally {
+      cleanup()
+    }
+  }
+})
+
 test('up installs and starts the unit once, then leaves a running service alone', () => {
   let active = false
   const { host, calls, lines, cleanup } = fake('linux', (_, args) => {
