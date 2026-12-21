@@ -20,13 +20,18 @@ import type { WebSocket } from 'ws'
 
 // ws emits the messages of one read synchronously, so a listener added
 // between awaits misses some. Each viewer socket queues from the start.
-type Inbox = { queue: [Buffer, boolean][]; wake?: () => void }
+type Inbox = { queue: [Buffer, boolean][]; error?: Error; wake?: () => void }
 const inboxes = new WeakMap<WebSocket, Inbox>()
 function viewer(path: string) {
   const ws = socket(path)
   const inbox: Inbox = { queue: [] }
   ws.on('message', (raw: Buffer, binary: boolean) => {
     inbox.queue.push([raw, binary])
+    inbox.wake?.()
+  })
+  // A failed connection rejects the waiting reader instead of crashing.
+  ws.on('error', (error) => {
+    inbox.error = error
     inbox.wake?.()
   })
   inboxes.set(ws, inbox)
@@ -43,9 +48,11 @@ async function next(
   const deadline = Date.now() + ms
   for (;;) {
     for (let item; (item = inbox.queue.shift()); ) {
-      if (item[1]) ws.send('{"op":"ack"}')
-      if (want(...item)) return item[0]
+      const [raw, binary] = item
+      if (binary) ws.send('{"op":"ack"}')
+      if (want(raw, binary)) return raw
     }
+    if (inbox.error) throw inbox.error
     const left = deadline - Date.now()
     if (left <= 0) throw Error(missing)
     await new Promise<void>((resolve) => {
