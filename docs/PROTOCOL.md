@@ -43,6 +43,8 @@ This stdio adapter uses one process per caller. A trusted launcher can map an au
 
 Text results are limited to 16 KiB. A longer page tree is cut between lines and returns `truncated` with `nextOffset`. Pass that as `offset` to `inspect_page` for the next part. Each part is a fresh inspection, so only its own references work and lines can shift if the page changes. Restart at 0 when that happens. Invalid arguments are refused before anything reaches the service, and the error names the argument. Encoded screenshots over 1 MiB return an error. Retrieve a fresh snapshot after a failed capture.
 
+The tree lists the page first, then each visible iframe. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused.
+
 ### Native sessions
 
 Use `sessions()` to list local sessions without claiming them. After a disconnect, call `connect(name)`, then `session.resume(ticket)` with the original action ticket. Check `receipt` and the fresh `snapshot` before continuing. A missing snapshot means the browser is busy or waiting for handback. An unknown receipt requires reconciliation.
