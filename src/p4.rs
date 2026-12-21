@@ -588,7 +588,7 @@ fn model_scenarios_replay_against_the_actor() -> Result<()> {
         "staleTicketTest",
         "crashUnknownReceiptTest",
         "approverFlowTest",
-        "misattributedReceiptTest",
+        "departedViewerReceiptTest",
         "successfulMutationTest",
         "queuedInputDrainTest",
     ] {
@@ -654,12 +654,12 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
             );
             actual = Some(snap);
         }
-        // The pinned regression must still end where it was saved: a person's point
-        // completed the crashed agent click's receipt. Lane B1's fix replaces this trace.
-        if path.ends_with("misattributedReceiptTest.itf.json") {
+        // The pinned regression (issue #46): a person's point whose sender left before
+        // the reply must leave the crashed agent click's receipt pending.
+        if path.ends_with("departedViewerReceiptTest.itf.json") {
             let end = actual.context("Nothing replayed")?;
             anyhow::ensure!(
-                (end.last_state, end.last_ticket) == (Receipt::Completed, 1),
+                (end.last_state, end.last_ticket) == (Receipt::Pending, 1),
                 "{}: ends with {:?} for ticket {}",
                 path.display(),
                 end.last_state,
@@ -671,7 +671,7 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
     }
     anyhow::ensure!(
         count > 0 && pinned,
-        "The misattributedReceiptTest trace is missing"
+        "The departedViewerReceiptTest trace is missing"
     );
     Ok(())
 }
