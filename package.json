@@ -14,7 +14,7 @@
     "package": "sh scripts/package.sh",
     "install-local": "node scripts/install-local.mjs",
     "build": "tsc && cp viewer.html dist/ && cp examples/demo.html dist/examples/ && chmod +x dist/cli.js dist/cdp.js dist/examples/reader.js",
-    "test": "npm run build && node --test scripts/install-local.test.mjs && tsc -p tsconfig.test.json && cd dist && node --test",
+    "test": "npm run build && node --test scripts/install-local.test.mjs && tsc -p tsconfig.test.json && cd dist && BROWSER_RELAY_MOCK_KEYCHAIN=1 node --test",
     "browsers": "sh scripts/browsers.sh"
   },
   "dependencies": {

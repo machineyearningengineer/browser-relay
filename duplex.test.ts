@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -16,12 +17,13 @@ import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { serve } from './relay.js'
 import { client, mcp } from './client.js'
+import { createInterface } from 'node:readline'
 
 // Stands in for ssh: commands run against REMOTE_HOME, -R forwards a Unix socket.
 const fakeSsh = `#!${process.execPath}
 import { spawnSync } from 'node:child_process'
 import { connect, createServer } from 'node:net'
-import { writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 const args = process.argv.slice(2), rest = []
 let forward, control
 for (let i = 0; i < args.length; i++) {
@@ -31,11 +33,14 @@ for (let i = 0; i < args.length; i++) {
   else if (!args[i].startsWith('-')) rest.push(args[i])
 }
 if (forward) {
+  if (process.env.TUNNEL_PID) writeFileSync(process.env.TUNNEL_PID, String(process.pid))
   const [remote, local] = forward.split(':')
   createServer((s) => s.pipe(connect(local)).pipe(s)).listen(remote, () =>
     writeFileSync(control, ''),
   )
   process.on('SIGTERM', () => process.exit())
+} else if (process.env.OFFLINE && existsSync(process.env.OFFLINE)) {
+  process.exit(255)
 } else {
   const r = spawnSync('sh', ['-c', rest[1]], {
     env: { ...process.env, HOME: process.env.REMOTE_HOME },
@@ -145,3 +150,117 @@ test('MCP refuses a browser host on another protocol', async (t) => {
   await once(http, 'listening')
   await assert.rejects(mcp(path), /versions differ/)
 })
+
+// A browser stand-in: answers status as the named Identity and counts connections.
+async function fakeBrowser(path: string, identity: string) {
+  const http = createServer().listen(path)
+  const wss = new WebSocketServer({ server: http })
+  const seen = { connections: 0 }
+  wss.on('connection', (ws) => {
+    seen.connections++
+    ws.on('message', (raw) => {
+      const { id } = JSON.parse(raw.toString())
+      ws.send(
+        JSON.stringify({
+          id,
+          result: { identity, protocol: 1, mode: 'agent', operations: [] },
+        }),
+      )
+    })
+  })
+  await once(http, 'listening')
+  return {
+    seen,
+    close: () => {
+      for (const ws of wss.clients) ws.terminate()
+      wss.close()
+      http.close()
+    },
+  }
+}
+
+test(
+  'an offline pinned host fails closed and never falls back to another browser',
+  { timeout: 30000 },
+  async (t) => {
+    const root = mkdtempSync('/tmp/br-pin-')
+    const [local, remote, bin] = ['l', 'r', 'b'].map((d) => join(root, d))
+    const pid = join(root, 'tunnel.pid'),
+      offline = join(root, 'offline')
+    const stops: (() => unknown)[] = []
+    t.after(async () => {
+      for (const stop of stops.reverse()) await stop()
+      rmSync(root, { recursive: true, force: true })
+    })
+    for (const d of [local, remote, bin]) mkdirSync(d)
+    writeFileSync(join(bin, 'ssh'), fakeSsh)
+    chmodSync(join(bin, 'ssh'), 0o755)
+    const env = {
+      ...process.env,
+      HOME: local,
+      REMOTE_HOME: remote,
+      PATH: bin + ':' + process.env.PATH,
+      TUNNEL_PID: pid,
+      OFFLINE: offline,
+    }
+    // The browser host's Identity, and the agent host's own default browser: the
+    // fallback a pinned agent must never reach.
+    mkdirSync(join(local, '.browser-relay', 'mac'), { recursive: true })
+    mkdirSync(join(remote, '.browser-relay', 'default'), { recursive: true })
+    const pinned = await fakeBrowser(
+      join(local, '.browser-relay', 'mac', 'agent.sock'),
+      'mac',
+    )
+    const fallback = await fakeBrowser(
+      join(remote, '.browser-relay', 'default', 'agent.sock'),
+      'default',
+    )
+    stops.push(pinned.close, fallback.close)
+    const run = duplex(env, 'mac')
+    stops.push(async () => {
+      if (run.child.exitCode === null && run.child.kill('SIGTERM'))
+        await once(run.child, 'exit')
+    })
+    await run.ready()
+
+    // The agent host's MCP server, pinned to mac.
+    const cli = fileURLToPath(new URL('./cli.js', import.meta.url))
+    const agent = spawn(process.execPath, [cli, 'mcp', '--session', 'mac'], {
+      env: { ...process.env, HOME: remote },
+      stdio: ['pipe', 'pipe', 'inherit'],
+    })
+    stops.push(async () => {
+      if (agent.exitCode === null && agent.kill('SIGTERM'))
+        await once(agent, 'exit')
+    })
+    const replies = createInterface({ input: agent.stdout })[
+      Symbol.asyncIterator
+    ]()
+    let id = 0
+    const call = async (method: string, params: object = {}) => {
+      agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n')
+      for (;;) {
+        const { value, done } = await replies.next()
+        if (done) throw Error('MCP server exited')
+        const msg = JSON.parse(value)
+        if (msg.id === id) return msg.result
+      }
+    }
+    await call('initialize')
+    const status = () => call('tools/call', { name: 'browser_status', arguments: {} })
+    assert.match((await status()).content[0].text, /"identity":"mac"/)
+
+    // The network drops: the tunnel dies, and the duplex cannot reach the host to clean up.
+    writeFileSync(offline, '')
+    process.kill(Number(readFileSync(pid, 'utf8')), 'SIGKILL')
+    await run.exit()
+    assert.ok(
+      existsSync(join(remote, '.browser-relay', 'mac', 'agent.sock')),
+      'the stale socket stays, as after a real outage',
+    )
+    const after = await status()
+    assert.equal(after.isError, true)
+    assert.match(after.content[0].text, /not running for this session/)
+    assert.equal(fallback.seen.connections, 0)
+  },
+)
