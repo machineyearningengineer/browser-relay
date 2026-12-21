@@ -104,6 +104,8 @@ enum Control {
 }
 struct Pending {
     peer: Id,
+    // Who sent it, fixed when admitted: the sender may be gone by the reply.
+    human: bool,
     request: V,
     epoch: String,
     op: String,
@@ -469,6 +471,7 @@ impl Session {
         }
         self.pending = Some(Pending {
             peer: id,
+            human,
             request: key.clone(),
             epoch: self.epoch.clone(),
             op: op.into(),
@@ -497,7 +500,7 @@ impl Session {
         } else {
             let pending = self.pending.take().context("Unexpected driver event")?;
             let id = pending.peer;
-            let human = self.peers.get(&id).is_some_and(|p| p.role != Role::Agent);
+            let human = pending.human;
             let failed = v.get("error").is_some();
             // The driver refuses only before any input reaches the page.
             let refused = v["refused"]
@@ -732,6 +735,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+// Model replay and property tests for spec/p4. Compiled only for `cargo test --features p4`.
+#[cfg(all(test, feature = "p4"))]
+mod p4;
+// The fuzz harness, for fuzz/ and the p4 tests. Never part of the service.
+#[cfg(any(fuzzing, all(test, feature = "p4")))]
+pub mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,6 +869,45 @@ mod tests {
         s.event(Event::Gone(2))?;
         assert_eq!(s.control, Control::Paused);
         assert!(dir.join("paused").exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn a_departed_viewers_input_never_completes_the_agents_receipt() -> Result<()> {
+        // Issue #46: after a crash the agent's ticket is pending. A viewer's point
+        // whose sender leaves before the reply is still the viewer's, not the agent's.
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        let (tx, _driver) = mpsc::channel(8);
+        let mut s = Session::new(dir.clone(), tx.clone(), vec![])?;
+        s.last = json!({"ticket":"unique"});
+        s.record("pending")?;
+        let mut s = Session::new(dir.clone(), tx, vec!["point".into()])?;
+        assert_eq!(s.control, Control::Paused);
+        let (send, _screen) = mpsc::channel(16);
+        s.event(Event::Join(
+            2,
+            Peer {
+                role: Role::Viewer,
+                tx: send,
+                sent: 0,
+                waiting: false,
+                watch: false,
+            },
+        ))?;
+        let epoch = s.epoch.clone();
+        s.request(2, json!({"op":"take","epoch":epoch}))?;
+        assert_eq!(s.control, Control::Human(2));
+        let mine = s.epoch.clone();
+        s.request(2, json!({"op":"point","epoch":mine}))?;
+        assert!(s.pending.as_ref().is_some_and(|p| p.human));
+        s.event(Event::Gone(2))?;
+        s.driver_event(json!({"result":{}}))?;
+        let held = json!({"ticket":"unique","state":"pending"});
+        assert_eq!(s.last, held);
+        let disk: V = serde_json::from_slice(&fs::read(dir.join("last.json"))?)?;
+        assert_eq!(disk, held);
+        assert!(!s.observed);
         fs::remove_dir_all(dir)?;
         Ok(())
     }
