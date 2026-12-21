@@ -52,24 +52,25 @@ impl Stage {
 /// Runs the parse and schema stages and returns the checked JSON value.
 /// The schema stage is the validator, then the rules a JSON Schema cannot
 /// state: every origin is canonical, and a descriptor's `url` is at its
-/// `origin`.
+/// `origin`, including a descriptor a provider-channel `describe` carries.
 pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
     let value = crate::json::parse(bytes)?;
     if !target.is_valid(&value) {
         return Err(ErrorTag::SchemaInvalid);
     }
-    if matches!(
-        target,
-        Target::Decision | Target::Approval | Target::Descriptor
-    ) && !["origin", "initiator"]
-        .iter()
-        .filter_map(|field| value[field].as_str())
-        .all(canonical_origin)
-    {
-        return Err(ErrorTag::SchemaInvalid);
-    }
-    if target == Target::Descriptor && !url_at_origin(&value) {
-        return Err(ErrorTag::SchemaInvalid);
+    let checked = match target {
+        Target::Decision | Target::Approval | Target::Descriptor => Some(&value),
+        Target::HostToProvider if value["type"] == "describe" => Some(&value["descriptor"]),
+        _ => None,
+    };
+    if let Some(object) = checked {
+        let origins_canonical = ["origin", "initiator"]
+            .iter()
+            .filter_map(|field| object[field].as_str())
+            .all(canonical_origin);
+        if !origins_canonical || !url_at_origin(object) {
+            return Err(ErrorTag::SchemaInvalid);
+        }
     }
     Ok(value)
 }

@@ -1,0 +1,23 @@
+{
+  "context": {
+    "channel": {
+      "channel_id": "chan-1",
+      "heartbeat_seq": 7
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "The provider's log is behind what the relay host applied, as after a provider restored from backup.",
+  "expect": {
+    "error": "meaning.stale_sequence",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"heartbeat\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjaGFubmVsX2lkIjoiY2hhbi0xIiwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5ODAwLCJyZXZvY2F0aW9uX3NlcSI6Miwic2VxIjo4LCJ0eXBlIjoiaGVhcnRiZWF0In0\",\"payload_type\":\"heartbeat\",\"sig\":\"P51plArWMdBhq8jvma64CYzutYam9qEeM7e6zqEZK68qAblar7yhcKryAqsZhbjOYSLKqibY1f8HjqR-gHUTDA\"},\"type\":\"heartbeat\"}",
+  "message": "ProviderToHost"
+}

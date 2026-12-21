@@ -3,6 +3,6 @@
   "expect": {
     "accept": true
   },
-  "input": "{\"at_ms\":1800000000000,\"connection_id\":\"conn-3\",\"identity\":\"work\",\"op\":\"status\",\"type\":\"observe\"}",
+  "input": "{\"at_ms\":1800000000000,\"connection_id\":\"conn-3\",\"identity\":\"work\",\"lease_id\":\"lease-1\",\"op\":\"status\",\"type\":\"observe\"}",
   "message": "Descriptor"
 }

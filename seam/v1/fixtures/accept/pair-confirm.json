@@ -1,0 +1,45 @@
+{
+  "context": {
+    "hello": {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "pairing_id": "pair-1",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "pair_hello"
+    },
+    "received": {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "key": "768_GKx4IO34fYQPjppZw5Xs6RMJBI4a36GEn4jk-Ys",
+      "pairing_id": "pair-1",
+      "share": "BD4gZbBtaMBUV74_IPbBW_2PYSXZo-s3UwLicWVOsj88qIKULwf9_lNct8Ryw4Va4CSJt3z6_gkV_M5kTXeFkUc",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "pair_share"
+    },
+    "role": "verifier",
+    "verifier": {
+      "key": "provider",
+      "registration": "BJc8-OcNZMDvUFm5qRgN_TzKV2sV0kXq-70S7D654vDVLGzzqLuoY8z6mnWV-0ayyGoN-uOv197T4Vm8e29iFsQ",
+      "w0": "ajlGJx3Lm49ZpQTe5CNLm438_FWoIstrmoGI-D-bOrM",
+      "y": "W03Mnpjhcs8bUb613tm6OPKRX_eg9S7spes6qedBIsY"
+    }
+  },
+  "description": "The prover's confirmation; the verifier pins the prover's key.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"confirm\":\"zirBx3cnG7Kb_gHXMDU7EyWjZHoALirT7JDaPv0NABk\",\"pairing_id\":\"pair-1\",\"type\":\"pair_confirm\"}",
+  "message": "Pairing"
+}

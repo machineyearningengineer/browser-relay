@@ -1,0 +1,31 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "host"
+    ]
+  },
+  "description": "A relay host speaking seam/v2 fails closed.",
+  "expect": {
+    "error": "meaning.version_mismatch",
+    "stage": "meaning",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.provider\",\"seam.money\"],\"generation\":\"seam/v2\",\"host_kid\":\"FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE\",\"nonce\":\"ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM\",\"proof\":\"jE1YCjEAL9Tnp5NFF-810kqhJwXD2FqK-N0wULMBkBVwWolsWwHmDt7tAX8v1Yw30R32mQUpOnNG08U4jpbmDA\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"auth\"}",
+  "message": "ProviderHandshake"
+}

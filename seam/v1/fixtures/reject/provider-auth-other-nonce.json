@@ -1,0 +1,31 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "host"
+    ]
+  },
+  "description": "A proof made for another provider nonce.",
+  "expect": {
+    "error": "auth.bad_signature",
+    "stage": "auth",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.provider\",\"seam.money\"],\"generation\":\"seam/v1\",\"host_kid\":\"FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE\",\"nonce\":\"ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM\",\"proof\":\"A8vhj96RO3RnHCZ9d3ddQDEAE0vNMszD1uFK0s3m5uMbcnNixXxZqCCHUbCHIeLJJASrVie6kj0YxU_0kxkyBw\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"auth\"}",
+  "message": "ProviderHandshake"
+}

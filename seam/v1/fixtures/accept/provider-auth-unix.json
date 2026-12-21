@@ -1,0 +1,29 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "host"
+    ]
+  },
+  "description": "The relay host's auth over a Unix socket, checked by the provider against the host key it paired with.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"capabilities\":[\"seam.provider\",\"seam.money\"],\"generation\":\"seam/v1\",\"host_kid\":\"FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE\",\"nonce\":\"ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM\",\"proof\":\"5A7GnFLNLwLq11k25fr6khdDqSoHahLYgs_l6RXrPPCs5EJ01xZnxukAvnz2cl5FopzAA_hu5WTRSw6mPHGsDA\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"auth\"}",
+  "message": "ProviderHandshake"
+}

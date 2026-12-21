@@ -1,0 +1,8 @@
+{
+  "description": "A refused message, naming the operation it was about.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"operation_id\":\"op-7\",\"tag\":\"meaning.stale_epoch\",\"type\":\"error\"}",
+  "message": "ProviderToHost"
+}

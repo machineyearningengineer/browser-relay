@@ -1,0 +1,47 @@
+{
+  "context": {
+    "hello": {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "pairing_id": "pair-1",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "pair_hello"
+    },
+    "received": {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "key": "768_GKx4IO34fYQPjppZw5Xs6RMJBI4a36GEn4jk-Ys",
+      "pairing_id": "pair-1",
+      "share": "BD4gZbBtaMBUV74_IPbBW_2PYSXZo-s3UwLicWVOsj88qIKULwf9_lNct8Ryw4Va4CSJt3z6_gkV_M5kTXeFkUc",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "pair_share"
+    },
+    "role": "verifier",
+    "verifier": {
+      "key": "provider",
+      "registration": "BIFZ3-CMkpzhePn1ehrIbEzEa89uLQusvtajGO3-capouY039eU3zZN2gj1RfM7SQXM6-ko9B7gA4V75ggxPd7U",
+      "w0": "7NhzMruHfGWIL_sTjX8AQxyACCcVzl4TY7X7Mk7A7uE",
+      "y": "W03Mnpjhcs8bUb613tm6OPKRX_eg9S7spes6qedBIsY"
+    }
+  },
+  "description": "The prover typed another code than the one shown.",
+  "expect": {
+    "error": "auth.bad_confirmation",
+    "stage": "auth",
+    "state": "pairing_aborted"
+  },
+  "input": "{\"confirm\":\"u6SigJtD5NOo-c-Q_ILTIVu0bIED59e0Sv94XJeo92c\",\"pairing_id\":\"pair-1\",\"type\":\"pair_confirm\"}",
+  "message": "Pairing"
+}

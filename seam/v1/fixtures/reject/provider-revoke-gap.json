@@ -1,0 +1,23 @@
+{
+  "context": {
+    "after": {
+      "applied": 3,
+      "head": 5
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "A revoke that skips an entry; head rises to 5.",
+  "expect": {
+    "error": "meaning.sequence_gap",
+    "stage": "meaning",
+    "state": "revocation_sync_required"
+  },
+  "input": "{\"revoke\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6NSwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"c-jdjqzAZR9aJFKSytk9hivdDaKjYMyv-dAE7euoYSBFj1j0PGF-3GzltmCQ0mEK2BkxfZ4sDPaB2AIPLVbkDg\"},\"type\":\"revoke\"}",
+  "message": "ProviderToHost"
+}

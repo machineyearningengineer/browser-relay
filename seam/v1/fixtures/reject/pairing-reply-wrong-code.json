@@ -1,0 +1,46 @@
+{
+  "context": {
+    "hello": {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "pairing_id": "pair-1",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "pair_hello"
+    },
+    "prover": {
+      "w0": "ajlGJx3Lm49ZpQTe5CNLm438_FWoIstrmoGI-D-bOrM",
+      "w1": "Cw0H1SmHPN0kOoB2z7sx3U6MMHIMyaAuLSV_cIYClHk",
+      "x": "RxV5ejHLNIMUFR-Qa0yXf27BI5YijiWN22qiUYPas8Y"
+    },
+    "role": "prover",
+    "sent": {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "key": "768_GKx4IO34fYQPjppZw5Xs6RMJBI4a36GEn4jk-Ys",
+      "pairing_id": "pair-1",
+      "share": "BD4gZbBtaMBUV74_IPbBW_2PYSXZo-s3UwLicWVOsj88qIKULwf9_lNct8Ryw4Va4CSJt3z6_gkV_M5kTXeFkUc",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "pair_share"
+    }
+  },
+  "description": "The verifier showed another code than the one typed; nothing about the code leaks but one guess.",
+  "expect": {
+    "error": "auth.bad_confirmation",
+    "stage": "auth",
+    "state": "pairing_aborted"
+  },
+  "input": "{\"confirm\":\"KBynVAusOjw_u4nPyQAKvOeGNkIln-zDfioU7YuUO8E\",\"key\":\"gG9-PsUwX7YOowSDGkaC63zSbT291FiHhuy59626ktA\",\"pairing_id\":\"pair-1\",\"share\":\"BLju4bw0Gs89B0XJvtQel9PsAjAylhIgK7LOqFpXPoEuK9I-xJr-f8PAK6bm8r7yPoz6VtO7P7mGCH9uCWk1nNQ\",\"type\":\"pair_reply\"}",
+  "message": "Pairing"
+}

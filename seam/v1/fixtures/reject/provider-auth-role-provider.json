@@ -1,0 +1,31 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "host"
+    ]
+  },
+  "description": "The host's key signed the transcript with the provider's role, so a welcome proof cannot be reflected as an auth.",
+  "expect": {
+    "error": "auth.bad_signature",
+    "stage": "auth",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.provider\",\"seam.money\"],\"generation\":\"seam/v1\",\"host_kid\":\"FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE\",\"nonce\":\"ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM\",\"proof\":\"SXzWSVmj_NaKei57qB_JUzeVs9noIjalq-9GjmE2LIC0AMSQNHfPQXOZHAfMqL_a4v_OO6ZMdPfFHhYpVzCeAw\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"auth\"}",
+  "message": "ProviderHandshake"
+}

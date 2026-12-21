@@ -1,0 +1,17 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "A revoke that cuts one agent.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"revoke\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6NCwidGFyZ2V0Ijp7ImFnZW50IjoiY2xhdWRlLWNvZGUiLCJ0eXBlIjoiYWdlbnQifSwidHlwZSI6InJldm9rZSJ9\",\"payload_type\":\"revoke\",\"sig\":\"QQ7iPJmNFnfB_0GNZiQ5A5a1OybaoiE1YV0ss3SLslkWDTqJLv-lq9MvR481_O5hbyoweu1eKx6SPI5svpMjBA\"},\"type\":\"revoke\"}",
+  "message": "ProviderToHost"
+}

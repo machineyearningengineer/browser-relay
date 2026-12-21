@@ -1,0 +1,8 @@
+{
+  "description": "After a restart the provider asks for receipts it may have missed.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"operation_ids\":[\"op-7\",\"op-9\"],\"query_id\":\"q-1\",\"type\":\"receipt_query\"}",
+  "message": "ProviderToHost"
+}

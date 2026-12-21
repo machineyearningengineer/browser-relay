@@ -1,0 +1,19 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 1,
+      "head": 1
+    }
+  },
+  "description": "The sync answer skips an entry.",
+  "expect": {
+    "error": "meaning.sequence_gap",
+    "stage": "meaning",
+    "state": "revocation_sync_required"
+  },
+  "input": "{\"latest_seq\":4,\"revokes\":[{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MiwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"HLe81b8Y7WPmdnXKWHsG5A8NNGPxCl0-Mf2HSmNkTMw03A2lmMJDsbJdhDZlj2Zm6di3dDb8dpFFuyLt16NMDA\"},{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6NCwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"xx30qkhkPpDpF291ZnI5CEkRxeVKSGn6F85FXXQeqT2qtKknLXYVUC5tc233WpWk29sKEm9mBrVkpDVk24hSAg\"}],\"type\":\"revocations\"}",
+  "message": "ProviderToHost"
+}

@@ -1,0 +1,10 @@
+{
+  "description": "A heartbeat always names its channel.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"issued_at_ms\":1799999999800,\"revocation_seq\":3,\"seq\":8,\"type\":\"heartbeat\"}",
+  "message": "Heartbeat"
+}

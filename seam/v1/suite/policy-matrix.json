@@ -1,0 +1,996 @@
+{
+  "description": "The C3 policy matrix as vectors. Each case is one operation of `class` at `level`; `given` is what the provider knows about it, and `expect` is the verdict it must return (`request_id` omitted). `approval_grants_standing` says whether a person approving that gate leaves a standing grant for the agent, Identity, origin and class. Cases with `requires` hold only for a provider offering that capability. Keys listed in `descriptor` are facts the action descriptor itself carries: `password_field` and `login` are its fields of the same name (no `login` means credentials), and `adapter` is the presence of its `evidence`. Every other `given` key is provider state.",
+  "given": {
+    "site_granted": "A standing grant covers the agent, Identity and origin.",
+    "standing_grant": "A standing grant also covers this class.",
+    "approved_before": "A person approved the same agent, Identity, origin and class before.",
+    "adapter": "A site adapter reads the amount, currency, destination and account.",
+    "password_field": "The input goes to a password field.",
+    "type_switch": "The Identity's type-passwords switch.",
+    "login": "restore: loading a known session; credentials: entering them.",
+    "relaxed": "At `trusted`, the person's relaxation names this route or Identity. Without it the operation is treated as at `default`.",
+    "over_cap": "The adapter's amount exceeds the remaining spend cap.",
+    "caps_lifted": "The relaxation lifts spend caps too.",
+    "cap_currency_differs": "The adapter reports a currency other than the cap's."
+  },
+  "descriptor": [
+    "adapter",
+    "password_field",
+    "login"
+  ],
+  "never_standing": [
+    "pay",
+    "send",
+    "delete",
+    "unknown"
+  ],
+  "precedence": [
+    "deny",
+    "human_step",
+    "ask",
+    "allow"
+  ],
+  "precedence_cases": [
+    {
+      "rules": [
+        "allow",
+        "deny"
+      ],
+      "expect": "deny"
+    },
+    {
+      "rules": [
+        "ask",
+        "human_step"
+      ],
+      "expect": "human_step"
+    },
+    {
+      "rules": [
+        "allow",
+        "ask"
+      ],
+      "expect": "ask"
+    },
+    {
+      "rules": [
+        "human_step",
+        "deny"
+      ],
+      "expect": "deny"
+    },
+    {
+      "rules": [
+        "allow",
+        "ask",
+        "human_step",
+        "deny"
+      ],
+      "expect": "deny"
+    },
+    {
+      "rules": [
+        "allow",
+        "human_step"
+      ],
+      "expect": "human_step"
+    }
+  ],
+  "cases": [
+    {
+      "name": "read-strict-granted",
+      "level": "strict",
+      "class": "read",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "read-strict-ungranted",
+      "level": "strict",
+      "class": "read",
+      "given": {
+        "site_granted": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "read-default",
+      "level": "default",
+      "class": "read",
+      "given": {
+        "site_granted": false
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "read-trusted",
+      "level": "trusted",
+      "class": "read",
+      "given": {
+        "site_granted": false,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "navigate-strict-granted",
+      "level": "strict",
+      "class": "navigate",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "navigate-strict-new-site",
+      "level": "strict",
+      "class": "navigate",
+      "given": {
+        "site_granted": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "navigate-strict-new-site-approved-before",
+      "level": "strict",
+      "class": "navigate",
+      "given": {
+        "site_granted": false,
+        "approved_before": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "navigate-default-granted",
+      "level": "default",
+      "class": "navigate",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "navigate-default-new-site",
+      "level": "default",
+      "class": "navigate",
+      "given": {
+        "site_granted": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": true
+    },
+    {
+      "name": "navigate-default-standing-grant",
+      "level": "default",
+      "class": "navigate",
+      "given": {
+        "site_granted": false,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "navigate-trusted",
+      "level": "trusted",
+      "class": "navigate",
+      "given": {
+        "site_granted": false,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "input-strict-granted",
+      "level": "strict",
+      "class": "input",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "input-strict-ungranted",
+      "level": "strict",
+      "class": "input",
+      "given": {
+        "site_granted": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "input-strict-password-switch-on",
+      "level": "strict",
+      "class": "input",
+      "given": {
+        "site_granted": true,
+        "password_field": true,
+        "type_switch": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "input-strict-password-switch-off",
+      "level": "strict",
+      "class": "input",
+      "given": {
+        "site_granted": true,
+        "password_field": true,
+        "type_switch": false
+      },
+      "expect": {
+        "type": "deny",
+        "reason": "policy"
+      }
+    },
+    {
+      "name": "input-default-granted",
+      "level": "default",
+      "class": "input",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "input-default-ungranted",
+      "level": "default",
+      "class": "input",
+      "given": {
+        "site_granted": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": true
+    },
+    {
+      "name": "input-default-password-switch-on",
+      "level": "default",
+      "class": "input",
+      "given": {
+        "site_granted": true,
+        "password_field": true,
+        "type_switch": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "input-default-password-switch-off",
+      "level": "default",
+      "class": "input",
+      "given": {
+        "site_granted": true,
+        "password_field": true,
+        "type_switch": false
+      },
+      "expect": {
+        "type": "deny",
+        "reason": "policy"
+      }
+    },
+    {
+      "name": "input-trusted",
+      "level": "trusted",
+      "class": "input",
+      "given": {
+        "site_granted": false,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "input-trusted-password-switch-off",
+      "level": "trusted",
+      "class": "input",
+      "given": {
+        "site_granted": false,
+        "password_field": true,
+        "type_switch": false,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "deny",
+        "reason": "policy"
+      }
+    },
+    {
+      "name": "submit-strict",
+      "level": "strict",
+      "class": "submit",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "submit-strict-approved-before",
+      "level": "strict",
+      "class": "submit",
+      "given": {
+        "site_granted": true,
+        "approved_before": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "submit-default",
+      "level": "default",
+      "class": "submit",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": true
+    },
+    {
+      "name": "submit-default-standing-grant",
+      "level": "default",
+      "class": "submit",
+      "given": {
+        "site_granted": true,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "submit-trusted",
+      "level": "trusted",
+      "class": "submit",
+      "given": {
+        "site_granted": false,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "submit-trusted-not-named",
+      "level": "trusted",
+      "class": "submit",
+      "given": {
+        "site_granted": true,
+        "relaxed": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": true
+    },
+    {
+      "name": "login-restore-strict",
+      "level": "strict",
+      "class": "login",
+      "given": {
+        "site_granted": true,
+        "login": "restore"
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "login-restore-default",
+      "level": "default",
+      "class": "login",
+      "given": {
+        "site_granted": true,
+        "login": "restore"
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "login-restore-trusted",
+      "level": "trusted",
+      "class": "login",
+      "given": {
+        "site_granted": true,
+        "login": "restore",
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "login-credentials-strict",
+      "level": "strict",
+      "class": "login",
+      "given": {
+        "site_granted": true,
+        "login": "credentials"
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "login-credentials-default",
+      "level": "default",
+      "class": "login",
+      "given": {
+        "site_granted": true,
+        "login": "credentials"
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": true
+    },
+    {
+      "name": "login-credentials-default-standing-grant",
+      "level": "default",
+      "class": "login",
+      "given": {
+        "site_granted": true,
+        "login": "credentials",
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "login-credentials-trusted",
+      "level": "trusted",
+      "class": "login",
+      "given": {
+        "site_granted": true,
+        "login": "credentials",
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "pay-adapter-strict",
+      "level": "strict",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "pay-adapter-default",
+      "level": "default",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "pay-adapter-default-standing-grant",
+      "level": "default",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "pay-adapter-trusted",
+      "level": "trusted",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "pay-adapter-trusted-not-named",
+      "level": "trusted",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "relaxed": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "pay-no-adapter-strict",
+      "level": "strict",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "pay-no-adapter-default",
+      "level": "default",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "pay-no-adapter-default-standing-grant",
+      "level": "default",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": false,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "pay-no-adapter-trusted",
+      "level": "trusted",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": false,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "send-adapter-strict",
+      "level": "strict",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "send-adapter-default",
+      "level": "default",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "send-adapter-default-standing-grant",
+      "level": "default",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "send-adapter-trusted",
+      "level": "trusted",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "send-adapter-trusted-not-named",
+      "level": "trusted",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "relaxed": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "send-no-adapter-strict",
+      "level": "strict",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "send-no-adapter-default",
+      "level": "default",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "send-no-adapter-default-standing-grant",
+      "level": "default",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": false,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "send-no-adapter-trusted",
+      "level": "trusted",
+      "class": "send",
+      "given": {
+        "site_granted": true,
+        "adapter": false,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "delete-adapter-strict",
+      "level": "strict",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "delete-adapter-default",
+      "level": "default",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "delete-adapter-default-standing-grant",
+      "level": "default",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "delete-adapter-trusted",
+      "level": "trusted",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "delete-adapter-trusted-not-named",
+      "level": "trusted",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "relaxed": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "ask"
+      },
+      "approval_grants_standing": false
+    },
+    {
+      "name": "delete-no-adapter-strict",
+      "level": "strict",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "delete-no-adapter-default",
+      "level": "default",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": false
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "delete-no-adapter-default-standing-grant",
+      "level": "default",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": false,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "delete-no-adapter-trusted",
+      "level": "trusted",
+      "class": "delete",
+      "given": {
+        "site_granted": true,
+        "adapter": false,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    },
+    {
+      "name": "pay-adapter-default-over-cap",
+      "level": "default",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "over_cap": true
+      },
+      "expect": {
+        "type": "deny",
+        "reason": "cap_exceeded"
+      },
+      "requires": "seam.money"
+    },
+    {
+      "name": "pay-adapter-trusted-over-cap",
+      "level": "trusted",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "over_cap": true,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "deny",
+        "reason": "cap_exceeded"
+      },
+      "requires": "seam.money"
+    },
+    {
+      "name": "pay-adapter-trusted-over-cap-lifted",
+      "level": "trusted",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "over_cap": true,
+        "caps_lifted": true,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      },
+      "requires": "seam.money"
+    },
+    {
+      "name": "pay-adapter-default-other-currency",
+      "level": "default",
+      "class": "pay",
+      "given": {
+        "site_granted": true,
+        "adapter": true,
+        "cap_currency_differs": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      },
+      "requires": "seam.money"
+    },
+    {
+      "name": "unknown-strict",
+      "level": "strict",
+      "class": "unknown",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "unknown-default",
+      "level": "default",
+      "class": "unknown",
+      "given": {
+        "site_granted": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "unknown-default-standing-grant",
+      "level": "default",
+      "class": "unknown",
+      "given": {
+        "site_granted": true,
+        "standing_grant": true
+      },
+      "expect": {
+        "type": "gate",
+        "kind": "human_step"
+      }
+    },
+    {
+      "name": "unknown-trusted",
+      "level": "trusted",
+      "class": "unknown",
+      "given": {
+        "site_granted": true,
+        "relaxed": true
+      },
+      "expect": {
+        "type": "allow"
+      }
+    }
+  ]
+}

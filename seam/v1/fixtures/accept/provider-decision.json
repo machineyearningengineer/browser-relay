@@ -1,0 +1,32 @@
+{
+  "context": {
+    "consumed": [],
+    "held": {
+      "class": "pay",
+      "decision_id": "dec-1",
+      "epoch": 4,
+      "evidence": {
+        "account": "card ending 4242",
+        "adapter": "stripe-checkout",
+        "amount": "4999",
+        "currency": "USD",
+        "destination": "Example Shop LLC"
+      },
+      "operation_id": "op-7",
+      "origin": "https://shop.example",
+      "request_id": "req-1",
+      "ticket": "t-4-19"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000,
+    "payload_type": "decision"
+  },
+  "description": "A decision on the provider channel, checked against the held operation.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"decision\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjbGFzcyI6InBheSIsImRlY2lzaW9uX2lkIjoiZGVjLTEiLCJlcG9jaCI6NCwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDAzMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJvcGVyYXRpb25faWQiOiJvcC03Iiwib3JpZ2luIjoiaHR0cHM6Ly9zaG9wLmV4YW1wbGUiLCJ0aWNrZXQiOiJ0LTQtMTkiLCJ0eXBlIjoiZGVjaXNpb24iLCJ2ZXJkaWN0Ijp7ImtpbmQiOiJhc2siLCJyZXF1ZXN0X2lkIjoicmVxLTEiLCJ0eXBlIjoiZ2F0ZSJ9fQ\",\"payload_type\":\"decision\",\"sig\":\"ORW-WbPlD3EWxraXe8cgGmnkwbfgDp4prrTAtuXko8RK0jCyY5eBjfQHsMsGZjT_CCq3UZcoHKc9TxKweVjzCw\"},\"type\":\"decision\"}",
+  "message": "ProviderToHost"
+}

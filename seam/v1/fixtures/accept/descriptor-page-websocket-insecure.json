@@ -3,6 +3,6 @@
   "expect": {
     "accept": true
   },
-  "input": "{\"at_ms\":1800000000000,\"class\":\"submit\",\"epoch\":4,\"identity\":\"work\",\"initiator\":\"https://shop.example\",\"method\":\"GET\",\"op\":\"websocket\",\"operation_id\":\"op-8\",\"origin\":\"http://api.shop.example\",\"ticket\":\"t-4-19\",\"type\":\"page\",\"url\":\"http://api.shop.example/live\"}",
+  "input": "{\"at_ms\":1800000000000,\"class\":\"submit\",\"epoch\":4,\"identity\":\"work\",\"initiator\":\"https://shop.example\",\"lease_id\":\"lease-1\",\"method\":\"GET\",\"op\":\"websocket\",\"operation_id\":\"op-8\",\"origin\":\"http://api.shop.example\",\"ticket\":\"t-4-19\",\"type\":\"page\",\"url\":\"http://api.shop.example/live\"}",
   "message": "Descriptor"
 }
