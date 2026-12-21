@@ -863,7 +863,7 @@ mod props {
             prop_assume!(ticket != b.s.last["next"]);
             b.send(json!({"id": 2, "op": "click", "ticket": ticket}));
             prop_assert_eq!(b.actions(), 0);
-            prop_assert_eq!(b.errors(), ["Stale ticket. Inspect the result first."]);
+            prop_assert_eq!(b.errors(), ["Stale ticket. Inspect, then pass last.next as the ticket."]);
         }
 
         /// A handoff purpose is absent or one of three strings.

@@ -16,11 +16,32 @@ Run `browser-relay 'mcp?toolsets=observe,navigate' --session demo` or `browser-r
 | control | hand_off |
 | workflow | run_workflow |
 
-Refresh tool discovery when migrating from the old `browser_*` names. Use `fill_form` with one entry for a single fill or select. Only configured uploads and supported driver actions appear. Workflow grants the full Luau action set including navigation, clicks, edits and handoff.
+Refresh tool discovery when migrating from the old names, and update any client permission rules that list them. An old name returns `Unknown tool`.
 
-This stdio adapter uses one process per caller. A trusted launcher can map an authenticated caller's grants to a comma-separated list of MCP names in `BROWSER_RELAY_MCP_TOOLS`. Unset allows all, empty allows none. Include `inspect_page` for actions and grant `open_url,click_element,fill_form,hand_off` alongside `run_workflow` for Luau. The adapter accepts no bearer tokens. Keep credentials out of arguments, including URLs, field values and scripts. Use human handoff for authentication. Filters only govern this adapter and cannot restrict a process with independent socket access.
+| Old | New |
+|---|---|
+| browser_status | get_status |
+| browser_inspect | inspect_page |
+| browser_screenshot | capture_screenshot |
+| browser_goto | open_url |
+| browser_back | go_back |
+| browser_tab | switch_tab |
+| browser_close | close_tab |
+| browser_click | click_element |
+| browser_point | click_point |
+| browser_scroll | scroll_page |
+| browser_key | press_key |
+| browser_text | type_text |
+| browser_fill, browser_select, browser_form | fill_form |
+| browser_upload | upload_file |
+| browser_handoff | hand_off |
+| browser_run | run_workflow |
 
-Text results are limited to 16 KiB. Truncated snapshots retain the ticket and mark `truncated`. Encoded screenshots over 1 MiB return an error. Retrieve a fresh snapshot after a failed capture.
+Use `fill_form` with one entry for a single fill or select. Only configured uploads and supported driver actions appear. Workflow grants the full Luau action set including navigation, clicks, edits and handoff.
+
+This stdio adapter uses one process per caller. A trusted launcher can map an authenticated caller's grants to a comma-separated list of MCP names in `BROWSER_RELAY_MCP_TOOLS`. Unset allows all, empty allows none and an unknown name fails at startup. Include `inspect_page` for actions and grant `open_url,click_element,fill_form,hand_off` alongside `run_workflow` for Luau. The adapter accepts no bearer tokens. Keep credentials out of arguments, including URLs, field values and scripts. Use human handoff for authentication. Filters only govern this adapter and cannot restrict a process with independent socket access.
+
+Text results are limited to 16 KiB. A longer page tree is cut between lines and returns `truncated` with `nextOffset`. Pass that as `offset` to `inspect_page` for the next part. Each part is a fresh inspection, so only its own references work and lines can shift if the page changes. Restart at 0 when that happens. Invalid arguments are refused before anything reaches the service, and the error names the argument. Encoded screenshots over 1 MiB return an error. Retrieve a fresh snapshot after a failed capture.
 
 ### Native sessions
 
@@ -38,7 +59,8 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 
 | Operation | Fields |
 |---|---|
-| inspect, screenshot, back | None |
+| inspect | offset, optional, in tree lines |
+| screenshot, back | None |
 | goto | url |
 | tab, close | zero-based index (close refuses the last tab) |
 | click | selector |
@@ -50,7 +72,7 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 
 The MCP adapter adds `fill_form` when the driver supports fill or select. Its `fields` is a list of up to 50 `{selector, text, op}` entries, where op is fill (the default when supported) or select. Each entry runs as its own fill or select action on the previous result's ticket, so every edit keeps its receipt and only the model round trips between them go away. It stops at the first failure and says which field failed; earlier fields stay filled.
 
-Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A tab switch or close rotates the epoch, so inspect again for fresh indexes. If the service restarts, the MCP adapter reconnects on the next tool call; the call that was in flight still reports a disconnect and is never replayed. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the protocol number, the identity (the session name, which a duplex keeps on the agent host), the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. A viewer `key` carries `key`, `code`, CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) and `mac`, the viewer's platform. The driver swaps Ctrl and Meta when that differs from its own, and copy or cut returns `{ copied }`. An agent names a key such as `Enter` or `PageDown`. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. Each action invalidates references. Alternate drivers can expose a subset. Read their selector semantics before use.
+Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A tab switch or close rotates the epoch, so inspect again for fresh indexes. If the service restarts, the MCP adapter reconnects on the next tool call; the call that was in flight still reports a disconnect and is never replayed. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the protocol number, the identity (the session name, which a duplex keeps on the agent host), the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. A viewer `key` carries `key`, `code`, CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) and `mac`, the viewer's platform. The driver swaps Ctrl and Meta when that differs from its own, and copy or cut returns `{ copied }`. An agent names a key such as `Enter` or `PageDown`. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. References survive fill, select, upload, text, key and scroll. Other actions invalidate them. Alternate drivers can expose a subset. Read their selector semantics before use.
 
 ## MCP Events
 
@@ -76,7 +98,8 @@ The MCP adapter offers the same runner as `run_workflow` with a `source` argumen
 
 | Call | Result |
 |---|---|
-| `browser("inspect")` | Current accessibility tree. Required first. |
+| `browser("inspect")` | Current accessibility tree, up to 30,000 characters. Required first. |
+| `browser("inspect", line)` | The tree from that line on. Empty past the end. |
 | `browser("goto", url)` | Empty string |
 | `browser("click", selector)` | Empty string |
 | `browser("fill", selector, value)`, `browser("select", selector, label)` | Empty string |
@@ -84,14 +107,14 @@ The MCP adapter offers the same runner as `run_workflow` with a `source` argumen
 
 The runner binds commands to one epoch and supplies the last action ticket. Unexpected takeover ends the run on its next call. An explicit `handoff` with `wait: true` reserves the reply for the same connection. A controller disconnect cancels it. Only handback issues a new epoch to the waiting client. A fresh inspect is mandatory and counts as a second call. Never retry an action on a timeout.
 
-Limits are 32 browser calls, 64 KiB of source and result each, 16 KiB per argument, a 4 MiB VM heap and 100,000 Luau interrupt checks. The watchdog allows five seconds of computation between calls, 15 seconds per browser operation and 120 seconds for handoff. A timeout ends the worker. A pending site action may still complete.
+Limits are 32 browser calls, 64 KiB of source and result each (`run_workflow` returns the first 16 KiB of the result), 16 KiB per argument, a 4 MiB VM heap and 100,000 Luau interrupt checks. The watchdog allows five seconds of computation between calls, 15 seconds per browser operation and 120 seconds for handoff. A timeout ends the worker. A pending site action may still complete.
 
 ## Driver protocol v1
 
 Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted executable. It receives three arguments in order, session directory, optional upload directory and optional Chromium executable (empty strings when absent). Drivers can include a nonempty `keys` array in their greeting to limit the MCP key enum. Each implementation owns its own profile folder. The service owns the session lock. Communicate using one JSON object per line over stdin and stdout. Log only non-sensitive diagnostics to stderr. Close the browser on EOF.
 
 1. Announce readiness with `{"protocol":1,"operations":["inspect","goto"]}`. Include only supported operations. The core requires inspect. Use the defined names and arguments. New primitives require a corresponding client schema.
-2. For `{"action":{"op":"inspect"},"human":false}`, reply once with `{"result":{"tree":"...","tabs":[]}}` or `{"error":true}`. Other actions return an object, usually empty. A screenshot result uses image with base64 JPEG bytes. Never log the input. The server serializes driver actions.
+2. For `{"action":{"op":"inspect"},"human":false}`, reply once with `{"result":{"tree":"...","tabs":[]}}` or `{"error":true}`. An inspect can carry `offset`, the number of tree lines to skip. A driver that supports it returns the same `offset` in its result and sets `truncated` when more follows. Without that echo the client skips the lines itself. Other actions return an object, usually empty. A screenshot result uses image with base64 JPEG bytes. Never log the input. The server serializes driver actions.
 3. Emit `{"changed":true}` for an unsolicited tab change. An explicit tab action rotates the epoch on success. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
 5. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
