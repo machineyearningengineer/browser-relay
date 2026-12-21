@@ -127,9 +127,10 @@ test('WebSocket transport sends and receives text frames', async (t) => {
   endpoint.sockets[0].send('{"id":9}')
   await until(() => got.length >= 2)
   assert.deepEqual(got, ['{"echo":{"id":7}}', '{"id":9}'])
-  const closed = new Promise((resolve) => transport.onClose(resolve))
+  let closed = false
+  transport.onClose(() => (closed = true))
   endpoint.sockets[0].close()
-  await closed
+  await until(() => closed)
 })
 
 test('WebSocket transport keeps the URL out of errors', async () => {
@@ -154,15 +155,61 @@ test('WebSocket transport keeps the URL out of errors', async () => {
   })
 })
 
-test('WebSocket transport keeps an event sent right after the handshake', async (t) => {
+// Resolves once the client has read every frame the endpoint sent before:
+// ws answers a ping only after the frames ahead of it.
+async function barrier(socket: WebSocket) {
+  socket.ping()
+  await once(socket, 'pong', { signal: AbortSignal.timeout(1000) })
+}
+
+test('CDP client over WebSocket keeps an event sent right after the handshake', async (t) => {
   const endpoint = await fakeEndpoint()
   t.after(() => endpoint.close())
-  endpoint.onConnection((socket) => socket.send('{"method":"Hello"}'))
+  endpoint.onConnection((socket) =>
+    socket.send('{"method":"Target.targetCreated","params":{"n":1}}'),
+  )
   const transport = await webSocketTransport(endpoint.url)
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  const got = messages(transport)
-  assert.deepEqual(got, ['{"method":"Hello"}'])
+  await barrier(endpoint.sockets[0])
+  const cdp = connect(transport, () => {})
+  // Subscribed after connect() returns, as callers do.
+  const [params] = await once(cdp.events, 'Target.targetCreated', {
+    signal: AbortSignal.timeout(1000),
+  })
+  assert.deepEqual(params, { n: 1 })
   transport.close()
+})
+
+test('WebSocket transport reports a loss that happened before onClose', async (t) => {
+  const endpoint = await fakeEndpoint()
+  t.after(() => endpoint.close())
+  const transport = await webSocketTransport(endpoint.url)
+  await until(() => endpoint.sockets.length > 0)
+  endpoint.sockets[0].terminate()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  let lost = 0
+  const cdp = connect(transport, () => lost++)
+  await until(() => lost === 1)
+  await assert.rejects(cdp.session()('Browser.getVersion'), {
+    message: 'Chromium disconnected',
+  })
+})
+
+test('WebSocket transport closes, without an unhandled error, on an oversized first frame', async (t) => {
+  const endpoint = await fakeEndpoint()
+  t.after(() => endpoint.close())
+  endpoint.onConnection((socket) => socket.send('x'.repeat(MAX_MESSAGE + 1)))
+  const transport = await webSocketTransport(endpoint.url)
+  const closed = new Promise<Error | undefined>((resolve) =>
+    transport.onClose(resolve),
+  )
+  let timer: NodeJS.Timeout | undefined
+  const error = await Promise.race([
+    closed,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('No close')), 5000)
+    }),
+  ]).finally(() => clearTimeout(timer))
+  assert.ok(!error || (error as Error).message === 'CDP connection failed')
 })
 
 // The CDP client behaves the same over either transport.
@@ -224,9 +271,14 @@ for (const [kind, make] of Object.entries(kinds)) {
       { id: 1, method: 'Browser.getVersion' },
       { id: 2, sessionId: 'S1', method: 'Page.enable' },
     ])
-    const event = once(cdp.events, 'Page.loadEventFired')
+    const event = once(cdp.events, 'Page.loadEventFired', {
+      signal: AbortSignal.timeout(1000),
+    })
     fake.reply({ method: 'Page.loadEventFired', params: { timestamp: 1 }, sessionId: 'S1' })
-    assert.deepEqual(await event, [{ timestamp: 1 }, 'S1'])
+    assert.deepEqual(
+      await event,
+      [{ timestamp: 1 }, 'S1'],
+    )
     fake.reply({ id: 99, result: {} }) // unknown id: ignored
     fake.reply({ id: 2, error: { code: -32000, message: 'no' } })
     fake.reply({ id: 1, result: { product: 'Fake/1' } })

@@ -26,14 +26,18 @@ export const MAX_MESSAGE = 32 * 1024 * 1024
 export interface Transport {
   // Sends one CDP message. Never throws: a failed write closes the transport.
   send(message: string): void
-  // Sets the handler for each whole incoming message. One handler at a time;
-  // a handler that throws propagates, as a malformed message is a bug.
+  // Sets the handler for each whole incoming message, in order. One handler
+  // at a time; a handler that throws propagates, as a malformed message is a
+  // bug. A WebSocket holds messages that arrived before the handler and
+  // delivers them on the next turn, after the caller has subscribed.
   onMessage(handler: (message: string) => void): void
   // Sets the handler for loss of the channel: a stream error, an oversized
   // message, or for a WebSocket the socket closing. It may run more than once
   // on a pipe (each stream reports its own error); callers must not care. A
   // pipe keeps delivering messages after an oversized one; the owner decides
   // whether to stop reading.
+  // A loss that happened before the handler is set is reported on the next
+  // turn.
   onClose(handler: (error?: Error) => void): void
   // Ends this side of the channel. It does not stop the browser.
   close(): void
@@ -103,47 +107,65 @@ export async function webSocketTransport(
   } catch {
     throw Error('Invalid CDP endpoint')
   }
-  // Messages that arrive before onMessage is set wait here, so an event sent
-  // right after the handshake is not lost.
+  // Messages wait here until onMessage is set and one turn has passed, so an
+  // event sent right after the handshake reaches listeners the caller adds
+  // after connect() returns. Order is kept.
   const early: string[] = []
   let receive: ((message: string) => void) | undefined,
-    lost: (error?: Error) => void = () => {},
-    gone = false
+    lost: ((error?: Error) => void) | undefined,
+    open = false,
+    gone = false,
+    // The loss, kept for an onClose handler set after it happened.
+    cause: Error | undefined
   const close = (error?: Error) => {
     if (gone) return
     gone = true
-    lost(error)
+    cause = error
+    lost?.(error)
   }
   socket.on('message', (data, binary) => {
     if (binary) return
     if (receive) receive(data.toString())
     else early.push(data.toString())
   })
+  // One error handler for the socket's whole life, so no error is ever
+  // unhandled. The ws error can name the URL, so a fixed message replaces it.
+  let fail: (() => void) | undefined
+  // A failed channel is dead: drop it rather than wait out ws's 30 s close.
+  socket.on('error', () => {
+    if (!open) return fail?.()
+    socket.terminate()
+    close(Error('CDP connection failed'))
+  })
+  socket.on('close', () => {
+    if (open) close()
+    else fail?.()
+  })
   await new Promise<void>((resolve, reject) => {
-    socket.once('open', () => {
-      socket.off('error', fail)
-      resolve()
-    })
-    const fail = () => {
+    fail = () => {
+      fail = undefined
       socket.terminate()
       reject(Error('CDP endpoint unreachable'))
     }
-    socket.once('error', fail)
+    socket.once('open', () => {
+      open = true
+      resolve()
+    })
   })
-  // The ws error can name the URL, so it is replaced with a fixed message.
-  socket.on('error', () => close(Error('CDP connection failed')))
-  socket.on('close', () => close())
   return {
     send(message) {
       if (socket.readyState === WebSocket.OPEN) socket.send(message)
       else close(Error('CDP connection closed'))
     },
     onMessage(handler) {
-      receive = handler
-      for (const message of early.splice(0)) handler(message)
+      setImmediate(() => {
+        for (const message of early.splice(0)) handler(message)
+        receive = handler
+      })
     },
     onClose(handler) {
       lost = handler
+      if (gone) setImmediate(() => handler(cause))
     },
     close() {
       socket.close()
