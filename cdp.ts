@@ -250,12 +250,18 @@ async function documentCheck(
     final,
   }
 }
-async function inspect(send: Send) {
+async function inspect(send: Send, offset = 0) {
   refs.clear()
   const { nodes } = await send('Accessibility.getFullAXTree')
   let tree = ''
+  let line = 0
+  const names = new Map<string, string>()
   for (const n of nodes) {
-    if (n.ignored) continue
+    const outer = names.get(n.parentId ?? '')
+    if (n.ignored) {
+      if (outer) names.set(n.nodeId, outer)
+      continue
+    }
     const role = String(n.role?.value ?? ''),
       name = String(n.name?.value ?? ''),
       value = String(n.value?.value ?? '')
@@ -275,8 +281,17 @@ async function inspect(send: Send) {
     if (
       ['InlineTextBox', 'none', 'LineBreak'].includes(role) ||
       (!name && !value && ['generic', 'group', 'paragraph'].includes(role))
-    )
+    ) {
+      // Unprinted wrappers pass the name down to the text they hold.
+      if (outer) names.set(n.nodeId, outer)
       continue
+    }
+    // These roles take their name from the text inside them, so it is a repeat.
+    // Anywhere else, such as a labelled list, matching text is its own fact.
+    if (role === 'StaticText' && outer === name) continue
+    if (['link', 'button', 'heading', 'option', 'tab'].includes(role))
+      names.set(n.nodeId, name)
+    if (line++ < offset) continue
     let key = ''
     if (n.backendDOMNodeId && role !== 'StaticText' && role !== 'RootWebArea') {
       key = '@e' + ++ref
@@ -294,9 +309,12 @@ async function inspect(send: Send) {
         .join(' ') + '\n'
     if (tree.length >= 30000) break
   }
-  // Say when the tree was cut so the agent scrolls rather than missing fields.
+  // Say when the tree was cut. A later offset, counted in lines, reads the rest.
   const truncated = tree.length >= 30000
-  return { tree: tree.slice(0, 30000), tabs: list(), truncated }
+  // Cut between lines: half of @e123 is a different element.
+  if (tree.length > 30000)
+    tree = tree.slice(0, tree.lastIndexOf('\n', 29999) + 1 || 30000)
+  return { tree, tabs: list(), truncated, offset }
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
 class Refused extends Error {}
@@ -310,6 +328,8 @@ async function target(send: Send, selector: string) {
   const { nodeIds } = await send('DOM.querySelectorAll', {
     nodeId: root.nodeId,
     selector,
+  }).catch(() => {
+    throw new Refused('Invalid selector')
   })
   if (nodeIds.length !== 1) throw new Refused('Need one match')
   return (await send('DOM.describeNode', { nodeId: nodeIds[0] })).node
@@ -708,13 +728,15 @@ async function operate(a: DriverAction, human: boolean) {
     !['point', 'key', 'text', 'scroll', 'goto', 'back'].includes(a.op)
   )
     throw Error('Viewer operation')
-  if (a.op === 'inspect') return inspect(send)
+  if (a.op === 'inspect') return inspect(send, a.offset)
   if (a.op === 'screenshot')
     return {
       image: (
         await send('Page.captureScreenshot', { format: 'jpeg', quality: 72 })
       ).data,
     }
+  if (a.op === 'goto' && !/^https?:$/.test(URL.parse(a.url)?.protocol ?? ''))
+    throw new Refused('Invalid URL')
   if (a.op === 'goto') return navigate(events, send, id, a.url)
   if (a.op === 'back') {
     const { currentIndex, entries } = await send('Page.getNavigationHistory')

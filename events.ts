@@ -43,7 +43,10 @@ interface Parameters {
   maxEvents?: number
   _meta?: Record<string, string>
 }
-export function eventChannel(out: (message: object) => void) {
+export function eventChannel(
+  out: (message: object) => void,
+  instructions = () => '',
+) {
   let history: Transition[] | undefined
   const streams = new Map<Id, { ms: number; timer?: NodeJS.Timeout }>()
   let base: string
@@ -91,7 +94,12 @@ export function eventChannel(out: (message: object) => void) {
       const capabilities: Record<string, object> = { tools: { listChanged: true } }
       if (history)
         capabilities.extensions = { 'io.modelcontextprotocol/events': {} }
-      return done({ ...cache, supportedVersions: supported, capabilities })
+      return done({
+        ...cache,
+        supportedVersions: supported,
+        capabilities,
+        instructions: instructions(),
+      })
     }
     if (
       !history ||

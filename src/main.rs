@@ -414,7 +414,11 @@ impl Session {
             }
         } else {
             if self.control != Control::Agent || self.driver.is_some_and(|d| d != id) {
-                self.reject(id, key, "Agent access paused or occupied");
+                self.reject(
+                    id,
+                    key,
+                    "Agent access paused or occupied. Check status until mode is agent.",
+                );
                 return Ok(());
             }
             if self.pending.is_some() {
@@ -467,7 +471,11 @@ impl Session {
             if !matches!(op, "inspect" | "screenshot") {
                 // A one-use ticket makes a stale command unrepeatable even if its reply was lost.
                 if a["ticket"] != self.last["next"] || !a["ticket"].is_string() {
-                    self.reject(id, key, "Stale ticket. Inspect the result first.");
+                    self.reject(
+                        id,
+                        key,
+                        "Stale ticket. Inspect, then pass last.next as the ticket.",
+                    );
                     return Ok(());
                 }
                 self.last = json!({"ticket":a["ticket"]});

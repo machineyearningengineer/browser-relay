@@ -7,12 +7,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { serve } from './relay.js'
 import { WebSocketServer } from 'ws'
-import { catalog, content, limit, scope } from './tools.js'
+import { catalog, content, invalid, limit, scope } from './tools.js'
 
 const fields = [{ selector: 'input', text: 'Ada' }]
 const examples: Record<string, [string, object]> = {
   get_status: ['status', {}],
-  inspect_page: ['inspect', {}],
+  inspect_page: ['inspect', { offset: 0 }],
   capture_screenshot: ['screenshot', {}],
   open_url: ['goto', { url: 'https://example.org' }],
   go_back: ['back', {}],
@@ -27,6 +27,25 @@ const examples: Record<string, [string, object]> = {
   upload_file: ['upload', { selector: 'input', file: 'sample.txt' }],
   hand_off: ['handoff', { purpose: 'question', wait: false }],
   run_workflow: ['inspect', { source: 'return browser("inspect")' }],
+}
+// The names before the rename, still called by installed Job Harness 0.8.0.
+const legacy: Record<string, string> = {
+  get_status: 'browser_status',
+  inspect_page: 'browser_inspect',
+  capture_screenshot: 'browser_screenshot',
+  open_url: 'browser_goto',
+  go_back: 'browser_back',
+  switch_tab: 'browser_tab',
+  close_tab: 'browser_close',
+  click_element: 'browser_click',
+  click_point: 'browser_point',
+  scroll_page: 'browser_scroll',
+  press_key: 'browser_key',
+  type_text: 'browser_text',
+  fill_form: 'browser_form',
+  upload_file: 'browser_upload',
+  hand_off: 'browser_handoff',
+  run_workflow: 'browser_run',
 }
 const operations = [
   'inspect',
@@ -79,12 +98,17 @@ test(
     const server = createServer()
     const ws = new WebSocketServer({ server })
     const calls: string[] = []
+    let sent: Record<string, unknown>
+    let reply: object = {}
+    let silent = false
     let ops = operations
     let delayStatus = false
     const reconnect = Promise.withResolvers<void>()
     ws.on('connection', (socket) =>
       socket.on('message', async (raw) => {
-        const { id, op } = JSON.parse(raw.toString())
+        const { id, op, ...rest } = JSON.parse(raw.toString())
+        sent = rest
+        if (silent) return
         calls.push(op)
         if (delayStatus && op === 'status') {
           reconnect.resolve()
@@ -105,6 +129,7 @@ test(
               purpose: null,
               ...(op === 'inspect' ? { tree: 'ok' } : {}),
               ...(op === 'screenshot' ? { image: 'YWJj' } : {}),
+              ...reply,
             },
           }),
         )
@@ -151,14 +176,29 @@ test(
           names.length < 25 &&
             Buffer.byteLength(JSON.stringify(result)) < 24000,
         )
-        async function reject(name: string, args: unknown) {
+        async function reject(name: string, args: unknown, reason = /./) {
           const before = calls.length
-          assert.equal((await call(name, args)).isError, true, name)
+          const r = await call(name, args)
+          assert.equal(r.isError, true, name)
+          assert.match(r.content[0].text, reason)
           assert.equal(calls.length, before, name)
         }
+        assert.equal(
+          (await rpc('server/discover')).instructions,
+          instructions,
+        )
+        assert.equal(
+          instructions.includes('last.next'),
+          result.tools.some((t) => t.inputSchema.properties.ticket),
+        )
+        assert.equal(
+          instructions.includes('inspect_page'),
+          names.includes('inspect_page'),
+        )
         for (const name of all.filter((n) => !names.includes(n))) {
           assert.ok(!instructions.includes(name))
-          await reject(name, valid(name))
+          await reject(name, valid(name), /Unknown tool/)
+          await reject(legacy[name], valid(name), /Unknown tool/)
         }
         for (const {
           name,
@@ -193,11 +233,48 @@ test(
             Object.keys(s.properties).sort(),
             Object.keys(args).sort(),
           )
-          await reject(name, { ...args, unknown: true })
-          await reject(name, null)
+          await reject(
+            name,
+            { ...args, unknown: true },
+            /Unknown argument unknown/,
+          )
+          await reject(name, null, /must be an object/)
+          for (const key of s.required) {
+            const { [key]: _, ...rest } = args as Record<string, unknown>
+            await reject(name, rest, new RegExp('Missing ' + key))
+            await reject(name, { ...args, [key]: null }, new RegExp(key))
+          }
+          if (name === 'open_url')
+            for (const url of ['nonsense', 'file:///etc/passwd', 'https://'])
+              await reject(name, { ...args, url }, /http/)
+          if (name === 'click_element')
+            await reject(name, { ...args, selector: '' }, /empty/)
+          if (name === 'click_point')
+            for (const at of [{ x: -5 }, { x: 1280 }, { y: 800 }, { y: 0.5 }])
+              await reject(name, { ...args, ...at })
+          if (name === 'type_text')
+{
+            await reject(name, { ...args, text: 'x'.repeat(131000) }, /128 KiB/)
+            await reject(name, { ...args, text: 'hi \ud83d' }, /broken/)
+          }
           if (s.properties.index) await reject(name, { ...args, index: -1 })
           if (name === 'press_key') await reject(name, { ...args, key: 'F12' })
           if (name === 'fill_form') {
+            await reject(name, { ...args, fields: [] }, /1 to 50/)
+            await reject(name, { ...args, fields: Array(51).fill(fields[0]) })
+            await reject(
+              name,
+              { ...args, fields: [fields[0], { selector: 'input' }] },
+              /Missing fields\[1\].text/,
+            )
+            await reject(
+              name,
+              {
+                ...args,
+                fields: [fields[0], { ...fields[0], text: 'x'.repeat(140000) }],
+              },
+              /128 KiB/,
+            )
             await reject(name, {
               ...args,
               fields: [...fields, { ...fields[0], unknown: true }],
@@ -213,10 +290,41 @@ test(
           assert.ok(!r.isError, JSON.stringify(r))
           assert.ok(calls.slice(before).includes(op as string))
           assert.doesNotMatch(r.content[0].text, /operations|slot|purpose/)
+          if (!['fill_form', 'run_workflow', 'get_status'].includes(name))
+            assert.deepEqual(sent, { ...args, epoch: 'e' })
           if (name === 'capture_screenshot')
             assert.equal(r.content[1].type, 'image')
+          // Accepted under its old name too, with the same arguments, but never listed.
+          assert.ok(!names.includes(legacy[name]))
+          const again = calls.length
+          const old = await call(legacy[name], args)
+          assert.ok(!old.isError, JSON.stringify(old))
+          assert.ok(calls.slice(again).includes(op as string))
+          await reject(legacy[name], { ...args, unknown: true })
         }
         if (expected === all) {
+          // Bounds hold on what the client receives, not only in the helpers.
+          reply = { tree: 'x'.repeat(40000) }
+          const long = await call('run_workflow', valid('run_workflow'))
+          assert.match(long.content[0].text, /\[truncated\]$/)
+          assert.ok(Buffer.byteLength(long.content[0].text) <= 16384)
+          const page = await call('inspect_page', {})
+          assert.ok(Buffer.byteLength(page.content[0].text) <= 16384)
+          const failed = await call('run_workflow', {
+            source: 'error(string.rep("x", 40000))',
+          })
+          assert.ok(failed.isError)
+          assert.ok(Buffer.byteLength(failed.content[0].text) <= 16384)
+          reply = { image: 'x'.repeat(1048577) }
+          const shot = await call(
+            'capture_screenshot',
+            valid('capture_screenshot'),
+          )
+          assert.match(shot.content[0].text, /exceeds 1 MiB/)
+          reply = { effect: 'none' }
+          const click = await call('click_element', valid('click_element'))
+          assert.equal(JSON.parse(click.content[0].text).effect, 'none')
+          reply = {}
           const [socket] = ws.clients
           ops = ['inspect']
           delayStatus = true
@@ -250,6 +358,14 @@ test(
             ['get_status', 'inspect_page', 'hand_off'],
           )
           delayStatus = false
+          // A silent service must not hold up discovery.
+          const [current] = ws.clients
+          silent = true
+          current.close()
+          await once(current, 'close')
+          assert.equal((await rpc('server/discover')).resultType, 'complete')
+          silent = false
+          for (const s of ws.clients) s.terminate()
         }
       } finally {
         child.stdin.end()
@@ -297,6 +413,15 @@ test('filters fail closed and large results stay bounded', () => {
       (t) => t.name === 'run_workflow',
     ),
   )
+  for (const name of ['browser_status', 'get_status,typo'])
+    assert.throws(() => catalog(operations, true, scope('', name)), /Unknown/)
+  assert.deepEqual(
+    catalog(operations, true, scope('', 'get_status, inspect_page')).tools.map(
+      (t) => t.name,
+    ),
+    ['get_status', 'inspect_page'],
+  )
+  assert.equal(catalog(operations, true, scope('', '')).tools.length, 0)
   const tabs = [
     { host: 'a', active: true },
     { host: 'b', active: false },
@@ -318,6 +443,96 @@ test('filters fail closed and large results stay bounded', () => {
   assert.ok(result.truncated)
   assert.equal(result.last.next, 't')
   assert.ok(Buffer.byteLength(limit(tree)) <= 16384)
+  assert.doesNotMatch(limit('é' + tree), /\uFFFD/)
+
+  // Every line is reachable once and whole, from a driver that pages and one
+  // that does not, and a line larger than a page never stalls the reader.
+  const lines = Array.from({ length: 900 }, (_, i) => `@e${i} button "é ${i}"\n`)
+  lines[300] = '@e300 textbox "' + '😀'.repeat(9000) + '"\n'
+  for (const pages of [true, false]) {
+    let read = ''
+    let offset: number | undefined = 0
+    let parts = 0
+    while (offset !== undefined) {
+      assert.ok(++parts < 20)
+      const [part] = content(
+        {
+          mode: 'agent',
+          busy: false,
+          epoch: 'e',
+          last: { next: 't' },
+          operations,
+          engine: 'test',
+          tree: lines.slice(pages ? offset : 0).join(''),
+          ...(pages ? { offset } : {}),
+        },
+        offset,
+      )
+      assert.ok(Buffer.byteLength(part.text!) <= 16384)
+      const r = JSON.parse(part.text!)
+      assert.equal(!!r.truncated, r.nextOffset !== undefined)
+      assert.ok(r.nextOffset === undefined || r.nextOffset > offset)
+      read += r.tree.endsWith('\n') ? r.tree : r.tree + '\n'
+      offset = r.nextOffset
+    }
+    assert.deepEqual(
+      read.match(/^@e\d+/gm),
+      lines.map((l) => l.split(' ')[0]),
+    )
+  }
+  const many = content({
+    mode: 'agent',
+    busy: false,
+    epoch: 'e',
+    last: { next: 't' },
+    operations,
+    engine: 'test',
+    tabs: Array.from({ length: 900 }, () => ({
+      host: 'h'.repeat(250),
+      active: false,
+    })),
+    tree: lines.slice(301).join(''),
+  })[0].text!
+  assert.ok(Buffer.byteLength(many) <= 16384)
+  assert.ok(JSON.parse(many).truncated)
+  assert.ok(JSON.parse(many).tabs.length > 5)
+  // Missing tabs are flagged without sending the reader to an empty page.
+  const tabsOnly = JSON.parse(
+    content({
+      mode: 'agent',
+      busy: false,
+      epoch: 'e',
+      last: { next: 't' },
+      operations,
+      engine: 'test',
+      tabs: Array(900).fill({ host: 'h'.repeat(250), active: false }),
+      tree: 'ok\n',
+    })[0].text!,
+  )
+  assert.ok(tabsOnly.truncated)
+  assert.equal(tabsOnly.nextOffset, undefined)
+  // Tabs never crowd out the page.
+  assert.ok(JSON.parse(many).tree.length > 8000)
+  // A driver may stop before the adapter's own limit.
+  const short = content(
+    {
+      mode: 'agent',
+      busy: false,
+      epoch: 'e',
+      last: { next: 't' },
+      operations,
+      engine: 'test',
+      tree: 'a\nb\n',
+      truncated: true,
+      offset: 5,
+    },
+    5,
+  )[0].text!
+  assert.equal(JSON.parse(short).nextOffset, 7)
+  assert.match(
+    invalid({ type: 'string', enum: ['Tab', 'Enter'] }, 'Control+A', 'key')!,
+    /key must be one of Tab, Enter/,
+  )
 })
 
 test(
@@ -330,11 +545,18 @@ test(
     const uploads = home + '/uploads'
     mkdirSync(uploads)
     writeFileSync(uploads + '/sample.txt', 'fixture')
-    const site = createServer((_, res) =>
+    const rows = Array.from(
+      { length: 300 },
+      (_, i) =>
+        `<tr><td><a href="/i/${i}">Invoice ${i}</a></td><td><button onclick="document.title='gone ${i}'">Delete ${i}</button></td></tr>`,
+    ).join('')
+    const site = createServer((req, res) =>
       res
         .writeHead(200, { 'Content-Type': 'text/html' })
         .end(
-          '<input id="name"><input type=file><button>OK</button><a target=_blank href="/other">Open</a>',
+          req.url === '/labels'
+            ? '<title>Failed</title><p>Failed</p><ul aria-label="Sold out"><li>Sold out</li><li>In stock</li></ul><section aria-label="Done"><div>Status: <b>Done</b></div></section><button><span>Pay</span></button>'
+            : req.url === '/dense' ? `<table>${rows}</table>` : '<input id="name"><input type=file><button>OK</button><a target=_blank href="/other">Open</a>',
         ),
     ).listen(0, '127.0.0.1')
     let cleanup: (() => Promise<void>) | undefined
@@ -408,6 +630,65 @@ test(
     await act('switch_tab', { index: 0 })
     await act('close_tab')
     await act('go_back')
+
+    // Every control on a dense page is reachable, and its reference works.
+    await act('open_url', { url: url + '/dense' })
+    const found = new Set<string>()
+    let offset: number | undefined = 0
+    let pages = 0
+    while (offset !== undefined) {
+      await use('inspect_page', { offset })
+      for (const [, name] of state.tree.matchAll(/ (?:button|link) "([^"]+)"/g))
+        found.add(name)
+      offset = state.nextOffset
+      assert.ok(++pages < 20)
+    }
+    assert.equal(found.size, 600)
+    console.log(`600 controls read in ${pages} inspections`)
+    await use('click_element', {
+      selector: state.tree.match(/(@e\d+) button "Delete 299"/)[1],
+      epoch: state.epoch,
+      ticket: state.last.next,
+    })
+    // A workflow can read past the first 30,000 characters too.
+    const late = await rpc('tools/call', {
+      name: 'run_workflow',
+      arguments: {
+        source: `
+          local line, seen = 0, 0
+          while true do
+            local tree = browser("inspect", line)
+            if tree == "" then return tostring(seen) end
+            for _ in string.gmatch(tree, "\\n") do line = line + 1 end
+            for _ in string.gmatch(tree, ' button "Delete') do seen = seen + 1 end
+          end`,
+      },
+    })
+    assert.equal(late.content[0].text, '300')
+    // Workflows skip the adapter's checks, so the driver refuses a bad URL itself.
+    const address = await rpc('tools/call', {
+      name: 'run_workflow',
+      arguments: { source: 'browser("inspect"); return browser("goto", "nope")' },
+    })
+    assert.match(address.content[0].text, /Invalid URL. Nothing reached/)
+    // Text is dropped only where a control's own name repeats it.
+    await act('open_url', { url: url + '/labels' })
+    await use('inspect_page')
+    for (const text of ['Failed', 'Sold out', 'In stock', 'Done'])
+      assert.ok(state.tree.includes(`StaticText "${text}"`), state.tree)
+    assert.match(state.tree, /button "Pay"/)
+    assert.ok(!state.tree.includes('StaticText "Pay"'))
+    // Refused by the driver before acting, so never reported as uncertain.
+    await use('inspect_page')
+    const bad = await rpc('tools/call', {
+      name: 'click_element',
+      arguments: {
+        selector: '##',
+        epoch: state.epoch,
+        ticket: state.last.next,
+      },
+    })
+    assert.match(bad.content[0].text, /Invalid selector. Nothing reached/)
     await use('run_workflow')
     await use('inspect_page')
     await use('hand_off', { epoch: state.epoch })

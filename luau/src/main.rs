@@ -60,7 +60,12 @@ impl Agent {
             ensure!(arg.len() <= 16384, "Argument too large");
         }
         let request = match op {
-            "inspect" => json!({"op":op}),
+            "inspect" => match a {
+                Some(line) => {
+                    json!({"op":op,"offset":line.parse::<u32>().context("Line must be a whole number")?})
+                }
+                None => json!({"op":op}),
+            },
             "goto" => json!({"op":op,"url":a.context("Missing URL")?}),
             "click" => json!({"op":op,"selector":a.context("Missing selector")?}),
             "fill" | "select" => {

@@ -1,9 +1,10 @@
-import { catalog, scope, content, limit } from './tools.js'
+import { catalog, scope, content, invalid, limit } from './tools.js'
 import { eventChannel } from './events.js'
 import type { Action, Result } from './protocol.js'
 import { executable } from './relay.js'
 import { WebSocket, WebSocketServer } from 'ws'
 import { createInterface } from 'node:readline'
+import { setTimeout } from 'node:timers/promises'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
@@ -61,17 +62,6 @@ export async function client(
 }
 
 type Field = { selector: string; text: string; op?: 'fill' | 'select' }
-const isFields = (v: unknown): v is Field[] =>
-  Array.isArray(v) &&
-  v.length > 0 &&
-  v.length <= 50 &&
-  v.every(
-    (f) =>
-      typeof f?.selector === 'string' &&
-      typeof f.text === 'string' &&
-      [undefined, 'fill', 'select'].includes(f.op) &&
-      Object.keys(f).every((k) => ['selector', 'text', 'op'].includes(k)),
-  )
 // Each field stays its own relay action with its own one-use ticket and receipt;
 // only the model round trips between them go away.
 export async function form(
@@ -92,7 +82,7 @@ export async function form(
       })
     } catch (e) {
       throw Error(
-        `Field ${i + 1} of ${fields.length} failed; the ${i} before it were filled. ` +
+        `Field ${i + 1} of ${fields.length} failed; the ${i} before it were filled. This field: ` +
           (e instanceof Error ? e.message : ''),
       )
     }
@@ -156,7 +146,7 @@ export async function mcp(path: string, query = '') {
   const out = (msg: object) => {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
   }
-  const events = eventChannel(out)
+  const events = eventChannel(out, () => listing.instructions)
   const subscribe = async (connection: Awaited<ReturnType<typeof client>>) => {
     const state = await connection.call({ op: 'status', watch: true })
     if ((state.protocol ?? 1) !== 1) {
@@ -217,6 +207,12 @@ export async function mcp(path: string, query = '') {
         continue
       }
       if (req?.id == null) continue
+      // Discovery still answers while the service is down or silent.
+      if (req.method === 'server/discover')
+        await Promise.race([
+          ensureConnection().catch(() => {}),
+          setTimeout(1000, undefined, { ref: false }),
+        ])
       if (events.handle(req) !== false) continue
       const { id, method, params } = req
       if (method === 'tools/list' || method === 'initialize') {
@@ -249,12 +245,18 @@ export async function mcp(path: string, query = '') {
           },
         })
       else if (method === 'tools/call') {
+        // Installed Job Harness 0.8.0 and earlier still call browser_<op>, the names
+        // before the rename. Resolve one to a tool this caller already has, unlisted.
+        const legacy = listing.available.find(
+          (t) => 'browser_' + t.op === params?.name,
+        )
+        const call = legacy ? { ...params, name: legacy.schema.name } : params
         // A run can park in handoff, so like a waiting handoff it must not hold up
         // the requests behind it.
-        const task = callTool(id, params)
+        const task = callTool(id, call)
         if (
-          params?.name !== 'run_workflow' &&
-          (params?.name !== 'hand_off' || params?.arguments?.wait !== true)
+          call?.name !== 'run_workflow' &&
+          (call?.name !== 'hand_off' || call?.arguments?.wait !== true)
         )
           await task
       } else out({ id, error: { code: -32601, message: 'Method not found' } })
@@ -277,32 +279,25 @@ export async function mcp(path: string, query = '') {
         const tool = listing.available.find(
           (t) => t.schema.name === params?.name,
         )
-        if (!tool || !args || typeof args !== 'object' || Array.isArray(args))
-          throw Error('Invalid tool or arguments')
-        const { properties, required } = tool.schema.inputSchema
+        if (!tool) throw Error('Unknown tool. Refresh tools/list.')
+        const problem = invalid(tool.schema.inputSchema, args)
+        if (problem) throw Error(problem + '. Nothing was sent.')
         if (
-          required.some((k) => !Object.hasOwn(args, k)) ||
-          Object.entries(args).some(([key, value]) => {
-            if (!Object.hasOwn(properties, key)) return true
-            const rule = properties[key]
-            if (rule.type === 'integer')
-              return (
-                !Number.isSafeInteger(value) ||
-                (rule.minimum !== undefined && (value as number) < rule.minimum)
-              )
-            if (rule.type === 'array')
-              return (
-                !isFields(value) ||
-                value.some((f) => !listing.modes.includes(f.op ?? 'fill'))
-              )
-            return (
-              typeof value !== rule.type ||
-              (rule.enum && !rule.enum.includes(value as string))
-            )
-          })
+          tool.op === 'goto' &&
+          !/^https?:$/.test(URL.parse(args.url as string)?.protocol ?? '')
         )
-          throw Error('Invalid tool or arguments')
+          throw Error('url must be a full http or https URL. Nothing was sent.')
         if (tool.op === 'run') checkSource(args.source as string)
+        // The service drops a connection that sends more than 128 KiB. Check every
+        // field first so a late one cannot fail after earlier edits.
+        else
+          for (const field of (args.fields as Field[]) ?? [{}])
+            if (
+              Buffer.byteLength(
+                JSON.stringify({ ...args, fields: undefined, ...field }),
+              ) > 130000
+            )
+              throw Error('Arguments exceed 128 KiB. Nothing was sent.')
         return tool.op
       }
       let op = validate()
@@ -350,7 +345,13 @@ export async function mcp(path: string, query = '') {
               epoch,
               ...(op === 'handoff' ? { acpSession } : {}),
             })
-      out({ id, result: { resultType: 'complete', content: content(data) } })
+      out({
+        id,
+        result: {
+          resultType: 'complete',
+          content: content(data, args.offset as number),
+        },
+      })
     } catch (e) {
       out({
         id,

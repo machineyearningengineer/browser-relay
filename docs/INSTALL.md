@@ -2,7 +2,32 @@
 
 Install Chrome or Chromium. For a custom location, set `BROWSER_RELAY_FULL` to the executable. The optional headless shell uses `BROWSER_RELAY_SHELL`.
 
+## From a checkout
+
+Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install, and later update, from a checkout with one command:
+
+```sh
+git clone https://github.com/machineyearningengineer/browser-relay
+cd browser-relay
+npm run install-local
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+A checkout install uses the Node on your PATH. A service started by `browser-relay up` gets a short PATH, so if Node lives somewhere else, such as Homebrew's `/opt/homebrew/bin`, run `NODE_PLATFORM=host npm run install-local` instead to bundle the pinned Node runtime.
+
+The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions stay and are listed. Remove one only when no other link or running process uses it. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reuses the installed version without rebuilding. Uncommitted changes install as a separate `-dirty-<time>` version.
+
+After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them. A `serve` run by systemd or launchd switches to the new version by itself once idle: agent control, no action in flight and nobody connected but watchers. It exits with status 75 and its service manager starts it again, so it must restart on failure. A browser paused for a person keeps running. Restart other sessions yourself; a restart loses open tabs. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
+
+Update Job Harness before Relay. Relay renamed its MCP tools, so `browser_handoff` is now `hand_off` and `browser_status` is `get_status`. The CAPTCHA guard in `jh browser mcp` knows the new names only from the first Job Harness release after 0.8.0; an older one lets a verification handoff under the new name through and pauses the browser. Relay still accepts the old names on `tools/call` without listing them, so an older Job Harness keeps working until it is updated.
+
+The installer deletes nothing. It refuses a `BROWSER_RELAY_HOME` that holds anything but `versions`, `current` and `previous`, such as a checkout, and a `browser-relay` link in `BIN_DIR` that another install made. After switching it runs `browser-relay --version`, and puts the earlier version back if that fails. An install from before `versions/` (`~/.local/share/browser-relay` holding `dist/` directly) is refused: move it away or remove it, remove `~/.local/bin/browser-relay` if it points into it, then install again. Sessions in `~/.browser-relay` are not affected.
+
+The browser binaries stay separate. The installed runtime holds only production dependencies.
+
 ## From a release
+
+No release has been published yet, so the script and formula below are not available. Until the first release, install from a checkout as above.
 
 A release archive bundles Node, so a machine needs neither Node nor Rust. On macOS or Linux, x64 or arm64:
 
@@ -24,7 +49,7 @@ Homebrew owns that copy. The install script refuses to replace a `browser-relay`
 
 ## Run it as a service
 
-`browser-relay up` runs the `default` session as a user service and adds it to your agents. On macOS it is a launchd agent; on Linux, a systemd user unit. The service runs the `browser-relay` link on your PATH, so it follows updates. It restarts if it stops with an error, which includes the idle switch to a newer install described below. Run `up` again at any time. It changes nothing that is already set up, and it does not restart a running service. Add `--session NAME` for another Identity. Names use letters, digits, `-` and `_`, and never `__`.
+`browser-relay up` runs the `default` session as a user service and adds it to your agents. On macOS it is a launchd agent; on Linux, a systemd user unit. The service runs the `browser-relay` link on your PATH, so it follows updates. It restarts if it stops with an error, which includes the idle switch to a newer install described under [From a checkout](#from-a-checkout). Run `up` again at any time. It changes nothing that is already set up, and it does not restart a running service. Add `--session NAME` for another Identity. Names use letters, digits, `-` and `_`, and never `__`.
 
 `up` adds an MCP server called `browser` (or `browser-NAME`) to Claude Code and Codex when their commands are on PATH, and to Cursor when `~/.cursor` exists. It never replaces an entry that already exists. If it finds no agent, it prints the entry to add yourself.
 
@@ -32,25 +57,13 @@ Homebrew owns that copy. The install script refuses to replace a `browser-relay`
 
 `browser-relay doctor` checks Node, the browser, session folder permissions, profiles, the service and Tailscale, and exits with status 1 when something needs fixing. On a Linux server without a desktop login, run `sudo loginctl enable-linger $USER` once so the service keeps running after you log out.
 
-## From a checkout
+## Try a session
 
-Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install, and later update, from a checkout with one command:
+Start a session in one terminal:
 
 ```sh
-git clone https://github.com/machineyearningengineer/browser-relay
-cd browser-relay
-npm run install-local
-export PATH="$HOME/.local/bin:$PATH"
 browser-relay serve --session demo
 ```
-
-The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions stay and are listed. Remove one only when no other link or running process uses it. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reuses the installed version without rebuilding. Uncommitted changes install as a separate `-dirty-<time>` version.
-
-After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them. A `serve` run by systemd or launchd switches to the new version by itself once idle: agent control, no action in flight and nobody connected but watchers. It exits with status 75 and its service manager starts it again, so it must restart on failure. A browser paused for a person keeps running. Restart other sessions yourself; a restart loses open tabs. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
-
-The installer deletes nothing. It refuses a `BROWSER_RELAY_HOME` that holds anything but `versions`, `current` and `previous`, such as a checkout, and a `browser-relay` link in `BIN_DIR` that another install made. After switching it runs `browser-relay --version`, and puts the earlier version back if that fails. An install from before `versions/` (`~/.local/share/browser-relay` holding `dist/` directly) is refused: move it away or remove it, remove `~/.local/bin/browser-relay` if it points into it, then install again. Sessions in `~/.browser-relay` are not affected.
-
-The browser binaries stay separate. The installed runtime holds only production dependencies.
 
 Leave the server running. In a second terminal run `browser-relay view --session demo`. Click the stream once to take control, then use the hostname to navigate. Choose **Return control** when finished. The [handoff guide](HANDOFF.md) covers manual, assisted and automatic modes. The server keeps a private profile under `~/.browser-relay/demo`. Use a different name for each independent session.
 
