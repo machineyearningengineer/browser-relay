@@ -106,8 +106,9 @@ test(
       arguments: { epoch, purpose: 'private text' },
     })
     assert.equal((await rpc.next()).result.isError, true)
+    // By the name from before the rename: a waiting handoff parks under either.
     rpc.send(6, 'tools/call', {
-      name: 'hand_off',
+      name: 'browser_handoff',
       arguments: { epoch, wait: true, purpose: 'question' },
     }, { 'org.job-harness/acp-session': acpSession })
     const records: string[] = []
