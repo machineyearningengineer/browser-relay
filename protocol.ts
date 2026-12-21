@@ -45,7 +45,8 @@ export type Action = {
   [key: string]: unknown
 }
 export type DriverAction =
-  | { op: 'inspect' | 'screenshot' | 'back' | 'device_approval' }
+  | { op: 'inspect'; offset?: number }
+  | { op: 'screenshot' | 'back' | 'device_approval' }
   | { op: 'check_resume'; final?: boolean }
   | { op: 'tab' | 'close'; index: number }
   | { op: 'goto'; url: string }
