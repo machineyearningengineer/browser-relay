@@ -44,7 +44,7 @@ jobs:
           PROFILE=debug npm run package -- "$RUNNER_TEMP/relay"
           export BROWSER_RELAY_FULL="$(realpath bin/chrome)"
           cd "$RUNNER_TEMP/relay"
-          HOME="$(mktemp -d)" node --input-type=module <<'JS'
+          HOME="$(mktemp -d)" BROWSER_RELAY_TEST_PROFILE=1 node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
           import { mkdirSync } from 'node:fs'
           import { serve } from './dist/relay.js'
