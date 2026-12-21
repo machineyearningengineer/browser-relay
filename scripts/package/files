@@ -14,6 +14,8 @@ dist/cli.js
 dist/cli.d.ts
 dist/client.js
 dist/client.d.ts
+dist/devices.js
+dist/devices.d.ts
 dist/direct.js
 dist/direct.d.ts
 dist/events.js

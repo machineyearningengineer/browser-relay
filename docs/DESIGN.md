@@ -16,7 +16,7 @@ The browser host owns the session. Pairing identifies a viewer, a socket determi
 
 [Latch](https://github.com/machineyearningengineer/latch) separates operator access from agent capabilities, checks grants again after a pause and propagates revocation to live streams. The SDK keeps a workflow bound to one epoch. A stale read fails even after control returns. Run trusted code beside the agent. A host that accepts untrusted code must separately isolate it and bound CPU, memory, time and calls. The SDK step limit and abort signal only govern browser access. Aborting cannot undo an admitted action.
 
-Prefer a local Unix socket for agents on the host. The existing SSH forwards carry WebSocket messages. They do not run a terminal. For an optional hosted route, use a host-initiated authenticated connection with independent control and media streams. Keep ordered control reliable and drop superseded pictures. A new network route must pair independently of network membership, propagate revocation, and fail closed without falling back to a different browser. This hosted route is a design recommendation.
+Prefer a local Unix socket for agents on the host. The existing SSH forwards carry WebSocket messages. They do not run a terminal. A hosted route is not built and nothing in Relay connects to one. If one is built, use a host-initiated authenticated connection with independent control and media streams. Keep ordered control reliable and drop superseded pictures. A new network route must pair independently of network membership, propagate revocation, and fail closed without falling back to a different browser.
 
 ## Resume a session
 

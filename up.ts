@@ -16,10 +16,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { browsers, inspect, validName } from './layout.js'
+import { pairOrigin } from './devices.js'
 
 export type Host = {
   home: string
@@ -31,7 +32,10 @@ export type Host = {
   run: (
     command: string,
     args: string[],
+    options?: { timeout?: number },
   ) => { status: number | null; stdout: string; stderr?: string }
+  // Whether nothing listens on this loopback port. Absent: assume free.
+  free?: (port: number) => boolean
   which: (command: string) => string | undefined
   log: (line: string) => void
 }
@@ -44,10 +48,12 @@ export function localHost(): Host {
     // Set by the installed launcher: the link on PATH, not the version behind it.
     command: process.env.BROWSER_RELAY_BIN || process.argv[1],
     env: process.env,
-    run: (command, args) => {
+    run: (command, args, options) => {
       const result = spawnSync(command, args, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: options?.timeout,
+        killSignal: 'SIGKILL',
       })
       return {
         status: result.status,
@@ -65,6 +71,15 @@ export function localHost(): Host {
       }
     },
     log: (line) => console.log(line),
+    free: (port) =>
+      spawnSync(
+        process.execPath,
+        [
+          '-e',
+          `require('net').createServer().once('error',()=>process.exit(1)).listen(${port},'127.0.0.1',function(){this.close()})`,
+        ],
+        { stdio: 'ignore', timeout: 5000 },
+      ).status === 0,
   }
 }
 
@@ -99,10 +114,7 @@ export function service(host: Host, session: string) {
   if (host.platform === 'darwin') {
     const label = 'io.github.machineyearningengineer.browser-relay.' + session
     const xml = (s: string) =>
-      s
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
+      s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
     const strings = (list: string[]) =>
       list.map((s) => `    <string>${xml(s)}</string>`).join('\n')
     return {
@@ -144,7 +156,10 @@ ${Object.entries(env)
   // systemd: quote every word, and double % so specifiers never expand, and $
   // in ExecStart so variables never expand.
   const quote = (s: string, exec = false) => {
-    const q = s.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%')
+    const q = s
+      .replaceAll('\\', '\\\\')
+      .replaceAll('"', '\\"')
+      .replaceAll('%', '%%')
     return '"' + (exec ? q.replaceAll('$', '$$$$') : q) + '"'
   }
   const name = 'browser-relay-' + session + '.service'
@@ -154,6 +169,8 @@ ${Object.entries(env)
     name,
     path: join(config, 'systemd', 'user', name),
     // Exit 75 (idle switch to a newer install) is a failure, so systemd restarts it.
+    // KillMode=mixed signals only serve on stop: it closes the browser itself, so
+    // the profile keeps its cookies; anything left after it exits is killed.
     text: `# ${MADE}
 [Unit]
 Description=Browser Relay session ${session}
@@ -165,6 +182,7 @@ ${Object.entries(env)
   .join('\n')}
 Restart=on-failure
 RestartSec=2
+KillMode=mixed
 
 [Install]
 WantedBy=default.target
@@ -174,7 +192,12 @@ WantedBy=default.target
 
 // Write beside path under a name no one else uses, then rename over it. With
 // `expect`, give up if path no longer holds that text (undefined: absent).
-function writeAtomic(path: string, text: string, mode: number, expect?: string | null) {
+function writeAtomic(
+  path: string,
+  text: string,
+  mode: number,
+  expect?: string | null,
+) {
   mkdirSync(dirname(path), { recursive: true })
   const temp = `${path}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`
   writeFileSync(temp, text, { mode, flag: 'wx' })
@@ -241,7 +264,8 @@ function foreignDirs(host: Host, shown: string) {
     XDG_RUNTIME_DIR: '/run/user/' + host.uid,
   }
   for (const line of shown.split('\n')) {
-    const match = /^(XDG_(?:CONFIG|CACHE|DATA|STATE)_HOME|XDG_RUNTIME_DIR)=(.*)$/.exec(line)
+    const match =
+      /^(XDG_(?:CONFIG|CACHE|DATA|STATE)_HOME|XDG_RUNTIME_DIR)=(.*)$/.exec(line)
     if (!match) continue
     const [, key, path] = match
     let usable = false
@@ -273,14 +297,45 @@ export function up(host: Host, session: string) {
   const unit = service(host, session)
   const old = ours(unit.path)
   const changed = old !== unit.text
+  const systemctl = systemd(host)
   if (unit.kind === 'systemd') {
-    const systemctl = systemd(host)
     const shown = host.which('systemctl') && systemctl('show-environment')
     if (!shown || shown.status !== 0)
       throw Error(
         'No systemd user session. On a server run: sudo loginctl enable-linger $USER, then log in again. Or run browser-relay serve yourself.',
       )
-    for (const problem of foreignDirs(host, shown.stdout)) host.log('Warning: ' + problem)
+    for (const problem of foreignDirs(host, shown.stdout))
+      host.log('Warning: ' + problem)
+  }
+  const viewer = phone(host, session)
+  try {
+    start(host, unit, old, changed, systemctl)
+  } catch (e) {
+    // Leave nothing published for a service that did not start.
+    unpublish(host, session)
+    throw e
+  }
+  if (viewer.changed && viewer.running)
+    host.log(
+      'The phone viewer starts after browser-relay down, then up (closes open tabs)',
+    )
+  if (viewer.origin)
+    host.log(
+      `Phone viewer: ${viewer.origin}. Pair a device with: browser-relay pair` +
+        (session === 'default' ? '' : ' --session ' + session),
+    )
+  agents(host, session)
+  return viewer.origin
+}
+
+function start(
+  host: Host,
+  unit: ReturnType<typeof service>,
+  old: string | undefined,
+  changed: boolean,
+  systemctl: ReturnType<typeof systemd>,
+) {
+  if (unit.kind === 'systemd') {
     if (changed) {
       if (!writeAtomic(unit.path, unit.text, 0o644, old))
         throw Error(`${unit.path} changed while up ran; run up again`)
@@ -313,12 +368,258 @@ export function up(host: Host, session: string) {
       )
     else {
       // Loaded is not running: kickstart without -k starts it only if stopped.
-      if (host.run('launchctl', ['kickstart', domain + '/' + unit.name]).status !== 0)
+      if (
+        host.run('launchctl', ['kickstart', domain + '/' + unit.name])
+          .status !== 0
+      )
         throw Error('Could not start ' + unit.name)
       host.log(`Service ${unit.name} unchanged, running`)
     }
   }
-  agents(host, session)
+}
+
+// The tailnet name, when Tailscale is installed and connected.
+function tailnet(host: Host) {
+  if (!host.which('tailscale')) return { installed: false }
+  try {
+    const status = JSON.parse(
+      host.run('tailscale', ['status', '--json']).stdout || '{}',
+    )
+    const dns = String(status.Self?.DNSName || '').replace(/\.$/, '')
+    if (status.BackendState === 'Running' && dns)
+      return { installed: true, dns }
+  } catch {}
+  return { installed: true }
+}
+
+const LOOPBACK =
+  'Phone viewer: loopback only. For a phone, install Tailscale, enable HTTPS certificates in its admin console, then run up again'
+
+// What Tailscale Serve publishes at https://DNS/, by path.
+function served(host: Host, dns: string) {
+  const status = host.run('tailscale', ['serve', 'status', '--json'])
+  if (status.status !== 0) return undefined
+  try {
+    const web = JSON.parse(status.stdout || '{}').Web ?? {}
+    return (web[dns + ':443']?.Handlers ?? {}) as Record<
+      string,
+      { Proxy?: string }
+    >
+  } catch {
+    return undefined
+  }
+}
+
+type View = { origin?: string; port?: number; served?: boolean }
+
+function viewFile(host: Host, session: string) {
+  return join(host.home, '.browser-relay', session, 'view.json')
+}
+
+function readView(host: Host, session: string): View {
+  try {
+    const view = JSON.parse(read(viewFile(host, session)) ?? '')
+    return view && typeof view === 'object' ? view : {}
+  } catch {
+    return {}
+  }
+}
+
+// The loopback port: the one kept in view.json, else one from the session's
+// name. Never one another session records, nor one something else listens on.
+function viewPort(host: Host, session: string, kept: View, running: boolean) {
+  const taken = new Set<number>()
+  const base = join(host.home, '.browser-relay')
+  if (existsSync(base))
+    for (const d of readdirSync(base, { withFileTypes: true }))
+      if (d.isDirectory() && d.name !== session) {
+        const port = readView(host, d.name).port
+        if (port) taken.add(port)
+      }
+  const valid = (p: unknown): p is number =>
+    Number.isInteger(p) && (p as number) > 1023 && (p as number) < 65536
+  const first = valid(kept.port)
+    ? kept.port
+    : 41000 +
+      (createHash('sha256').update(session).digest().readUInt16BE(0) % 1000)
+  for (let i = 0; i < 1000; i++) {
+    const port = i === 0 ? first : 41000 + ((first - 41000 + i + 1000) % 1000)
+    if (taken.has(port)) continue
+    // A running service may already listen on its own port.
+    if (running && port === kept.port) return port
+    if (!host.free || host.free(port)) return port
+  }
+  throw Error('No free loopback port for the phone viewer in 41000-41999')
+}
+
+const SERVE_TIMEOUT = 20_000
+
+// The phone viewer: serve runs it on a loopback port when view.json names an
+// HTTPS origin. Tailscale Serve gives one on the tailnet; BROWSER_RELAY_PAIR_ORIGIN
+// names another, such as a proxy of your own or a test origin. On every path
+// that publishes nothing, view.json goes, so no old origin outlives its route.
+function phone(
+  host: Host,
+  session: string,
+): { origin?: string; changed?: boolean; running?: boolean } {
+  const dir = join(host.home, '.browser-relay', session)
+  const file = viewFile(host, session)
+  let before = read(file)
+  const kept = readView(host, session)
+  const unit = service(host, session)
+  const running =
+    unit.kind === 'systemd'
+      ? systemd(host)('is-active', '--quiet', unit.name).status === 0
+      : host.run('launchctl', ['print', 'gui/' + host.uid + '/' + unit.name])
+          .status === 0
+  const none = (line: string) => {
+    host.log(line)
+    if (before !== undefined) rmSync(file, { force: true })
+    return {}
+  }
+  let port: number
+  let origin: string
+  let published = false
+  // A custom origin, given now or by an earlier up, is the user's own route.
+  const custom =
+    host.env.BROWSER_RELAY_PAIR_ORIGIN || (!kept.served && kept.origin)
+  if (custom) {
+    origin = pairOrigin(dir, custom)
+    if (kept.served) {
+      // Moving off Tailscale: take back what up published there.
+      unpublish(host, session)
+      before = read(file)
+    }
+    port = viewPort(host, session, kept, running)
+    host.log(`Phone viewer: forward ${origin} to http://127.0.0.1:${port}`)
+  } else {
+    const net = tailnet(host)
+    if (!net.dns)
+      return none(
+        net.installed
+          ? 'Phone viewer: Tailscale is not connected. Run tailscale up, then up again'
+          : LOOPBACK,
+      )
+    const handlers = served(host, net.dns)
+    if (!handlers)
+      return none(
+        'Phone viewer: could not read tailscale serve status. Enable HTTPS certificates for the tailnet, then run up again',
+      )
+    // Our own route stays ours; otherwise never replace what someone else published.
+    const ownPort =
+      kept.port && handlers['/']?.Proxy === 'http://127.0.0.1:' + kept.port
+        ? kept.port
+        : undefined
+    port = ownPort ?? viewPort(host, session, kept, running)
+    const proxy = 'http://127.0.0.1:' + port
+    if (Object.values(handlers).some((h) => h.Proxy !== proxy))
+      return none(
+        `Phone viewer: Tailscale Serve already publishes something else at https://${net.dns}; left as is. Set BROWSER_RELAY_PAIR_ORIGIN to another HTTPS origin that forwards to ${proxy}`,
+      )
+    if (!handlers['/']) {
+      // Tailscale reads its status and changes it in separate steps, so a
+      // change made by someone else in between cannot be ruled out.
+      const result = host.run(
+        'tailscale',
+        ['serve', '--bg', '--https=443', proxy],
+        {
+          timeout: SERVE_TIMEOUT,
+        },
+      )
+      if (result.status !== 0) {
+        const said = (result.stdout + '\n' + (result.stderr ?? '')).trim()
+        return none(
+          (result.status === null
+            ? 'Phone viewer: tailscale serve did not finish.'
+            : 'Phone viewer: tailscale serve failed.') +
+            ' Enable HTTPS certificates in the Tailscale admin console, then run up again' +
+            (said ? '. It said: ' + said : ''),
+        )
+      }
+      published = true
+      const now = served(host, net.dns)
+      if (now?.['/']?.Proxy !== proxy || Object.keys(now).length !== 1) {
+        host.log(
+          `Phone viewer: Tailscale Serve at https://${net.dns} changed while up ran. Check it with: tailscale serve status`,
+        )
+        if (before !== undefined) rmSync(file, { force: true })
+        return {}
+      }
+    }
+    origin = 'https://' + net.dns
+  }
+  const view: View = { origin, port }
+  if (published || (kept.served && kept.port === port && !custom))
+    view.served = true
+  const text = JSON.stringify(view) + '\n'
+  const changed = text !== before
+  if (changed) {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      if (!writeAtomic(file, text, 0o600, before))
+        throw Error(`${file} changed while up ran; run up again`)
+    } catch (e) {
+      // Unrecorded, the route would outlive down: take it back now.
+      if (published) takeBack(host, new URL(origin).host, port)
+      throw e
+    }
+  }
+  return { origin, changed, running }
+}
+
+// Turn off what up published for this session, only if Tailscale Serve still
+// holds exactly that at the address up recorded, then forget it. The record
+// stays while the route does, so a later down can try again. A custom origin stays.
+function unpublish(host: Host, session: string) {
+  const view = readView(host, session)
+  if (!view.served) return
+  const forget = () => rmSync(viewFile(host, session), { force: true })
+  const net = tailnet(host)
+  if (!view.port || !net.dns) {
+    if (net.installed && !net.dns)
+      return host.log(
+        'Tailscale is not connected, so the phone viewer route was left; run down again once it is',
+      )
+    return forget()
+  }
+  if (view.origin !== 'https://' + net.dns) {
+    host.log(
+      `This host is now ${net.dns} on the tailnet, not ${view.origin}; Tailscale Serve left as is. Check it with: tailscale serve status`,
+    )
+    return forget()
+  }
+  const result = takeBack(host, net.dns, view.port)
+  if (result === 'kept') return
+  forget()
+}
+
+// Turn off the route at https://DNS/ to PORT if it is all Serve holds there.
+// 'kept' means the route is still there; 'gone' means it no longer is.
+function takeBack(host: Host, dns: string, port: number): 'gone' | 'kept' {
+  const proxy = 'http://127.0.0.1:' + port
+  const handlers = served(host, dns)
+  if (!handlers) {
+    host.log(
+      'Could not read tailscale serve status; run down again, or: tailscale serve --https=443 off',
+    )
+    return 'kept'
+  }
+  if (!Object.values(handlers).some((h) => h.Proxy === proxy)) return 'gone'
+  if (handlers['/']?.Proxy !== proxy || Object.keys(handlers).length !== 1) {
+    host.log('Tailscale Serve now holds more than the phone viewer; left as is')
+    return 'kept'
+  }
+  if (
+    host.run('tailscale', ['serve', '--https=443', 'off'], {
+      timeout: SERVE_TIMEOUT,
+    }).status !== 0
+  ) {
+    host.log(
+      'Could not stop Tailscale Serve; run down again, or: tailscale serve --https=443 off',
+    )
+    return 'kept'
+  }
+  return 'gone'
 }
 
 export function down(host: Host, session: string) {
@@ -343,6 +644,7 @@ export function down(host: Host, session: string) {
       throw Error(`Could not stop ${unit.name}; kept ${unit.path}`)
     if (text !== undefined) rmSync(unit.path)
   }
+  unpublish(host, session)
   host.log(
     `Stopped ${unit.name}. Session data in ~/.browser-relay/${session} and agent settings stay.`,
   )
@@ -366,7 +668,9 @@ export function agents(host: Host, session: string) {
     // Add only when the agent says the entry is missing: `add` may replace one.
     const said = (got.stdout + (got.stderr ?? '')).toLowerCase()
     if (got.status !== 1 || !said.includes(`no mcp server named`)) {
-      host.log(`${label}: could not tell whether ${name} is set up; add it yourself`)
+      host.log(
+        `${label}: could not tell whether ${name} is set up; add it yourself`,
+      )
       continue
     }
     const scope = cli === 'claude' ? ['--scope', 'user'] : []
@@ -421,8 +725,12 @@ function cursorEntry(path: string, name: string, entry: object) {
     }
     const servers = config?.mcpServers ?? {}
     if (
-      !config || typeof config !== 'object' || Array.isArray(config) ||
-      !servers || typeof servers !== 'object' || Array.isArray(servers)
+      !config ||
+      typeof config !== 'object' ||
+      Array.isArray(config) ||
+      !servers ||
+      typeof servers !== 'object' ||
+      Array.isArray(servers)
     )
       return `${path} is not an MCP settings file, left as is`
     if (Object.hasOwn(servers, name))
@@ -449,7 +757,9 @@ export function doctor(host: Host, live: Set<string>) {
   const [major, minor] = process.versions.node.split('.').map(Number)
   add(
     major > 22 || (major === 22 && minor >= 13) ? 'ok' : 'fail',
-    'Node ' + process.versions.node + (major >= 22 ? '' : ': needs 22.13 or newer'),
+    'Node ' +
+      process.versions.node +
+      (major >= 22 ? '' : ': needs 22.13 or newer'),
   )
   // Overrides are shown only once they name an executable file.
   const runnable = (path?: string) => {
@@ -482,9 +792,13 @@ export function doctor(host: Host, live: Set<string>) {
     const dir = join(base, name)
     if (statSync(dir).mode & 0o077)
       add('fail', `${dir} is readable by others. Run: chmod 700 ${dir}`)
-    for (const problem of inspect(dir)) add('fail', `Session ${name}: ${problem}`)
+    for (const problem of inspect(dir))
+      add('fail', `Session ${name}: ${problem}`)
     if (Buffer.byteLength(join(dir, 'approval.sock')) >= 103)
-      add('fail', `Session ${name}: its socket path is too long; use a shorter home or name`)
+      add(
+        'fail',
+        `Session ${name}: its socket path is too long; use a shorter home or name`,
+      )
   }
 
   let unit
@@ -497,7 +811,11 @@ export function doctor(host: Host, live: Set<string>) {
   if (!existsSync(unit.path))
     add('warn', 'No service for the default session. Run: browser-relay up')
   else if (live.has('default')) add('ok', `Service ${unit.name} is running`)
-  else add('fail', `Service ${unit.name} is installed but not answering. See its log`)
+  else
+    add(
+      'fail',
+      `Service ${unit.name} is installed but not answering. See its log`,
+    )
   if (unit.kind === 'systemd') {
     const linger = host.run('loginctl', [
       'show-user',
@@ -511,25 +829,30 @@ export function doctor(host: Host, live: Set<string>) {
       )
     const shown = systemd(host)('show-environment')
     if (shown.status === 0)
-      for (const problem of foreignDirs(host, shown.stdout)) add('fail', problem)
+      for (const problem of foreignDirs(host, shown.stdout))
+        add('fail', problem)
   }
 
   // The phone viewer needs a private HTTPS origin.
-  const tailscale = host.which('tailscale')
-  const state = tailscale ? host.run('tailscale', ['status', '--json']) : undefined
-  let dns: string | undefined
-  try {
-    const status = JSON.parse(state?.stdout || '{}')
-    if (status.BackendState === 'Running')
-      dns = String(status.Self?.DNSName || '').replace(/\.$/, '') || undefined
-  } catch {}
-  add(
-    dns ? 'ok' : 'warn',
-    dns
-      ? `Phone viewer: Tailscale Serve can publish https://${dns}`
-      : tailscale
-        ? 'Phone viewer: Tailscale is installed but not connected. Run: tailscale up'
-        : 'Phone viewer: loopback only. For a phone, install Tailscale and enable HTTPS certificates in its admin console',
-  )
+  const kept = readView(host, 'default')
+  const net = tailnet(host)
+  const route =
+    kept.served && net.dns ? served(host, net.dns)?.['/']?.Proxy : undefined
+  if (kept.served && route !== 'http://127.0.0.1:' + kept.port)
+    add(
+      'fail',
+      `Phone viewer: Tailscale Serve no longer publishes ${kept.origin} for this session. Run: browser-relay up`,
+    )
+  else
+    add(
+      kept.origin || net.dns ? 'ok' : 'warn',
+      kept.origin
+        ? `Phone viewer: ${kept.origin}`
+        : net.dns
+          ? `Phone viewer: Tailscale Serve can publish https://${net.dns}. Run: browser-relay up`
+          : net.installed
+            ? 'Phone viewer: Tailscale is installed but not connected. Run: tailscale up'
+            : LOOPBACK,
+    )
   return checks
 }

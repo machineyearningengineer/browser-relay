@@ -56,15 +56,21 @@ An application can call [approvalClient](../auth/client.ts) with the private app
 
 ## Pair a phone
 
-A loopback viewer is the default. For a second device, the host operator needs a **dedicated private HTTPS origin** with a trusted certificate and a WebSocket-capable reverse proxy. Preserve Host and Origin, forward the root path to 127.0.0.1:4177, and disable body and WebSocket logging. Keep this origin separate from sites the agent visits. Only enable the route for trusted users.
+A phone needs a **dedicated private HTTPS origin** that forwards to the viewer on the host. With [Tailscale](https://tailscale.com/kb/1312/serve) installed and HTTPS certificates enabled for the tailnet, `browser-relay up` sets this up: it publishes the viewer at `https://<host>.<tailnet>.ts.net` with Tailscale Serve, and the service runs the viewer on a loopback port. It never replaces something else published there. `browser-relay down` turns Serve off only if `up` published it at this host's current name and Serve still holds nothing else. It forgets that address once the route is gone; while the route stays, run `down` again to retry. If Serve cannot be read or set up, `up` publishes nothing and forgets any old Tailscale address. `up` and `doctor` print the phone address. If the viewer changes while the service runs, run `down`, then `up`, which closes open tabs.
+
+Without Tailscale, use any WebSocket-capable HTTPS reverse proxy with a trusted certificate. Keep this origin separate from sites the agent visits, and only enable it for trusted users. Run `BROWSER_RELAY_PAIR_ORIGIN=https://viewer.example.internal browser-relay up` with the exact origin, no trailing slash. It prints the loopback port: forward the root path there, preserve Host and Origin, and disable body and WebSocket logging. Later runs of `up` and `down` keep this origin. For a session you run by hand instead of as a service:
 
 ```sh
 browser-relay view --session demo --pair-origin https://viewer.example.internal --port 4177
 ```
 
-Use the exact origin with no trailing slash. A private VPN HTTPS proxy such as [Tailscale Serve](https://tailscale.com/kb/1312/serve) can provide this route. Network setup is separate. The relay binds loopback only.
+The relay binds loopback only.
 
-In the desktop viewer, click the phone icon (**Pair device**) and scan the private QR within 60 seconds. The fragment carries a single-use invite. The paired browser keeps a session key in session storage. Re-pairing revokes the old device. **Revoke access** or stop the viewer to disconnect it. Do not share a screenshot of a QR. Only one paired device is supported per viewer process. A second device must take control before it can act.
+In a viewer that has a phone address, click the phone icon (**Pair device**) and scan the private QR within 60 seconds. A desktop `browser-relay view` has one only with `--pair-origin`. Or run `browser-relay pair` on the host (add `--session NAME` for another Identity): it prints a QR and a link that work once within 15 minutes, using the origin `browser-relay up` set up or `--pair-origin`. The fragment carries a single-use invite. Do not share a screenshot of a QR or the link.
+
+Several devices can be paired at once, each with its own key. A paired browser keeps its key in local storage, so it stays paired across visits. The host keeps only hashes of keys and invites, in `~/.browser-relay/<session>/devices.json`. A second device must take control before it can act.
+
+To revoke a device, for example a lost phone: open the device list from the phone icon on the host viewer or any paired device, and click **Revoke**. Or on the host run `browser-relay devices` and `browser-relay revoke --device ID` (`--device all` revokes every device and pending invite). A revoked device is disconnected within seconds. Then pair a new device the same way.
 
 ## Passkeys
 

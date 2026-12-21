@@ -1,0 +1,15 @@
+# Live checks
+
+CI covers a fresh Linux VM with a software device and a synthetic site. These checks need real hardware, accounts or publishing, so a person runs them. Each script stops at the first failure and prints why. None prints a pairing link or key except `browser-relay pair`, which shows its QR in your own terminal.
+
+| Check | Where | Run |
+|---|---|---|
+| `up` on a real Mac (launchd) | Mac, with the darwin archive and `SHA256SUMS.txt` from a CI build | `sh scripts/live/up-mac.sh browser-relay-darwin-arm64.tar.gz SHA256SUMS.txt` |
+| darwin-x64 install | Apple silicon Mac under Rosetta | `arch -x86_64 sh scripts/live/up-mac.sh browser-relay-darwin-x64.tar.gz SHA256SUMS.txt` |
+| Real phone over Tailscale Serve: pair, revoke, pair again | Host with Tailscale and HTTPS certificates enabled; your phone on the tailnet | `sh scripts/live/phone.sh` |
+| Real sign-in that survives a restart | Host; viewer or paired phone | `sh scripts/live/sign-in.sh https://site/account "text shown only when signed in"` |
+| mac-chrome desk run | Mac | `sh scripts/live/desk.sh user@agent-host`, and leave it running |
+| Real host pin fails closed | Agent host, while `desk.sh` runs | `sh scripts/live/pin.sh`, then stop `desk.sh` when asked |
+| Publish the release and the Homebrew formula | Checkout at the release commit; a checkout of the tap | `sh scripts/live/publish.sh v0.1.0 ~/src/homebrew-tap` (asks before pushing the tag; you push the tap) |
+
+Run `browser-relay down` (and `down --session mac-chrome` on the Mac) afterwards to remove the services.
