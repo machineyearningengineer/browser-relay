@@ -7,7 +7,7 @@
     "AccessibleName": {
       "type": "string",
       "maxLength": 256,
-      "description": "The target element's accessible name, truncated by the relay host. Never a field value."
+      "description": "The target element's accessible name, truncated by the relay host after it redacts any URL in it as it redacts a descriptor's url. Never a field value."
     },
     "ActionOp": {
       "description": "Input the driver dispatches.",
@@ -473,7 +473,7 @@
     "FieldName": {
       "type": "string",
       "maxLength": 128,
-      "description": "A form field's name or label. Field values are never sent."
+      "description": "A form field's name or label, with any URL in it redacted as a descriptor's url is. Field values are never sent."
     },
     "FieldNames": {
       "description": "Names of the form fields an action fills.",
@@ -715,7 +715,7 @@
       "type": "string",
       "maxLength": 270,
       "pattern": "^https?://([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?|\\[[0-9a-f:.]{2,45}\\])(:[0-9]{1,5})?$",
-      "description": "A web origin: lowercase scheme and host, optional port, no path."
+      "description": "A web origin exactly as the WHATWG URL standard serializes it: lowercase scheme and host, no default port, a port from 1 to 65535 without leading zeros, an IPv6 address compressed, a host ending in a number only as four decimal octets; no path. The decoders check what the pattern cannot."
     },
     "PageOp": {
       "description": "Something the page does by itself, seen through CDP's Fetch domain or target auto-attach.",

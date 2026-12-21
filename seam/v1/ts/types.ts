@@ -1,7 +1,7 @@
 // Generated from seam/v1/seam.schema.json by scripts/seam/gen-ts.mjs. Do not edit.
 
 /**
- * The target element's accessible name, truncated by the relay host. Never a field value.
+ * The target element's accessible name, truncated by the relay host after it redacts any URL in it as it redacts a descriptor's url. Never a field value.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "AccessibleName".
@@ -57,7 +57,7 @@ export type AgentName = string;
  */
 export type Id = string;
 /**
- * A web origin: lowercase scheme and host, optional port, no path.
+ * A web origin exactly as the WHATWG URL standard serializes it: lowercase scheme and host, no default port, a port from 1 to 65535 without leading zeros, an IPv6 address compressed, a host ending in a number only as four decimal octets; no path. The decoders check what the pattern cannot.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Origin".
@@ -227,7 +227,7 @@ export type IdentityName = string;
  */
 export type Url = string;
 /**
- * A form field's name or label. Field values are never sent.
+ * A form field's name or label, with any URL in it redacted as a descriptor's url is. Field values are never sent.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "FieldName".

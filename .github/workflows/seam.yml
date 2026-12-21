@@ -46,15 +46,15 @@ jobs:
           path: latch
           fetch-depth: 0
           persist-credentials: false
-      - name: Require the pin to be on a latch branch
+      - name: Require the pin to be on latch main
         # GitHub serves any commit in latch's fork network by its SHA, so a pin
-        # could name a fork's unreviewed commit. Only collaborators push latch
-        # branches; check before any latch code runs.
+        # could name a fork's unreviewed commit. Only reviewed PRs reach latch
+        # main; check before any latch code runs.
         working-directory: latch
         run: |
-          branches=$(git for-each-ref --contains HEAD --format='%(refname:short)' refs/remotes/origin)
-          [[ -n $branches ]] || { echo "seam.lock: the pinned commit is on no latch branch" >&2; exit 1; }
-          echo "pinned commit is on: $branches"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main \
+            || { echo "seam.lock: the pinned commit is not on latch main" >&2; exit 1; }
+          echo "pinned commit is on latch main"
       - uses: actions/setup-node@v4
         with:
           node-version: 24

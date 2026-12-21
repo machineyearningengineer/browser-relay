@@ -28,6 +28,8 @@ export function stageOf(tag: ErrorTag): Stage
 
 export function parse(bytes: Uint8Array): unknown
 export function decodeBytes(message: Message, bytes: Uint8Array): unknown
+/** Whether a schema-valid origin is in its WHATWG serialization. */
+export function canonicalOrigin(origin: string): boolean
 export function b64urlEncode(bytes: Uint8Array): string
 export function b64urlDecode(text: string): Buffer
 

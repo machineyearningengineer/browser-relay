@@ -32,6 +32,14 @@ fn websocket(scheme: &str) -> serde_json::Value {
     page
 }
 
+/// The action descriptor at another origin.
+fn at(origin: &str) -> serde_json::Value {
+    let mut action = build::action();
+    action["origin"] = json!(origin);
+    action["url"] = json!(format!("{origin}/checkout"));
+    action
+}
+
 pub fn cases() -> Vec<Case> {
     let unix = Auth::new("unix");
     let mut tls = Auth::new("tls-exporter");
@@ -232,6 +240,18 @@ pub fn cases() -> Vec<Case> {
             Target::Descriptor,
             "An insecure WebSocket: ws as http.",
             websocket("http"),
+        ),
+        ok(
+            "descriptor-action-ipv6-origin",
+            Target::Descriptor,
+            "An IPv6 origin in its compressed form, with a port.",
+            at("https://[2001:db8::1]:8443"),
+        ),
+        ok(
+            "descriptor-action-ipv4-origin",
+            Target::Descriptor,
+            "An IPv4 origin as four decimal octets, with a port.",
+            at("http://127.0.0.1:8080"),
         ),
         ok(
             "descriptor-human",

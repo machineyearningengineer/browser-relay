@@ -2,7 +2,7 @@
 //! capability binding and session leases.
 
 use latch_seam::types::{ErrorTag as E, PayloadType};
-use latch_seam::validate::Target::{Descriptor, Handshake, SessionLease};
+use latch_seam::validate::Target::{Approval, Decision, Descriptor, Handshake, SessionLease};
 use serde_json::json;
 
 use latch_seam::decode::b64url_encode;
@@ -15,6 +15,10 @@ pub fn cases() -> Vec<Case> {
     let action = build::action();
     let page = build::page();
     let url = |u: &str| with(action.clone(), &["url"], json!(u));
+    let at = |origin: &str| {
+        let moved = with(action.clone(), &["origin"], json!(origin));
+        with(moved, &["url"], json!(format!("{origin}/checkout")))
+    };
 
     let base = Auth::new("unix");
     let mut stripped = base.context();
@@ -111,6 +115,92 @@ pub fn cases() -> Vec<Case> {
                 with(page.clone(), &["op"], json!("websocket")),
                 &["url"],
                 json!("wss://api.shop.example/live"),
+            ),
+        ),
+        value(
+            "descriptor-origin-default-port",
+            Descriptor,
+            E::SchemaInvalid,
+            "A default port spelled on both sides: browsers omit it, so a decision for the canonical origin would never match.",
+            at("https://shop.example:443"),
+        ),
+        value(
+            "descriptor-origin-port-out-of-range",
+            Descriptor,
+            E::SchemaInvalid,
+            "Ports stop at 65535.",
+            at("https://shop.example:65536"),
+        ),
+        value(
+            "descriptor-origin-port-leading-zero",
+            Descriptor,
+            E::SchemaInvalid,
+            "A port has no leading zeros.",
+            at("https://shop.example:08443"),
+        ),
+        value(
+            "descriptor-origin-ipv6-malformed",
+            Descriptor,
+            E::SchemaInvalid,
+            "Not an IPv6 address.",
+            at("https://[:::]"),
+        ),
+        value(
+            "descriptor-origin-ipv6-uncompressed",
+            Descriptor,
+            E::SchemaInvalid,
+            "An IPv6 address has one spelling: compressed, without leading zeros.",
+            at("https://[0:0:0:0:0:0:0:1]"),
+        ),
+        value(
+            "descriptor-origin-ipv4-shorthand",
+            Descriptor,
+            E::SchemaInvalid,
+            "A host ending in a number is IPv4 to a browser and is written as four decimal octets.",
+            at("https://127.1"),
+        ),
+        value(
+            "descriptor-page-initiator-default-port",
+            Descriptor,
+            E::SchemaInvalid,
+            "The initiator is an origin too, and canonical.",
+            with(
+                page.clone(),
+                &["initiator"],
+                json!("https://shop.example:443"),
+            ),
+        ),
+        value(
+            "descriptor-page-websocket-blank",
+            Descriptor,
+            E::SchemaInvalid,
+            "A WebSocket always has a handshake URL, never about:blank.",
+            with(
+                with(page.clone(), &["op"], json!("websocket")),
+                &["url"],
+                json!("about:blank"),
+            ),
+        ),
+        value(
+            "decision-origin-default-port",
+            Decision,
+            E::SchemaInvalid,
+            "A decision's origin is canonical, as the descriptor's is.",
+            with(
+                build::decision(json!({ "type": "allow" })),
+                &["origin"],
+                json!("https://shop.example:443"),
+            ),
+        ),
+        value(
+            "approval-origin-default-port",
+            Approval,
+            E::SchemaInvalid,
+            "An approval's origin is canonical, as the descriptor's is.",
+            with(
+                build::approval(),
+                &["origin"],
+                json!("https://shop.example:443"),
             ),
         ),
         value(

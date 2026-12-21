@@ -200,15 +200,51 @@ export function decodeBytes(message, bytes) {
   if (!check) throw new Error(`unknown message ${message}`)
   const value = parse(bytes)
   if (!check(value)) fail('schema.invalid')
+  if (ORIGIN_MESSAGES.has(message) && ![value.origin, value.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o))) fail('schema.invalid')
   if (message === 'Descriptor' && !urlAtOrigin(value)) fail('schema.invalid')
   return value
 }
 
+const ORIGIN_MESSAGES = new Set(['Decision', 'Approval', 'Descriptor'])
+
+/**
+ * Whether a schema-valid origin is exactly how the WHATWG URL standard
+ * serializes it, so two spellings of one origin cannot both pass: no default
+ * port, a port from 1 to 65535 without leading zeros, a host that ends in a
+ * number only as a dotted-decimal IPv4 address, and an IPv6 address in its
+ * compressed form. Domain labels are not checked further: xn-- labels are
+ * compared as written, without punycode validation (which differs across
+ * Node versions).
+ */
+export function canonicalOrigin(origin) {
+  const [scheme, authority] = origin.split('://')
+  const colon = authority.lastIndexOf(':')
+  const hasPort = colon !== -1 && !authority.slice(colon).includes(']')
+  const host = hasPort ? authority.slice(0, colon) : authority
+  if (hasPort) {
+    const port = authority.slice(colon + 1)
+    if (port.startsWith('0') || port === (scheme === 'https' ? '443' : '80') || Number(port) > 65535) return false
+  }
+  if (host.startsWith('[')) {
+    try {
+      return new URL(`http://${host}`).hostname === host
+    } catch {
+      return false
+    }
+  }
+  const last = host.slice(host.lastIndexOf('.') + 1)
+  if (!/^([0-9]+|0x[0-9a-f]*)$/.test(last)) return true
+  const octets = host.split('.')
+  return octets.length === 4 && octets.every((o) => /^(0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255)
+}
+
 // Whether a schema-valid descriptor's url, unless absent or about:blank, has
 // exactly the descriptor's origin as its scheme and authority. Both omit
-// default ports, so :443 on one side only fails.
-function urlAtOrigin({ url, origin }) {
-  if (typeof url !== 'string' || typeof origin !== 'string' || url === 'about:blank') return true
+// default ports, so :443 on one side only fails. A WebSocket always has a
+// handshake URL, never about:blank.
+function urlAtOrigin({ url, origin, op }) {
+  if (typeof url !== 'string' || typeof origin !== 'string') return true
+  if (url === 'about:blank') return op !== 'websocket'
   const start = url.indexOf('://') + 3
   const slash = url.indexOf('/', start)
   return url.slice(0, slash === -1 ? url.length : slash) === origin
