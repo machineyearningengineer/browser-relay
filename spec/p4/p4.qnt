@@ -1,6 +1,6 @@
 // -*- mode: Bluespec; -*-
 /**
- * P4: the session actor in src/main.rs (`Session`), as of commit d6ab147.
+ * P4: the session actor in src/main.rs (`Session`), as of commit f2899d8 (issue #46 fixed).
  *
  * Owner: lane C. Version: 1. Change this model, src/p4.rs, the actor tests and
  * any affected trace in spec/p4/traces in the same pull request as any change to
@@ -46,7 +46,8 @@ module p4 {
   type Reply = Answered | Rejected(ErrKind)
   type Out = { to: int, reply: Reply }
   type DriverMsg = Action({ op: str, human: bool }) | Stream({ on: bool, epoch: int })
-  // `human` and `ticket` are ghosts: the role at admission and the ticket spent.
+  // `human` is the sender's role at admission, which the actor keeps (issue #46).
+  // `ticket` is a ghost: the ticket spent.
   type Pend = { peer: int, epoch: int, op: str, human: bool, ticket: int }
   type Inflight = Idle | Busy(Pend)
   type Key = { peer: int, op: str, epoch: int }
