@@ -22,4 +22,4 @@ Paste this into your coding agent.
 Read https://raw.githubusercontent.com/machineyearningengineer/browser-relay/main/docs/AGENT-SETUP.md and set up Browser Relay for me.
 ```
 
-[Install on macOS or Linux](docs/INSTALL.md) · [MCP & SDK](docs/PROTOCOL.md) · [Remote access & passkeys](docs/HANDOFF.md) · [Security](SECURITY.md)
+[Install on macOS or Linux](docs/INSTALL.md) · [MCP & SDK](docs/PROTOCOL.md) · [Remote access & passkeys](docs/HANDOFF.md) · [Compared with Executor Browse](docs/COMPARISON.md) · [Security](SECURITY.md)
