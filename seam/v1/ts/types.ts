@@ -92,7 +92,14 @@ export type ApprovalOutcome = "approved" | "denied";
  */
 export type AriaRole = string;
 /**
- * A capability name. Unknown names are ignored; only the intersection of both lists is used.
+ * An opaque correlation tag from the caller, such as Job Harness's ACP session ID. Correlation only, never identity or authority.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "CallerTag".
+ */
+export type CallerTag = string;
+/**
+ * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing) and seam.caller_meta (the caller field).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Capability".
@@ -122,6 +129,13 @@ export type ChannelBinding = "unix" | "tls-exporter";
  */
 export type ConsequenceClass =
   "read" | "navigate" | "input" | "submit" | "login" | "pay" | "send" | "delete" | "unknown";
+/**
+ * For a login action: restore loads a login the relay host already holds; credentials enters them. Absent means credentials.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "LoginKind".
+ */
+export type LoginKind = "restore" | "credentials";
 /**
  * The provider's answer for one operation.
  *
@@ -169,30 +183,49 @@ export type Descriptor =
       type: "action";
       operation_id: Id;
       identity: IdentityName;
+      /**
+       * An opaque identifier assigned by the side that creates the object.
+       */
+      lease_id: string;
       op: ActionOp;
       class: ConsequenceClass;
       origin: Origin;
       url: Url;
       target?: Target;
       field_names?: FieldNames;
+      /**
+       * Present and true when the input goes to a password field.
+       */
+      password_field?: boolean;
+      login?: LoginKind;
       epoch: Uint53;
       ticket: Ticket;
       evidence?: AdapterEvidence;
       at_ms: Uint53;
+      caller?: CallerMeta;
     }
   | {
       type: "observe";
       identity: IdentityName;
+      /**
+       * An opaque identifier assigned by the side that creates the object.
+       */
+      lease_id: string;
       op: ObserveOp;
       connection_id: Id;
       origin?: Origin;
       url?: Url;
       at_ms: Uint53;
+      caller?: CallerMeta;
     }
   | {
       type: "page";
       operation_id: Id;
       identity: IdentityName;
+      /**
+       * An opaque identifier assigned by the side that creates the object.
+       */
+      lease_id?: string;
       op: PageOp;
       class: ConsequenceClass;
       origin: Origin;
@@ -271,12 +304,45 @@ export type HttpMethod = string;
  */
 export type HumanOp = "click" | "key" | "type" | "navigate" | "takeover" | "handback";
 /**
+ * The provider's answer to a dispatch intent.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "DispatchOutcome".
+ */
+export type DispatchOutcome =
+  | {
+      type: "reserved";
+      hold_id: Id;
+    }
+  | {
+      type: "refused";
+      reason: RefusalReason;
+    };
+/**
+ * Why an operation was refused before dispatching (Action lifecycle).
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "RefusalReason".
+ */
+export type RefusalReason =
+  | "denied"
+  | "hidden"
+  | "approval_denied"
+  | "approval_expired"
+  | "revalidation_failed"
+  | "revoked"
+  | "epoch_changed"
+  | "takeover"
+  | "cap_exceeded"
+  | "provider_unreachable"
+  | "dispatch_not_acked";
+/**
  * What a signed envelope carries. It is part of the signed bytes.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "PayloadType".
  */
-export type PayloadType = "session_lease" | "decision" | "approval";
+export type PayloadType = "session_lease" | "decision" | "approval" | "dispatch_ack" | "revoke" | "heartbeat";
 /**
  * base64url(SHA-256(raw 32-byte Ed25519 public key)), unpadded.
  *
@@ -299,7 +365,16 @@ export type Payload = string;
  */
 export type Signature = string;
 /**
- * Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability.
+ * Signed messages, at most 256 per message.
+ *
+ * @maxItems 256
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Envelopes".
+ */
+export type Envelopes = Envelope[];
+/**
+ * Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "ErrorTag".
@@ -317,13 +392,20 @@ export type ErrorTag =
   | "auth.not_yet_valid"
   | "auth.expired"
   | "auth.scope"
+  | "auth.bad_share"
+  | "auth.bad_confirmation"
   | "meaning.version_mismatch"
   | "meaning.no_common_capability"
   | "meaning.wrong_operation"
   | "meaning.stale_epoch"
   | "meaning.stale_ticket"
   | "meaning.expired"
-  | "meaning.replay";
+  | "meaning.replay"
+  | "meaning.wrong_channel"
+  | "meaning.stale_sequence"
+  | "meaning.sequence_gap"
+  | "meaning.unknown_operation"
+  | "meaning.approval_consumed";
 /**
  * A short human-readable explanation. Never contains a secret, grant or field value.
  *
@@ -426,12 +508,158 @@ export type Scope = "act" | "observe";
  */
 export type IdentityNames = [IdentityName, ...IdentityName[]];
 /**
+ * Operation IDs.
+ *
+ * @maxItems 256
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Ids".
+ */
+export type Ids = Id[];
+/**
+ * A 32-byte HMAC-SHA256 tag, canonical unpadded base64url.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Mac".
+ */
+export type Mac = string;
+/**
+ * A P-256 point, SEC1 uncompressed (65 bytes, first byte 0x04), canonical unpadded base64url.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "P256Point".
+ */
+export type P256Point = string;
+/**
+ * SPAKE2+ pairing (RFC 9383, P256-SHA256-HKDF-SHA256-HMAC-SHA256), the only messages on a pairing connection. Needs seam.pairing. The side that shows the 6-digit code is the verifier; the side the person types it into is the prover. Each side's Ed25519 key is its SPAKE2+ identity, so the confirmations prove both keys. Any reject aborts the pairing and burns the code.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Pairing".
+ */
+export type Pairing =
+  | {
+      type: "pair_hello";
+      generation: Generation;
+      tool: Tool;
+      capabilities: Capabilities;
+      pairing_id: Id;
+    }
+  | {
+      type: "pair_share";
+      generation: Generation;
+      tool: Tool;
+      capabilities: Capabilities;
+      pairing_id: Id;
+      key: PublicKey;
+      share: P256Point;
+    }
+  | {
+      type: "pair_reply";
+      pairing_id: Id;
+      key: PublicKey;
+      share: P256Point;
+      confirm: Mac;
+    }
+  | {
+      type: "pair_confirm";
+      pairing_id: Id;
+      confirm: Mac;
+    }
+  | {
+      type: "error";
+      tag: ErrorTag;
+      message?: ErrorText;
+    };
+/**
  * A raw 32-byte Ed25519 public key, canonical unpadded base64url.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "PublicKey".
  */
 export type PublicKey = string;
+/**
+ * A policy level, with the same name and meaning in both tools (SEAM C3). Only a person raises a level; trusted applies only to the routes or Identities a person's relaxation names.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "PolicyLevel".
+ */
+export type PolicyLevel = "strict" | "default" | "trusted";
+/**
+ * The only messages accepted on the provider channel before version negotiation finishes (SEAM C1, C5). The relay host connects to its custody provider; both sides prove the keys they pinned at pairing. Anything else closes the connection.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "ProviderHandshake".
+ */
+export type ProviderHandshake =
+  | {
+      type: "hello";
+      generation: Generation;
+      tool: Tool;
+      capabilities: Capabilities;
+      nonce: Nonce;
+      binding: ChannelBinding;
+    }
+  | {
+      type: "auth";
+      generation: Generation;
+      tool: Tool;
+      capabilities: Capabilities;
+      host_kid: KeyId;
+      nonce: Nonce;
+      proof: Signature;
+    }
+  | {
+      type: "welcome";
+      channel_id: Id;
+      revocation_seq: Uint53;
+      proof: Signature;
+    }
+  | {
+      type: "error";
+      tag: ErrorTag;
+      message?: ErrorText;
+      supported?: Generations;
+    };
+/**
+ * Every frame the relay host sends on the provider channel after the handshake (SEAM C1, C5, Action lifecycle). Needs seam.provider. The channel is authenticated, so the relay host's messages are not signed.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "HostToProvider".
+ */
+export type HostToProvider =
+  | {
+      type: "describe";
+      descriptor: Descriptor;
+    }
+  | {
+      type: "dispatch_intent";
+      operation_id: Id;
+      epoch: Uint53;
+      ticket: Ticket;
+      approval_id?: Id;
+      evidence: AdapterEvidence;
+      at_ms: Uint53;
+    }
+  | {
+      type: "receipt";
+      receipt: Receipt;
+    }
+  | {
+      type: "receipt_answer";
+      query_id: Id;
+      receipts: Receipts;
+      missing: Ids;
+    }
+  | {
+      type: "revocation_sync";
+      after_seq: Uint53;
+    }
+  | {
+      type: "error";
+      tag: ErrorTag;
+      message?: ErrorText;
+      operation_id?: Id;
+    };
 /**
  * How an operation ended. done means the driver finished; only adapter evidence read afterwards settles money.
  *
@@ -450,23 +678,85 @@ export type ReceiptOutcome =
       type: "unknown";
     };
 /**
- * Why an operation was refused before dispatching (Action lifecycle).
+ * Receipts, at most 256 per message.
+ *
+ * @maxItems 256
  *
  * This interface was referenced by `Seam`'s JSON-Schema
- * via the `definition` "RefusalReason".
+ * via the `definition` "Receipts".
  */
-export type RefusalReason =
-  | "denied"
-  | "hidden"
-  | "approval_denied"
-  | "approval_expired"
-  | "revalidation_failed"
-  | "revoked"
-  | "epoch_changed"
-  | "takeover"
-  | "cap_exceeded"
-  | "provider_unreachable"
-  | "dispatch_not_acked";
+export type Receipts = Receipt[];
+/**
+ * Every frame the provider sends on the provider channel after the handshake (SEAM C1, C5, Action lifecycle). Needs seam.provider. Decisions, approvals, dispatch acks, revokes and heartbeats are signed envelopes, because the relay host keeps them as evidence.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "ProviderToHost".
+ */
+export type ProviderToHost =
+  | {
+      type: "decision";
+      decision: Envelope;
+    }
+  | {
+      type: "approval";
+      approval: Envelope;
+    }
+  | {
+      type: "dispatch_ack";
+      ack: Envelope;
+    }
+  | {
+      type: "revoke";
+      revoke: Envelope;
+    }
+  | {
+      type: "revocations";
+      revokes: Envelopes;
+      latest_seq: Uint53;
+    }
+  | {
+      type: "heartbeat";
+      heartbeat: Envelope;
+    }
+  | {
+      type: "receipt_ack";
+      operation_id: Id;
+      seq: Uint53;
+    }
+  | {
+      type: "receipt_query";
+      query_id: Id;
+      operation_ids: Ids;
+    }
+  | {
+      type: "error";
+      tag: ErrorTag;
+      message?: ErrorText;
+      operation_id?: Id;
+    };
+/**
+ * What a revoke cuts (SEAM C5).
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "RevokeTarget".
+ */
+export type RevokeTarget =
+  | {
+      type: "lease";
+      lease_id: Id;
+    }
+  | {
+      type: "agent";
+      agent: AgentName;
+    }
+  | {
+      type: "identity";
+      identity: IdentityName;
+    }
+  | {
+      type: "device";
+      kid: KeyId;
+    };
 /**
  * Scopes a session lease allows.
  *
@@ -523,6 +813,15 @@ export interface Approval {
   expires_at_ms: Uint53;
 }
 /**
+ * The allowlisted caller metadata the relay host forwards and records (SEAM C6, C7); every other _meta key is dropped. Needs seam.caller_meta. Job and card IDs join with a later capability, once Job Harness sends them.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "CallerMeta".
+ */
+export interface CallerMeta {
+  "org.job-harness/acp-session"?: CallerTag;
+}
+/**
  * The provider's signed decision for one operation. Carried as a signed envelope payload. The relay host rejects it if any bound field differs from the operation it holds.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
@@ -551,6 +850,21 @@ export interface Target {
   name?: AccessibleName;
 }
 /**
+ * The provider's signed answer to a dispatch intent. Carried as a signed envelope payload. The relay host dispatches only on reserved, and only if operation_id, epoch and evidence match the intent it sent.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "DispatchAck".
+ */
+export interface DispatchAck {
+  type: "dispatch_ack";
+  operation_id: Id;
+  epoch: Uint53;
+  evidence: AdapterEvidence;
+  outcome: DispatchOutcome;
+  issued_at_ms: Uint53;
+  expires_at_ms: Uint53;
+}
+/**
  * A signed message. sig is Ed25519 over the domain-separated signing input (SEAM Wire); payload is the exact signed bytes.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
@@ -573,6 +887,19 @@ export interface Tool {
   version: ToolVersion;
 }
 /**
+ * The provider's liveness signal, every 5 seconds. Carried as a signed envelope payload. It counts only for its channel, with a sequence number above the last one, and only when the relay host has applied the revocation log up to revocation_seq.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Heartbeat".
+ */
+export interface Heartbeat {
+  type: "heartbeat";
+  channel_id: Id;
+  seq: Uint53;
+  revocation_seq: Uint53;
+  issued_at_ms: Uint53;
+}
+/**
  * The result of one operation. The relay host resends it until the provider acks it; the provider de-duplicates by operation_id.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
@@ -586,6 +913,19 @@ export interface Receipt {
   approval_id?: Id;
   evidence?: AdapterEvidence;
   at_ms: Uint53;
+  caller?: CallerMeta;
+}
+/**
+ * One entry in the provider's revocation log. Carried as a signed envelope payload. The relay host applies entries in sequence order: seq must be one more than the last it applied.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Revoke".
+ */
+export interface Revoke {
+  type: "revoke";
+  seq: Uint53;
+  target: RevokeTarget;
+  issued_at_ms: Uint53;
 }
 /**
  * A session lease: the provider delegates an agent's authority to one session key (SEAM C0, C1). Carried as a signed envelope payload.

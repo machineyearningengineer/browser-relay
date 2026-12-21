@@ -10,12 +10,12 @@ use super::build::{self, Auth};
 use super::{CLOSED, Case, Input, MESSAGE_REFUSED, NOW_MS, OPERATION_REFUSED, bytes32};
 
 /// A message checked on its own: a handshake reject closes the connection,
-/// anything else is refused alone.
+/// a pairing reject aborts the pairing, anything else is refused alone.
 pub fn alone(message: Target) -> &'static str {
-    if message == Handshake {
-        CLOSED
-    } else {
-        MESSAGE_REFUSED
+    match message {
+        Handshake | Target::ProviderHandshake => CLOSED,
+        Target::Pairing => super::PAIRING_ABORTED,
+        _ => MESSAGE_REFUSED,
     }
 }
 
@@ -383,7 +383,7 @@ fn schema_cases() -> Vec<Case> {
             E::SchemaInvalid,
             "An observe descriptor carries no ticket.",
             json!({
-                "type": "observe", "identity": "work", "op": "status", "connection_id": "conn-3", "ticket": build::TICKET, "at_ms": NOW_MS,
+                "type": "observe", "identity": "work", "lease_id": "lease-1", "op": "status", "connection_id": "conn-3", "ticket": build::TICKET, "at_ms": NOW_MS,
             }),
         ),
         value(

@@ -21,11 +21,25 @@ pub enum Target {
     Descriptor,
     /// The result of one operation.
     Receipt,
+    /// Every frame on the provider channel before negotiation finishes.
+    ProviderHandshake,
+    /// A frame the relay host sends on the provider channel after negotiation.
+    HostToProvider,
+    /// A frame the provider sends on the provider channel after negotiation.
+    ProviderToHost,
+    /// The payload of an envelope whose `payload_type` is `dispatch_ack`.
+    DispatchAck,
+    /// The payload of an envelope whose `payload_type` is `revoke`.
+    Revoke,
+    /// The payload of an envelope whose `payload_type` is `heartbeat`.
+    Heartbeat,
+    /// Every frame on a pairing connection.
+    Pairing,
 }
 
 impl Target {
     /// Every target, in schema order.
-    pub const ALL: [Target; 7] = [
+    pub const ALL: [Target; 14] = [
         Target::Handshake,
         Target::Envelope,
         Target::SessionLease,
@@ -33,6 +47,13 @@ impl Target {
         Target::Approval,
         Target::Descriptor,
         Target::Receipt,
+        Target::ProviderHandshake,
+        Target::HostToProvider,
+        Target::ProviderToHost,
+        Target::DispatchAck,
+        Target::Revoke,
+        Target::Heartbeat,
+        Target::Pairing,
     ];
 
     /// The schema definition name, as fixtures spell it.
@@ -45,6 +66,13 @@ impl Target {
             Target::Approval => "Approval",
             Target::Descriptor => "Descriptor",
             Target::Receipt => "Receipt",
+            Target::ProviderHandshake => "ProviderHandshake",
+            Target::HostToProvider => "HostToProvider",
+            Target::ProviderToHost => "ProviderToHost",
+            Target::DispatchAck => "DispatchAck",
+            Target::Revoke => "Revoke",
+            Target::Heartbeat => "Heartbeat",
+            Target::Pairing => "Pairing",
         }
     }
 
@@ -63,6 +91,13 @@ impl Target {
             Target::Approval => Approval::is_valid(value),
             Target::Descriptor => Descriptor::is_valid(value),
             Target::Receipt => Receipt::is_valid(value),
+            Target::ProviderHandshake => ProviderHandshake::is_valid(value),
+            Target::HostToProvider => HostToProvider::is_valid(value),
+            Target::ProviderToHost => ProviderToHost::is_valid(value),
+            Target::DispatchAck => DispatchAck::is_valid(value),
+            Target::Revoke => Revoke::is_valid(value),
+            Target::Heartbeat => Heartbeat::is_valid(value),
+            Target::Pairing => Pairing::is_valid(value),
         }
     }
 }
@@ -88,4 +123,11 @@ validators! {
     Approval => "/$defs/Approval",
     Descriptor => "/$defs/Descriptor",
     Receipt => "/$defs/Receipt",
+    ProviderHandshake => "/$defs/ProviderHandshake",
+    HostToProvider => "/$defs/HostToProvider",
+    ProviderToHost => "/$defs/ProviderToHost",
+    DispatchAck => "/$defs/DispatchAck",
+    Revoke => "/$defs/Revoke",
+    Heartbeat => "/$defs/Heartbeat",
+    Pairing => "/$defs/Pairing",
 }

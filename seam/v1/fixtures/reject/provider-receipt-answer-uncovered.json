@@ -1,0 +1,29 @@
+{
+  "context": {
+    "approvals": [
+      [
+        "apr-1",
+        "op-7"
+      ],
+      [
+        "apr-2",
+        "op-8"
+      ]
+    ],
+    "query": {
+      "operation_ids": [
+        "op-7",
+        "op-9"
+      ],
+      "query_id": "q-1"
+    }
+  },
+  "description": "An answer that leaves an operation the provider asked about unreported.",
+  "expect": {
+    "error": "meaning.wrong_operation",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"missing\":[],\"query_id\":\"q-1\",\"receipts\":[{\"approval_id\":\"apr-1\",\"at_ms\":1800000002000,\"epoch\":4,\"operation_id\":\"op-7\",\"outcome\":{\"type\":\"done\"},\"seq\":12}],\"type\":\"receipt_answer\"}",
+  "message": "HostToProvider"
+}

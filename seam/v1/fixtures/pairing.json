@@ -1,0 +1,65 @@
+{
+  "code": "482913",
+  "confirm_p": "ce2ac1c777271bb29bfe01d730353b1325a3647a002e2ad3ec90da3efd0d0019",
+  "confirm_v": "6ec43bb6a94eacde2dd72d523543a5586c34326afb784053ef95826f324d24eb",
+  "context": "6c617463682d7365616d2f76312f70616972696e6700000000077365616d2f763100000006706169722d31000000210000000c7365616d2e70616972696e670000000d7365616d2e70726f7669646572000000210000000c7365616d2e70616972696e670000000d7365616d2e70726f7669646572",
+  "description": "One SPAKE2+ pairing run (RFC 9383, P256-SHA256-HKDF-SHA256-HMAC-SHA256) with every intermediate value in hex. Keys are the labels in keys.json; x and y are SHA-256 of \"latch-seam/v1 test scalar: <label>\". scrypt: N = 2^log_n, r = 8, p = 1.",
+  "k_confirm_p": "610e427b46618d9e3834b34f03d05326a6401435f2cb690c93030037d7976163",
+  "k_confirm_v": "c772b51cf03e55be699aa078d8ebfcbc40a51711ce720afe8cc8013926fdef85",
+  "k_main": "93a2f382981cf99e08dc76617b4c12444eea698a3eb790178503ae1d7309b3b7",
+  "k_shared": "21b3e5a96db9cba5a442dc098da4f830976fc1b7e5b6d6f9def0626a11109ec3",
+  "messages": [
+    {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "pairing_id": "pair-1",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "pair_hello"
+    },
+    {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "key": "768_GKx4IO34fYQPjppZw5Xs6RMJBI4a36GEn4jk-Ys",
+      "pairing_id": "pair-1",
+      "share": "BD4gZbBtaMBUV74_IPbBW_2PYSXZo-s3UwLicWVOsj88qIKULwf9_lNct8Ryw4Va4CSJt3z6_gkV_M5kTXeFkUc",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "pair_share"
+    },
+    {
+      "confirm": "bsQ7tqlOrN4t1y1SNUOlWGw0Mmr7eEBT75WCbzJNJOs",
+      "key": "gG9-PsUwX7YOowSDGkaC63zSbT291FiHhuy59626ktA",
+      "pairing_id": "pair-1",
+      "share": "BEq8S87Usb1nTCqY_dUDQvdPY78Nrrpn6_0E-xM_vgi2wY6wHiXfHsP09wWcMghTxVoPTO3qCJQBOzk5trIQ898",
+      "type": "pair_reply"
+    },
+    {
+      "confirm": "zirBx3cnG7Kb_gHXMDU7EyWjZHoALirT7JDaPv0NABk",
+      "pairing_id": "pair-1",
+      "type": "pair_confirm"
+    }
+  ],
+  "pairing_id": "pair-1",
+  "prover_key": "host",
+  "registration": "04973cf8e70d64c0ef5059b9a9180dfd3cca576b15d245eafbbd12ec3eb9e2f0d52c6cf3a8bba863ccfa9a7595fb46b2c86a0dfae3afd7ded3e159bc7b6f6216c4",
+  "scrypt_log_n": 15,
+  "share_p": "043e2065b06d68c05457be3f20f6c15bfd8f6125d9a3eb375302e271654eb23f3ca882942f07fdfe535cb7c472c3855ae02489b77cfafe0915fcce644d77859147",
+  "share_v": "044abc4bced4b1bd674c2a98fdd50342f74f63bf0daeba67ebfd04fb133fbe08b6c18eb01e25df1ec3f4f7059c320853c55a0f4cedea0894013b3939b6b210f3df",
+  "transcript": "75000000000000006c617463682d7365616d2f76312f70616972696e6700000000077365616d2f763100000006706169722d31000000210000000c7365616d2e70616972696e670000000d7365616d2e70726f7669646572000000210000000c7365616d2e70616972696e670000000d7365616d2e70726f76696465722000000000000000efaf3f18ac7820edf87d840f8e9a59c395ece91309048e1adfa1849f88e4f98b2000000000000000806f7e3ec5305fb60ea304831a4682eb7cd26d3dbdd4588786ecb9f7adba92d0410000000000000004886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f5ff355163e43ce224e0b0e65ff02ac8e5c7be09419c785e0ca547d55a12e2d20410000000000000004d8bbd6c639c62937b04d997f38c3770719c629d7014d49a24b4f98baa1292b4907d60aa6bfade45008a636337f5168c64d9bd36034808cd564490b1e656edbe74100000000000000043e2065b06d68c05457be3f20f6c15bfd8f6125d9a3eb375302e271654eb23f3ca882942f07fdfe535cb7c472c3855ae02489b77cfafe0915fcce644d778591474100000000000000044abc4bced4b1bd674c2a98fdd50342f74f63bf0daeba67ebfd04fb133fbe08b6c18eb01e25df1ec3f4f7059c320853c55a0f4cedea0894013b3939b6b210f3df41000000000000000498f95eb5f4d3a6420c3a091b4d9e4821af5336471dada3a37d1f7a269e5af730abd8df003c4cf5aff1e1b9994e65674b1ce87d6baaff1cd8eec85591854ade3a41000000000000000413604cf06fddf4fdc80cdfe184aecfbd12cad3a9fb78a5544a6b44801507544b419c0b06247dd793f088dea7b93a7ad78187ec51b2ab576c798038b5d2bea0d220000000000000006a3946271dcb9b8f59a504dee4234b9b8dfcfc55a822cb6b9a8188f83f9b3ab3",
+  "verifier_key": "provider",
+  "w0": "6a3946271dcb9b8f59a504dee4234b9b8dfcfc55a822cb6b9a8188f83f9b3ab3",
+  "w1": "0b0d07d529873cdd243a8076cfbb31dd4e8c30720cc9a02e2d257f7086029479",
+  "x": "4715797a31cb348314151f906b4c977f6ec12396228e258ddb6aa25183dab3c6",
+  "y": "5b4dcc9e98e172cf1b51beb5ded9ba38f2915ff7a0f52eeca5eb3aa9e74122c6"
+}

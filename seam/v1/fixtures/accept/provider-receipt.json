@@ -1,0 +1,20 @@
+{
+  "context": {
+    "approvals": [
+      [
+        "apr-1",
+        "op-7"
+      ],
+      [
+        "apr-2",
+        "op-8"
+      ]
+    ]
+  },
+  "description": "A receipt naming the approval issued for its operation.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"receipt\":{\"approval_id\":\"apr-1\",\"at_ms\":1800000002000,\"caller\":{\"org.job-harness/acp-session\":\"acp:session-41\"},\"epoch\":4,\"operation_id\":\"op-7\",\"outcome\":{\"type\":\"done\"},\"seq\":12},\"type\":\"receipt\"}",
+  "message": "HostToProvider"
+}

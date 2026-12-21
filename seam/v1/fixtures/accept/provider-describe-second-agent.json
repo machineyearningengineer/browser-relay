@@ -1,0 +1,8 @@
+{
+  "description": "A second agent on the same Identity and origin, told apart from the first by its session lease.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"descriptor\":{\"at_ms\":1800000000000,\"class\":\"pay\",\"epoch\":4,\"evidence\":{\"account\":\"card ending 4242\",\"adapter\":\"stripe-checkout\",\"amount\":\"4999\",\"currency\":\"USD\",\"destination\":\"Example Shop LLC\"},\"field_names\":[\"card-number\",\"email\"],\"identity\":\"work\",\"lease_id\":\"lease-2\",\"op\":\"click\",\"operation_id\":\"op-10\",\"origin\":\"https://shop.example\",\"target\":{\"name\":\"Place order\",\"role\":\"button\"},\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"https://shop.example/checkout/pay\"},\"type\":\"describe\"}",
+  "message": "HostToProvider"
+}

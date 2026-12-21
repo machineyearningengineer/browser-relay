@@ -1,0 +1,40 @@
+{
+  "context": {
+    "auth": {
+      "capabilities": [
+        "seam.provider",
+        "seam.money"
+      ],
+      "generation": "seam/v1",
+      "host_kid": "FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE",
+      "nonce": "ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM"
+    },
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "provider"
+    ]
+  },
+  "description": "The proof binds another revocation log position than the welcome states.",
+  "expect": {
+    "error": "auth.bad_signature",
+    "stage": "auth",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"channel_id\":\"chan-1\",\"proof\":\"DGg3QvtPhKsLflIJsCRAKMqfOm5_yp3uoDB-cyMeKjzlI1Tr33P0scoCbadpG9plOfNqU0KMX-OHXQSSw7xvCg\",\"revocation_seq\":3,\"type\":\"welcome\"}",
+  "message": "ProviderHandshake"
+}

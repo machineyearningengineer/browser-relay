@@ -3,6 +3,6 @@
   "expect": {
     "accept": true
   },
-  "input": "{\"at_ms\":1800000000000,\"class\":\"pay\",\"epoch\":4,\"evidence\":{\"adapter\":\"stripe-checkout\",\"amount\":\"9999999999999999999\",\"currency\":\"USD\"},\"field_names\":[\"card-number\",\"email\"],\"identity\":\"work\",\"op\":\"click\",\"operation_id\":\"op-7\",\"origin\":\"https://shop.example\",\"target\":{\"name\":\"Place order\",\"role\":\"button\"},\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"https://shop.example/checkout/pay\"}",
+  "input": "{\"at_ms\":1800000000000,\"class\":\"pay\",\"epoch\":4,\"evidence\":{\"adapter\":\"stripe-checkout\",\"amount\":\"9999999999999999999\",\"currency\":\"USD\"},\"field_names\":[\"card-number\",\"email\"],\"identity\":\"work\",\"lease_id\":\"lease-1\",\"op\":\"click\",\"operation_id\":\"op-7\",\"origin\":\"https://shop.example\",\"target\":{\"name\":\"Place order\",\"role\":\"button\"},\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"https://shop.example/checkout/pay\"}",
   "message": "Descriptor"
 }

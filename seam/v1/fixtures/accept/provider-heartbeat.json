@@ -1,0 +1,21 @@
+{
+  "context": {
+    "channel": {
+      "channel_id": "chan-1",
+      "heartbeat_seq": 7
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "A heartbeat on the current channel, after the last one, with the revocation log fully applied.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"heartbeat\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjaGFubmVsX2lkIjoiY2hhbi0xIiwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5ODAwLCJyZXZvY2F0aW9uX3NlcSI6Mywic2VxIjo4LCJ0eXBlIjoiaGVhcnRiZWF0In0\",\"payload_type\":\"heartbeat\",\"sig\":\"k5rSn9XtPwGItr8zUnSqvhXaITY8HGs7YGDQfaBFD2SW8mzuEK-EP3hIccfrhaJ7Nx0ij5W3gwp061Xr1QmiBg\"},\"type\":\"heartbeat\"}",
+  "message": "ProviderToHost"
+}

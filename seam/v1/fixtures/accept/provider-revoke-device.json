@@ -1,0 +1,17 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "A revoke that cuts a paired device by key ID.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"revoke\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6NCwidGFyZ2V0Ijp7ImtpZCI6ImF1YkF4SmpHNUFMNVB3bkhGZnJSa21kYXpUenp0NGNJSTRfcmh0cUZ6LTQiLCJ0eXBlIjoiZGV2aWNlIn0sInR5cGUiOiJyZXZva2UifQ\",\"payload_type\":\"revoke\",\"sig\":\"6fQVO_J2uZ3z6Z7Wsxxa7hwjxRmWJ_damt1v8k8bdFmrf1qqLAXydZ0AVHbOLEnsOJDkekhn71qcakU7NIbbCA\"},\"type\":\"revoke\"}",
+  "message": "ProviderToHost"
+}

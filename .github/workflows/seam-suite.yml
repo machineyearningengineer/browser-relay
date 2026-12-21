@@ -1,0 +1,85 @@
+name: Seam suite
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: seam-suite-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The shared acceptance suite (suite/README.md) against every provider this
+  # repository has. Lane G adds the built-in provider, lane D2 latch.
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Typecheck the suite
+        run: npx tsc -p suite/tsconfig.json
+      - name: Shared suite against the reference provider
+        run: node --test --test-reporter=spec suite/reference.test.ts
+
+  # Build the package a release would ship, plus the contract's fixtures as
+  # separate test data.
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build
+      - run: cargo build --locked
+      - run: PROFILE=debug npm run package -- "$RUNNER_TEMP/browser-relay"
+      - run: tar -czf "$RUNNER_TEMP/package.tar.gz" -C "$RUNNER_TEMP" browser-relay
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-package
+          path: ${{ runner.temp }}/package.tar.gz
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seam-fixtures
+          path: seam/v1/fixtures
+          retention-days: 1
+
+  # The packaged validators decode every fixture with neither Relay's nor
+  # latch's source present: no checkout, only the package and the fixtures.
+  packaged-validators:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: relay-package
+      - uses: actions/download-artifact@v4
+        with:
+          name: seam-fixtures
+          path: fixtures
+      - name: No source checkout is present
+        run: |
+          tar -xzf package.tar.gz
+          rm package.tar.gz
+          test ! -e .git
+          test ! -e browser-relay/seam/v1/fixtures
+          test ! -e browser-relay/src && test ! -e browser-relay/Cargo.toml
+          ls
+      - name: Packaged validators pass every fixture
+        working-directory: ${{ runner.temp }}
+        run: node "$GITHUB_WORKSPACE/browser-relay/seam/v1/ts/check-fixtures.mjs" "$GITHUB_WORKSPACE/fixtures"

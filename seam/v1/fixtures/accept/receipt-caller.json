@@ -1,0 +1,8 @@
+{
+  "description": "A receipt that records the caller's ACP session.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"approval_id\":\"apr-1\",\"at_ms\":1800000002000,\"caller\":{\"org.job-harness/acp-session\":\"acp:session-41\"},\"epoch\":4,\"operation_id\":\"op-7\",\"outcome\":{\"type\":\"done\"},\"seq\":12}",
+  "message": "Receipt"
+}

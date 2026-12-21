@@ -1,0 +1,46 @@
+{
+  "context": {
+    "after": {
+      "applied": 2,
+      "head": 3
+    },
+    "auth": {
+      "capabilities": [
+        "seam.provider",
+        "seam.money"
+      ],
+      "generation": "seam/v1",
+      "host_kid": "FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE",
+      "nonce": "ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM"
+    },
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 2,
+      "head": 2
+    }
+  },
+  "description": "The provider revoked while the channel was down: the welcome raises head, and the relay host syncs before admitting.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"channel_id\":\"chan-1\",\"proof\":\"AvZ4Jxy9uCMZccp7pizFj3spkoETK7a0DZRZuLFGd1rR86qLHo5HHk7XwTR2nInfiz8PdcJi-UT7a_4xxt3DBg\",\"revocation_seq\":3,\"type\":\"welcome\"}",
+  "message": "ProviderHandshake"
+}

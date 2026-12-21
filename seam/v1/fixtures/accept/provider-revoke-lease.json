@@ -1,0 +1,17 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "The next revoke in the log cuts a lease.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"revoke\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6NCwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"xx30qkhkPpDpF291ZnI5CEkRxeVKSGn6F85FXXQeqT2qtKknLXYVUC5tc233WpWk29sKEm9mBrVkpDVk24hSAg\"},\"type\":\"revoke\"}",
+  "message": "ProviderToHost"
+}

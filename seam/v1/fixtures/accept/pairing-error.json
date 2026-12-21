@@ -1,0 +1,8 @@
+{
+  "description": "Either side aborts; the code is burned.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"tag\":\"auth.bad_confirmation\",\"type\":\"error\"}",
+  "message": "Pairing"
+}

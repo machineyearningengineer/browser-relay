@@ -1,0 +1,8 @@
+{
+  "description": "A handshake error naming the generations the sender supports.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"supported\":[\"seam/v1\"],\"tag\":\"meaning.version_mismatch\",\"type\":\"error\"}",
+  "message": "ProviderHandshake"
+}

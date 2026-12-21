@@ -1,0 +1,18 @@
+{
+  "context": {
+    "pending": [
+      [
+        "op-7",
+        12
+      ]
+    ]
+  },
+  "description": "An ack for an operation with no receipt outstanding.",
+  "expect": {
+    "error": "meaning.unknown_operation",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"operation_id\":\"op-9\",\"seq\":12,\"type\":\"receipt_ack\"}",
+  "message": "ProviderToHost"
+}

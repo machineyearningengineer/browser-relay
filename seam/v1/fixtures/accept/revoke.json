@@ -1,0 +1,8 @@
+{
+  "description": "A revoke payload on its own.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"issued_at_ms\":1799999999500,\"seq\":4,\"target\":{\"lease_id\":\"lease-1\",\"type\":\"lease\"},\"type\":\"revoke\"}",
+  "message": "Revoke"
+}

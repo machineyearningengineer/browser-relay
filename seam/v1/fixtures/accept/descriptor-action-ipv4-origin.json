@@ -3,6 +3,6 @@
   "expect": {
     "accept": true
   },
-  "input": "{\"at_ms\":1800000000000,\"class\":\"pay\",\"epoch\":4,\"evidence\":{\"account\":\"card ending 4242\",\"adapter\":\"stripe-checkout\",\"amount\":\"4999\",\"currency\":\"USD\",\"destination\":\"Example Shop LLC\"},\"field_names\":[\"card-number\",\"email\"],\"identity\":\"work\",\"op\":\"click\",\"operation_id\":\"op-7\",\"origin\":\"http://127.0.0.1:8080\",\"target\":{\"name\":\"Place order\",\"role\":\"button\"},\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"http://127.0.0.1:8080/checkout\"}",
+  "input": "{\"at_ms\":1800000000000,\"class\":\"pay\",\"epoch\":4,\"evidence\":{\"account\":\"card ending 4242\",\"adapter\":\"stripe-checkout\",\"amount\":\"4999\",\"currency\":\"USD\",\"destination\":\"Example Shop LLC\"},\"field_names\":[\"card-number\",\"email\"],\"identity\":\"work\",\"lease_id\":\"lease-1\",\"op\":\"click\",\"operation_id\":\"op-7\",\"origin\":\"http://127.0.0.1:8080\",\"target\":{\"name\":\"Place order\",\"role\":\"button\"},\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"http://127.0.0.1:8080/checkout\"}",
   "message": "Descriptor"
 }
