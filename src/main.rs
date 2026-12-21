@@ -25,6 +25,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
+mod oplog;
 #[cfg(not(fuzzing))]
 mod secret;
 type Id = u64;
@@ -127,7 +128,9 @@ struct Session {
     frame: Option<(V, Message)>,
     number: u64,
     pipe: Sender<V>,
+    // The latest operation's receipt, as status reports it.
     last: V,
+    log: oplog::Log,
     ops: Vec<String>,
     engine: String,
     supported_keys: Option<Vec<String>>,
@@ -146,13 +149,18 @@ fn text(msg: V) -> Message {
 }
 impl Session {
     fn new(dir: PathBuf, pipe: Sender<V>, ops: Vec<String>) -> Result<Self> {
-        let record = dir.join("last.json");
-        let last = if record.exists() {
-            serde_json::from_slice(&fs::read(record)?)?
-        } else {
-            V::Null
-        };
-        let control = if dir.join("paused").exists() || last["state"] == "pending" {
+        // An action cut off in `dispatching` is now `unknown`, and the agent
+        // stays out until a person has looked: the marker keeps that across
+        // another restart.
+        let (log, cut) = oplog::Log::open(&dir)?;
+        if cut {
+            fs::write(dir.join("paused"), [])?;
+        }
+        let last = log.last().map_or(V::Null, |v| {
+            json!({"ticket":v["ticket"],"state":oplog::legacy(v["state"].as_str().unwrap_or("")),
+                "operation_id":v["operation_id"]})
+        });
+        let control = if dir.join("paused").exists() {
             Control::Paused
         } else {
             Control::Agent
@@ -171,6 +179,7 @@ impl Session {
             number: 0,
             pipe,
             last,
+            log,
             ops,
             engine: "custom".into(),
             supported_keys: None,
@@ -315,14 +324,26 @@ impl Session {
     fn reject(&mut self, id: Id, key: &V, error: &str) {
         self.send(id, text(json!({"id":key,"error":error})))
     }
+    /// Records the agent's operation in the log before the change takes
+    /// effect. `pending` starts a new operation and is on disk, as
+    /// `dispatching`, before the driver gets it.
     fn record(&mut self, state: &str) -> Result<()> {
         // No page contents, selectors, text, credentials or screenshots on disk.
-        let file = self.dir.join("last.tmp");
-        self.last = json!({"ticket":self.last["ticket"],"state":state});
-        let mut f = fs::File::create(&file)?;
-        std::io::Write::write_all(&mut f, self.last.to_string().as_bytes())?;
-        f.sync_all()?;
-        fs::rename(file, self.dir.join("last.json"))?;
+        let ticket = self.last["ticket"].clone();
+        let operation = if state == "pending" {
+            fresh()
+        } else {
+            self.last["operation_id"]
+                .as_str()
+                .map_or_else(fresh, str::to_owned)
+        };
+        let states: &[&str] = match state {
+            "pending" => &["admitted", "dispatching"],
+            "completed" => &["done"],
+            other => &[other],
+        };
+        self.log.record(&operation, &ticket, states)?;
+        self.last = json!({"ticket":ticket,"state":state,"operation_id":operation});
         Ok(())
     }
     fn request(&mut self, id: Id, a: V) -> Result<()> {
@@ -784,6 +805,10 @@ mod tests {
         assert_ne!(first.0, second.0);
         assert!(reserve(&dir).is_err());
         let slot = first.0;
+        // Unlock before closing: a process another test forks in the meantime
+        // shares the open file until it execs, and closing alone would leave
+        // the lock held through it (#57).
+        first.1.unlock()?;
         drop(first);
         assert_eq!(reserve(&dir)?.0, slot);
         fs::write(dir.join("max-sessions"), "0")?;
@@ -933,10 +958,13 @@ mod tests {
         assert!(s.pending.as_ref().is_some_and(|p| p.human));
         s.event(Event::Gone(2))?;
         s.driver_event(json!({"result":{}}))?;
-        let held = json!({"ticket":"unique","state":"pending"});
-        assert_eq!(s.last, held);
-        let disk: V = serde_json::from_slice(&fs::read(dir.join("last.json"))?)?;
-        assert_eq!(disk, held);
+        // The restart already made it unknown; the viewer's reply leaves it so.
+        let held = json!({"ticket":"unique","state":"unknown"});
+        assert_eq!(
+            (&s.last["ticket"], &s.last["state"]),
+            (&held["ticket"], &held["state"])
+        );
+        assert_eq!(oplog::receipt(&dir)?, held);
         assert!(!s.observed);
         fs::remove_dir_all(dir)?;
         Ok(())
@@ -949,11 +977,28 @@ mod tests {
         let mut s = Session::new(dir.clone(), tx.clone(), vec![])?;
         s.last = json!({"ticket":"unique","text":"sensitive"});
         s.record("pending")?;
+        let restarted = Session::new(dir.clone(), tx.clone(), vec![])?;
+        // On restart the cut-off action is unknown at once, and the agent stays
+        // out until a person reviews, even across another restart.
+        assert_eq!(restarted.control, Control::Paused);
+        assert_eq!(restarted.last["state"], "unknown");
+        drop(restarted);
         let mut restarted = Session::new(dir.clone(), tx, vec![])?;
         assert_eq!(restarted.control, Control::Paused);
         restarted.change(Control::Human(2), "takeover")?;
         restarted.change(Control::Agent, "handback")?;
-        assert_eq!(restarted.last, json!({"ticket":"unique","state":"unknown"}));
+        assert_eq!(restarted.control, Control::Agent);
+        assert_eq!(
+            oplog::receipt(&dir)?,
+            json!({"ticket":"unique","state":"unknown"})
+        );
+        let log = fs::read_to_string(dir.join(oplog::FILE))?;
+        assert!(!log.contains("sensitive"));
+        assert_eq!(
+            log.lines().count(),
+            3,
+            "admitted, dispatching, unknown: {log}"
+        );
         fs::remove_dir_all(dir)?;
         Ok(())
     }

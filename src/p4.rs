@@ -466,11 +466,7 @@ impl P4 {
             }
         }
         let dir = self.dir.clone().context("No directory")?;
-        let disk = match fs::read(dir.join("last.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => V::Null,
-            Err(e) => return Err(e.into()),
-        };
+        let disk = crate::oplog::receipt(&dir)?;
         let s = self.session.as_ref().context("No session")?;
         let id = |c: Option<Id>| c.map_or(0, |c| c as i64);
         let slot = |who: &str| self.slots.get(who).map_or(0, |&c| c as i64);
@@ -667,10 +663,11 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
             actual = Some(snap);
         }
         // The pinned regression (issue #46): a person's point whose sender left before
-        // the reply must leave the crashed agent click's receipt pending.
+        // the reply must leave the crashed agent click's receipt as the restart left it,
+        // unknown.
         if path.ends_with("departedViewerReceiptTest.itf.json") {
             let end = actual.context("Nothing replayed")?;
-            // A truncated trace would end Pending without ever replaying the late reply.
+            // A truncated trace would end without ever replaying the late reply.
             let click = steps.iter().position(|s| s == "agent click");
             let restart = steps.iter().position(|s| s == "restart");
             anyhow::ensure!(
@@ -685,7 +682,7 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
                 path.display()
             );
             anyhow::ensure!(
-                (end.last_state, end.last_ticket) == (Receipt::Pending, 1),
+                (end.last_state, end.last_ticket) == (Receipt::Unknown, 1),
                 "{}: ends with {:?} for ticket {}",
                 path.display(),
                 end.last_state,

@@ -312,11 +312,18 @@ module p4 {
     else if (wasViewer and st2.slots.v1 == 0) stream(st2)
     else st2
 
-  // A new Session on the same directory. Only last.json and the marker survive.
+  // A new Session on the same directory. Only the operation log and the marker
+  // survive. An action cut off in dispatching (Pending) becomes Unknown at once,
+  // and the marker keeps the agent out until a person reviews.
   pure def restartF(st: Sess): Sess = {
+    val cut = st.diskState == Pending
+    val receipt = if (cut) Unknown else st.diskState
+    {
     ...st,
     slots: NOBODY,
-    control: if (st.marker or st.diskState == Pending) Paused else Agent,
+    control: if (st.marker or cut) Paused else Agent,
+    marker: st.marker or cut,
+    diskState: receipt,
     epoch: st.epochs + 1,
     epochs: st.epochs + 1,
     driver: 0,
@@ -326,11 +333,12 @@ module p4 {
     keys: List(),
     frame: false,
     lastTicket: st.diskTicket,
-    lastState: st.diskState,
+    lastState: receipt,
     lastNext: 0,
     purpose: "",
     preview: false,
     inflight: 0,
+    }
   }
 
   pure def begin(st: Sess): Sess = { ...st, replies: List(), toDriver: List() }
@@ -461,8 +469,10 @@ module p4 {
     | Human(c) => roleOf(s.slots, c) == "approver" implies s.parked != 0
     | _ => true
   }
-  // A mutation interrupted by a crash leaves the agent locked out until reviewed.
-  val crashPauses = (s.lastState == Pending and s.pending == Idle) implies s.control != Agent
+  // A receipt is Pending only while its action is with the driver: a crash
+  // leaves Unknown, never Pending (SEAM Action lifecycle), and the marker
+  // keeps the agent out until a person reviews (markerOnlyWhenNotAgent).
+  val crashPauses = s.lastState == Pending implies s.pending != Idle
   // The paused marker is never left behind under agent control.
   val markerOnlyWhenNotAgent = s.control == Agent implies not(s.marker)
   // Memory and disk agree on the receipt.
@@ -530,7 +540,9 @@ module p4 {
       .then(doReply("ok"))
       .then(doAgent("a1", "click", true, true, false, ""))
       .then(restart)
-      .expect(s.control == Paused and s.lastState == Pending)
+      .expect(s.control == Paused and s.marker and s.lastState == Unknown and s.lastTicket == 1)
+      .then(restart)
+      .expect(s.control == Paused and s.lastState == Unknown)
       .then(doConnect("v1"))
       .then(doViewer("take", true))
       .then(doViewer("release", true))
@@ -613,5 +625,5 @@ module p4 {
       .then(doViewer("point", true))
       .then(doDisconnect("v1"))
       .then(doReply("ok"))
-      .expect(receiptAttributed and s.lastState == Pending and s.lastTicket == 1 and receiptDurable)
+      .expect(receiptAttributed and s.lastState == Unknown and s.lastTicket == 1 and receiptDurable)
 }
