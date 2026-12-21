@@ -1,0 +1,8 @@
+{
+  "description": "A deny with its reason.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"class\":\"pay\",\"decision_id\":\"dec-1\",\"epoch\":4,\"expires_at_ms\":1800000030000,\"issued_at_ms\":1799999999000,\"operation_id\":\"op-7\",\"origin\":\"https://shop.example\",\"ticket\":\"t-4-19\",\"type\":\"decision\",\"verdict\":{\"reason\":\"cap_exceeded\",\"type\":\"deny\"}}",
+  "message": "Decision"
+}

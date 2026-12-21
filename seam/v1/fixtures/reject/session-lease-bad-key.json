@@ -1,0 +1,10 @@
+{
+  "description": "A session key is 32 bytes.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"agent\":\"claude-code\",\"expires_at_ms\":1800003600000,\"identities\":[\"work\"],\"issued_at_ms\":1799999940000,\"lease_id\":\"lease-1\",\"parent_lease_id\":\"lease-0\",\"scopes\":[\"act\"],\"session_key\":\"AAAA\",\"type\":\"session_lease\"}",
+  "message": "SessionLease"
+}

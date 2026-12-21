@@ -1,0 +1,8 @@
+{
+  "description": "A generation mismatch names the generations the sender supports.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"message\":\"Update Browser Relay: it speaks seam/v1 only.\",\"supported\":[\"seam/v1\"],\"tag\":\"meaning.version_mismatch\",\"type\":\"error\"}",
+  "message": "Handshake"
+}

@@ -1,0 +1,21 @@
+{
+  "description": "Public test keys. Each seed is SHA-256 of \"latch-seam/v1 test key: <label>\"; no private key is stored.",
+  "keys": {
+    "other-provider": {
+      "kid": "vDMV1CSTV4MAfp1TTRdD21id77IpK8_-b7296PW11go",
+      "public_key": "jDA1B-iRrPuqMU_GwWh7lTVJkEK4WusN4kk99BoZ6Nc"
+    },
+    "other-session": {
+      "kid": "blTFIqkT-pPwTx9pCfmPKQTcrGHEj9zs3cy1sj8jG-I",
+      "public_key": "wn6DlnztxQpuKBF3d8kVCJdzJDcOYc-ps-qspUfhCyk"
+    },
+    "provider": {
+      "kid": "B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo",
+      "public_key": "gG9-PsUwX7YOowSDGkaC63zSbT291FiHhuy59626ktA"
+    },
+    "session": {
+      "kid": "LwyLRbanSsOQsHDdnYmJJXXmF_B0BOOF4uhB5UmMrcA",
+      "public_key": "c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI"
+    }
+  }
+}

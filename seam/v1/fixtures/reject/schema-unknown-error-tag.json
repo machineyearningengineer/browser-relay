@@ -1,0 +1,10 @@
+{
+  "description": "The error tag set is closed.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"tag\":\"auth.revoked\",\"type\":\"error\"}",
+  "message": "Handshake"
+}

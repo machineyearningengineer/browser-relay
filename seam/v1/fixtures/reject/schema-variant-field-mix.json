@@ -1,0 +1,10 @@
+{
+  "description": "An observe descriptor carries no ticket.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"at_ms\":1800000000000,\"connection_id\":\"conn-3\",\"identity\":\"work\",\"op\":\"status\",\"ticket\":\"t-4-19\",\"type\":\"observe\"}",
+  "message": "Descriptor"
+}

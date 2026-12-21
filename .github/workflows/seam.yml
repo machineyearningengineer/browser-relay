@@ -1,0 +1,89 @@
+name: Seam
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: seam-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: relay
+          persist-credentials: false
+      - name: Read seam.lock
+        id: lock
+        run: |
+          # Exactly one "key value" record for each key, nothing else.
+          awk '
+            BEGIN { want["repository"]; want["commit"]; want["digest"] }
+            /^#/ || NF == 0 { next }
+            NF != 2 || !($1 in want) || seen[$1]++ { print "seam.lock: bad line " NR > "/dev/stderr"; bad = 1 }
+            { value[$1] = $2 }
+            END {
+              for (k in want) if (!seen[k]) { print "seam.lock: no " k > "/dev/stderr"; bad = 1 }
+              if (bad) exit 1
+              print value["repository"]; print value["commit"]; print value["digest"]
+            }
+          ' relay/seam.lock > "$RUNNER_TEMP/lock"
+          { read -r repository; read -r commit; read -r digest; } < "$RUNNER_TEMP/lock"
+          # The contract has one publisher; a PR cannot point the pin elsewhere.
+          [[ $repository == machineyearningengineer/latch ]] || { echo "seam.lock: repository must be machineyearningengineer/latch" >&2; exit 1; }
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "seam.lock: bad commit" >&2; exit 1; }
+          [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo "seam.lock: bad digest" >&2; exit 1; }
+          {
+            echo "commit=$commit"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check out latch at the pinned commit (fails if the commit is gone from latch)
+        uses: actions/checkout@v4
+        with:
+          repository: machineyearningengineer/latch
+          ref: ${{ steps.lock.outputs.commit }}
+          path: latch
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the pin to be on latch main
+        # GitHub serves any commit in latch's fork network by its SHA, so a pin
+        # could name a fork's unreviewed commit. Only reviewed PRs reach latch
+        # main; check before any latch code runs.
+        working-directory: latch
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main \
+            || { echo "seam.lock: the pinned commit is not on latch main" >&2; exit 1; }
+          echo "pinned commit is on latch main"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Rebuild the export at the pinned commit
+        working-directory: latch
+        run: cargo run --locked --quiet --package xtask -- seam export --out "$RUNNER_TEMP/seam"
+      - name: Compare every vendored byte with the export
+        env:
+          DIGEST: ${{ steps.lock.outputs.digest }}
+        run: |
+          actual=$(sha256sum < "$RUNNER_TEMP/seam/SHA256SUMS" | cut -d' ' -f1)
+          [[ $actual == "$DIGEST" ]] || { echo "the export's SHA256SUMS is $actual, seam.lock says $DIGEST" >&2; exit 1; }
+          # Committed bytes: every tree entry (mode, blob id, path) under seam/ must be
+          # latch's at the pin plus the export's SHA256SUMS. Attributes such as
+          # working-tree-encoding cannot hide a changed blob from this.
+          sums=$(git hash-object --no-filters "$RUNNER_TEMP/seam/SHA256SUMS")
+          { git -C latch ls-tree -r --full-tree HEAD -- seam; printf '100644 blob %s\tseam/SHA256SUMS\n' "$sums"; } | LC_ALL=C sort > "$RUNNER_TEMP/expected.tree"
+          git -C relay ls-tree -r --full-tree HEAD -- seam | LC_ALL=C sort > "$RUNNER_TEMP/vendored.tree"
+          diff "$RUNNER_TEMP/expected.tree" "$RUNNER_TEMP/vendored.tree"
+          # Checked-out bytes, which the fixture runs below read.
+          diff --recursive --no-dereference "$RUNNER_TEMP/seam" relay/seam
+          cd relay/seam && sha256sum --check --strict --quiet SHA256SUMS
+      - name: Regenerate the types and run both fixture runners at the pinned commit
+        working-directory: latch
+        run: cargo run --locked --quiet --package xtask -- seam check --locked
+      - name: Run the fixtures on the vendored copy (Node 24)
+        run: node relay/seam/v1/ts/check-fixtures.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run the fixtures on the vendored copy (Node 22, the oldest Relay supports)
+        run: node relay/seam/v1/ts/check-fixtures.mjs

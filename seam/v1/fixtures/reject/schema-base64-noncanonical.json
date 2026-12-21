@@ -1,0 +1,10 @@
+{
+  "description": "Unused trailing bits must be zero, so each value has one spelling.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"binding\":\"unix\",\"capabilities\":[\"seam.core\",\"seam.money\"],\"generation\":\"seam/v1\",\"nonce\":\"RiojKyPLoM-TldtbNBdEkImOiMiZRo_VTHGnkOUunZB\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"hello\"}",
+  "message": "Handshake"
+}

@@ -1,0 +1,40 @@
+# Self-contained on purpose (no workspace inheritance), so the copy Browser
+# Relay vendors builds without latch's workspace.
+[package]
+name = "latch-seam"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Types, validators and signing for the latch and Browser Relay seam, generation seam/v1"
+publish = false
+build = "build.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[dependencies]
+base64 = "0.22"
+curve25519-dalek = { version = "4.1", default-features = false }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "zeroize"] }
+json-serde = "1.1.1"
+jsonschema = { version = "=0.67.0", default-features = false, features = ["macros"] }
+regress = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[build-dependencies]
+prettyplease = "0.2"
+schemars = "0.8.22"
+serde_json = "1.0"
+syn = "2"
+typify = { version = "=0.11.0", default-features = false }

@@ -1,0 +1,10 @@
+{
+  "description": "A UTF-8 byte order mark before the value.",
+  "expect": {
+    "error": "parse.malformed",
+    "stage": "parse",
+    "state": "connection_closed_no_operation"
+  },
+  "input_b64": "77u_eyJiaW5kaW5nIjoidW5peCIsImNhcGFiaWxpdGllcyI6WyJzZWFtLmNvcmUiLCJzZWFtLm1vbmV5Il0sImdlbmVyYXRpb24iOiJzZWFtL3YxIiwibm9uY2UiOiJSaW9qS3lQTG9NLVRsZHRiTkJkRWtJbU9pTWlaUm9fVlRIR25rT1V1blpRIiwidG9vbCI6eyJuYW1lIjoiYnJvd3Nlci1yZWxheSIsInZlcnNpb24iOiIwLjQuMCJ9LCJ0eXBlIjoiaGVsbG8ifQ",
+  "message": "Handshake"
+}

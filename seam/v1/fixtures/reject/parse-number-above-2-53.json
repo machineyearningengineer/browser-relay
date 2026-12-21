@@ -1,0 +1,10 @@
+{
+  "description": "2^53 loses precision in JavaScript.",
+  "expect": {
+    "error": "parse.bad_number",
+    "stage": "parse",
+    "state": "message_refused"
+  },
+  "input": "{\"approval_id\":\"apr-1\",\"at_ms\":1800000002000,\"epoch\":4,\"operation_id\":\"op-7\",\"outcome\":{\"type\":\"done\"},\"seq\":9007199254740992}",
+  "message": "Receipt"
+}

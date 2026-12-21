@@ -1,0 +1,31 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.core",
+        "seam.money"
+      ],
+      "generation": "seam/v1",
+      "nonce": "RiojKyPLoM-TldtbNBdEkImOiMiZRo_VTHGnkOUunZQ",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "The lease payload widened after the provider signed it; the session key's proof covers the widened lease, so only the provider signature fails.",
+  "expect": {
+    "error": "auth.bad_signature",
+    "stage": "auth",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.core\"],\"generation\":\"seam/v1\",\"lease\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhZ2VudCI6ImNsYXVkZS1jb2RlIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMzYwMDAwMCwiaWRlbnRpdGllcyI6WyJ3b3JrIiwicGVyc29uYWwiXSwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTQwMDAwLCJsZWFzZV9pZCI6ImxlYXNlLTEiLCJwYXJlbnRfbGVhc2VfaWQiOiJsZWFzZS0wIiwic2NvcGVzIjpbImFjdCIsIm9ic2VydmUiXSwic2Vzc2lvbl9rZXkiOiJjOVBUWFJFU0J5TDNiLWd0ZmRsUFEzeW1RWTY1TjhpdnRlMUVGNE1ubmRJIiwidHlwZSI6InNlc3Npb25fbGVhc2UifQ\",\"payload_type\":\"session_lease\",\"sig\":\"_YZgA6uVo4p3qFL0HZdEOaCOn4W5bgoXu-GzqMwERiwcWD6MA-uZ-zeCAyRGhqTm-nsGnNNy9SsIgsX6TOvVDg\"},\"proof\":\"R0JZ12NiKsRo7pspKMo-g7fjCqsSCdwrPo5yoq0Cwy4lCpNoARtUMTIkhpQfybE6DHPzSNktE43_PjwTrIqECA\",\"scope\":\"act\",\"tool\":{\"name\":\"claude-code-latch\",\"version\":\"0.2.0\"},\"type\":\"auth\"}",
+  "message": "Handshake"
+}

@@ -1,0 +1,10 @@
+{
+  "description": "A WebSocket always has a handshake URL, never about:blank.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"at_ms\":1800000000000,\"class\":\"submit\",\"epoch\":4,\"identity\":\"work\",\"initiator\":\"https://shop.example\",\"method\":\"POST\",\"op\":\"websocket\",\"operation_id\":\"op-8\",\"origin\":\"https://api.shop.example\",\"ticket\":\"t-4-19\",\"type\":\"page\",\"url\":\"about:blank\"}",
+  "message": "Descriptor"
+}

@@ -1,0 +1,10 @@
+{
+  "description": "Bytes that are not UTF-8.",
+  "expect": {
+    "error": "parse.malformed",
+    "stage": "parse",
+    "state": "connection_closed_no_operation"
+  },
+  "input_b64": "eyJiaW5kaW5nIsMoOiJ1bml4IiwiY2FwYWJpbGl0aWVzIjpbInNlYW0uY29yZSIsInNlYW0ubW9uZXkiXSwiZ2VuZXJhdGlvbiI6InNlYW0vdjEiLCJub25jZSI6IlJpb2pLeVBMb00tVGxkdGJOQmRFa0ltT2lNaVpSb19WVEhHbmtPVXVuWlEiLCJ0b29sIjp7Im5hbWUiOiJicm93c2VyLXJlbGF5IiwidmVyc2lvbiI6IjAuNC4wIn0sInR5cGUiOiJoZWxsbyJ9",
+  "message": "Handshake"
+}

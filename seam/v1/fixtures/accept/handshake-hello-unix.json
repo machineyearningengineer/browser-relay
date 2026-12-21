@@ -1,0 +1,8 @@
+{
+  "description": "The relay host's first frame on a Unix socket.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"binding\":\"unix\",\"capabilities\":[\"seam.core\",\"seam.money\"],\"generation\":\"seam/v1\",\"nonce\":\"RiojKyPLoM-TldtbNBdEkImOiMiZRo_VTHGnkOUunZQ\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"hello\"}",
+  "message": "Handshake"
+}

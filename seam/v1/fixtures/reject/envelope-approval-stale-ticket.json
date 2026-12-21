@@ -1,0 +1,34 @@
+{
+  "context": {
+    "consumed": [],
+    "held": {
+      "class": "pay",
+      "decision_id": "dec-1",
+      "epoch": 4,
+      "evidence": {
+        "account": "card ending 4242",
+        "adapter": "stripe-checkout",
+        "amount": "4999",
+        "currency": "USD",
+        "destination": "Example Shop LLC"
+      },
+      "operation_id": "op-7",
+      "origin": "https://shop.example",
+      "request_id": "req-1",
+      "ticket": "t-4-19"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000,
+    "payload_type": "approval"
+  },
+  "description": "The ticket changed since approval.",
+  "expect": {
+    "error": "meaning.stale_ticket",
+    "stage": "meaning",
+    "state": "operation_refused"
+  },
+  "input": "{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhcHByb3ZhbF9pZCI6ImFwci0xIiwiZGVjaXNpb25faWQiOiJkZWMtMSIsImVwb2NoIjo0LCJldmlkZW5jZSI6eyJhY2NvdW50IjoiY2FyZCBlbmRpbmcgNDI0MiIsImFkYXB0ZXIiOiJzdHJpcGUtY2hlY2tvdXQiLCJhbW91bnQiOiI0OTk5IiwiY3VycmVuY3kiOiJVU0QiLCJkZXN0aW5hdGlvbiI6IkV4YW1wbGUgU2hvcCBMTEMifSwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDAzMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJvcGVyYXRpb25faWQiOiJvcC03Iiwib3JpZ2luIjoiaHR0cHM6Ly9zaG9wLmV4YW1wbGUiLCJvdXRjb21lIjoiYXBwcm92ZWQiLCJyZXF1ZXN0X2lkIjoicmVxLTEiLCJ0aWNrZXQiOiJ0LTQtMTgiLCJ0eXBlIjoiYXBwcm92YWwifQ\",\"payload_type\":\"approval\",\"sig\":\"v0q7EzK6U7I9fS5CHuo8IZTPUXvw9-5ZwAnmu_dRSehCT430TzaeB-DA1sKQYzh5aH7k2oHKVOuxtXBscG-pDg\"}",
+  "message": "Envelope"
+}

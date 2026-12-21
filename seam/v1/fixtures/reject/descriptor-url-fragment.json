@@ -1,0 +1,10 @@
+{
+  "description": "A URL with a fragment: the relay strips it before reporting.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"at_ms\":1800000000000,\"class\":\"pay\",\"epoch\":4,\"evidence\":{\"account\":\"card ending 4242\",\"adapter\":\"stripe-checkout\",\"amount\":\"4999\",\"currency\":\"USD\",\"destination\":\"Example Shop LLC\"},\"field_names\":[\"card-number\",\"email\"],\"identity\":\"work\",\"op\":\"click\",\"operation_id\":\"op-7\",\"origin\":\"https://shop.example\",\"target\":{\"name\":\"Place order\",\"role\":\"button\"},\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"https://shop.example/callback#access_token=TEST\"}",
+  "message": "Descriptor"
+}
