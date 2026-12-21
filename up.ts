@@ -4,9 +4,13 @@
 import { spawnSync } from 'node:child_process'
 import {
   accessSync,
+  closeSync,
   constants,
   existsSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
+  openSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -32,7 +36,8 @@ export type Host = {
   run: (
     command: string,
     args: string[],
-    options?: { timeout?: number },
+    // input: bytes for the command's stdin.
+    options?: { timeout?: number; input?: Buffer },
   ) => { status: number | null; stdout: string; stderr?: string }
   // Whether nothing listens on this loopback port. Absent: assume free.
   free?: (port: number) => boolean
@@ -51,7 +56,8 @@ export function localHost(): Host {
     run: (command, args, options) => {
       const result = spawnSync(command, args, {
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [options?.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        input: options?.input,
         timeout: options?.timeout,
         killSignal: 'SIGKILL',
       })
@@ -104,33 +110,76 @@ function passwordKey(host: Host, session: string) {
   return { encrypted: base + '.cred', plain: base + '.key' }
 }
 // Made once and never replaced: a new key would lose every saved password.
+// One `up` at a time makes it (a lock beside it), and it is published with a
+// link, which never overwrites, only once fully written. The plain bytes reach
+// systemd-creds on stdin, never a file.
 function ensurePasswordKey(host: Host, session: string) {
   const key = passwordKey(host, session)
-  if (existsSync(key.encrypted) || existsSync(key.plain)) return
-  mkdirSync(dirname(key.plain), { recursive: true, mode: 0o700 })
-  const secret = randomBytes(32)
-  const runtime = host.env.XDG_RUNTIME_DIR
-  if (host.which('systemd-creds') && runtime && existsSync(runtime)) {
-    // The plain key exists only on the runtime tmpfs, for the encrypt call.
-    const input = join(runtime, `browser-relay-${randomBytes(6).toString('hex')}.key`)
-    const output = key.encrypted + '.tmp'
-    writeFileSync(input, secret, { mode: 0o600, flag: 'wx' })
+  const dir = dirname(key.plain)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const owner = statSync(host.home).uid
+  const private_ = (path: string, what: string) => {
+    const st = lstatSync(path)
+    if (st.uid !== owner || st.mode & 0o077)
+      throw Error(`${what} ${path} must belong to you alone (mode 700 or 600)`)
+    return st
+  }
+  private_(dir, 'The directory')
+  const lock = join(dir, `.${session}-passwords.lock`)
+  for (let waited = 0; ; waited += 100) {
     try {
-      const made = host.run(
-        'systemd-creds',
-        ['--user', 'encrypt', '--name=' + PASSWORD_KEY, input, output],
-        { timeout: 10000 },
-      )
-      if (made.status === 0 && existsSync(output)) {
-        renameSync(output, key.encrypted)
-        return
-      }
-    } finally {
-      rmSync(input, { force: true })
-      rmSync(output, { force: true })
+      closeSync(openSync(lock, 'wx', 0o600))
+      break
+    } catch (e: any) {
+      if (e.code !== 'EEXIST') throw e
+      // A lock left by an up that was killed: provisioning takes seconds.
+      if (Date.now() - statSync(lock, { throwIfNoEntry: false })!.mtimeMs > 60000)
+        rmSync(lock, { force: true })
+      else if (waited > 30000)
+        throw Error(`Another browser-relay up holds ${lock}`)
+      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
     }
   }
-  writeFileSync(key.plain, secret, { mode: 0o600, flag: 'wx' })
+  const tmp = join(dir, `.${session}-passwords.${randomBytes(6).toString('hex')}.tmp`)
+  try {
+    for (const [path, plain] of [
+      [key.encrypted, false],
+      [key.plain, true],
+    ] as const) {
+      if (!existsSync(path)) continue
+      const st = private_(path, 'The password key')
+      if (!st.isFile() || (plain ? st.size !== 32 : st.size === 0))
+        throw Error(
+          `The password key ${path} is damaged. Saved passwords need it; move it aside only if you have none.`,
+        )
+      return
+    }
+    const secret = randomBytes(32)
+    const publish = (path: string) => {
+      const fd = openSync(tmp, 'r')
+      fsyncSync(fd)
+      closeSync(fd)
+      linkSync(tmp, path)
+      const d = openSync(dir, 'r')
+      fsyncSync(d)
+      closeSync(d)
+    }
+    if (host.which('systemd-creds')) {
+      const made = host.run(
+        'systemd-creds',
+        ['--user', 'encrypt', '--name=' + PASSWORD_KEY, '-', tmp],
+        { timeout: 10000, input: secret },
+      )
+      if (made.status === 0 && statSync(tmp, { throwIfNoEntry: false })?.size)
+        return publish(key.encrypted)
+      rmSync(tmp, { force: true })
+    }
+    writeFileSync(tmp, secret, { mode: 0o600, flag: 'wx' })
+    publish(key.plain)
+  } finally {
+    rmSync(tmp, { force: true })
+    rmSync(lock, { force: true })
+  }
 }
 
 // Unit files are line-based and plists are XML: neither can carry these.
@@ -145,7 +194,9 @@ export function service(host: Host, session: string) {
   for (const key of passed) if (host.env[key]) env[key] = host.env[key]!
   // One word, so a name starting with - is never read as an option.
   const args = [host.command, 'serve', '--session=' + session]
-  for (const word of [host.home, ...args, ...Object.values(env)])
+  const words = [host.home, ...args, ...Object.values(env)]
+  if (host.platform !== 'darwin') words.push(passwordKey(host, session).plain)
+  for (const word of words)
     if (unsafe.test(word))
       throw Error(
         'A path or setting for the service holds a control character: ' +
@@ -205,13 +256,13 @@ ${Object.entries(env)
   const name = 'browser-relay-' + session + '.service'
   const config = host.env.XDG_CONFIG_HOME || join(host.home, '.config')
   const key = passwordKey(host, session)
-  // systemd splits these settings on whitespace and cannot quote them.
-  const credential = /\s/.test(key.plain)
-    ? ''
-    : (existsSync(key.encrypted)
-        ? `LoadCredentialEncrypted=${PASSWORD_KEY}:${key.encrypted}`
-        : `LoadCredential=${PASSWORD_KEY}:${key.plain}`
-      ).replaceAll('%', '%%') + '\n'
+  // systemd takes everything after the first colon as the path, spaces
+  // included; control characters are refused with the other paths above.
+  const credential =
+    (existsSync(key.encrypted)
+      ? `LoadCredentialEncrypted=${PASSWORD_KEY}:${key.encrypted}`
+      : `LoadCredential=${PASSWORD_KEY}:${key.plain}`
+    ).replaceAll('%', '%%') + '\n'
   return {
     kind: 'systemd' as const,
     name,
@@ -343,12 +394,9 @@ export function up(host: Host, session: string) {
       'Run up through the installed browser-relay command, so the service follows upgrades',
     )
   duplexed(host, session)
-  if (host.platform !== 'darwin') ensurePasswordKey(host, session)
-  const unit = service(host, session)
-  const old = ours(unit.path)
-  const changed = old !== unit.text
   const systemctl = systemd(host)
-  if (unit.kind === 'systemd') {
+  if (host.platform !== 'darwin') {
+    // Checked first, so a failed up leaves no key behind in a weaker form.
     const shown = host.which('systemctl') && systemctl('show-environment')
     if (!shown || shown.status !== 0)
       throw Error(
@@ -356,7 +404,12 @@ export function up(host: Host, session: string) {
       )
     for (const problem of foreignDirs(host, shown.stdout))
       host.log('Warning: ' + problem)
+    service(host, session) // refuses unsafe paths before the key is made
+    ensurePasswordKey(host, session)
   }
+  const unit = service(host, session)
+  const old = ours(unit.path)
+  const changed = old !== unit.text
   const viewer = phone(host, session)
   try {
     start(host, unit, old, changed, systemctl)
