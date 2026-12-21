@@ -1,0 +1,16 @@
+{
+  "context": {
+    "pending": [
+      [
+        "op-7",
+        12
+      ]
+    ]
+  },
+  "description": "The provider acks a receipt the relay host is still resending.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"operation_id\":\"op-7\",\"seq\":12,\"type\":\"receipt_ack\"}",
+  "message": "ProviderToHost"
+}

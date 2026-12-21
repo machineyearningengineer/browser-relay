@@ -1,0 +1,31 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.core",
+        "seam.money"
+      ],
+      "generation": "seam/v1",
+      "nonce": "RiojKyPLoM-TldtbNBdEkImOiMiZRo_VTHGnkOUunZQ",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "Two faults: a proof for another nonce and a scope the lease does not grant. The proof is checked first.",
+  "expect": {
+    "error": "auth.bad_signature",
+    "stage": "auth",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.core\"],\"generation\":\"seam/v1\",\"lease\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhZ2VudCI6ImNsYXVkZS1jb2RlIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMzYwMDAwMCwiaWRlbnRpdGllcyI6WyJ3b3JrIl0sImlzc3VlZF9hdF9tcyI6MTc5OTk5OTk0MDAwMCwibGVhc2VfaWQiOiJsZWFzZS0xIiwicGFyZW50X2xlYXNlX2lkIjoibGVhc2UtMCIsInNjb3BlcyI6WyJvYnNlcnZlIl0sInNlc3Npb25fa2V5IjoiYzlQVFhSRVNCeUwzYi1ndGZkbFBRM3ltUVk2NU44aXZ0ZTFFRjRNbm5kSSIsInR5cGUiOiJzZXNzaW9uX2xlYXNlIn0\",\"payload_type\":\"session_lease\",\"sig\":\"ccsn07lpbWe9fpcumJxz3IS8P2mV66bts27Hu9Zr9XfWJWYS9ZlXxlZLP4xEwHec43punUzmbi2CRsnVn0SzDg\"},\"proof\":\"n4czVTfSycSF4pphNijK-PRTaPE42VL4Of9IAkH0fqwd1lwKTwmtEcHBOu7VufZZNhrf-G-tdJ5GMXunXd0yAQ\",\"scope\":\"act\",\"tool\":{\"name\":\"claude-code-latch\",\"version\":\"0.2.0\"},\"type\":\"auth\"}",
+  "message": "Handshake"
+}

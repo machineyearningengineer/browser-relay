@@ -1,0 +1,8 @@
+{
+  "description": "The provider's first frame.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"binding\":\"unix\",\"capabilities\":[\"seam.provider\",\"seam.money\",\"seam.caller_meta\"],\"generation\":\"seam/v1\",\"nonce\":\"d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0\",\"tool\":{\"name\":\"latch\",\"version\":\"0.2.0\"},\"type\":\"hello\"}",
+  "message": "ProviderHandshake"
+}

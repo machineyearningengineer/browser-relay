@@ -1,0 +1,27 @@
+{
+  "context": {
+    "intent": {
+      "epoch": 4,
+      "evidence": {
+        "account": "card ending 4242",
+        "adapter": "stripe-checkout",
+        "amount": "4999",
+        "currency": "USD",
+        "destination": "Example Shop LLC"
+      },
+      "operation_id": "op-7"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "An ack for another operation.",
+  "expect": {
+    "error": "meaning.wrong_operation",
+    "stage": "meaning",
+    "state": "operation_refused"
+  },
+  "input": "{\"ack\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJlcG9jaCI6NCwiZXZpZGVuY2UiOnsiYWNjb3VudCI6ImNhcmQgZW5kaW5nIDQyNDIiLCJhZGFwdGVyIjoic3RyaXBlLWNoZWNrb3V0IiwiYW1vdW50IjoiNDk5OSIsImN1cnJlbmN5IjoiVVNEIiwiZGVzdGluYXRpb24iOiJFeGFtcGxlIFNob3AgTExDIn0sImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAwMzAwMDAsImlzc3VlZF9hdF9tcyI6MTc5OTk5OTk5OTAwMCwib3BlcmF0aW9uX2lkIjoib3AtOCIsIm91dGNvbWUiOnsiaG9sZF9pZCI6ImhvbGQtMSIsInR5cGUiOiJyZXNlcnZlZCJ9LCJ0eXBlIjoiZGlzcGF0Y2hfYWNrIn0\",\"payload_type\":\"dispatch_ack\",\"sig\":\"FqIqOCifJ0CmwEdteROBdl-IZ8DddXhb57lgnv_QR0iYqObn24sK-C-9Y--DcGWFF5AwCuoVJBaN0Bq9O3C8Cg\"},\"type\":\"dispatch_ack\"}",
+  "message": "ProviderToHost"
+}

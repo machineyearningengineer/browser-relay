@@ -1,0 +1,19 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 1,
+      "head": 1
+    }
+  },
+  "description": "An empty sync answer that claims entries the relay host has not applied.",
+  "expect": {
+    "error": "meaning.sequence_gap",
+    "stage": "meaning",
+    "state": "revocation_sync_required"
+  },
+  "input": "{\"latest_seq\":3,\"revokes\":[],\"type\":\"revocations\"}",
+  "message": "ProviderToHost"
+}

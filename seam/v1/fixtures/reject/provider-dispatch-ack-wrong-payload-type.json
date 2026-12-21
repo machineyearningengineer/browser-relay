@@ -1,0 +1,27 @@
+{
+  "context": {
+    "intent": {
+      "epoch": 4,
+      "evidence": {
+        "account": "card ending 4242",
+        "adapter": "stripe-checkout",
+        "amount": "4999",
+        "currency": "USD",
+        "destination": "Example Shop LLC"
+      },
+      "operation_id": "op-7"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "A valid heartbeat envelope offered as an ack.",
+  "expect": {
+    "error": "auth.wrong_payload_type",
+    "stage": "auth",
+    "state": "operation_refused"
+  },
+  "input": "{\"ack\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjaGFubmVsX2lkIjoiY2hhbi0xIiwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5ODAwLCJyZXZvY2F0aW9uX3NlcSI6Mywic2VxIjo4LCJ0eXBlIjoiaGVhcnRiZWF0In0\",\"payload_type\":\"heartbeat\",\"sig\":\"k5rSn9XtPwGItr8zUnSqvhXaITY8HGs7YGDQfaBFD2SW8mzuEK-EP3hIccfrhaJ7Nx0ij5W3gwp061Xr1QmiBg\"},\"type\":\"dispatch_ack\"}",
+  "message": "ProviderToHost"
+}

@@ -238,6 +238,7 @@ pub fn action() -> Value {
         "type": "action",
         "operation_id": OPERATION,
         "identity": "work",
+        "lease_id": "lease-1",
         "op": "click",
         "class": "pay",
         "origin": ORIGIN,
@@ -303,7 +304,7 @@ pub fn page_approval() -> Value {
 /// A page-initiated request descriptor.
 pub fn page() -> Value {
     json!({
-        "type": "page", "operation_id": "op-8", "identity": "work", "op": "request", "class": "submit",
+        "type": "page", "operation_id": "op-8", "identity": "work", "lease_id": "lease-1", "op": "request", "class": "submit",
         "origin": "https://api.shop.example", "url": "https://api.shop.example/v1/cart",
         "method": "POST", "initiator": ORIGIN, "epoch": EPOCH, "ticket": TICKET, "at_ms": NOW_MS,
     })

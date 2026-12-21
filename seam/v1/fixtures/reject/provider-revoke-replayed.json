@@ -1,0 +1,19 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "A revoke already applied.",
+  "expect": {
+    "error": "meaning.stale_sequence",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"revoke\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MywidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"pg07vCQmSb4sX-CPhE8K0T73BJqKjRI-XpwW5BBGVMRIPjTeDLjpzB_D-Bs7MQ47zFjUv32ZBIGtCYog3KHnBQ\"},\"type\":\"revoke\"}",
+  "message": "ProviderToHost"
+}

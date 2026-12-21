@@ -128,6 +128,23 @@
       "pattern": "^[a-z]{1,32}$",
       "description": "The target element's ARIA role."
     },
+    "CallerMeta": {
+      "description": "The allowlisted caller metadata the relay host forwards and records (SEAM C6, C7); every other _meta key is dropped. Needs seam.caller_meta. Job and card IDs join with a later capability, once Job Harness sends them.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "org.job-harness/acp-session": {
+          "$ref": "#/$defs/CallerTag"
+        }
+      }
+    },
+    "CallerTag": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "description": "An opaque correlation tag from the caller, such as Job Harness's ACP session ID. Correlation only, never identity or authority."
+    },
     "Capabilities": {
       "description": "Capabilities a peer supports, or the negotiated intersection.",
       "type": "array",
@@ -141,7 +158,7 @@
       "type": "string",
       "maxLength": 64,
       "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
-      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used."
+      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing) and seam.caller_meta (the caller field)."
     },
     "ChannelBinding": {
       "description": "What the handshake proof binds besides the nonce: unix (a local or SSH-forwarded Unix socket; nothing else) or tls-exporter (the pinned TLS connection's exporter value).",
@@ -162,6 +179,13 @@
         "send",
         "delete",
         "unknown"
+      ]
+    },
+    "LoginKind": {
+      "description": "For a login action: restore loads a login the relay host already holds; credentials enters them. Absent means credentials.",
+      "enum": [
+        "restore",
+        "credentials"
       ]
     },
     "Currency": {
@@ -239,6 +263,7 @@
             "type",
             "operation_id",
             "identity",
+            "lease_id",
             "op",
             "class",
             "origin",
@@ -256,6 +281,10 @@
             },
             "identity": {
               "$ref": "#/$defs/IdentityName"
+            },
+            "lease_id": {
+              "$ref": "#/$defs/Id",
+              "description": "The session lease of the agent whose connection issued this. The provider resolves the agent from its own lease records."
             },
             "op": {
               "$ref": "#/$defs/ActionOp"
@@ -275,6 +304,13 @@
             "field_names": {
               "$ref": "#/$defs/FieldNames"
             },
+            "password_field": {
+              "description": "Present and true when the input goes to a password field.",
+              "type": "boolean"
+            },
+            "login": {
+              "$ref": "#/$defs/LoginKind"
+            },
             "epoch": {
               "$ref": "#/$defs/Uint53"
             },
@@ -286,6 +322,9 @@
             },
             "at_ms": {
               "$ref": "#/$defs/Uint53"
+            },
+            "caller": {
+              "$ref": "#/$defs/CallerMeta"
             }
           }
         },
@@ -296,6 +335,7 @@
           "required": [
             "type",
             "identity",
+            "lease_id",
             "op",
             "connection_id",
             "at_ms"
@@ -306,6 +346,10 @@
             },
             "identity": {
               "$ref": "#/$defs/IdentityName"
+            },
+            "lease_id": {
+              "$ref": "#/$defs/Id",
+              "description": "The session lease of the agent whose connection issued this. The provider resolves the agent from its own lease records."
             },
             "op": {
               "$ref": "#/$defs/ObserveOp"
@@ -321,6 +365,9 @@
             },
             "at_ms": {
               "$ref": "#/$defs/Uint53"
+            },
+            "caller": {
+              "$ref": "#/$defs/CallerMeta"
             }
           }
         },
@@ -349,6 +396,10 @@
             },
             "identity": {
               "$ref": "#/$defs/IdentityName"
+            },
+            "lease_id": {
+              "$ref": "#/$defs/Id",
+              "description": "The session lease of the epoch's current driver. Absent when a person drives."
             },
             "op": {
               "$ref": "#/$defs/PageOp"
@@ -416,6 +467,82 @@
         }
       ]
     },
+    "DispatchAck": {
+      "description": "The provider's signed answer to a dispatch intent. Carried as a signed envelope payload. The relay host dispatches only on reserved, and only if operation_id, epoch and evidence match the intent it sent.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "operation_id",
+        "epoch",
+        "evidence",
+        "outcome",
+        "issued_at_ms",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "dispatch_ack"
+        },
+        "operation_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "evidence": {
+          "$ref": "#/$defs/AdapterEvidence"
+        },
+        "outcome": {
+          "$ref": "#/$defs/DispatchOutcome"
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
+    "DispatchOutcome": {
+      "description": "The provider's answer to a dispatch intent.",
+      "oneOf": [
+        {
+          "description": "The amount is held against the cap and marked dispatched; the relay host may dispatch.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "hold_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "reserved"
+            },
+            "hold_id": {
+              "$ref": "#/$defs/Id"
+            }
+          }
+        },
+        {
+          "description": "No hold: the relay host refuses the operation with this reason.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "reason"
+          ],
+          "properties": {
+            "type": {
+              "const": "refused"
+            },
+            "reason": {
+              "$ref": "#/$defs/RefusalReason"
+            }
+          }
+        }
+      ]
+    },
     "Envelope": {
       "description": "A signed message. sig is Ed25519 over the domain-separated signing input (SEAM Wire); payload is the exact signed bytes.",
       "type": "object",
@@ -441,8 +568,16 @@
         }
       }
     },
+    "Envelopes": {
+      "description": "Signed messages, at most 256 per message.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Envelope"
+      },
+      "maxItems": 256
+    },
     "ErrorTag": {
-      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability.",
+      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed.",
       "enum": [
         "parse.too_large",
         "parse.malformed",
@@ -456,13 +591,20 @@
         "auth.not_yet_valid",
         "auth.expired",
         "auth.scope",
+        "auth.bad_share",
+        "auth.bad_confirmation",
         "meaning.version_mismatch",
         "meaning.no_common_capability",
         "meaning.wrong_operation",
         "meaning.stale_epoch",
         "meaning.stale_ticket",
         "meaning.expired",
-        "meaning.replay"
+        "meaning.replay",
+        "meaning.wrong_channel",
+        "meaning.stale_sequence",
+        "meaning.sequence_gap",
+        "meaning.unknown_operation",
+        "meaning.approval_consumed"
       ]
     },
     "ErrorText": {
@@ -642,6 +784,35 @@
         }
       ]
     },
+    "Heartbeat": {
+      "description": "The provider's liveness signal, every 5 seconds. Carried as a signed envelope payload. It counts only for its channel, with a sequence number above the last one, and only when the relay host has applied the revocation log up to revocation_seq.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "channel_id",
+        "seq",
+        "revocation_seq",
+        "issued_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "heartbeat"
+        },
+        "channel_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "seq": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "revocation_seq": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
     "HttpMethod": {
       "type": "string",
       "maxLength": 16,
@@ -681,12 +852,28 @@
       "minItems": 1,
       "uniqueItems": true
     },
+    "Ids": {
+      "description": "Operation IDs.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Id"
+      },
+      "maxItems": 256,
+      "uniqueItems": true
+    },
     "KeyId": {
       "type": "string",
       "maxLength": 43,
       "minLength": 43,
       "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
       "description": "base64url(SHA-256(raw 32-byte Ed25519 public key)), unpadded."
+    },
+    "Mac": {
+      "type": "string",
+      "minLength": 43,
+      "maxLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+      "description": "A 32-byte HMAC-SHA256 tag, canonical unpadded base64url."
     },
     "MinorUnits": {
       "type": "string",
@@ -717,6 +904,13 @@
       "pattern": "^https?://([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?|\\[[0-9a-f:.]{2,45}\\])(:[0-9]{1,5})?$",
       "description": "A web origin exactly as the WHATWG URL standard serializes it: lowercase scheme and host, no default port, a port from 1 to 65535 without leading zeros, an IPv6 address compressed, a host ending in a number only as four decimal octets; no path. The decoders check what the pattern cannot."
     },
+    "P256Point": {
+      "type": "string",
+      "minLength": 87,
+      "maxLength": 87,
+      "pattern": "^B[A-P][A-Za-z0-9_-]{84}[AEIMQUYcgkosw048]$",
+      "description": "A P-256 point, SEC1 uncompressed (65 bytes, first byte 0x04), canonical unpadded base64url."
+    },
     "PageOp": {
       "description": "Something the page does by itself, seen through CDP's Fetch domain or target auto-attach.",
       "enum": [
@@ -724,6 +918,147 @@
         "request",
         "websocket",
         "worker"
+      ]
+    },
+    "Pairing": {
+      "description": "SPAKE2+ pairing (RFC 9383, P256-SHA256-HKDF-SHA256-HMAC-SHA256), the only messages on a pairing connection. Needs seam.pairing. The side that shows the 6-digit code is the verifier; the side the person types it into is the prover. Each side's Ed25519 key is its SPAKE2+ identity, so the confirmations prove both keys. Any reject aborts the pairing and burns the code.",
+      "oneOf": [
+        {
+          "description": "Verifier to prover: the first frame.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "generation",
+            "tool",
+            "capabilities",
+            "pairing_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "pair_hello"
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "tool": {
+              "$ref": "#/$defs/Tool"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/Capabilities"
+            },
+            "pairing_id": {
+              "$ref": "#/$defs/Id"
+            }
+          }
+        },
+        {
+          "description": "Prover to verifier: shareP and the prover's Ed25519 key.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "generation",
+            "tool",
+            "capabilities",
+            "pairing_id",
+            "key",
+            "share"
+          ],
+          "properties": {
+            "type": {
+              "const": "pair_share"
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "tool": {
+              "$ref": "#/$defs/Tool"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/Capabilities"
+            },
+            "pairing_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "key": {
+              "$ref": "#/$defs/PublicKey"
+            },
+            "share": {
+              "$ref": "#/$defs/P256Point"
+            }
+          }
+        },
+        {
+          "description": "Verifier to prover: shareV, the verifier's Ed25519 key and confirmV.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "pairing_id",
+            "key",
+            "share",
+            "confirm"
+          ],
+          "properties": {
+            "type": {
+              "const": "pair_reply"
+            },
+            "pairing_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "key": {
+              "$ref": "#/$defs/PublicKey"
+            },
+            "share": {
+              "$ref": "#/$defs/P256Point"
+            },
+            "confirm": {
+              "$ref": "#/$defs/Mac"
+            }
+          }
+        },
+        {
+          "description": "Prover to verifier: confirmP. The verifier pins the prover's key only after this verifies.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "pairing_id",
+            "confirm"
+          ],
+          "properties": {
+            "type": {
+              "const": "pair_confirm"
+            },
+            "pairing_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "confirm": {
+              "$ref": "#/$defs/Mac"
+            }
+          }
+        },
+        {
+          "description": "Either side: the pairing failed; the connection closes and the code is burned.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tag"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "tag": {
+              "$ref": "#/$defs/ErrorTag"
+            },
+            "message": {
+              "$ref": "#/$defs/ErrorText"
+            }
+          }
+        }
       ]
     },
     "Party": {
@@ -742,7 +1077,457 @@
       "enum": [
         "session_lease",
         "decision",
-        "approval"
+        "approval",
+        "dispatch_ack",
+        "revoke",
+        "heartbeat"
+      ]
+    },
+    "PolicyLevel": {
+      "description": "A policy level, with the same name and meaning in both tools (SEAM C3). Only a person raises a level; trusted applies only to the routes or Identities a person's relaxation names.",
+      "enum": [
+        "strict",
+        "default",
+        "trusted"
+      ]
+    },
+    "ProviderHandshake": {
+      "description": "The only messages accepted on the provider channel before version negotiation finishes (SEAM C1, C5). The relay host connects to its custody provider; both sides prove the keys they pinned at pairing. Anything else closes the connection.",
+      "oneOf": [
+        {
+          "description": "Provider to relay host: the first frame on the provider channel.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "generation",
+            "tool",
+            "capabilities",
+            "nonce",
+            "binding"
+          ],
+          "properties": {
+            "type": {
+              "const": "hello"
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "tool": {
+              "$ref": "#/$defs/Tool"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/Capabilities"
+            },
+            "nonce": {
+              "$ref": "#/$defs/Nonce"
+            },
+            "binding": {
+              "$ref": "#/$defs/ChannelBinding"
+            }
+          }
+        },
+        {
+          "description": "Relay host to provider: the host key's proof over the provider transcript, role host.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "generation",
+            "tool",
+            "capabilities",
+            "host_kid",
+            "nonce",
+            "proof"
+          ],
+          "properties": {
+            "type": {
+              "const": "auth"
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "tool": {
+              "$ref": "#/$defs/Tool"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/Capabilities"
+            },
+            "host_kid": {
+              "$ref": "#/$defs/KeyId"
+            },
+            "nonce": {
+              "$ref": "#/$defs/Nonce"
+            },
+            "proof": {
+              "$ref": "#/$defs/Signature"
+            }
+          }
+        },
+        {
+          "description": "Provider to relay host: the channel is up. proof is the provider key's signature over the provider transcript, role provider, which also binds channel_id and revocation_seq, the latest entry in the provider's revocation log.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "channel_id",
+            "revocation_seq",
+            "proof"
+          ],
+          "properties": {
+            "type": {
+              "const": "welcome"
+            },
+            "channel_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "revocation_seq": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "proof": {
+              "$ref": "#/$defs/Signature"
+            }
+          }
+        },
+        {
+          "description": "Either side: the handshake failed and the connection closes.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tag"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "tag": {
+              "$ref": "#/$defs/ErrorTag"
+            },
+            "message": {
+              "$ref": "#/$defs/ErrorText"
+            },
+            "supported": {
+              "$ref": "#/$defs/Generations"
+            }
+          }
+        }
+      ]
+    },
+    "HostToProvider": {
+      "description": "Every frame the relay host sends on the provider channel after the handshake (SEAM C1, C5, Action lifecycle). Needs seam.provider. The channel is authenticated, so the relay host's messages are not signed.",
+      "oneOf": [
+        {
+          "description": "A descriptor for something that happened or is about to.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "descriptor"
+          ],
+          "properties": {
+            "type": {
+              "const": "describe"
+            },
+            "descriptor": {
+              "$ref": "#/$defs/Descriptor"
+            }
+          }
+        },
+        {
+          "description": "An operation with spend is ready and waits for the provider's ack before it is dispatched.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "operation_id",
+            "epoch",
+            "ticket",
+            "evidence",
+            "at_ms"
+          ],
+          "properties": {
+            "type": {
+              "const": "dispatch_intent"
+            },
+            "operation_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "epoch": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "ticket": {
+              "$ref": "#/$defs/Ticket"
+            },
+            "approval_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "evidence": {
+              "$ref": "#/$defs/AdapterEvidence"
+            },
+            "at_ms": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "A receipt, resent until acked.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "receipt"
+          ],
+          "properties": {
+            "type": {
+              "const": "receipt"
+            },
+            "receipt": {
+              "$ref": "#/$defs/Receipt"
+            }
+          }
+        },
+        {
+          "description": "The answer to receipt_query. missing lists the operations the relay host has no record of.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "query_id",
+            "receipts",
+            "missing"
+          ],
+          "properties": {
+            "type": {
+              "const": "receipt_answer"
+            },
+            "query_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "receipts": {
+              "$ref": "#/$defs/Receipts"
+            },
+            "missing": {
+              "$ref": "#/$defs/Ids"
+            }
+          }
+        },
+        {
+          "description": "Send every revoke after this sequence number.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "after_seq"
+          ],
+          "properties": {
+            "type": {
+              "const": "revocation_sync"
+            },
+            "after_seq": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "A message from the provider was refused. The connection stays open.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tag"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "tag": {
+              "$ref": "#/$defs/ErrorTag"
+            },
+            "message": {
+              "$ref": "#/$defs/ErrorText"
+            },
+            "operation_id": {
+              "$ref": "#/$defs/Id"
+            }
+          }
+        }
+      ]
+    },
+    "ProviderToHost": {
+      "description": "Every frame the provider sends on the provider channel after the handshake (SEAM C1, C5, Action lifecycle). Needs seam.provider. Decisions, approvals, dispatch acks, revokes and heartbeats are signed envelopes, because the relay host keeps them as evidence.",
+      "oneOf": [
+        {
+          "description": "A signed decision envelope.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "decision"
+          ],
+          "properties": {
+            "type": {
+              "const": "decision"
+            },
+            "decision": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "A signed approval envelope.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "approval"
+          ],
+          "properties": {
+            "type": {
+              "const": "approval"
+            },
+            "approval": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "A signed dispatch_ack envelope answering a dispatch_intent.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "ack"
+          ],
+          "properties": {
+            "type": {
+              "const": "dispatch_ack"
+            },
+            "ack": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "A signed revoke envelope, the next entry in the revocation log.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "revoke"
+          ],
+          "properties": {
+            "type": {
+              "const": "revoke"
+            },
+            "revoke": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "The answer to revocation_sync, revokes in sequence order, and the log's latest sequence number.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "revokes",
+            "latest_seq"
+          ],
+          "properties": {
+            "type": {
+              "const": "revocations"
+            },
+            "revokes": {
+              "$ref": "#/$defs/Envelopes"
+            },
+            "latest_seq": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "A signed heartbeat envelope, every 5 seconds.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "heartbeat"
+          ],
+          "properties": {
+            "type": {
+              "const": "heartbeat"
+            },
+            "heartbeat": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "The receipt for this operation is recorded; stop resending it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "operation_id",
+            "seq"
+          ],
+          "properties": {
+            "type": {
+              "const": "receipt_ack"
+            },
+            "operation_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "seq": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "Report these operations, which have a dispatched hold and no receipt.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "query_id",
+            "operation_ids"
+          ],
+          "properties": {
+            "type": {
+              "const": "receipt_query"
+            },
+            "query_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "operation_ids": {
+              "$ref": "#/$defs/Ids"
+            }
+          }
+        },
+        {
+          "description": "A message from the relay host was refused. The connection stays open.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tag"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "tag": {
+              "$ref": "#/$defs/ErrorTag"
+            },
+            "message": {
+              "$ref": "#/$defs/ErrorText"
+            },
+            "operation_id": {
+              "$ref": "#/$defs/Id"
+            }
+          }
+        }
       ]
     },
     "PublicKey": {
@@ -784,6 +1569,9 @@
         },
         "at_ms": {
           "$ref": "#/$defs/Uint53"
+        },
+        "caller": {
+          "$ref": "#/$defs/CallerMeta"
         }
       }
     },
@@ -833,6 +1621,14 @@
         }
       ]
     },
+    "Receipts": {
+      "description": "Receipts, at most 256 per message.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Receipt"
+      },
+      "maxItems": 256
+    },
     "RefusalReason": {
       "description": "Why an operation was refused before dispatching (Action lifecycle).",
       "enum": [
@@ -847,6 +1643,104 @@
         "cap_exceeded",
         "provider_unreachable",
         "dispatch_not_acked"
+      ]
+    },
+    "Revoke": {
+      "description": "One entry in the provider's revocation log. Carried as a signed envelope payload. The relay host applies entries in sequence order: seq must be one more than the last it applied.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "seq",
+        "target",
+        "issued_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "revoke"
+        },
+        "seq": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "target": {
+          "$ref": "#/$defs/RevokeTarget"
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
+    "RevokeTarget": {
+      "description": "What a revoke cuts (SEAM C5).",
+      "oneOf": [
+        {
+          "description": "A lease and every lease delegated from it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "lease_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "lease"
+            },
+            "lease_id": {
+              "$ref": "#/$defs/Id"
+            }
+          }
+        },
+        {
+          "description": "Every connection of one agent; other agents on the same Identity carry on.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "agent"
+          ],
+          "properties": {
+            "type": {
+              "const": "agent"
+            },
+            "agent": {
+              "$ref": "#/$defs/AgentName"
+            }
+          }
+        },
+        {
+          "description": "Every agent on one Identity.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "identity"
+          ],
+          "properties": {
+            "type": {
+              "const": "identity"
+            },
+            "identity": {
+              "$ref": "#/$defs/IdentityName"
+            }
+          }
+        },
+        {
+          "description": "A paired device or relay host, by its key ID, and everything bound to it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "kid"
+          ],
+          "properties": {
+            "type": {
+              "const": "device"
+            },
+            "kid": {
+              "$ref": "#/$defs/KeyId"
+            }
+          }
+        }
       ]
     },
     "Scope": {

@@ -6,16 +6,18 @@
 //! - [`validate`]: JSON Schema validators generated at compile time;
 //! - [`decode`]: the four decoding stages (parse, schema, authentication,
 //!   meaning) and the error tag each failure maps to;
-//! - [`sign`]: the domain-separated Ed25519 signing inputs for envelopes and
-//!   the handshake transcript;
-//! - [`meaning`]: the reference checks for handshakes, decisions and
-//!   approvals.
+//! - [`sign`]: the domain-separated Ed25519 signing inputs for envelopes, the
+//!   agent handshake transcript and the provider channel transcript;
+//! - [`meaning`]: the reference checks for handshakes, decisions, approvals
+//!   and the provider channel's acks, heartbeats, revokes and receipts;
+//! - [`pairing`]: SPAKE2+ pairing (RFC 9383) over P-256.
 //!
 //! Licensed MIT OR Apache-2.0 so both repositories can vendor it.
 
 pub mod decode;
 pub mod json;
 pub mod meaning;
+pub mod pairing;
 pub mod sign;
 pub mod validate;
 

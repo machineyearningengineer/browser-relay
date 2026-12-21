@@ -6,7 +6,9 @@
 //! - envelope: `latch-seam/v1/envelope\0`, the payload type in ASCII, `\0`,
 //!   then the exact payload bytes;
 //! - handshake proof: `latch-seam/v1/handshake\0`, then each transcript field
-//!   as a 4-byte big-endian length and its bytes, in [`Transcript`] order.
+//!   as a 4-byte big-endian length and its bytes, in [`Transcript`] order;
+//! - provider-channel proofs: `latch-seam/v1/provider\0`, then the fields of
+//!   [`ProviderTranscript::bytes`] the same way.
 //!
 //! A key ID is the unpadded base64url of SHA-256 over the raw 32-byte public
 //! key.
@@ -32,6 +34,9 @@ pub const ENVELOPE_CONTEXT: &[u8] = b"latch-seam/v1/envelope\0";
 
 /// The context every handshake proof starts with.
 pub const HANDSHAKE_CONTEXT: &[u8] = b"latch-seam/v1/handshake\0";
+
+/// The context every provider-channel proof starts with.
+pub const PROVIDER_CONTEXT: &[u8] = b"latch-seam/v1/provider\0";
 
 /// The key ID of a raw Ed25519 public key.
 pub fn key_id(public_key: &VerifyingKey) -> String {
@@ -156,7 +161,7 @@ impl Transcript<'_> {
 
 /// A 4-byte big-endian length, then the bytes. Every field is bounded by the
 /// schema far below 4 GiB.
-fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+pub(crate) fn push_field(out: &mut Vec<u8>, field: &[u8]) {
     let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(field);
@@ -164,7 +169,7 @@ fn push_field(out: &mut Vec<u8>, field: &[u8]) {
 
 /// A capability list as one transcript field: each capability as its own
 /// length-prefixed field, in the order sent.
-fn capability_list(capabilities: &[Capability]) -> Vec<u8> {
+pub(crate) fn capability_list(capabilities: &[Capability]) -> Vec<u8> {
     let mut out = Vec::new();
     for capability in capabilities {
         push_field(&mut out, capability.as_bytes());
@@ -214,13 +219,7 @@ pub fn verify_auth(
     if ctx.now_ms >= *decoded.expires_at_ms {
         return Err(ErrorTag::AuthExpired);
     }
-    let binding_length = match ctx.binding {
-        ChannelBinding::Unix => 0,
-        ChannelBinding::TlsExporter => 32,
-    };
-    if ctx.binding_value.len() != binding_length {
-        return Err(ErrorTag::AuthBadSignature);
-    }
+    check_binding_length(ctx.binding, ctx.binding_value)?;
     let session_key = public_key(&decoded.session_key)?;
     let transcript = Transcript {
         generation,
@@ -237,6 +236,139 @@ pub fn verify_auth(
         return Err(ErrorTag::AuthScope);
     }
     Ok(decoded)
+}
+
+/// Which side of the provider channel a proof speaks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// The relay host, in `auth`.
+    Host,
+    /// The custody provider, in `welcome`.
+    Provider,
+}
+
+/// What both provider-channel proofs sign. The relay host connects; the
+/// provider sends `hello` with its nonce, the relay host answers `auth`
+/// with its own nonce and its proof, and the provider answers `welcome`
+/// with its proof, which also binds the channel ID and the latest entry
+/// in its revocation log. Each side checks the other against the key it
+/// pinned at pairing, so both are authenticated and both nonces are fresh.
+#[derive(Clone, Debug)]
+pub struct ProviderTranscript<'a> {
+    /// The generation the relay host claims in `auth`.
+    pub generation: &'a str,
+    /// The provider's nonce from `hello`, decoded.
+    pub provider_nonce: &'a [u8],
+    /// The relay host's nonce from `auth`, decoded.
+    pub host_nonce: &'a [u8],
+    /// The binding the provider announced in `hello`.
+    pub binding: ChannelBinding,
+    /// The binding's value, as for [`Transcript::binding_value`].
+    pub binding_value: &'a [u8],
+    /// The capabilities the provider offered in `hello`.
+    pub hello_capabilities: &'a [Capability],
+    /// The capabilities the relay host offers in `auth`.
+    pub auth_capabilities: &'a [Capability],
+    /// The relay host's key ID from `auth`.
+    pub host_kid: &'a str,
+}
+
+impl ProviderTranscript<'_> {
+    /// The exact bytes a provider-channel proof signs: the role (`host` or
+    /// `provider`), generation, provider nonce, host nonce, binding name,
+    /// binding value, both capability lists, the host key ID, then the
+    /// `welcome` fields (channel ID and revocation sequence number in
+    /// decimal), both empty in the host's proof.
+    pub fn bytes(&self, role: Role, welcome: Option<(&str, u64)>) -> Vec<u8> {
+        let role_name: &[u8] = match role {
+            Role::Host => b"host",
+            Role::Provider => b"provider",
+        };
+        let binding = self.binding.to_string();
+        let hello = capability_list(self.hello_capabilities);
+        let auth = capability_list(self.auth_capabilities);
+        let (channel_id, revocation_seq) = match welcome {
+            Some((id, seq)) => (id.as_bytes().to_vec(), seq.to_string().into_bytes()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let fields: [&[u8]; 11] = [
+            role_name,
+            self.generation.as_bytes(),
+            self.provider_nonce,
+            self.host_nonce,
+            binding.as_bytes(),
+            self.binding_value,
+            &hello,
+            &auth,
+            self.host_kid.as_bytes(),
+            &channel_id,
+            &revocation_seq,
+        ];
+        let mut out = PROVIDER_CONTEXT.to_vec();
+        for field in fields {
+            push_field(&mut out, field);
+        }
+        out
+    }
+}
+
+/// Signs a provider-channel proof: the relay host's in `auth` (`welcome` is
+/// `None`), or the provider's in `welcome`.
+pub fn sign_provider_transcript(
+    key: &SigningKey,
+    transcript: &ProviderTranscript<'_>,
+    role: Role,
+    welcome: Option<(&str, u64)>,
+) -> String {
+    b64url_encode(&key.sign(&transcript.bytes(role, welcome)).to_bytes())
+}
+
+/// The provider's side of the provider handshake: checks the relay host's
+/// `auth`. Order: the host key ID is one paired here (`auth.unknown_key`),
+/// the binding value has its binding's length, and the proof verifies
+/// (`auth.bad_signature`). Returns the host's key.
+pub fn verify_provider_auth(
+    host_keys: &[VerifyingKey],
+    transcript: &ProviderTranscript<'_>,
+    proof: &str,
+) -> Result<VerifyingKey, ErrorTag> {
+    let key = *host_keys
+        .iter()
+        .find(|k| key_id(k) == transcript.host_kid)
+        .ok_or(ErrorTag::AuthUnknownKey)?;
+    check_binding_length(transcript.binding, transcript.binding_value)?;
+    verify(
+        &key,
+        &transcript.bytes(Role::Host, None),
+        &signature(proof)?,
+    )?;
+    Ok(key)
+}
+
+/// The relay host's side: checks the provider's `welcome` against the
+/// provider key pinned at pairing (`auth.bad_signature`).
+pub fn verify_provider_welcome(
+    provider_key: &VerifyingKey,
+    transcript: &ProviderTranscript<'_>,
+    channel_id: &str,
+    revocation_seq: u64,
+    proof: &str,
+) -> Result<(), ErrorTag> {
+    check_binding_length(transcript.binding, transcript.binding_value)?;
+    let bytes = transcript.bytes(Role::Provider, Some((channel_id, revocation_seq)));
+    verify(provider_key, &bytes, &signature(proof)?)
+}
+
+/// A binding value of the wrong length never verifies.
+fn check_binding_length(binding: ChannelBinding, value: &[u8]) -> Result<(), ErrorTag> {
+    let want = match binding {
+        ChannelBinding::Unix => 0,
+        ChannelBinding::TlsExporter => 32,
+    };
+    if value.len() != want {
+        return Err(ErrorTag::AuthBadSignature);
+    }
+    Ok(())
 }
 
 /// Decodes a base64url Ed25519 public key. A schema-valid key that is not

@@ -1,0 +1,10 @@
+{
+  "description": "The outcome set is closed.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"epoch\":4,\"evidence\":{\"account\":\"card ending 4242\",\"adapter\":\"stripe-checkout\",\"amount\":\"4999\",\"currency\":\"USD\",\"destination\":\"Example Shop LLC\"},\"expires_at_ms\":1800000030000,\"issued_at_ms\":1799999999000,\"operation_id\":\"op-7\",\"outcome\":{\"type\":\"partial\"},\"type\":\"dispatch_ack\"}",
+  "message": "DispatchAck"
+}

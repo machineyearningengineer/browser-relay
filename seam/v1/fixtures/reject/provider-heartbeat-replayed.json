@@ -1,0 +1,23 @@
+{
+  "context": {
+    "channel": {
+      "channel_id": "chan-1",
+      "heartbeat_seq": 7
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "A heartbeat whose sequence number is not above the last.",
+  "expect": {
+    "error": "meaning.stale_sequence",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"heartbeat\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjaGFubmVsX2lkIjoiY2hhbi0xIiwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5ODAwLCJyZXZvY2F0aW9uX3NlcSI6Mywic2VxIjo3LCJ0eXBlIjoiaGVhcnRiZWF0In0\",\"payload_type\":\"heartbeat\",\"sig\":\"RcDyeVDXuwuRDzU01dgyt1ONW7wlaT-X81WyjeTS8P1x0QY47yJIQyfH12t_zYTpn1_rvCZjD0tHFvnpb3IRBw\"},\"type\":\"heartbeat\"}",
+  "message": "ProviderToHost"
+}

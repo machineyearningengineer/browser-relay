@@ -1,0 +1,23 @@
+{
+  "context": {
+    "channel": {
+      "channel_id": "chan-1",
+      "heartbeat_seq": 7
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "A heartbeat from an earlier connection does not keep this one alive.",
+  "expect": {
+    "error": "meaning.wrong_channel",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"heartbeat\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjaGFubmVsX2lkIjoiY2hhbi0wIiwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5ODAwLCJyZXZvY2F0aW9uX3NlcSI6Mywic2VxIjo4LCJ0eXBlIjoiaGVhcnRiZWF0In0\",\"payload_type\":\"heartbeat\",\"sig\":\"tsD7JxbCffeBAYoSlT7NZ8QnfxBPqHRwaeYXfH5SwYb4GScIU6w4o8MkH-gmNuwCoNagoUeFf-o-pHS1vgTeBw\"},\"type\":\"heartbeat\"}",
+  "message": "ProviderToHost"
+}

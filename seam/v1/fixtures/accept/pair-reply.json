@@ -1,0 +1,44 @@
+{
+  "context": {
+    "hello": {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "pairing_id": "pair-1",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "pair_hello"
+    },
+    "prover": {
+      "w0": "ajlGJx3Lm49ZpQTe5CNLm438_FWoIstrmoGI-D-bOrM",
+      "w1": "Cw0H1SmHPN0kOoB2z7sx3U6MMHIMyaAuLSV_cIYClHk",
+      "x": "RxV5ejHLNIMUFR-Qa0yXf27BI5YijiWN22qiUYPas8Y"
+    },
+    "role": "prover",
+    "sent": {
+      "capabilities": [
+        "seam.pairing",
+        "seam.provider"
+      ],
+      "generation": "seam/v1",
+      "key": "768_GKx4IO34fYQPjppZw5Xs6RMJBI4a36GEn4jk-Ys",
+      "pairing_id": "pair-1",
+      "share": "BD4gZbBtaMBUV74_IPbBW_2PYSXZo-s3UwLicWVOsj88qIKULwf9_lNct8Ryw4Va4CSJt3z6_gkV_M5kTXeFkUc",
+      "tool": {
+        "name": "browser-relay",
+        "version": "0.4.0"
+      },
+      "type": "pair_share"
+    }
+  },
+  "description": "The verifier's share and confirmation, checked by the prover.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"confirm\":\"bsQ7tqlOrN4t1y1SNUOlWGw0Mmr7eEBT75WCbzJNJOs\",\"key\":\"gG9-PsUwX7YOowSDGkaC63zSbT291FiHhuy59626ktA\",\"pairing_id\":\"pair-1\",\"share\":\"BEq8S87Usb1nTCqY_dUDQvdPY78Nrrpn6_0E-xM_vgi2wY6wHiXfHsP09wWcMghTxVoPTO3qCJQBOzk5trIQ898\",\"type\":\"pair_reply\"}",
+  "message": "Pairing"
+}

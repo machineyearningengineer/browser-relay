@@ -1,0 +1,27 @@
+{
+  "context": {
+    "after": {
+      "applied": 3,
+      "head": 4
+    },
+    "channel": {
+      "channel_id": "chan-1",
+      "heartbeat_seq": 7
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "The provider's log is ahead of what the relay host applied; the heartbeat does not count until the gap is synced, and head rises to 4.",
+  "expect": {
+    "error": "meaning.sequence_gap",
+    "stage": "meaning",
+    "state": "revocation_sync_required"
+  },
+  "input": "{\"heartbeat\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjaGFubmVsX2lkIjoiY2hhbi0xIiwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5ODAwLCJyZXZvY2F0aW9uX3NlcSI6NCwic2VxIjo4LCJ0eXBlIjoiaGVhcnRiZWF0In0\",\"payload_type\":\"heartbeat\",\"sig\":\"mk9jJ0lDsqpOPyLaOkxmfTCUtMXWh7re4R4x7wGYCHAXRb2NRiBSQJLfUcRvZy128qEQ34cGXkfYHaVEfXGWDw\"},\"type\":\"heartbeat\"}",
+  "message": "ProviderToHost"
+}

@@ -1,0 +1,21 @@
+{
+  "context": {
+    "after": {
+      "applied": 3,
+      "head": 3
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "Nothing after the relay host's position: an empty answer at the log's latest.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"latest_seq\":3,\"revokes\":[],\"type\":\"revocations\"}",
+  "message": "ProviderToHost"
+}

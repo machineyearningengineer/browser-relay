@@ -1,0 +1,17 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
+  },
+  "description": "A revoke that cuts every agent on an Identity.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"revoke\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6NCwidGFyZ2V0Ijp7ImlkZW50aXR5Ijoid29yayIsInR5cGUiOiJpZGVudGl0eSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"07HHaqRRoaTOOMDU0Vrzpu12nc0KnUSf568H4dji4dVKrveStrSWDSboBHrbALCj3vQU1ZiGTrZRe90ng24bAg\"},\"type\":\"revoke\"}",
+  "message": "ProviderToHost"
+}

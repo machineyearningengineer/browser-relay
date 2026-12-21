@@ -1,0 +1,10 @@
+{
+  "description": "Shares are uncompressed points.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "pairing_aborted"
+  },
+  "input": "{\"capabilities\":[\"seam.pairing\",\"seam.provider\"],\"generation\":\"seam/v1\",\"key\":\"768_GKx4IO34fYQPjppZw5Xs6RMJBI4a36GEn4jk-Ys\",\"pairing_id\":\"pair-1\",\"share\":\"Az4gZbBtaMBUV74_IPbBW_2PYSXZo-s3UwLicWVOsj88\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"pair_share\"}",
+  "message": "Pairing"
+}
