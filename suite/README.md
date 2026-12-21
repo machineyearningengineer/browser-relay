@@ -27,16 +27,22 @@ npx tsc -p suite/tsconfig.json
 `sharedSuite(() => new YourProvider())` from a `*.test.ts` here. Lane G adds
 the built-in provider and lane D2 latch, run from the pinned commit.
 `start(world, hostKey)` maps `World` onto the provider's own records and
-pins the host key, as pairing would. Cases that need a capability the
-provider does not offer, such as `seam.money`, are skipped.
+pins the host key, as pairing would. `World` names each lease's agent,
+parent lease and paired device (by key ID), so revoke scenarios can check
+that a revoke of a lease, agent, Identity or device covers exactly what it
+should. Cases that need a capability the provider does not offer are
+skipped: spend scenarios and matrix cases with adapter evidence need
+`seam.money`, because evidence travels only under it.
 
 **Assumptions pending Owen.** Where the C3 table is silent, the matrix uses
 the stricter reading recorded in latch `docs/SEAM.md` C3. The reference
 provider follows it. If Owen decides otherwise, the matrix changes in latch
 first and the pin bump brings it here.
 
-**Not covered yet:** receipt queries from the provider, approval expiry,
-heartbeat timing and the action lifecycle's restart rules. The P6 model in
+**Not covered yet:** decisions a page starts (the descriptor arrives from
+the extension, not from a `describe`), receipt queries from the provider,
+approval expiry, heartbeat timing and the action lifecycle's restart rules.
+Lane G adds page-initiated decisions with the built-in provider. The P6 model in
 latch `spec/p6` covers those until lanes G and D1 add trace replay.
 
 **Packaging.** `scripts/package.d/30-seam.sh` ships the generated

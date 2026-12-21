@@ -78,7 +78,8 @@ jobs:
           rm package.tar.gz
           test ! -e .git
           test ! -e browser-relay/seam/v1/fixtures
-          test ! -e browser-relay/src && test ! -e browser-relay/Cargo.toml
+          test ! -e browser-relay/src
+          test ! -e browser-relay/Cargo.toml
           ls
       - name: Packaged validators pass every fixture
         working-directory: ${{ runner.temp }}

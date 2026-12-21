@@ -33,6 +33,7 @@ interface Gate {
   descriptor: Action
   agent: string
   standing: boolean
+  capped: boolean
 }
 
 interface Channel {
@@ -105,20 +106,34 @@ export function decide(
   return { rule: top.rule, reason: top.reason, standing: top.rule === 'ask' && !!top.standing }
 }
 
+/** What a decision or approval let through, and what binds a dispatch to it. */
+interface Clearance {
+  identity: string
+  lease_id: string
+  epoch: number
+  ticket: string
+  approval_id?: string
+  evidence?: AdapterEvidence
+  /** Whether the spend cap applies: not when a relaxation lifts caps. */
+  capped: boolean
+}
+
 export class ReferenceProvider implements ProviderUnderTest {
-  readonly name = 'reference'
+  name = 'reference'
   readonly capabilities: readonly string[]
   private readonly keys: Keys = newKeys()
   private hostKey: Buffer = Buffer.alloc(0)
   private world!: World
   private channels = new Set<Channel>()
+  private streams = new Set<Duplex>()
   private log: ReturnType<typeof envelope>[] = []
-  private revokedLeases = new Set<string>()
+  private revoked: RevokeTarget[] = []
   private gates = new Map<string, Gate>()
-  /** Operations a decision or approval let through: operation_id → evidence. */
-  private cleared = new Map<string, AdapterEvidence | undefined>()
+  private cleared = new Map<string, Clearance>()
+  /** The first reserving intent per operation, which a repeat must match. */
+  private intents = new Map<string, string>()
   private approvals: [string, string][] = []
-  private holds = new Map<string, { hold_id: string; identity: string; amount: bigint }>()
+  private holds = new Map<string, { hold_id: string; identity: string; amount: bigint; capped: boolean }>()
   private receipts = new Map<string, number>()
 
   constructor(capabilities: readonly string[] = ['seam.core', 'seam.money', 'seam.provider']) {
@@ -141,9 +156,10 @@ export class ReferenceProvider implements ProviderUnderTest {
     return host
   }
 
+  /** An answer to a gate that no longer exists, for example after a revoke, changes nothing. */
   async answer(requestId: string, yes: boolean) {
     const gate = this.gates.get(requestId)
-    if (!gate) throw new Error(`no open gate ${requestId}`)
+    if (!gate) return
     this.gates.delete(requestId)
     const d = gate.descriptor
     const now = Date.now()
@@ -163,7 +179,7 @@ export class ReferenceProvider implements ProviderUnderTest {
     }
     if (yes) {
       this.approvals.push([approval.approval_id, d.operation_id])
-      this.cleared.set(d.operation_id, d.evidence)
+      this.cleared.set(d.operation_id, { ...this.clearance(d, gate.capped), approval_id: approval.approval_id })
       if (gate.standing) {
         this.world.standingGrants.push({ agent: gate.agent, identity: d.identity, origin: d.origin, class: d.class })
       }
@@ -171,22 +187,18 @@ export class ReferenceProvider implements ProviderUnderTest {
     this.broadcast({ type: 'approval', approval: envelope(this.keys, 'approval', approval) })
   }
 
+  /**
+   * Logs a revoke and pushes it, then drops every gate and clearance it
+   * covers, so a later answer or dispatch intent finds nothing to act on.
+   */
   async revoke(target: RevokeTarget) {
-    const entry = envelope(this.keys, 'revoke', {
-      type: 'revoke',
-      seq: this.log.length + 1,
-      target,
-      issued_at_ms: Date.now(),
-    })
+    const entry = envelope(this.keys, 'revoke', { type: 'revoke', seq: this.log.length + 1, target, issued_at_ms: Date.now() })
     this.log.push(entry)
-    for (const lease of this.world.leases) {
-      if (
-        (target.type === 'lease' && target.lease_id === lease.lease_id) ||
-        (target.type === 'agent' && target.agent === lease.agent)
-      ) {
-        this.revokedLeases.add(lease.lease_id)
-      }
+    this.revoked.push(target)
+    for (const [request, gate] of this.gates) {
+      if (this.dead(gate.descriptor.lease_id, gate.descriptor.identity)) this.gates.delete(request)
     }
+    for (const [operation, c] of this.cleared) if (this.dead(c.lease_id, c.identity)) this.cleared.delete(operation)
     this.broadcast({ type: 'revoke', revoke: entry })
   }
 
@@ -212,7 +224,23 @@ export class ReferenceProvider implements ProviderUnderTest {
     this.channels.clear()
   }
 
-  private streams = new Set<Duplex>()
+  /**
+   * Whether a revoke covers this lease and Identity: the lease itself, a
+   * parent lease, its agent, its device, or the Identity.
+   */
+  private dead(leaseId: string, identity: string): boolean {
+    const covers = (lease: World['leases'][number] | undefined): boolean => {
+      if (!lease) return true
+      for (const t of this.revoked) {
+        if (t.type === 'lease' && t.lease_id === lease.lease_id) return true
+        if (t.type === 'agent' && t.agent === lease.agent) return true
+        if (t.type === 'device' && lease.device !== undefined && t.kid === lease.device) return true
+      }
+      return lease.parent_lease_id !== undefined && covers(this.world.leases.find((l) => l.lease_id === lease.parent_lease_id))
+    }
+    if (this.revoked.some((t) => t.type === 'identity' && t.identity === identity)) return true
+    return covers(this.world.leases.find((l) => l.lease_id === leaseId))
+  }
 
   private broadcast(message: object) {
     for (const c of this.channels) c.lines.send(message)
@@ -226,7 +254,7 @@ export class ReferenceProvider implements ProviderUnderTest {
       tool: TOOL,
       capabilities: [...this.capabilities],
       nonce: nonce(),
-      binding: 'unix',
+      binding: 'unix' as const,
     }
     lines.send(hello)
     const fail = (tag: string) => {
@@ -243,7 +271,7 @@ export class ReferenceProvider implements ProviderUnderTest {
         generation: auth.generation,
         providerNonce: unb64(hello.nonce),
         hostNonce: unb64(auth.nonce),
-        binding: 'unix' as const,
+        binding: hello.binding,
         bindingValue: Buffer.alloc(0),
         helloCapabilities: hello.capabilities,
         authCapabilities: auth.capabilities,
@@ -263,13 +291,14 @@ export class ReferenceProvider implements ProviderUnderTest {
     for (;;) {
       const line = await lines.next(0)
       if (!line) return
-      let message: Record<string, any>
+      let operation: string | undefined
       try {
-        message = seam.decodeBytes('HostToProvider', line) as Record<string, any>
+        const message = seam.decodeBytes('HostToProvider', line) as Record<string, any>
+        operation = message.operation_id ?? message.receipt?.operation_id
         this.handle(channel, message)
       } catch (e) {
         if (!(e instanceof seam.SeamError)) throw e
-        lines.send({ type: 'error', tag: e.tag })
+        lines.send({ type: 'error', tag: e.tag, ...(operation ? { operation_id: operation } : {}) })
       }
     }
   }
@@ -285,9 +314,10 @@ export class ReferenceProvider implements ProviderUnderTest {
       case 'receipt': {
         const r = m.receipt
         seam.checkReceipt(r, this.approvals)
+        // The first receipt for an operation is the one latch records.
         if (!this.receipts.has(r.operation_id)) {
           this.receipts.set(r.operation_id, r.seq)
-          // A refused receipt releases the hold: the operation never reached the browser.
+          // A refused operation never reached the browser: release its hold.
           if (r.outcome.type === 'refused') this.holds.delete(r.operation_id)
         }
         c.lines.send({ type: 'receipt_ack', operation_id: r.operation_id, seq: r.seq })
@@ -303,21 +333,34 @@ export class ReferenceProvider implements ProviderUnderTest {
     }
   }
 
+  private clearance(d: Action, capped: boolean): Clearance {
+    return {
+      identity: d.identity,
+      lease_id: d.lease_id,
+      epoch: d.epoch,
+      ticket: d.ticket,
+      ...(d.evidence ? { evidence: d.evidence } : {}),
+      capped,
+    }
+  }
+
   private decision(d: Action) {
     const now = Date.now()
-    this.described.set(d.operation_id, { identity: d.identity, lease_id: d.lease_id })
     const lease = this.world.leases.find((l) => l.lease_id === d.lease_id)
     let verdict: Verdict
     let gate: Omit<Gate, 'decision_id'> | undefined
-    if (!lease || this.revokedLeases.has(lease.lease_id)) {
+    let capped = true
+    if (!lease || this.dead(d.lease_id, d.identity)) {
       verdict = { type: 'deny', reason: 'revoked' }
     } else if (!lease.identities.includes(d.identity)) {
       verdict = { type: 'deny', reason: 'not_granted' }
     } else {
       const agent = lease.agent
       const w = this.world
-      const cap = w.spendCaps.find((s) => s.identity === d.identity)
-      const amount = d.evidence ? BigInt(d.evidence.amount) : 0n
+      const money = this.capabilities.includes('seam.money')
+      const cap = money ? w.spendCaps.find((s) => s.identity === d.identity) : undefined
+      const relaxed = w.levels[d.identity] === 'trusted' && w.relaxed.includes(d.identity)
+      capped = !(relaxed && w.capsLifted.includes(d.identity))
       const out = decide(w.levels[d.identity] ?? 'default', d.class, {
         site_granted: w.siteGrants.some((g) => g.agent === agent && g.identity === d.identity && g.origin === d.origin),
         standing_grant: w.standingGrants.some(
@@ -329,16 +372,14 @@ export class ReferenceProvider implements ProviderUnderTest {
         type_switch: w.typePasswords[d.identity] ?? true,
         login: d.login ?? 'credentials',
         adapter: d.evidence !== undefined,
-        over_cap:
-          this.capabilities.includes('seam.money') && !!cap && !!d.evidence && amount > this.remaining(d.identity),
-        cap_currency_differs:
-          this.capabilities.includes('seam.money') && !!cap && !!d.evidence && d.evidence.currency !== cap.currency,
+        over_cap: !!cap && !!d.evidence && BigInt(d.evidence.amount) > this.remaining(d.identity),
+        cap_currency_differs: !!cap && !!d.evidence && d.evidence.currency !== cap.currency,
       })
       if (out.rule === 'allow') verdict = { type: 'allow' }
       else if (out.rule === 'deny') verdict = { type: 'deny', reason: out.reason ?? 'policy' }
       else {
         verdict = { type: 'gate', request_id: id('rq'), kind: out.rule }
-        gate = { descriptor: d, agent, standing: out.standing }
+        gate = { descriptor: d, agent, standing: out.standing, capped }
       }
     }
     const decision = {
@@ -353,46 +394,53 @@ export class ReferenceProvider implements ProviderUnderTest {
       issued_at_ms: now,
       expires_at_ms: now + DECISION_TTL_MS,
     }
-    if (verdict.type === 'allow') this.cleared.set(d.operation_id, d.evidence)
+    if (verdict.type === 'allow') this.cleared.set(d.operation_id, this.clearance(d, capped))
     if (verdict.type === 'gate' && gate) this.gates.set(verdict.request_id, { ...gate, decision_id: decision.decision_id })
     return envelope(this.keys, 'decision', decision)
   }
 
-  /** The cap left for an Identity once its holds are counted. */
+  /** The cap left for an Identity once its counted holds are taken off. */
   private remaining(identity: string): bigint {
     const cap = this.world.spendCaps.find((s) => s.identity === identity)
     if (!cap) return 0n
     let held = 0n
-    for (const h of this.holds.values()) if (h.identity === identity) held += h.amount
+    for (const h of this.holds.values()) if (h.identity === identity && h.capped) held += h.amount
     return BigInt(cap.remaining) - held
   }
 
   /**
-   * A dispatch intent: reserve the amount against the cap and ack, or
-   * refuse. Only an operation the provider allowed or a person approved,
-   * with the same evidence, is reserved; a repeated intent gets the same
-   * hold; an operation with a receipt or a revoked lease gets none.
+   * A dispatch intent: reserve and ack, or refuse. Only an operation the
+   * provider cleared, with the epoch, ticket, approval and evidence it was
+   * cleared with, is reserved; an identical repeat gets the same hold, and
+   * any other repeat, a revoked lease or an operation with a receipt gets
+   * none.
    */
   private dispatchAck(m: Record<string, any>) {
     const now = Date.now()
     const operation = m.operation_id as string
     const evidence = m.evidence as AdapterEvidence
-    const described = this.described.get(operation)
-    const existing = this.holds.get(operation)
+    const c = this.cleared.get(operation)
+    const key = JSON.stringify([m.epoch, m.ticket, m.approval_id ?? null, evidence])
+    const hold = this.holds.get(operation)
     let outcome: { type: 'reserved'; hold_id: string } | { type: 'refused'; reason: RefusalReason }
-    if (!described || this.revokedLeases.has(described.lease_id)) outcome = { type: 'refused', reason: 'revoked' }
+    if (!c) outcome = { type: 'refused', reason: 'denied' }
+    else if (this.dead(c.lease_id, c.identity)) outcome = { type: 'refused', reason: 'revoked' }
     else if (this.receipts.has(operation)) outcome = { type: 'refused', reason: 'denied' }
-    else if (existing) outcome = { type: 'reserved', hold_id: existing.hold_id }
-    else if (!this.cleared.has(operation) || !seam.jsonEqual(this.cleared.get(operation) ?? null, evidence)) {
-      outcome = { type: 'refused', reason: 'denied' }
-    } else {
-      const cap = this.world.spendCaps.find((s) => s.identity === described.identity)
+    else if (hold) {
+      outcome = this.intents.get(operation) === key ? { type: 'reserved', hold_id: hold.hold_id } : { type: 'refused', reason: 'denied' }
+    } else if (m.epoch !== c.epoch) outcome = { type: 'refused', reason: 'epoch_changed' }
+    else if (m.ticket !== c.ticket || !seam.jsonEqual(evidence, c.evidence ?? null)) {
+      outcome = { type: 'refused', reason: 'revalidation_failed' }
+    } else if ((m.approval_id ?? null) !== (c.approval_id ?? null)) outcome = { type: 'refused', reason: 'denied' }
+    else {
+      const cap = this.world.spendCaps.find((s) => s.identity === c.identity)
       const amount = BigInt(evidence.amount)
-      if (cap && (cap.currency !== evidence.currency || amount > this.remaining(described.identity))) {
+      if (c.capped && cap && (cap.currency !== evidence.currency || amount > this.remaining(c.identity))) {
         outcome = { type: 'refused', reason: 'cap_exceeded' }
       } else {
         const hold_id = id('hd')
-        this.holds.set(operation, { hold_id, identity: described.identity, amount })
+        this.holds.set(operation, { hold_id, identity: c.identity, amount, capped: c.capped })
+        this.intents.set(operation, key)
         outcome = { type: 'reserved', hold_id }
       }
     }
@@ -406,7 +454,4 @@ export class ReferenceProvider implements ProviderUnderTest {
       expires_at_ms: now + DECISION_TTL_MS,
     })
   }
-
-  /** What the host described for each operation: its Identity and lease. */
-  private described = new Map<string, { identity: string; lease_id: string }>()
 }

@@ -12,8 +12,12 @@ export type Level = 'strict' | 'default' | 'trusted'
  * its own records before the scenario starts.
  */
 export interface World {
-  /** Session leases the provider issued: the agent each one speaks for. */
-  leases: { lease_id: string; agent: string; identities: string[] }[]
+  /**
+   * Session leases the provider issued: the agent each one speaks for, the
+   * lease it was delegated from and the paired device (key ID) it belongs
+   * to, if any. A revoke of a parent, agent or device covers the lease.
+   */
+  leases: { lease_id: string; agent: string; identities: string[]; parent_lease_id?: string; device?: string }[]
   /** Each Identity's policy level (D7). */
   levels: Record<string, Level>
   /** Identities a person's `trusted` relaxation names. */
@@ -51,7 +55,10 @@ export interface ProviderUnderTest {
   start(world: World, hostKey: Buffer): Promise<void>
   /** Opens a provider channel. The provider speaks first (`hello`). */
   connect(): Promise<Duplex>
-  /** A person answers a gate the provider raised. */
+  /**
+   * A person answers a gate the provider raised. An answer to a gate a
+   * revoke has since covered changes nothing and sends nothing.
+   */
   answer(requestId: string, yes: boolean): Promise<void>
   /** A person revokes; the provider logs it and pushes it to the host. */
   revoke(target: RevokeTarget): Promise<void>

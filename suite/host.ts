@@ -36,7 +36,13 @@ export class HostChannel {
    * from earlier connections. Resolves with the channel after a verified
    * welcome, or rejects with the provider's error or a seam error.
    */
-  static async open(stream: Duplex, keys: Keys, providerKey: Buffer, log: Position = { applied: 0, head: 0 }) {
+  static async open(
+    stream: Duplex,
+    keys: Keys,
+    providerKey: Buffer,
+    log: Position = { applied: 0, head: 0 },
+    opts: { badProof?: boolean } = {},
+  ) {
     const lines = new Lines(stream)
     const hello = decode('ProviderHandshake', await lines.next())
     if (hello.type !== 'hello') throw new Error(`expected hello, got ${hello.type}`)
@@ -58,33 +64,75 @@ export class HostChannel {
       authCapabilities: auth.capabilities,
       hostKid: auth.host_kid,
     }
-    lines.send({ ...auth, proof: signBytes(keys, seam.providerTranscriptBytes(t, 'host')) })
+    // A bad proof signs the transcript with another nonce.
+    const signed = opts.badProof ? { ...t, hostNonce: Buffer.alloc(32) } : t
+    lines.send({ ...auth, proof: signBytes(keys, seam.providerTranscriptBytes(signed, 'host')) })
     const welcome = decode('ProviderHandshake', await lines.next())
-    if (welcome.type === 'error') throw new ProviderError(welcome.tag)
+    if (welcome.type === 'error') {
+      // A handshake error closes the channel.
+      if ((await lines.next(2000).catch(() => Buffer.from('timeout'))) !== null) throw new Error('the provider kept the channel open after a handshake error')
+      throw new ProviderError(welcome.tag)
+    }
     if (welcome.type !== 'welcome') throw new Error(`expected welcome, got ${welcome.type}`)
     seam.verifyProviderWelcome(providerKey, t, welcome.channel_id, welcome.revocation_seq, welcome.proof)
     const channel = new HostChannel(lines, providerKey, seam.checkWelcome(welcome.revocation_seq, log))
     channel.channel_id = welcome.channel_id
-    channel.capabilities = seam.negotiate(hello.generation, hello.capabilities, auth.generation, auth.capabilities)
+    channel.capabilities = seam.negotiateFor('seam.provider', hello.generation, hello.capabilities, auth.generation, auth.capabilities)
     return channel
   }
 
-  /** Sends a frame after checking it is one a relay host may send. */
-  send(message: object) {
+  /**
+   * Sends a frame after checking it is one a relay host may send on this
+   * channel: adapter evidence only when seam.money was negotiated.
+   */
+  send(message: Record<string, any>) {
     seam.decodeBytes('HostToProvider', Buffer.from(JSON.stringify(message)))
+    const evidence = message.evidence ?? message.descriptor?.evidence ?? message.receipt?.evidence
+    if ((evidence || message.type === 'dispatch_intent') && !this.capabilities.includes('seam.money')) {
+      throw new Error('the suite sent adapter evidence without seam.money')
+    }
     this.lines.send(message)
   }
+
+  /** Frames the provider sent on its own while the host waited for a reply. */
+  unsolicited: Frame[] = []
 
   /** The next provider frame, decoded. Rejects if the channel closes. */
   async next(timeoutMs?: number): Promise<Frame> {
     return decode('ProviderToHost', await this.lines.next(timeoutMs))
   }
 
-  /** The next frame, which must be of `type`. */
+  /**
+   * The next frame of `type`. A heartbeat or revoke the provider sends on
+   * its own before it is verified and applied as a relay host would, and
+   * waiting goes on; any other frame is a failure.
+   */
   async expect(type: string, timeoutMs?: number): Promise<Frame> {
-    const frame = await this.next(timeoutMs)
-    if (frame.type !== type) throw new Error(`expected ${type}, got ${JSON.stringify(frame)}`)
-    return frame
+    for (;;) {
+      const frame = await this.next(timeoutMs)
+      if (frame.type === type) return frame
+      if (frame.type === 'heartbeat') {
+        const hb = this.open(frame.heartbeat, 'heartbeat', 'Heartbeat')
+        seam.checkHeartbeat(hb as never, { channel_id: this.channel_id, heartbeat_seq: this.heartbeat_seq }, this.log)
+        this.heartbeat_seq = hb.seq
+      } else if (frame.type === 'revoke') {
+        const r = this.open(frame.revoke, 'revoke', 'Revoke')
+        seam.checkRevoke(r as never, this.log.applied)
+        this.log = { applied: r.seq, head: Math.max(this.log.head, r.seq) }
+      } else throw new Error(`expected ${type}, got ${JSON.stringify(frame)}`)
+      this.unsolicited.push(frame)
+    }
+  }
+
+  /** Resolves once `ms` pass with no frame, or rejects with the frame. */
+  async silent(ms: number) {
+    let line: Buffer | null
+    try {
+      line = await this.lines.next(ms)
+    } catch {
+      return
+    }
+    if (line) throw new Error(`expected no frame, got ${line.toString()}`)
   }
 
   /** Opens a signed envelope from the provider as `message`. */
