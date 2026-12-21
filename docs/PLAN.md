@@ -43,7 +43,7 @@ keys and OAuth for the same agent.
   are scoped per caller (`read_only`, `toolsets`, `BROWSER_RELAY_MCP_TOOLS`),
   renamed from `browser_*` and checked before dispatch (#59); long inspections
   are paged (#61). `tools/call` still accepts the old names, unlisted, for
-  callers not yet updated (#60).
+  callers not yet updated, except `browser_fill` and `browser_select` (#60).
 - Install: `npm run install-local` from a checkout (#17). It needs Node
   22.13+, Rust and a C++ compiler, keeps versioned installs with `previous`
   for rollback, and a supervised `serve` switches to a new version once idle
@@ -66,8 +66,9 @@ keys and OAuth for the same agent.
 - Open: #33 generated passwords the agent never sees. #15, the approval test
   flake, is fixed (#40).
 - A default session already exists (`cli.ts:25`).
-- Browser choice can still fall back to the headless shell on a desktop for
-  sessions not named `jobs` (`cdp.ts:63-69`).
+- Browser choice can still fall back to the headless shell on a desktop: a
+  new session picks full Chromium only when headed, serving uploads, named
+  `jobs` or `jobs-*`, or when no shell is installed (`cdp.ts:63-69`).
 - Relay keeps only the latest action (`protocol.ts:24-28`), as `pending`,
   `completed`, `refused` or `unknown`.
 - The local checkout is behind `origin/main`; work from `origin/main`.

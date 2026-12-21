@@ -2,7 +2,7 @@
 # Live check on the desk (the agent host): its agents use the desk's own
 # browser, SESSION (default jobs), not a browser published from another host.
 # Pinning mac-chrome is opt-in; check that with mac-chrome.sh and pin.sh.
-# Read-only: it starts, stops and pins nothing.
+# It starts, stops and pins nothing.
 #   sh scripts/live/desk.sh [SESSION]
 set -eu
 name=${1:-jobs}
@@ -15,7 +15,7 @@ case $status in *"\"identity\":\"$name\""*) ;; *) echo "$status"; echo "$name do
 out=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_status","arguments":{}}}' |
-  "$jh" browser mcp 2>&1) || true
+  "$jh" browser mcp 2>&1) || { echo "$out"; echo "jh browser mcp failed"; exit 1; }
 case $out in
   *"\\\"identity\\\":\\\"$name\\\""*) ;;
   *'\"identity\":\"'*) echo "$out"; echo "Desk agents are pinned to another browser; jh browser pin unpins"; exit 1 ;;

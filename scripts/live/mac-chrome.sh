@@ -7,4 +7,7 @@
 #   sh scripts/live/mac-chrome.sh user@agent-host
 set -eu
 browser-relay up --session mac-chrome
+# up returns before the browser is listening; duplex needs its socket.
+for _ in $(seq 60); do browser-relay status --session mac-chrome >/dev/null 2>&1 && break; sleep 0.5; done
+browser-relay status --session mac-chrome | grep -q '"identity":"mac-chrome"' || { echo "mac-chrome did not start"; exit 1; }
 exec browser-relay duplex --session mac-chrome --ssh "$1"

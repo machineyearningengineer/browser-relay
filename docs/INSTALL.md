@@ -13,6 +13,8 @@ npm run install-local
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+A checkout install uses the Node on your PATH. A service started by `browser-relay up` gets a short PATH, so if Node lives somewhere else, such as Homebrew's `/opt/homebrew/bin`, run `NODE_PLATFORM=host npm run install-local` instead to bundle the pinned Node runtime.
+
 The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions stay and are listed. Remove one only when no other link or running process uses it. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reuses the installed version without rebuilding. Uncommitted changes install as a separate `-dirty-<time>` version.
 
 After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them. A `serve` run by systemd or launchd switches to the new version by itself once idle: agent control, no action in flight and nobody connected but watchers. It exits with status 75 and its service manager starts it again, so it must restart on failure. A browser paused for a person keeps running. Restart other sessions yourself; a restart loses open tabs. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
