@@ -83,10 +83,12 @@ export function localHost(): Host {
   }
 }
 
-// Settings the service needs from the shell that ran `up`. Never
-// BROWSER_RELAY_MOCK_KEYCHAIN: it is for throwaway test profiles, and the
-// kept profile would switch password stores and lose its saved cookies.
+// Settings the service needs from the shell that ran `up`.
 const passed = ['BROWSER_RELAY_FULL', 'BROWSER_RELAY_SHELL']
+// For throwaway test profiles only. The service drops it even when the service
+// manager's own environment holds it: the kept profile would switch password
+// stores and lose its saved cookies.
+const TEST_ONLY = 'BROWSER_RELAY_MOCK_KEYCHAIN'
 
 // The first line of every file `up` writes. Other files there are left alone.
 const MADE = 'Made by browser-relay up; browser-relay down removes it.'
@@ -129,7 +131,7 @@ export function service(host: Host, session: string) {
   <string>${label}</string>
   <key>ProgramArguments</key>
   <array>
-${strings(args)}
+${strings(['/usr/bin/env', '-u', TEST_ONLY, ...args])}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -178,6 +180,7 @@ ExecStart=${args.map((a) => quote(a, true)).join(' ')}
 ${Object.entries(env)
   .map(([k, v]) => 'Environment=' + quote(k + '=' + v))
   .join('\n')}
+UnsetEnvironment=${TEST_ONLY}
 Restart=on-failure
 RestartSec=2
 KillMode=mixed
