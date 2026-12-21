@@ -1,0 +1,19 @@
+{
+  "context": {
+    "latch": {
+      "capabilities": [
+        "seam.core",
+        "seam.lease"
+      ],
+      "generation": "seam/v1"
+    }
+  },
+  "description": "The session key is not a canonical 32-byte base64url key.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.core\",\"seam.lease\"],\"generation\":\"seam/v1\",\"request_id\":\"lr-1\",\"scopes\":[\"act\"],\"session_key\":\"AAAA\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"lease_request\"}",
+  "message": "LeaseRequest"
+}

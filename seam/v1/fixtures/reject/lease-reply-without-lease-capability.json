@@ -1,0 +1,17 @@
+{
+  "context": {
+    "offered": [
+      "seam.core",
+      "seam.lease"
+    ],
+    "request_id": "lr-1"
+  },
+  "description": "A lease whose negotiated capabilities leave out seam.lease.",
+  "expect": {
+    "error": "meaning.no_common_capability",
+    "stage": "meaning",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.core\"],\"expires_at_ms\":1800003600000,\"lease\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhZ2VudCI6ImNsYXVkZS1jb2RlIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMzYwMDAwMCwiaWRlbnRpdGllcyI6WyJ3b3JrIl0sImlzc3VlZF9hdF9tcyI6MTc5OTk5OTk0MDAwMCwibGVhc2VfaWQiOiJsZWFzZS0xIiwicGFyZW50X2xlYXNlX2lkIjoibGVhc2UtMCIsInNjb3BlcyI6WyJhY3QiXSwic2Vzc2lvbl9rZXkiOiJjOVBUWFJFU0J5TDNiLWd0ZmRsUFEzeW1RWTY1TjhpdnRlMUVGNE1ubmRJIiwidHlwZSI6InNlc3Npb25fbGVhc2UifQ\",\"payload_type\":\"session_lease\",\"sig\":\"-8zI02ow4ltG4BH92-qmhXbzT1ukMtr5db4_OLe6GJqYrTH1CydMp__Khg638zuNBrYWlSuX6UJTa-e9mheaBg\"},\"lease_id\":\"lease-1\",\"request_id\":\"lr-1\",\"type\":\"lease\"}",
+  "message": "LeaseReply"
+}

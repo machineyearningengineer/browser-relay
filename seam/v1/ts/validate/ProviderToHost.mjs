@@ -1,7 +1,7 @@
 // Generated from seam/v1/seam.schema.json by scripts/seam/gen-ts.mjs. Do not edit.
 "use strict";
-export const validate = validate274;
-export default validate274;
+export const validate = validate275;
+export default validate275;
 const schema83 = {"oneOf":[{"type":"object","additionalProperties":false,"required":["type","decision"],"properties":{"type":{"const":"decision"},"decision":{"$ref":"#/$defs/Envelope"}}},{"type":"object","additionalProperties":false,"required":["type","approval"],"properties":{"type":{"const":"approval"},"approval":{"$ref":"#/$defs/Envelope"}}},{"type":"object","additionalProperties":false,"required":["type","ack"],"properties":{"type":{"const":"dispatch_ack"},"ack":{"$ref":"#/$defs/Envelope"}}},{"type":"object","additionalProperties":false,"required":["type","revoke"],"properties":{"type":{"const":"revoke"},"revoke":{"$ref":"#/$defs/Envelope"}}},{"type":"object","additionalProperties":false,"required":["type","revokes","latest_seq"],"properties":{"type":{"const":"revocations"},"revokes":{"$ref":"#/$defs/Envelopes"},"latest_seq":{"$ref":"#/$defs/Uint53"}}},{"type":"object","additionalProperties":false,"required":["type","heartbeat"],"properties":{"type":{"const":"heartbeat"},"heartbeat":{"$ref":"#/$defs/Envelope"}}},{"type":"object","additionalProperties":false,"required":["type","operation_id","seq"],"properties":{"type":{"const":"receipt_ack"},"operation_id":{"$ref":"#/$defs/Id"},"seq":{"$ref":"#/$defs/Uint53"}}},{"type":"object","additionalProperties":false,"required":["type","query_id","operation_ids"],"properties":{"type":{"const":"receipt_query"},"query_id":{"$ref":"#/$defs/Id"},"operation_ids":{"$ref":"#/$defs/Ids"}}},{"type":"object","additionalProperties":false,"required":["type","tag"],"properties":{"type":{"const":"error"},"tag":{"$ref":"#/$defs/ErrorTag"},"message":{"$ref":"#/$defs/ErrorText"},"operation_id":{"$ref":"#/$defs/Id"}}}]};
 const schema30 = {"type":"object","additionalProperties":false,"required":["payload_type","kid","payload","sig"],"properties":{"payload_type":{"$ref":"#/$defs/PayloadType"},"kid":{"$ref":"#/$defs/KeyId"},"payload":{"$ref":"#/$defs/Payload"},"sig":{"$ref":"#/$defs/Signature"}}};
 const schema31 = {"enum":["session_lease","decision","approval","dispatch_ack","revoke","heartbeat"]};
@@ -239,10 +239,10 @@ validate75.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
 
 const schema84 = {"type":"array","items":{"$ref":"#/$defs/Envelope"},"maxItems":256};
 
-function validate279(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+function validate280(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
 let errors = 0;
-const evaluated0 = validate279.evaluated;
+const evaluated0 = validate280.evaluated;
 if(evaluated0.dynamicProps){
 evaluated0.props = undefined;
 }
@@ -252,7 +252,7 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(Array.isArray(data)){
 if(data.length > 256){
-validate279.errors = [{instancePath,schemaPath:"#/maxItems",keyword:"maxItems",params:{limit: 256}}];
+validate280.errors = [{instancePath,schemaPath:"#/maxItems",keyword:"maxItems",params:{limit: 256}}];
 return false;
 }
 else {
@@ -272,14 +272,14 @@ break;
 }
 }
 else {
-validate279.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "array"}}];
+validate280.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "array"}}];
 return false;
 }
 }
-validate279.errors = vErrors;
+validate280.errors = vErrors;
 return errors === 0;
 }
-validate279.evaluated = {"items":true,"dynamicProps":false,"dynamicItems":false};
+validate280.evaluated = {"items":true,"dynamicProps":false,"dynamicItems":false};
 
 const schema37 = {"type":"integer","minimum":0,"maximum":9007199254740991,"format":"uint64"};
 
@@ -471,10 +471,10 @@ return errors === 0;
 validate97.evaluated = {"dynamicProps":false,"dynamicItems":false};
 
 
-function validate274(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+function validate275(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
 let errors = 0;
-const evaluated0 = validate274.evaluated;
+const evaluated0 = validate275.evaluated;
 if(evaluated0.dynamicProps){
 evaluated0.props = undefined;
 }
@@ -875,8 +875,8 @@ var valid5 = true;
 if(valid5){
 if(data.revokes !== undefined){
 const _errs25 = errors;
-if(!(validate279(data.revokes, {instancePath:instancePath+"/revokes",parentData:data,parentDataProperty:"revokes",rootData,dynamicAnchors}))){
-vErrors = vErrors === null ? validate279.errors : vErrors.concat(validate279.errors);
+if(!(validate280(data.revokes, {instancePath:instancePath+"/revokes",parentData:data,parentDataProperty:"revokes",rootData,dynamicAnchors}))){
+vErrors = vErrors === null ? validate280.errors : vErrors.concat(validate280.errors);
 errors = vErrors.length;
 }
 var valid5 = _errs25 === errors;
@@ -1342,7 +1342,7 @@ else {
 vErrors.push(err36);
 }
 errors++;
-validate274.errors = vErrors;
+validate275.errors = vErrors;
 return false;
 }
 else {
@@ -1356,9 +1356,9 @@ vErrors = null;
 }
 }
 }
-validate274.errors = vErrors;
+validate275.errors = vErrors;
 evaluated0.props = props0;
 return errors === 0;
 }
-validate274.evaluated = {"dynamicProps":true,"dynamicItems":false};
+validate275.evaluated = {"dynamicProps":true,"dynamicItems":false};
 

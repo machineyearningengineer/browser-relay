@@ -1,0 +1,36 @@
+{
+  "context": {
+    "latch": {
+      "capabilities": [
+        "seam.core",
+        "seam.lease"
+      ],
+      "generation": "seam/v1"
+    },
+    "lease_state": {
+      "channel": "fronted",
+      "channel_agent": "claude-code",
+      "grant": {
+        "agent": "claude-code",
+        "direct": true,
+        "expired": false,
+        "identities": [
+          "work"
+        ],
+        "revoked": true,
+        "scopes": [
+          "act",
+          "observe"
+        ]
+      },
+      "unavailable": false
+    },
+    "refusal": "wrong_agent"
+  },
+  "description": "A fronted request naming another agent than the channel's: wrong_agent, before the grant's revocation.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"agent\":\"codex\",\"capabilities\":[\"seam.core\",\"seam.lease\"],\"generation\":\"seam/v1\",\"request_id\":\"lr-1\",\"scopes\":[\"act\"],\"session_key\":\"c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"lease_request\"}",
+  "message": "LeaseRequest"
+}
