@@ -897,8 +897,10 @@ mod tests {
         assert!(s.pending.as_ref().is_some_and(|p| p.human));
         s.event(Event::Gone(2))?;
         s.driver_event(json!({"result":{}}))?;
-        assert_ne!(s.last["state"], "completed");
-        assert_eq!(s.last["ticket"], "unique");
+        let held = json!({"ticket":"unique","state":"pending"});
+        assert_eq!(s.last, held);
+        let disk: V = serde_json::from_slice(&fs::read(dir.join("last.json"))?)?;
+        assert_eq!(disk, held);
         assert!(!s.observed);
         fs::remove_dir_all(dir)?;
         Ok(())
