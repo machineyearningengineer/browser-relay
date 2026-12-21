@@ -54,9 +54,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       // The page takes focus back from the frame as soon as the editor has it.
       '/thief': `<title>Top</title><input id=mine aria-label=Mine><iframe ${style} src=/victim></iframe>`,
       '/victim': `<div contenteditable role=textbox aria-label=Note style="height:20px" onfocus="setTimeout(()=>parent.mine.focus(),${url.searchParams.get('ms') ?? 0})"></div>`,
+      // Keeps its own model from beforeinput, like many rich editors.
+      '/model': `<title>Top</title><iframe ${style} src="${other}/modelled"></iframe>`,
+      '/modelled': `${report}<div id=e contenteditable role=textbox aria-label=Note style="height:20px"></div><script>e.onbeforeinput=(v)=>{say('model '+v.data)}</script>`,
+      '/inside': `<title>Top</title><iframe ${style} src=/nest></iframe>`,
+      '/nest': `<div contenteditable role=textbox aria-label=Note style="height:40px" onfocus="setTimeout(()=>(${url.search ? 'n' : 'm'}).focus())">x<input id=n aria-label=Inner></div><div id=m contenteditable role=textbox aria-label=Other style="height:20px"></div>`,
       '/gone': `<title>Top</title><iframe id=f ${style} src="${other}/goes"></iframe><script>onmessage=()=>f.remove()</script>`,
       '/goes': `${report}<div contenteditable role=textbox aria-label=Note style="height:20px" oninput="say('typed');parent.postMessage(1,'*')"></div>`,
-      '/hung': `<title>Top</title>${report}<button id=top>Page</button>${`<iframe ${style} src="${other}/busy"></iframe>`.repeat(3)}`,
+      '/hung': `<title>Top</title>${report}<button id=top>Page</button>${`<iframe ${style} src="${other}/busy"></iframe>`.repeat(40)}`,
       '/busy': `<button>Stuck</button><script>onload=()=>setTimeout(()=>{for(;;);},300)</script>`,
       '/shadow': `<title>Top</title>${report}<div id=open></div><div id=closed></div><script>for(const mode of ['open','closed']){document.getElementById(mode).attachShadow({mode}).innerHTML='<iframe ${style} src="${other}/inner?'+mode+'"></iframe>'}</script>`,
       '/tabs': `<title>Top</title><a target=_blank href=/next>Other</a><iframe ${style} src="${other}/inner"></iframe>`,
@@ -221,6 +226,22 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     }
   })
 
+  await t.test('nor a neighbour or a field inside the editor', async () => {
+    for (const path of ['/inside', '/inside?n'])
+      for (const text of ['Secret', 'Secret\nlines']) {
+        await open(path)
+        await on('fill', 'textbox "Note"', { text }).catch(() => {})
+        const { tree } = await a.inspect()
+        assert.doesNotMatch(tree!, /"(Inner|Other)" "Secret/, tree)
+      }
+  })
+
+  await t.test('editors in frames see beforeinput', async () => {
+    await open('/model')
+    await on('fill', 'textbox "Note"', { text: 'Typed' })
+    await heard('model Typed')
+  })
+
   await t.test('text that arrived is never called refused', async () => {
     await open('/gone')
     await assert.rejects(
@@ -266,9 +287,13 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   await t.test('hung frames do not hold up the page', async () => {
     await open('/hung')
     await wait(1500)
-    const start = Date.now()
-    const s = await a.inspect()
-    assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`)
+    let s
+    for (let i = 0; i < 4; i++) {
+      const start = Date.now()
+      s = await a.inspect()
+      assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`)
+    }
+    assert.ok(s)
     await a.act(s, 'click', { selector: ref(s.tree!, 'button "Page"') })
     await heard('Top:top')
   })

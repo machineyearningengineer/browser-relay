@@ -280,7 +280,7 @@ export function catalog(
       'workflow',
       'run',
       'run_workflow',
-      'Run Luau, return a string (16 KiB max). Every run starts with browser("inspect"[,line]), which returns the page text. Then "goto",url; "click",selector ("none": no change); "fill" or "select",selector,text; "handoff". Max 32 calls, no pcall.',
+      'Run Luau and return a string (16 KiB max). Call browser(op, ...): "inspect" or "inspect",line for page text; "goto",url; "click",selector ("none" means no change); "fill" or "select",selector,text; "handoff". Inspect first and after. Max 32 calls.',
       { source: string },
       true,
     ),

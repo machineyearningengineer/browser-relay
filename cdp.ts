@@ -294,6 +294,9 @@ type Frame = {
   send: Send
   owner?: { frame: Frame; node: number }
 }
+// Frame processes that have yet to answer. They are not asked again until they
+// do, and never fill the requests in flight that the page itself needs.
+const silent = new Set<string>()
 async function frames(top: Send, session: string) {
   const found = new Map<string, Frame>()
   async function hold(send: Send, id: string, holder?: string) {
@@ -319,17 +322,21 @@ async function frames(top: Send, session: string) {
   async function visit(send: Send, session: string, owner?: Frame['owner']) {
     await local(send, (await send('Page.getFrameTree')).frameTree, owner)
     const held = [...remote].filter(([, r]) => r.parent === session)
-    // Side by side, so many hung frames cost one wait. Few enough at a time to
-    // stay under the limit on requests in flight.
+    // Side by side, so many hung frames cost one short wait.
     while (held.length)
       await Promise.all(
-        held.splice(0, 16).map(async ([id, r]) => {
+        held.splice(0, 32).map(async ([id, r]) => {
+          if (silent.has(r.session) || silent.size >= 32) return
+          silent.add(r.session)
           const inner = browser.session(r.session)
-          await within(1500, r.ready)
-          const owner = await hold(send, id, r.holder)
-          await within(1500, inner('Page.getFrameTree'))
-          await visit(inner, r.session, owner)
-        }).map((work) => work.catch(() => {})),
+          const answer = r.ready
+            .then(() => inner('Page.getFrameTree'))
+            .finally(() => silent.delete(r.session))
+          try {
+            await within(1500, answer)
+            await visit(inner, r.session, await hold(send, id, r.holder))
+          } catch {}
+        }),
       )
   }
   await visit(top, session)
@@ -489,7 +496,7 @@ const HIT = `function (px, py, w, h0) {
   // On top in its own tree, then each shadow host on top in the tree around it.
   for (let t = this; t; t = t.getRootNode().host) {
     let h = t.getRootNode().elementFromPoint(x, y)
-    while (h && h !== t) h = h.parentNode
+    while (h && h !== t) h = h.assignedSlot || h.parentNode || h.host
     if (!h) return null
   }
   return [x, y, innerWidth, innerHeight]
@@ -527,6 +534,9 @@ const editable = (send: Send, backendNodeId: number) =>
     return this.isConnected&&this.isContentEditable&&this.getAttribute('aria-disabled')!=='true'&&this.getClientRects().length>0
   }`,
   )
+// The editor itself has focus, not a sibling or a plain field nested inside it.
+const FOCUSED = `const active=document.activeElement
+    if(!active||!(active===this||this.contains(active))||'value' in active)return false`
 async function enter(
   send: Send,
   backendNodeId: number,
@@ -536,18 +546,22 @@ async function enter(
   // Rich editors split typed newlines unpredictably; they all handle a paste.
   const pasted =
     text.includes('\n') &&
-    (await onNode<boolean>(
+    (await onNode<boolean | null>(
       send,
       backendNodeId,
       `function(text){
+    const held=()=>{${FOCUSED}
+    return true}
+    if(!held())return null
     const data=new DataTransfer()
     data.setData('text/plain',text)
     const event=new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})
-    ;(document.activeElement||this).dispatchEvent(event)
+    document.activeElement.dispatchEvent(event)
     return event.defaultPrevented
   }`,
       [text],
     ))
+  if (pasted === null) throw Error('Fill failed')
   // Typed input goes to whichever frame has focus when it arrives. In a frame,
   // check and insert in one step, so another frame cannot take it in between.
   if (!pasted && framed) {
@@ -555,8 +569,13 @@ async function enter(
       send,
       backendNodeId,
       `function(text){
-    const active=document.activeElement,at=getSelection().anchorNode
-    return !!active&&(active===this||this.contains(active))&&this.contains(at)&&document.execCommand('insertText',false,text)
+    const held=()=>{${FOCUSED}
+    return this.contains(getSelection().anchorNode)}
+    if(!held())return false
+    // execCommand skips beforeinput, which some editors rely on.
+    const event=new InputEvent('beforeinput',{inputType:'insertText',data:text,bubbles:true,cancelable:true,composed:true})
+    if(!document.activeElement.dispatchEvent(event))return true
+    return held()&&document.execCommand('insertText',false,text)
   }`,
       [text],
     )
@@ -580,8 +599,7 @@ async function fillEditor(
     backendNodeId,
     `function(){
     this.focus()
-    const active=document.activeElement
-    if(!active||!(active===this||this.contains(active)))return false
+    ${FOCUSED}
     const range=document.createRange()
     range.selectNodeContents(this)
     const sel=getSelection()
