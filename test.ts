@@ -374,7 +374,11 @@ test('paired device must present a one-use invitation and loses control on revoc
     await stop()
     rmSync(dir, { recursive: true, force: true })
   })
-  ui = await viewer(join(dir, 'viewer.sock'), undefined, { origin, port })
+  ui = await viewer(join(dir, 'viewer.sock'), undefined, {
+    origin,
+    port,
+    devices: dir,
+  })
   b = await launchViewer()
   const desktop = await b.newPage()
   desktop.setDefaultTimeout(6000)

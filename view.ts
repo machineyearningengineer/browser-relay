@@ -7,26 +7,57 @@ import { once } from 'node:events'
 import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
+import { deviceStore, VIEWER_INVITE } from './devices.js'
 
 export async function viewer(
   path: string,
   onIdle?: () => void,
-  { origin, port = 0 }: { origin?: string; port?: number } = {},
+  {
+    origin,
+    port = 0,
+    devices: deviceDir,
+  }: { origin?: string; port?: number; devices?: string } = {},
 ) {
   if (
     origin &&
     (!origin.startsWith('https://') ||
       new URL(origin).origin !== origin ||
-      !port)
+      !port ||
+      !deviceDir)
   )
     throw Error('Pairing needs an exact HTTPS origin and loopback port')
-  let invite: { value: string; expires: number } | undefined,
-    guest: string | undefined,
-    paired: import('ws').WebSocket | undefined
-  function revoke() {
-    invite = guest = undefined
-    paired?.terminate()
-    paired = undefined
+  // Paired devices live in the session's devices.json, so the CLI can pair and revoke
+  // too. A device's connection is checked against it on every message and every ping.
+  const store = deviceDir ? deviceStore(deviceDir) : undefined
+  const paired = new Map<
+    import('ws').WebSocket,
+    { id: string; remote?: import('ws').WebSocket }
+  >()
+  const kept = (id: string) => {
+    try {
+      return store!.has(id)
+    } catch {
+      return false
+    }
+  }
+  // A revoked device loses the browser at once, before its close handshake ends.
+  function cut(ws: import('ws').WebSocket) {
+    paired.get(ws)?.remote?.terminate()
+    paired.delete(ws)
+    ws.close(4003)
+    setTimeout(() => ws.terminate(), 1000).unref()
+  }
+  function drop() {
+    for (const [ws, { id }] of paired) if (!kept(id)) cut(ws)
+  }
+  function list(ws: import('ws').WebSocket) {
+    let devices
+    try {
+      devices = store!.list()
+    } catch (e) {
+      return ws.send(JSON.stringify({ error: (e as Error).message }))
+    }
+    ws.send(JSON.stringify({ devices, you: paired.get(ws)?.id }))
   }
   function channel(req: import('node:http').IncomingMessage) {
     if (req.url !== '/') return
@@ -77,58 +108,82 @@ export async function viewer(
           if (raw.toString() !== token) return ws.terminate()
           if (origin) ws.send(JSON.stringify({ pairing: true }))
         } else {
-          if (
-            invite &&
-            invite.expires > Date.now() &&
-            raw.toString() === invite.value
-          ) {
-            invite = undefined
-            guest = randomBytes(32).toString('hex')
-            ws.send(JSON.stringify({ paired: guest }))
-          } else if (!guest || raw.toString() !== guest) return ws.close(4003)
-          paired?.terminate()
-          paired = ws
+          const value = raw.toString()
+          let made, id
+          try {
+            made = store!.redeem(value, kind(req.headers['user-agent']))
+            id = made?.id ?? store!.check(value)
+          } catch (e) {
+            console.error((e as Error).message)
+          }
+          if (!id) return ws.close(4003)
+          if (made) ws.send(JSON.stringify({ paired: made.token }))
+          ws.send(JSON.stringify({ device: id }))
+          paired.set(ws, { id })
         }
         clearTimeout(idle)
         const remote = socket(path)
+        if (!local) paired.get(ws)!.remote = remote
         let alive = true
         ws.on('pong', () => {
           alive = true
         })
         const ping = setInterval(() => {
           if (!alive) return ws.terminate()
+          if (!local && !(paired.has(ws) && kept(paired.get(ws)!.id)))
+            return cut(ws)
           alive = false
           ws.ping()
         }, 4000)
         ws.on('close', () => {
           clearInterval(ping)
+          paired.delete(ws)
           remote.terminate()
           if (!wss.clients.size) armIdle(8000)
         })
         remote.on('error', () => remote.terminate())
         remote.on('close', () => ws.close())
         remote.on('message', (data, binary) => {
+          if (!local && !paired.has(ws)) return
           if (ws.readyState === 1 && (!binary || ws.bufferedAmount < 256000))
             ws.send(data, { binary })
         })
         ws.on('message', async (data) => {
-          if (local && origin && data.toString() === 'revoke') {
-            revoke()
-            return
+          // Device commands, from this host or any paired device. Only this host invites.
+          const text = data.toString()
+          // Acks only pace frames; anything else from a device needs it still paired.
+          if (!local) {
+            const me = paired.get(ws)
+            if (!me) return
+            if (text !== '{"op":"ack"}' && !kept(me.id)) return cut(ws)
           }
-          if (local && origin && data.toString() === 'pair') {
-            revoke()
-            const current = {
-              value: randomBytes(32).toString('hex'),
-              expires: Date.now() + 60000,
+          if (origin && /^(pair|devices|revoke( [0-9a-f]{8})?)$/.test(text)) {
+            if (text === 'devices') return void list(ws)
+            if (text.startsWith('revoke ') || (local && text === 'revoke')) {
+              try {
+                store!.revoke(text.split(' ')[1])
+              } catch (e) {
+                return ws.send(JSON.stringify({ error: (e as Error).message }))
+              }
+              drop()
+              if (ws.readyState === 1) list(ws)
+              return
             }
-            invite = current
+            if (!local || text !== 'pair') return
+            let value
+            try {
+              value = store!.invite(VIEWER_INVITE)
+            } catch (e) {
+              return ws.send(JSON.stringify({ error: (e as Error).message }))
+            }
             const { default: qr } = await import('qrcode')
-            const image = await qr.toDataURL(origin + '/#' + current.value, {
+            const image = await qr.toDataURL(origin + '/#' + value, {
               width: 280,
             })
-            if (ws.readyState === 1 && current === invite)
+            if (ws.readyState === 1) {
               ws.send(JSON.stringify({ qr: image }))
+              list(ws)
+            }
             return
           }
           if (remote.readyState === 1) remote.send(data, { binary: false })
@@ -136,6 +191,13 @@ export async function viewer(
       })
     })
   })
+  // A label for the device list: the kind of device, never the full user agent.
+  function kind(agent = '') {
+    return (
+      /iPhone|iPad|Android|Macintosh|Windows|CrOS|Linux/.exec(agent)?.[0] ??
+      'Device'
+    )
+  }
   server.listen(port, '127.0.0.1')
   await once(server, 'listening')
   const host =

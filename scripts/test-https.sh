@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
-export HOME="$temp" NODE_EXTRA_CA_CERTS="$temp/ca.crt" RELAY_TEST_HTTPS=1 BROWSER_RELAY_TEST_PROFILE=1
+export HOME="$temp" NODE_EXTRA_CA_CERTS="$temp/ca.crt" RELAY_TEST_HTTPS=1 BROWSER_RELAY_MOCK_KEYCHAIN=1
 unset BROWSER_RELAY_TEST_ORIGIN XDG_CONFIG_HOME XDG_DATA_HOME
 cd "$temp"
 mkdir -p .pki/nssdb .local/share/pki/nssdb

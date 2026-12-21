@@ -9,15 +9,6 @@ type Reply = {
   timer: NodeJS.Timeout
 }
 
-// Test profiles are thrown away, so they skip the OS keychain and its prompts.
-// Never set this for a kept profile: its saved cookies would stop decrypting.
-function testProfile() {
-  if (process.env.BROWSER_RELAY_TEST_PROFILE !== '1') return []
-  if (process.platform === 'darwin') return ['--use-mock-keychain']
-  if (process.platform === 'linux') return ['--password-store=basic']
-  return []
-}
-
 export async function launch(
   executable: string,
   profile: string,
@@ -33,7 +24,13 @@ export async function launch(
       '--disable-background-networking',
       '--disable-sync',
       '--disable-blink-features=AutomationControlled',
-      ...testProfile(),
+      // Tests and disposable profiles: never touch the OS keychain or keyring,
+      // which would prompt on a desktop and fail on a fresh VM.
+      ...(process.env.BROWSER_RELAY_MOCK_KEYCHAIN === '1'
+        ? process.platform === 'darwin'
+          ? ['--use-mock-keychain']
+          : ['--password-store=basic']
+        : []),
       '--user-data-dir=' + profile,
       'about:blank',
     ],

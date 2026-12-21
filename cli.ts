@@ -9,11 +9,14 @@ import {
   rmSync,
   existsSync,
   writeFileSync,
+  readFileSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
 import { client, mcp } from './client.js'
 import { viewer } from './view.js'
 import { serve, executable } from './relay.js'
+import { checkName } from './layout.js'
+import { doctor, down, localHost, up } from './up.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -29,6 +32,7 @@ const { positionals, values: v } = parseArgs({
     ssh: { type: 'string' },
     identity: { type: 'string' },
     'pair-origin': { type: 'string' },
+    device: { type: 'string' },
     port: { type: 'string' },
     'exit-on-close': { type: 'boolean' },
     'viewer-socket': { type: 'string' },
@@ -37,10 +41,24 @@ const { positionals, values: v } = parseArgs({
     uploads: { type: 'string' },
     'no-open': { type: 'boolean' },
     help: { type: 'boolean' },
+    version: { type: 'boolean' },
   },
 })
 const [cmd] = positionals
 const clean: Array<() => unknown> = []
+// A one-use pairing link for the session in dir, as a terminal QR and as text.
+async function showPair(dir: string, given?: string) {
+  const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
+  const origin = pairOrigin(dir, given)
+  const url = origin + '/#' + deviceStore(dir).invite(CLI_INVITE)
+  const { default: qr } = await import('qrcode')
+  console.log(await qr.toString(url, { type: 'terminal', small: true }))
+  console.log(
+    url +
+      '\nScan or open this once on the device to pair, within 15 minutes. Anyone with it can pair, so keep it private.',
+  )
+}
+
 function stop() {
   if (stopping) return
   stopping = true
@@ -50,14 +68,25 @@ function stop() {
 }
 let stopping = false
 async function main() {
+  if (v.version && !cmd && process.argv.length === 3) {
+    const pkg = new URL('../package.json', import.meta.url)
+    return console.log(
+      'browser-relay ' + JSON.parse(readFileSync(pkg, 'utf8')).version,
+    )
+  }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',
+      'browser-relay up|down|doctor|pair|devices|revoke|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all]',
     )
-  if (!/^[a-zA-Z0-9_-]{1,48}$/.test(v.session))
-    throw Error('Invalid session name')
+  checkName(v.session)
   if (
     ![
+      'up',
+      'down',
+      'doctor',
+      'pair',
+      'devices',
+      'revoke',
       'serve',
       'list',
       'terminal',
@@ -97,6 +126,62 @@ async function main() {
       throw Error('list takes no arguments')
     const { sessions } = await import('./sdk.js')
     return console.log(JSON.stringify(await sessions()))
+  }
+  if (cmd === 'up' || cmd === 'down' || cmd === 'doctor') {
+    if (Object.keys(v).some((k) => k !== 'session'))
+      throw Error(cmd + ' takes only --session')
+    const host = localHost()
+    if (cmd === 'down') return down(host, v.session)
+    if (cmd === 'up') {
+      // The QR holds a pairing secret: show it only to a person at a terminal,
+      // and only for an origin this run of up checked.
+      if ((await up(host, v.session)) && process.stdout.isTTY)
+        await showPair(join(homedir(), '.browser-relay', v.session))
+      return
+    }
+    const { sessions } = await import('./sdk.js')
+    const live = new Set((await sessions()).map((s) => s.name))
+    const checks = doctor(host, live)
+    for (const c of checks) console.log(c.level.padEnd(5) + c.text)
+    if (checks.some((c) => c.level === 'fail')) process.exitCode = 1
+    return
+  }
+  if (cmd === 'pair' || cmd === 'devices' || cmd === 'revoke') {
+    const allowed = {
+      pair: ['session', 'pair-origin'],
+      devices: ['session'],
+      revoke: ['session', 'device'],
+    }[cmd]
+    if (
+      Object.keys(v).some((k) => !allowed.includes(k)) ||
+      (cmd === 'revoke' && !/^([0-9a-f]{8}|all)$/.test(v.device ?? ''))
+    )
+      throw Error(
+        'Use pair [--pair-origin HTTPS_ORIGIN], devices, or revoke --device ID|all',
+      )
+    const dir = join(homedir(), '.browser-relay', v.session)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const { deviceStore } = await import('./devices.js')
+    const store = deviceStore(dir)
+    if (cmd === 'devices') {
+      for (const d of store.list())
+        console.log(
+          d.id +
+            '  ' +
+            d.label +
+            '  paired ' +
+            new Date(d.paired).toISOString(),
+        )
+      return
+    }
+    if (cmd === 'revoke') {
+      const n = store.revoke(v.device === 'all' ? undefined : v.device)
+      if (!n && v.device !== 'all') throw Error('No device ' + v.device)
+      return console.log(
+        `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`,
+      )
+    }
+    return showPair(dir, v['pair-origin'])
   }
   if (
     cmd === 'approve'
@@ -171,6 +256,12 @@ async function main() {
       throw Error('Viewer sockets require a local view command')
     path = v['viewer-socket']
   }
+  // Paired devices are kept per session on this host, so they may reach only this
+  // host's own browser for that session.
+  if (v['pair-origin'] && (v.ssh || v['viewer-socket']))
+    throw Error(
+      'Pair devices on the browser host: --pair-origin works only with its own session',
+    )
   if (v.ssh && !/^[a-zA-Z0-9_][a-zA-Z0-9_@.-]*$/.test(v.ssh))
     throw Error('Use an SSH host alias')
   if (network) {
@@ -400,6 +491,20 @@ async function main() {
         executablePath: process.env.BROWSER_RELAY_CHROMIUM,
       }),
     )
+    // up records the phone viewer's origin and loopback port in view.json.
+    let view
+    try {
+      view = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+    } catch {}
+    if (view?.origin) {
+      const ui = await viewer(join(dir, 'viewer.sock'), undefined, {
+        origin: view.origin,
+        port: view.port,
+        devices: dir,
+      })
+      clean.push(ui.close)
+      console.error('Phone viewer at ' + view.origin)
+    }
     console.error('Browser ready for session ' + v.session)
   } else if (cmd === 'terminal') {
     const { terminal } = await import('./terminal.js')
@@ -411,6 +516,7 @@ async function main() {
     const ui = await viewer(path, v['exit-on-close'] ? stop : undefined, {
       origin: v['pair-origin'],
       port: network ? 0 : Number(v.port || 0),
+      devices: v['pair-origin'] ? dir : undefined,
     })
     clean.push(ui.close)
     if (v['no-open']) console.log(ui.file)

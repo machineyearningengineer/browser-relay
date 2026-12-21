@@ -1,0 +1,38 @@
+# Fuzzes the actor with socket and driver lines (src/fuzz.rs). Run through cargo-fuzz:
+#   sh scripts/formal-tools.sh fuzz-run 60
+[package]
+name = "browser-relay-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The same dependencies as the service, which this compiles from ../src/main.rs.
+anyhow = "1"
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "io-std", "net", "macros", "process", "rt", "sync", "time", "signal"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+uuid = { version = "1", features = ["v4"] }
+
+[features]
+# Declared only so ../src/main.rs's cfg(feature = "p4") checks; never enabled here.
+p4 = []
+
+[[bin]]
+name = "actor"
+path = "fuzz_targets/actor.rs"
+test = false
+doc = false
+bench = false
+
+# Not part of the service's workspace.
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
