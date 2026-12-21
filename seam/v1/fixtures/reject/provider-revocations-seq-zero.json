@@ -1,0 +1,19 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 0,
+      "head": 0
+    }
+  },
+  "description": "An entry numbered 0 on an empty log: the log starts at 1, so it is never an already-applied entry to skip.",
+  "expect": {
+    "error": "meaning.stale_sequence",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"latest_seq\":1,\"revokes\":[{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MCwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"QCRg8DumX0qXLXW0SL-0OYCiJan-AVdRRlBOS58uVN3AxSo166zAMvEIKw7Kqnat3isHEqmZBvW2pu-8TkdIAA\"},{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MSwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"cTnPRgK2yjZ_PqZ8YFRPUh6t50GSOca_pUtN7zjJvsfh8cKyjHctO6FGP7b9dzIW-R0YPXVmBq4R6a7NjNPlBw\"}],\"type\":\"revocations\"}",
+  "message": "ProviderToHost"
+}

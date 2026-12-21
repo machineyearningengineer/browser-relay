@@ -72,7 +72,7 @@ pub fn message_rejects() -> Vec<Case> {
             "latest_seq": latest,
         })
     };
-    let answer = |query_id: &str, receipts: Vec<Value>, missing: &[&str]| json!({ "type": "receipt_answer", "query_id": query_id, "receipts": receipts, "missing": missing });
+    let answer = |query_id: &str, receipts: Vec<Value>, missing: &[&str]| json!({ "type": "receipt_answer", "query_id": query_id, "receipts": receipts, "pending": [], "missing": missing });
     let mut other_approval = build::receipt(json!({ "type": "done" }));
     other_approval["approval_id"] = json!("apr-2");
     let mut described = build::action();
@@ -271,6 +271,24 @@ pub fn message_rejects() -> Vec<Case> {
             REVOCATION_SYNC,
         ),
         no(
+            "provider-revocations-seq-zero",
+            ProviderToHost,
+            E::MeaningStaleSequence,
+            "An entry numbered 0 on an empty log: the log starts at 1, so it is never an already-applied entry to skip.",
+            revocations(vec![lease_revoke(0), lease_revoke(1)], 1),
+            revocation_context(0, 0),
+            MESSAGE_REFUSED,
+        ),
+        no(
+            "provider-revocations-overlap-gap",
+            ProviderToHost,
+            E::MeaningSequenceGap,
+            "A page that repeats entry 1 and then skips to 3: entries in a page have no gaps, even across the skipped ones.",
+            revocations(vec![lease_revoke(1), lease_revoke(3)], 3),
+            revocation_context(2, 2),
+            REVOCATION_SYNC,
+        ),
+        no(
             "provider-revocations-latest-ahead",
             ProviderToHost,
             E::MeaningSequenceGap,
@@ -380,6 +398,15 @@ pub fn message_rejects() -> Vec<Case> {
                 vec![build::receipt(json!({ "type": "done" }))],
                 &["op-9", OPERATION],
             ),
+            query_context(),
+            MESSAGE_REFUSED,
+        ),
+        no(
+            "provider-receipt-answer-pending-and-missing",
+            HostToProvider,
+            E::MeaningWrongOperation,
+            "An answer that reports an operation both as pending and as missing.",
+            json!({ "type": "receipt_answer", "query_id": "q-1", "receipts": [build::receipt(json!({ "type": "done" }))], "pending": ["op-9"], "missing": ["op-9"] }),
             query_context(),
             MESSAGE_REFUSED,
         ),

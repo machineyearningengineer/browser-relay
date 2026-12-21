@@ -1,0 +1,15 @@
+{
+  "context": {
+    "offered": [
+      "seam.core",
+      "seam.lease"
+    ],
+    "request_id": "lr-1"
+  },
+  "description": "Latch refuses: the request asks for an Identity the agent's grant does not cover.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"reason\":\"not_granted\",\"request_id\":\"lr-1\",\"type\":\"refused\"}",
+  "message": "LeaseReply"
+}

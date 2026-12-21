@@ -1,0 +1,17 @@
+{
+  "context": {
+    "offered": [
+      "seam.core",
+      "seam.lease"
+    ],
+    "request_id": "lr-1"
+  },
+  "description": "A refusal for a request the adapter does not have open.",
+  "expect": {
+    "error": "meaning.unknown_operation",
+    "stage": "meaning",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"reason\":\"not_granted\",\"request_id\":\"lr-9\",\"type\":\"refused\"}",
+  "message": "LeaseReply"
+}

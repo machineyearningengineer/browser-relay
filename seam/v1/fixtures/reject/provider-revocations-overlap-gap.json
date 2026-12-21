@@ -1,0 +1,19 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 2,
+      "head": 2
+    }
+  },
+  "description": "A page that repeats entry 1 and then skips to 3: entries in a page have no gaps, even across the skipped ones.",
+  "expect": {
+    "error": "meaning.sequence_gap",
+    "stage": "meaning",
+    "state": "revocation_sync_required"
+  },
+  "input": "{\"latest_seq\":3,\"revokes\":[{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MSwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"cTnPRgK2yjZ_PqZ8YFRPUh6t50GSOca_pUtN7zjJvsfh8cKyjHctO6FGP7b9dzIW-R0YPXVmBq4R6a7NjNPlBw\"},{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MywidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"pg07vCQmSb4sX-CPhE8K0T73BJqKjRI-XpwW5BBGVMRIPjTeDLjpzB_D-Bs7MQ47zFjUv32ZBIGtCYog3KHnBQ\"}],\"type\":\"revocations\"}",
+  "message": "ProviderToHost"
+}

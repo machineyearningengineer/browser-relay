@@ -99,7 +99,7 @@ export type AriaRole = string;
  */
 export type CallerTag = string;
 /**
- * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing) and seam.caller_meta (the caller field).
+ * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field) and seam.lease (the lease request).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Capability".
@@ -374,7 +374,7 @@ export type Signature = string;
  */
 export type Envelopes = Envelope[];
 /**
- * Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed.
+ * Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed; seam.lease uses meaning.unknown_operation.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "ErrorTag".
@@ -648,6 +648,7 @@ export type HostToProvider =
       type: "receipt_answer";
       query_id: Id;
       receipts: Receipts;
+      pending: Ids;
       missing: Ids;
     }
   | {
@@ -735,6 +736,49 @@ export type ProviderToHost =
       operation_id?: Id;
     };
 /**
+ * Scopes a session lease allows.
+ *
+ * @minItems 1
+ * @maxItems 2
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Scopes".
+ */
+export type Scopes = [Scope, ...Scope[]];
+/**
+ * Latch to Relay's adapter: the answer to the one outstanding lease_request (SEAM C1). The adapter sends nothing but lease_request, and closes the channel on any reply it rejects.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "LeaseReply".
+ */
+export type LeaseReply =
+  | {
+      type: "lease";
+      request_id: Id;
+      capabilities: Capabilities;
+      lease_id: Id;
+      expires_at_ms: Uint53;
+      lease: Envelope;
+    }
+  | {
+      type: "refused";
+      request_id: Id;
+      reason: LeaseRefusal;
+    }
+  | {
+      type: "error";
+      tag: ErrorTag;
+      message?: ErrorText;
+      supported?: Generations;
+    };
+/**
+ * Why latch refused a lease_request, checked in this order: unavailable (latch cannot sign now, for example while locked), wrong_agent (fronted: agent present and not the channel's), revoked (fronted: the channel's agent session is revoked), not_granted (anything else about authority: on the direct path an unknown agent, a grant not eligible for direct issuance, a revoked or expired grant; on either path an expired grant, or an Identity or scope the grant does not cover). The direct path never answers wrong_agent or revoked, so a caller learns nothing about which agents exist.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "LeaseRefusal".
+ */
+export type LeaseRefusal = "unavailable" | "wrong_agent" | "revoked" | "not_granted";
+/**
  * What a revoke cuts (SEAM C5).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
@@ -757,16 +801,6 @@ export type RevokeTarget =
       type: "device";
       kid: KeyId;
     };
-/**
- * Scopes a session lease allows.
- *
- * @minItems 1
- * @maxItems 2
- *
- * This interface was referenced by `Seam`'s JSON-Schema
- * via the `definition` "Scopes".
- */
-export type Scopes = [Scope, ...Scope[]];
 /**
  * A SHA-256 digest, canonical unpadded base64url.
  *
@@ -914,6 +948,23 @@ export interface Receipt {
   evidence?: AdapterEvidence;
   at_ms: Uint53;
   caller?: CallerMeta;
+}
+/**
+ * Relay's adapter to latch: asks for a session lease delegated to the adapter's own session key (SEAM C1, lease channel). Fronted: on fd 3, which latch names with --lease-fd 3; agent is absent, because the channel is bound to one agent session. Direct: on the latch daemon's lease socket; agent names the agent from the adapter's launch config. At most one request is outstanding on a channel. Needs seam.lease.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "LeaseRequest".
+ */
+export interface LeaseRequest {
+  type: "lease_request";
+  generation: Generation;
+  tool: Tool;
+  capabilities: Capabilities;
+  request_id: Id;
+  session_key: PublicKey;
+  agent?: AgentName;
+  identities?: IdentityNames;
+  scopes: Scopes;
 }
 /**
  * One entry in the provider's revocation log. Carried as a signed envelope payload. The relay host applies entries in sequence order: seq must be one more than the last it applied.

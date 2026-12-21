@@ -1,0 +1,35 @@
+{
+  "context": {
+    "latch": {
+      "capabilities": [
+        "seam.core",
+        "seam.lease"
+      ],
+      "generation": "seam/v1"
+    },
+    "lease_state": {
+      "channel": "direct",
+      "grant": {
+        "agent": "claude-code",
+        "direct": false,
+        "expired": false,
+        "identities": [
+          "work"
+        ],
+        "revoked": false,
+        "scopes": [
+          "act",
+          "observe"
+        ]
+      },
+      "unavailable": false
+    },
+    "refusal": "not_granted"
+  },
+  "description": "Direct: the grant is for fronted use only, so the daemon never issues it on its socket.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"agent\":\"claude-code\",\"capabilities\":[\"seam.core\",\"seam.lease\"],\"generation\":\"seam/v1\",\"identities\":[\"work\"],\"request_id\":\"lr-1\",\"scopes\":[\"act\",\"observe\"],\"session_key\":\"c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"lease_request\"}",
+  "message": "LeaseRequest"
+}
