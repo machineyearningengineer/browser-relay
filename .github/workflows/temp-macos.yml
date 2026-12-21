@@ -1,0 +1,37 @@
+# TEMPORARY: check the macOS branch of the test-profile flags. Removed before merge.
+name: Temporary macOS check
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: cargo build --locked
+      - run: npm ci
+      - run: npm run browsers
+      - run: npm run build
+      - name: Test launch passes --use-mock-keychain, kept launch does not
+        run: |
+          cat > "$RUNNER_TEMP/check.mjs" <<'JS'
+          import { launch } from './dist/pipe.js'
+          import { execSync } from 'node:child_process'
+          import { mkdtempSync, realpathSync } from 'node:fs'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
+          const b = await launch(realpathSync('bin/chrome'), mkdtempSync(join(tmpdir(), 'p-')), false)
+          const ps = execSync('ps -axo command').toString().split('\n').filter((l) => l.includes('--remote-debugging-pipe') && l.includes('Chrome for Testing'))
+          await b.close()
+          console.log(ps.join('\n'))
+          const want = process.env.BROWSER_RELAY_TEST_PROFILE === '1'
+          if (ps.length === 0 || ps.some((l) => l.includes('--use-mock-keychain') !== want)) process.exit(1)
+          JS
+          cp "$RUNNER_TEMP/check.mjs" check.mjs
+          BROWSER_RELAY_TEST_PROFILE=1 node check.mjs
+          node check.mjs
+      - run: npm test -- --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
