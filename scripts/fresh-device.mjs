@@ -71,12 +71,15 @@ if (cmd === 'site') {
     const open = (secret) => {
       const ws = new WebSocket('ws://127.0.0.1:' + port + '/', {
         origin,
-        headers: { Host: new URL(origin).host, 'User-Agent': 'Mozilla/5.0 (Linux; Android 15)' },
+        headers: {
+          Host: new URL(origin).host,
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 15)',
+        },
       })
       const queue = []
       const waiters = []
       ws.on('message', (data, binary) => {
-        if (binary) return ws.send('{"op":"ack"}'), push({ frame: true })
+        if (binary) return (ws.send('{"op":"ack"}'), push({ frame: true }))
         push(JSON.parse(data.toString()))
       })
       ws.on('close', (code) => push({ closed: code }))
@@ -129,7 +132,11 @@ if (cmd === 'site') {
       if (error) fail(error)
       if (cmd === 'revoke' && devices.some((x) => x.id === args[1]))
         fail('The device is still listed')
-      console.log([d.id, ...devices.map((x) => x.id).filter((id) => id !== d.id)].join(' '))
+      console.log(
+        [d.id, ...devices.map((x) => x.id).filter((id) => id !== d.id)].join(
+          ' ',
+        ),
+      )
       d.ws.close()
     } else if (cmd === 'rejected') {
       const msg = await open(key(args[0])).next((m) => m.device || m.closed)
@@ -143,7 +150,9 @@ if (cmd === 'site') {
       const mine = await d.next((m) => m.mode === 'human' && m.mine)
       await d.next((m) => m.frame)
       d.send('goto', mine, { url })
-      await d.next((m) => m.url?.startsWith(url) || m.title === 'Sign in', 20000).catch(() => {})
+      await d
+        .next((m) => m.url?.startsWith(url) || m.title === 'Sign in', 20000)
+        .catch(() => {})
       await new Promise((r) => setTimeout(r, 1500))
       d.send('text', mine, { text: name })
       d.send('key', mine, { key: 'Enter' })
