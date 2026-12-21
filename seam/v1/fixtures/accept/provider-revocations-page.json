@@ -1,0 +1,21 @@
+{
+  "context": {
+    "after": {
+      "applied": 2,
+      "head": 3
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 1,
+      "head": 1
+    }
+  },
+  "description": "One page of a longer answer: the entry applies and the relay host learns the log goes to 3, so it is not synced and asks again after 2.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"latest_seq\":3,\"revokes\":[{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MiwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"HLe81b8Y7WPmdnXKWHsG5A8NNGPxCl0-Mf2HSmNkTMw03A2lmMJDsbJdhDZlj2Zm6di3dDb8dpFFuyLt16NMDA\"}],\"type\":\"revocations\"}",
+  "message": "ProviderToHost"
+}

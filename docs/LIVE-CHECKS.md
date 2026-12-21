@@ -11,6 +11,7 @@ CI covers a fresh Linux VM with a software device and a synthetic site. These ch
 | Desk agents use the desk's own browser (`jobs`) | Agent host | `sh scripts/live/desk.sh` |
 | Opt-in: `mac-chrome` published from the Mac | Mac | `sh scripts/live/mac-chrome.sh user@agent-host`, and leave it running |
 | Opt-in: a `mac-chrome` pin fails closed | Agent host, while `mac-chrome.sh` runs | `sh scripts/live/pin.sh`, then stop `mac-chrome.sh` when asked |
+| Generated passwords use the login Keychain (#33) | Mac, in a checkout after `cargo build --release --locked` | `sh scripts/live/keychain-password.sh` (writes one test item and deletes it; macOS may ask once to allow access) |
 | Publish the release and the Homebrew formula | Checkout at the release commit; a checkout of the tap | `sh scripts/live/publish.sh v0.1.0 ~/src/homebrew-tap` (asks before pushing the tag; you push the tap) |
 
 Run `browser-relay down` (and `down --session mac-chrome` on the Mac) afterwards to remove the services.

@@ -1,0 +1,31 @@
+{
+  "context": {
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "host"
+    ]
+  },
+  "description": "A relay host the provider never paired with.",
+  "expect": {
+    "error": "auth.unknown_key",
+    "stage": "auth",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.provider\",\"seam.money\"],\"generation\":\"seam/v1\",\"host_kid\":\"aubAxJjG5AL5PwnHFfrRkmdazTzzt4cII4_rhtqFz-4\",\"nonce\":\"ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM\",\"proof\":\"x-xhQb3VsIHkH2mWUez19mfB-VFGx5Vf_ROzp2r_VaPrl5NhN8o3iQ09Jqh-qKBZjwtKJnwppMw0YqLVbAhyDA\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"auth\"}",
+  "message": "ProviderHandshake"
+}

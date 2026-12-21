@@ -1,0 +1,29 @@
+{
+  "context": {
+    "hello": {
+      "binding": "tls-exporter",
+      "binding_value": "IpwH1tUlljAuLKm_QHLmaTwOyzQcHN8GEckCd2LFb28",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "host"
+    ]
+  },
+  "description": "The relay host's auth bound to the TLS exporter.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"capabilities\":[\"seam.provider\",\"seam.money\"],\"generation\":\"seam/v1\",\"host_kid\":\"FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE\",\"nonce\":\"ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM\",\"proof\":\"J-2Bs7YQ4y-XSHSdjnEvE8XF7rttEK7d-Zkzp6D-n6aWzd36RD-At_QbocVLQ-AMc62o6Ev7xH8-X5GmKK_MBw\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"auth\"}",
+  "message": "ProviderHandshake"
+}

@@ -220,7 +220,7 @@ pub fn cases() -> Vec<Case> {
             Target::Descriptor,
             "A status read, attributed to the connection.",
             json!({
-                "type": "observe", "identity": "work", "op": "status", "connection_id": "conn-3", "at_ms": NOW_MS,
+                "type": "observe", "identity": "work", "lease_id": "lease-1", "op": "status", "connection_id": "conn-3", "at_ms": NOW_MS,
             }),
         ),
         ok(

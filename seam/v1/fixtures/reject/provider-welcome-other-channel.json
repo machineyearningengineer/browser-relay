@@ -1,0 +1,40 @@
+{
+  "context": {
+    "auth": {
+      "capabilities": [
+        "seam.provider",
+        "seam.money"
+      ],
+      "generation": "seam/v1",
+      "host_kid": "FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE",
+      "nonce": "ipY-UsGdlzTAJlawbOJW9UyJ1ie81wJ2FKSGxL5_RDM"
+    },
+    "hello": {
+      "binding": "unix",
+      "binding_value": "",
+      "capabilities": [
+        "seam.provider",
+        "seam.money",
+        "seam.caller_meta"
+      ],
+      "generation": "seam/v1",
+      "nonce": "d8J4Wg7k6HEIJbwKNr4vpd-wGsm__QfxaCkYqE_4fB0",
+      "tool": {
+        "name": "latch",
+        "version": "0.2.0"
+      },
+      "type": "hello"
+    },
+    "keys": [
+      "provider"
+    ]
+  },
+  "description": "The proof binds another channel ID than the welcome states.",
+  "expect": {
+    "error": "auth.bad_signature",
+    "stage": "auth",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"channel_id\":\"chan-1\",\"proof\":\"qneX_sfQgKlcMoppEJzUEKiXzG6x5DScPoe2bVDEY1etGbm9RpNOnzthd_h3dwHIFRu4nSMKWXtiYaecVl_gAA\",\"revocation_seq\":3,\"type\":\"welcome\"}",
+  "message": "ProviderHandshake"
+}

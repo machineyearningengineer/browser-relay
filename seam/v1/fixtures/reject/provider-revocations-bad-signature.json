@@ -1,0 +1,19 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 1,
+      "head": 3
+    }
+  },
+  "description": "One entry's signature does not verify; none of the answer is applied.",
+  "expect": {
+    "error": "auth.bad_signature",
+    "stage": "auth",
+    "state": "message_refused"
+  },
+  "input": "{\"latest_seq\":3,\"revokes\":[{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MiwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"HLe81b8Y7WPmdnXKWHsG5A8NNGPxCl0-Mf2HSmNkTMw03A2lmMJDsbJdhDZlj2Zm6di3dDb8dpFFuyLt16NMDA\"},{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MywidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"og07vCQmSb4sX-CPhE8K0T73BJqKjRI-XpwW5BBGVMRIPjTeDLjpzB_D-Bs7MQ47zFjUv32ZBIGtCYog3KHnBQ\"}],\"type\":\"revocations\"}",
+  "message": "ProviderToHost"
+}

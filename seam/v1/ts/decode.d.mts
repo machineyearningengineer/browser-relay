@@ -8,7 +8,11 @@ import type {
   ErrorTag,
   Generation,
   Handshake,
+  Heartbeat,
+  DispatchAck,
   PayloadType,
+  Receipt,
+  Revoke,
   SessionLease,
 } from './types.js'
 
@@ -18,7 +22,21 @@ export const MAX_DEPTH: number
 export const MESSAGES: readonly string[]
 
 export type Stage = 'parse' | 'schema' | 'auth' | 'meaning'
-export type Message = 'Handshake' | 'Envelope' | 'SessionLease' | 'Decision' | 'Approval' | 'Descriptor' | 'Receipt'
+export type Message =
+  | 'Handshake'
+  | 'Envelope'
+  | 'SessionLease'
+  | 'Decision'
+  | 'Approval'
+  | 'Descriptor'
+  | 'Receipt'
+  | 'ProviderHandshake'
+  | 'HostToProvider'
+  | 'ProviderToHost'
+  | 'DispatchAck'
+  | 'Revoke'
+  | 'Heartbeat'
+  | 'Pairing'
 
 export class SeamError extends Error {
   readonly tag: ErrorTag
@@ -60,7 +78,40 @@ export function verifyAuth(
   auth: Extract<Handshake, { type: 'auth' }>,
 ): SessionLease
 
+/** What both sides of the provider channel sign; see seam/README.md. */
+export interface ProviderTranscript {
+  generation: string
+  providerNonce: Uint8Array
+  hostNonce: Uint8Array
+  binding: ChannelBinding
+  bindingValue: Uint8Array
+  helloCapabilities: Capability[]
+  authCapabilities: Capability[]
+  hostKid: string
+}
+export function providerTranscriptBytes(
+  t: ProviderTranscript,
+  role: 'host' | 'provider',
+  welcome?: { channelId: string; revocationSeq: number },
+): Buffer
+/** Returns the host key that signed `proof`. */
+export function verifyProviderAuth(hostKeys: Uint8Array[], t: ProviderTranscript, proof: string): Uint8Array
+export function verifyProviderWelcome(
+  providerKey: Uint8Array,
+  t: ProviderTranscript,
+  channelId: string,
+  revocationSeq: number,
+  proof: string,
+): void
+
 export function negotiate(
+  hostGeneration: Generation,
+  hostCapabilities: Capability[],
+  clientGeneration: Generation,
+  clientCapabilities: Capability[],
+): Capability[]
+export function negotiateFor(
+  required: Capability,
   hostGeneration: Generation,
   hostCapabilities: Capability[],
   clientGeneration: Generation,
@@ -84,3 +135,34 @@ export interface Clock {
 }
 export function checkDecision(d: Decision, held: Held, clock: Clock): void
 export function checkApproval(a: Approval, held: Held, clock: Clock): void
+export function checkDispatchAck(
+  ack: DispatchAck,
+  intent: { operation_id: string; epoch: number; evidence?: unknown },
+  nowMs: number,
+): void
+/** The host's revocation log position: last entry applied, highest named. */
+export interface RevocationLog {
+  applied: number
+  head: number
+}
+export function checkHeartbeat(
+  hb: Heartbeat,
+  channel: { channel_id: string; heartbeat_seq: number },
+  log: RevocationLog,
+): void
+export function checkRevoke(revoke: Revoke, lastSeq: number): void
+/** The position after a message named `seq`: head only rises. */
+export function namedLog(log: RevocationLog, seq: number): RevocationLog
+/** Checks welcome's position against the one kept; returns the new one. */
+export function checkWelcome(revocationSeq: number, log: RevocationLog): RevocationLog
+/** Returns the new position; not synced (applied < head) means ask again. */
+export function checkRevocations(revokes: Revoke[], latestSeq: number, log: RevocationLog): RevocationLog
+/** `approvals` is a list of [approval_id, operation_id]. */
+export function checkReceipt(receipt: Receipt, approvals: [string, string][]): void
+export function checkReceiptAnswer(
+  answer: { query_id: string; receipts: Receipt[]; missing: string[] },
+  query: { query_id: string; operation_ids: string[] },
+  approvals: [string, string][],
+): void
+/** `pending` is a list of [operation_id, seq]. */
+export function checkReceiptAck(operationId: string, seq: number, pending: [string, number][]): void

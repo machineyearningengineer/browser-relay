@@ -1,0 +1,99 @@
+{
+  "description": "What Relay, the producer, must report. `raw` is what the page shows; `recipe_paths` are the paths a site recipe or adapter template allows (`*` is one segment); `expect` is the descriptor's url, target name and field names. Every URL is cut to its origin and an allowed path, else `/`, in names and labels too, before truncating to the schema's limits.",
+  "cases": [
+    {
+      "name": "token-path",
+      "raw": {
+        "url": "https://shop.example/reset/TOKEN",
+        "name": "Reset password",
+        "field_names": [
+          "password"
+        ]
+      },
+      "recipe_paths": [],
+      "expect": {
+        "url": "https://shop.example/",
+        "name": "Reset password",
+        "field_names": [
+          "password"
+        ]
+      }
+    },
+    {
+      "name": "recipe-path",
+      "raw": {
+        "url": "https://shop.example/products/42/buy?ref=TOKEN#frag",
+        "name": "Buy now",
+        "field_names": []
+      },
+      "recipe_paths": [
+        "/products/*/buy"
+      ],
+      "expect": {
+        "url": "https://shop.example/products/42/buy",
+        "name": "Buy now",
+        "field_names": []
+      }
+    },
+    {
+      "name": "userinfo-query-fragment",
+      "raw": {
+        "url": "https://user:TOKEN@shop.example/a;p=TOKEN?q=TOKEN#TOKEN",
+        "name": "Open",
+        "field_names": []
+      },
+      "recipe_paths": [],
+      "expect": {
+        "url": "https://shop.example/",
+        "name": "Open",
+        "field_names": []
+      }
+    },
+    {
+      "name": "url-in-accessible-name",
+      "raw": {
+        "url": "https://shop.example/",
+        "name": "Open https://mail.example/reset/TOKEN?code=TOKEN",
+        "field_names": []
+      },
+      "recipe_paths": [],
+      "expect": {
+        "url": "https://shop.example/",
+        "name": "Open https://mail.example/",
+        "field_names": []
+      }
+    },
+    {
+      "name": "url-in-field-label",
+      "raw": {
+        "url": "https://shop.example/",
+        "name": "Verify",
+        "field_names": [
+          "Paste https://bank.example/verify/TOKEN here"
+        ]
+      },
+      "recipe_paths": [],
+      "expect": {
+        "url": "https://shop.example/",
+        "name": "Verify",
+        "field_names": [
+          "Paste https://bank.example/ here"
+        ]
+      }
+    },
+    {
+      "name": "redact-before-truncate",
+      "raw": {
+        "url": "https://shop.example/",
+        "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://mail.example/TOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKENTOKEN",
+        "field_names": []
+      },
+      "recipe_paths": [],
+      "expect": {
+        "url": "https://shop.example/",
+        "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://mail.ex",
+        "field_names": []
+      }
+    }
+  ]
+}

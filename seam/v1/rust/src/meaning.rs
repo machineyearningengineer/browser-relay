@@ -5,7 +5,10 @@
 //! the checks run in the order written here, so every implementation
 //! returns the same tag for the same input.
 
-use crate::types::{AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, ErrorTag};
+use crate::types::{
+    AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DispatchAck, ErrorTag,
+    Heartbeat, Receipt, Revoke,
+};
 
 /// Version and capability negotiation for an `auth` frame against the
 /// `hello` that preceded it. Returns the capabilities both sides use.
@@ -29,6 +32,28 @@ pub fn negotiate(
         .cloned()
         .collect();
     if common.is_empty() {
+        return Err(ErrorTag::MeaningNoCommonCapability);
+    }
+    Ok(common)
+}
+
+/// [`negotiate`] for a connection that needs one capability: the provider
+/// channel needs `seam.provider` and pairing needs `seam.pairing`. Without
+/// it in common the result is `meaning.no_common_capability`.
+pub fn negotiate_for(
+    required: &str,
+    host_generation: &str,
+    host_capabilities: &[Capability],
+    client_generation: &str,
+    client_capabilities: &[Capability],
+) -> Result<Vec<Capability>, ErrorTag> {
+    let common = negotiate(
+        host_generation,
+        host_capabilities,
+        client_generation,
+        client_capabilities,
+    )?;
+    if !common.iter().any(|c| c.as_str() == required) {
         return Err(ErrorTag::MeaningNoCommonCapability);
     }
     Ok(common)
@@ -108,6 +133,243 @@ pub fn check_approval(a: &Approval, held: &Held<'_>, clock: &Clock<'_>) -> Resul
     }
     if clock.consumed.contains(&a.approval_id.as_str()) {
         return Err(ErrorTag::MeaningReplay);
+    }
+    Ok(())
+}
+
+/// The dispatch intent the relay host sent and is waiting on.
+#[derive(Clone, Debug)]
+pub struct Intent<'a> {
+    /// The operation's ID.
+    pub operation_id: &'a str,
+    /// The epoch the intent carried.
+    pub epoch: u64,
+    /// The adapter evidence the intent carried.
+    pub evidence: &'a AdapterEvidence,
+}
+
+/// The relay host's check of a verified `dispatch_ack` against the intent
+/// it sent. Order: expired, wrong operation (ID, evidence), stale epoch.
+/// Only an ack that passes and says `reserved` lets the operation dispatch.
+pub fn check_dispatch_ack(
+    ack: &DispatchAck,
+    intent: &Intent<'_>,
+    now_ms: u64,
+) -> Result<(), ErrorTag> {
+    if now_ms >= *ack.expires_at_ms {
+        return Err(ErrorTag::MeaningExpired);
+    }
+    if *ack.operation_id != intent.operation_id || ack.evidence != *intent.evidence {
+        return Err(ErrorTag::MeaningWrongOperation);
+    }
+    if *ack.epoch != intent.epoch {
+        return Err(ErrorTag::MeaningStaleEpoch);
+    }
+    Ok(())
+}
+
+/// Where the relay host is in the provider's revocation log. `applied` is
+/// the last entry it applied; `head` the highest entry the provider has
+/// named, in `welcome`, a heartbeat, a revoke or a `revocations` answer.
+/// The relay host is synced, and may admit operations, only while
+/// `applied == head`; otherwise it asks for the entries after `applied`
+/// with `revocation_sync`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RevocationLog {
+    /// The last entry applied.
+    pub applied: u64,
+    /// The highest entry the provider has named.
+    pub head: u64,
+}
+
+impl RevocationLog {
+    /// Every entry the provider has named is applied.
+    pub fn synced(&self) -> bool {
+        self.applied == self.head
+    }
+
+    /// The position after a provider message named `seq`: `head` only
+    /// ever rises. A relay host records this even when it refuses the
+    /// message with `meaning.sequence_gap`.
+    pub fn named(self, seq: u64) -> Self {
+        Self {
+            applied: self.applied,
+            head: self.head.max(seq),
+        }
+    }
+}
+
+/// The relay host's check of the revocation position in a verified
+/// `welcome` against the position it kept from earlier connections
+/// (`{0, 0}` the first time): below `head` is `meaning.stale_sequence`,
+/// since the log never shrinks, and closes the connection. Otherwise it
+/// returns the new position, which is not synced if the provider's log
+/// moved on while the channel was down.
+pub fn check_welcome(revocation_seq: u64, log: RevocationLog) -> Result<RevocationLog, ErrorTag> {
+    if revocation_seq < log.head {
+        return Err(ErrorTag::MeaningStaleSequence);
+    }
+    Ok(log.named(revocation_seq))
+}
+
+/// The relay host's state for one provider channel.
+#[derive(Clone, Debug)]
+pub struct Channel<'a> {
+    /// The channel ID from `welcome`.
+    pub channel_id: &'a str,
+    /// The last heartbeat sequence number accepted on this channel, 0 before
+    /// the first.
+    pub heartbeat_seq: u64,
+    /// The relay host's position in the revocation log.
+    pub log: RevocationLog,
+}
+
+/// The relay host's check of a verified heartbeat. Order: wrong channel,
+/// a sequence number not above the last (`meaning.stale_sequence`), a
+/// revocation log position behind the highest the provider has named
+/// (`meaning.stale_sequence`: the log never shrinks), and an entry the
+/// relay host has not applied (`meaning.sequence_gap`: it raises `head`
+/// to the heartbeat's position and syncs). A rejected heartbeat does not
+/// count as liveness.
+pub fn check_heartbeat(hb: &Heartbeat, channel: &Channel<'_>) -> Result<(), ErrorTag> {
+    if *hb.channel_id != channel.channel_id {
+        return Err(ErrorTag::MeaningWrongChannel);
+    }
+    if *hb.seq <= channel.heartbeat_seq {
+        return Err(ErrorTag::MeaningStaleSequence);
+    }
+    if *hb.revocation_seq < channel.log.head {
+        return Err(ErrorTag::MeaningStaleSequence);
+    }
+    if *hb.revocation_seq > channel.log.applied {
+        return Err(ErrorTag::MeaningSequenceGap);
+    }
+    Ok(())
+}
+
+/// The relay host's check of a verified revoke against the last entry it
+/// applied: entries apply one at a time, in order. An entry already
+/// applied is `meaning.stale_sequence`; a skipped one is
+/// `meaning.sequence_gap`, after which the relay host raises `head` to
+/// the revoke's sequence number and syncs.
+pub fn check_revoke(revoke: &Revoke, last_seq: u64) -> Result<(), ErrorTag> {
+    if *revoke.seq <= last_seq {
+        return Err(ErrorTag::MeaningStaleSequence);
+    }
+    if *revoke.seq != last_seq + 1 {
+        return Err(ErrorTag::MeaningSequenceGap);
+    }
+    Ok(())
+}
+
+/// The relay host's check of a `revocations` answer, one page of at most
+/// 256 entries. Each verified entry applies in order, as [`check_revoke`].
+/// Then `latest_seq` below the last entry or below `head` is
+/// `meaning.stale_sequence`, and an empty page while `latest_seq` is
+/// above `applied` is `meaning.sequence_gap`. Returns the new position:
+/// when it is not synced, the page was partial and the relay host sends
+/// `revocation_sync` again from the new `applied`.
+pub fn check_revocations(
+    revokes: &[Revoke],
+    latest_seq: u64,
+    log: RevocationLog,
+) -> Result<RevocationLog, ErrorTag> {
+    let mut last = log.applied;
+    for revoke in revokes {
+        check_revoke(revoke, last)?;
+        last = *revoke.seq;
+    }
+    if latest_seq < last || latest_seq < log.head {
+        return Err(ErrorTag::MeaningStaleSequence);
+    }
+    if revokes.is_empty() && latest_seq > log.applied {
+        return Err(ErrorTag::MeaningSequenceGap);
+    }
+    Ok(RevocationLog {
+        applied: last,
+        head: latest_seq,
+    })
+}
+
+/// What the provider remembers about the approvals it issued: each
+/// approval ID and the operation it was issued for.
+#[derive(Clone, Debug)]
+pub struct Ledger<'a> {
+    /// `(approval_id, operation_id)` for every approval issued.
+    pub approvals: &'a [(&'a str, &'a str)],
+}
+
+/// The provider's check of a receipt. A receipt that names an approval
+/// must name the operation that approval was issued for; an approval the
+/// provider never issued, or issued for another operation, is
+/// `meaning.approval_consumed`, and the provider settles nothing on it.
+/// A repeated receipt for the same operation passes: the provider
+/// de-duplicates by operation ID.
+pub fn check_receipt(receipt: &Receipt, ledger: &Ledger<'_>) -> Result<(), ErrorTag> {
+    if let Some(approval_id) = &receipt.approval_id {
+        let bound = ledger
+            .approvals
+            .iter()
+            .find(|(id, _)| *id == approval_id.as_str())
+            .map(|(_, op)| *op);
+        if bound != Some(receipt.operation_id.as_str()) {
+            return Err(ErrorTag::MeaningApprovalConsumed);
+        }
+    }
+    Ok(())
+}
+
+/// The `receipt_query` the provider is waiting on.
+#[derive(Clone, Debug)]
+pub struct Query<'a> {
+    /// The query ID it sent.
+    pub query_id: &'a str,
+    /// The operations it asked about.
+    pub operation_ids: &'a [&'a str],
+}
+
+/// The provider's check of a `receipt_answer`. Order: a query ID other
+/// than the open query's (`meaning.unknown_operation`); then the
+/// operations the receipts and `missing` name together must be exactly
+/// the ones asked about, each once (`meaning.wrong_operation`); then each
+/// receipt as [`check_receipt`].
+pub fn check_receipt_answer(
+    query_id: &str,
+    receipts: &[Receipt],
+    missing: &[&str],
+    query: &Query<'_>,
+    ledger: &Ledger<'_>,
+) -> Result<(), ErrorTag> {
+    if query_id != query.query_id {
+        return Err(ErrorTag::MeaningUnknownOperation);
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(query.operation_ids.len());
+    let named = receipts
+        .iter()
+        .map(|r| r.operation_id.as_str())
+        .chain(missing.iter().copied());
+    for op in named {
+        if !query.operation_ids.contains(&op) || seen.contains(&op) {
+            return Err(ErrorTag::MeaningWrongOperation);
+        }
+        seen.push(op);
+    }
+    if seen.len() != query.operation_ids.len() {
+        return Err(ErrorTag::MeaningWrongOperation);
+    }
+    receipts.iter().try_for_each(|r| check_receipt(r, ledger))
+}
+
+/// The relay host's check of a `receipt_ack`: it must name an operation
+/// and receipt sequence number still being resent
+/// (`meaning.unknown_operation`).
+pub fn check_receipt_ack(
+    operation_id: &str,
+    seq: u64,
+    pending: &[(&str, u64)],
+) -> Result<(), ErrorTag> {
+    if !pending.contains(&(operation_id, seq)) {
+        return Err(ErrorTag::MeaningUnknownOperation);
     }
     Ok(())
 }
