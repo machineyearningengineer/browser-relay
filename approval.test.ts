@@ -320,7 +320,8 @@ function checkApproval(dedicated) {
       },
     })
     assert.equal(signedIn, false)
-    await device.click('button')
+    // A popup is not waited on until it loads; /device.js enables the button.
+    await device.click('button:enabled')
     await visible(device, 'Signed in')
     const replay = await fetch(origin + local, {
       method: 'POST',
