@@ -274,8 +274,9 @@ device from any other paired device. The hosted route stays unbuilt (D4).
 - Fuzz the agent-socket JSON parsing in the Rust core; property tests on the
   actor state machine.
 - Built (lane C): the model, replay, property tests and fuzz target are in
-  [spec/p4](../spec/p4/README.md), which states the bounds, the known violation
-  and what is not yet checked (Apalache).
+  [spec/p4](../spec/p4/README.md), which states the bounds and what is not yet
+  checked (Apalache). Its one known violation, a departed person's input
+  completing an agent's receipt (#46), is fixed and now checked in `SAFETY`.
 
 ### R8. Docs (lane B1; then each lane for what it changes)
 

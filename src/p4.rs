@@ -128,6 +128,7 @@ struct Pend {
     peer: i64,
     epoch: i64,
     op: String,
+    human: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "tag", content = "value")]
@@ -508,6 +509,7 @@ impl P4 {
                     peer: p.peer as i64,
                     epoch: self.epochs.number(&json!(p.epoch)),
                     op: p.op.clone(),
+                    human: p.human,
                 }),
             },
             keys: s
@@ -588,7 +590,7 @@ fn model_scenarios_replay_against_the_actor() -> Result<()> {
         "staleTicketTest",
         "crashUnknownReceiptTest",
         "approverFlowTest",
-        "misattributedReceiptTest",
+        "departedViewerReceiptTest",
         "successfulMutationTest",
         "queuedInputDrainTest",
     ] {
@@ -629,6 +631,8 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
         );
         let mut p4 = P4::default();
         let mut actual = None;
+        // What each step did, so the pinned regression can require its whole scenario.
+        let mut steps = Vec::new();
         for (n, state) in trace.states.into_iter().enumerate() {
             let itf::Value::Record(mut rec) = state.value else {
                 anyhow::bail!("{}: state {n} is not a record", path.display());
@@ -645,6 +649,14 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
                 if n == 0 { "" } else { "not " }
             );
             let expected = P4State::from_spec(field(&mut rec, "s")?)?;
+            steps.push(match &act {
+                Act::AgentRequest { op, .. } => format!("agent {op}"),
+                Act::ViewerRequest { op, .. } => format!("viewer {op}"),
+                Act::Disconnect { who } => format!("gone {who}"),
+                Act::DriverReply { outcome } => format!("reply {outcome}"),
+                Act::Restart => "restart".into(),
+                _ => String::new(),
+            });
             p4.run(act)?;
             let snap = p4.snapshot()?;
             anyhow::ensure!(
@@ -654,12 +666,26 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
             );
             actual = Some(snap);
         }
-        // The pinned regression must still end where it was saved: a person's point
-        // completed the crashed agent click's receipt. Lane B1's fix replaces this trace.
-        if path.ends_with("misattributedReceiptTest.itf.json") {
+        // The pinned regression (issue #46): a person's point whose sender left before
+        // the reply must leave the crashed agent click's receipt pending.
+        if path.ends_with("departedViewerReceiptTest.itf.json") {
             let end = actual.context("Nothing replayed")?;
+            // A truncated trace would end Pending without ever replaying the late reply.
+            let click = steps.iter().position(|s| s == "agent click");
+            let restart = steps.iter().position(|s| s == "restart");
             anyhow::ensure!(
-                (end.last_state, end.last_ticket) == (Receipt::Completed, 1),
+                click < restart
+                    && click.is_some()
+                    && steps.ends_with(&[
+                        "viewer point".into(),
+                        "gone v1".into(),
+                        "reply ok".into()
+                    ]),
+                "{}: must run an agent click, a restart, then a viewer's point, its disconnect and the reply",
+                path.display()
+            );
+            anyhow::ensure!(
+                (end.last_state, end.last_ticket) == (Receipt::Pending, 1),
                 "{}: ends with {:?} for ticket {}",
                 path.display(),
                 end.last_state,
@@ -671,7 +697,7 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
     }
     anyhow::ensure!(
         count > 0 && pinned,
-        "The misattributedReceiptTest trace is missing"
+        "The departedViewerReceiptTest trace is missing"
     );
     Ok(())
 }
