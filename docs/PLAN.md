@@ -29,7 +29,7 @@ keys and OAuth for the same agent.
 | Person on a phone | Viewer: watch, tap to take control, hand back | Sign in once; approve risky steps |
 | Laptop shut | The browser lives on the always-on host, so agents keep their logins | Nothing |
 
-## Where it stands (verified on `origin/main` fe5e71a)
+## Where it stands (verified on `origin/main` 51b80aa)
 
 - One Rust actor per session; TypeScript CDP driver, split into a CDP
   transport (`transport.ts`) and the browser lifecycle (`pipe.ts`, #53);
@@ -42,7 +42,8 @@ keys and OAuth for the same agent.
   `share --direct/--listen`, `--ssh`, Luau `run_workflow`, MCP, SDK. MCP tools
   are scoped per caller (`read_only`, `toolsets`, `BROWSER_RELAY_MCP_TOOLS`),
   renamed from `browser_*` and checked before dispatch (#59); long inspections
-  are paged (#61).
+  are paged (#61). `tools/call` still accepts the old names, unlisted, for
+  callers not yet updated (#60).
 - Install: `npm run install-local` from a checkout (#17). It needs Node
   22.13+, Rust and a C++ compiler, keeps versioned installs with `previous`
   for rollback, and a supervised `serve` switches to a new version once idle
