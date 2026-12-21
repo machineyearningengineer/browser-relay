@@ -11,6 +11,6 @@ npm run browsers
 npm test
 ```
 
-The test installer downloads pinned Chrome for Testing and headless shell builds into the ignored bin directory. On other platforms supply bin/chrome and bin/chrome-headless-shell.
+The test installer downloads pinned Chrome for Testing and headless shell builds into the ignored bin directory. On other platforms supply bin/chrome and bin/chrome-headless-shell. The test scripts set `BROWSER_RELAY_TEST_PROFILE=1`, which keeps their throwaway profiles out of the macOS Keychain and the Linux keyring. Set it yourself when you run a single test file.
 
 Use synthetic pages, temporary profiles and disposable authenticators. The tests cover takeover, late reads, ticket replay, crash recovery, a second driver, a private device invitation and a cooperating passkey test site. Do not test with other people's sessions. When adding a driver, document capabilities and run takeover and disconnect tests with it. Keep driver-specific behavior behind the [protocol](docs/PROTOCOL.md).
