@@ -30,16 +30,18 @@ export function openStore(dir: string) {
     async send(request: object): Promise<StoreReply> {
       child.stdin.end(JSON.stringify(request))
       const timer = setTimeout(() => child.kill(), 20000)
+      let code: number | null
       try {
-        await closed
+        ;[code] = await closed
       } finally {
         clearTimeout(timer)
       }
+      // Only a clean exit with one reply counts; anything else refuses.
       try {
-        return JSON.parse(out)
-      } catch {
-        return { error: 'The password store did not answer' }
-      }
+        const reply = JSON.parse(out)
+        if (code === 0 && reply && typeof reply === 'object') return reply
+      } catch {}
+      return { error: 'The password store did not answer' }
     },
   }
 }

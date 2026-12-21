@@ -449,7 +449,7 @@ async function password(
     // field inside any frame, same-origin or not, is refused here.
     if(window!==window.top||this.ownerDocument!==document)return 'Expected a password field in the page itself, not a frame'
     if(this.tagName!=='INPUT'||this.type!=='password')return 'Expected a password field'
-    if(!this.isConnected||this.disabled||this.readOnly||!this.getClientRects().length)return 'Field is disabled, read-only or hidden'
+    if(!this.isConnected||this.matches(':disabled')||this.readOnly||!this.checkVisibility({visibilityProperty:true}))return 'Field is disabled, read-only or hidden'
     return ''
   }`,
   )
@@ -486,36 +486,55 @@ async function password(
     backendNodeId,
     `function(value,confirm){
     const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set
+    // Checked again right before each write: the page's own handlers may
+    // hide or disable a field after the one before it is filled.
+    const usable=f=>f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
     const fields=[this]
     // Only fields with the same form owner: a formless field pairs only with
     // other formless fields, never with another form's.
     if(confirm)for(const f of document.querySelectorAll('input'))
-      if(f!==this&&f.form===this.form&&f.type==='password'&&!f.disabled&&!f.readOnly&&!f.value&&f.getClientRects().length)fields.push(f)
+      if(f!==this&&f.form===this.form&&!f.value&&usable(f))fields.push(f)
+    let filled=0
     for(const f of fields){
+      if(!usable(f)){if(f===this)break;continue}
       f.focus()
       set.call(f,value)
       f.dispatchEvent(new Event('input',{bubbles:true}))
       f.dispatchEvent(new Event('change',{bubbles:true}))
+      if(f.value!==value){filled=0;break}
+      filled++
     }
-    const ok=fields.every(f=>f.value===value)
     document.activeElement?.blur()
-    return ok?fields.length:0
+    return filled
   }`,
     [secret, a.new === true],
   )
   if (!filled) throw Error('Fill failed')
   return { password: { ...entry, created, filled } }
 }
-// A screenshot is refused while a saved password shows as text, for example
-// after the page's "show password" toggle. Read through the browser's
-// accessibility tree, so no secret is ever handed to page script.
+// A screenshot is refused while a password this driver filled is anywhere in
+// the page, masked or not: in a field, its text or an attribute. Chromium can
+// paint a field's value without it reaching the accessibility tree, so this
+// reads the page itself, in an isolated world, so page script sees nothing and
+// cannot change the answer. It covers open shadow roots and same-origin
+// frames; other frames are checked once the page tree reads frames (#69).
 async function exposed(send: Send) {
   if (!secrets.size) return false
-  const { nodes } = await send('Accessibility.getFullAXTree')
-  return nodes.some((n) =>
-    [n.name?.value, n.value?.value].some(
-      (v) => typeof v === 'string' && [...secrets].some((s) => v.includes(s)),
-    ),
+  const { frameTree } = await send('Page.getFrameTree')
+  const { executionContextId } = await send('Page.createIsolatedWorld', {
+    frameId: frameTree.frame.id,
+    worldName: 'browser-relay-passwords',
+  })
+  const { result } = await send('Runtime.evaluate', {
+    contextId: executionContextId,
+    returnByValue: true,
+    expression: `(()=>{const out=[];const walk=root=>{out.push((root.documentElement||root).textContent||'');for(const e of root.querySelectorAll('*')){if(typeof e.value==='string')out.push(e.value);for(const a of e.attributes)out.push(a.value);if(e.shadowRoot)walk(e.shadowRoot);let d=null;try{d=e.contentDocument}catch{}if(d)walk(d)}};walk(document);return out})()`,
+  })
+  const values: unknown = result?.value
+  // An answer that is not a list of strings refuses.
+  if (!Array.isArray(values)) return true
+  return values.some(
+    (v) => typeof v !== 'string' || [...secrets].some((s) => v.includes(s)),
   )
 }
 // Rich-text editors (contenteditable) ignore value setters; they take typed text.
@@ -867,7 +886,7 @@ async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'screenshot') {
     if (await exposed(send))
       throw new Refused(
-        'A saved password is visible as text on the page. Hide it before taking a screenshot',
+        'A password you filled is still in the page. Submit or leave the page, then take a screenshot',
       )
     return {
       image: (

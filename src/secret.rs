@@ -63,6 +63,8 @@ pub trait Store {
 pub struct Sealed {
     dir: PathBuf,
     key: Zeroizing<[u8; 32]>,
+    // Passwords were saved here before: a missing file is a loss, not empty.
+    kept: bool,
 }
 impl Sealed {
     pub fn open(dir: &Path, credentials: Option<&Path>) -> Result<Self> {
@@ -81,12 +83,24 @@ impl Sealed {
         Ok(Self {
             dir: dir.to_owned(),
             key: Zeroizing::new(hash.finalize().into()),
+            kept: false,
         })
+    }
+    /// For a store this browser already saved passwords in.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn kept(mut self) -> Self {
+        self.kept = true;
+        self
     }
     fn load(&self, identity: &str) -> Result<BTreeMap<String, String>> {
         let raw = match fs::read(self.dir.join(FILE)) {
             Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.kept => {
+                return Ok(BTreeMap::new());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                bail!("The file of saved passwords is gone. Restore {FILE} from a backup.")
+            }
             Err(e) => return Err(e.into()),
         };
         let v: V = serde_json::from_slice(&raw).context("Unreadable password file")?;
@@ -242,9 +256,15 @@ pub mod secret_service {
         /// None only when no Secret Service runs or can be started on this
         /// user's session bus. Any other failure is an error.
         pub fn probe() -> Result<Option<Self>> {
-            let Ok(conn) = Connection::session() else {
+            // No session bus at all is the one absence known without asking.
+            let socket = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|d| Path::new(&d).join("bus"))
+                .is_some_and(|p| p.exists());
+            if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && !socket {
                 return Ok(None);
-            };
+            }
+            let conn = Connection::session()
+                .context("The session bus did not answer, so the keyring cannot be checked")?;
             let bus = DBusProxy::new(&conn)?;
             let running = bus.name_has_owner(DEST.try_into()?)?;
             let activatable = bus
@@ -383,12 +403,16 @@ pub fn store(dir: &Path) -> Result<Box<dyn Store>> {
             Err(e) => return Err(e.into()),
         };
         match chosen.as_deref() {
-            Some("credential") => Ok(Box::new(Sealed::open(dir, credentials.as_deref())?)),
+            Some("credential") => Ok(Box::new(Sealed::open(dir, credentials.as_deref())?.kept())),
             Some("secret-service") => Ok(Box::new(
                 secret_service::Service::probe()?
                     .context("The keyring that holds this browser's passwords is not running")?,
             )),
             Some(_) => bail!("Unknown password store recorded for this browser"),
+            // A file without a record: a save that stopped before recording.
+            None if dir.join(FILE).exists() => {
+                Ok(Box::new(Sealed::open(dir, credentials.as_deref())?.kept()))
+            }
             None => match secret_service::Service::probe()? {
                 Some(service) => Ok(Box::new(service)),
                 None => Ok(Box::new(Sealed::open(dir, credentials.as_deref())?)),
@@ -402,7 +426,8 @@ pub fn store(dir: &Path) -> Result<Box<dyn Store>> {
 /// Origins are written by the driver from the page's frame tree; this checks
 /// only that they are the shape it writes.
 fn valid(entry: &Entry) -> bool {
-    let printable = |s: &str| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
+    // 1024 bytes holds the 200 characters the tool allows, in any script.
+    let printable = |s: &str| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
     printable(entry.identity)
         && printable(entry.account)
         && printable(entry.origin)
@@ -414,6 +439,18 @@ fn valid(entry: &Entry) -> bool {
 }
 
 fn create(dir: &Path, store: &dyn Store, entry: &Entry, secret: &str) -> Result<V> {
+    // Later requests use only this store. A keyring is recorded before its
+    // first item, so an interrupted save never leaves an item unrecorded; the
+    // sealed file records itself by existing.
+    let record = |name: &str| -> Result<()> {
+        if !mocked() && !dir.join(CHOICE).exists() {
+            durable_write(dir, CHOICE, name.as_bytes())?;
+        }
+        Ok(())
+    };
+    if store.name() == "secret-service" {
+        record(store.name())?;
+    }
     match store.create(entry, secret) {
         Err(e) if e.to_string() == EXISTS => return Ok(json!({"exists":true})),
         other => other?,
@@ -423,10 +460,7 @@ fn create(dir: &Path, store: &dyn Store, entry: &Entry, secret: &str) -> Result<
         Some(saved) if *saved == secret => {}
         _ => bail!("The password store did not keep the password"),
     }
-    // Later requests use only this store.
-    if !mocked() && !dir.join(CHOICE).exists() {
-        durable_write(dir, CHOICE, store.name().as_bytes())?;
-    }
+    record(store.name())?;
     Ok(json!({"stored":store.name()}))
 }
 
@@ -561,6 +595,29 @@ mod tests {
         assert!(Sealed::open(&dir, Some(&dir.join("creds"))).is_err());
         fs::write(dir.join("creds").join(CREDENTIAL), [1u8; 31])?;
         assert!(Sealed::open(&dir, Some(&dir.join("creds"))).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_file_of_kept_passwords_refuses() -> Result<()> {
+        let dir = temp();
+        let request = json!({"op":"create","origin":"https://a.test","account":"x","secret":"Aa1!aaaaaaaaaaaa"});
+        assert_eq!(
+            handle(&dir, &sealed(&dir), "id", &request)["stored"],
+            "credential"
+        );
+        fs::remove_file(dir.join(FILE))?;
+        let kept = sealed(&dir).kept();
+        let read = json!({"op":"read","origin":"https://a.test","account":"x"});
+        assert!(
+            handle(&dir, &kept, "id", &read)["error"]
+                .as_str()
+                .unwrap()
+                .contains("gone")
+        );
+        assert!(handle(&dir, &kept, "id", &request)["error"].is_string());
+        assert!(!dir.join(FILE).exists());
         fs::remove_dir_all(dir)?;
         Ok(())
     }

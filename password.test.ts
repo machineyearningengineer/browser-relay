@@ -61,6 +61,9 @@ function site() {
         <input id=confirm name=confirm type=password aria-label="Confirm password">
         <button type=button id=show onclick="for(const f of document.querySelectorAll('[type=password],[data-shown]')){f.dataset.shown=1;f.type=f.type==='password'?'text':'password'}">Show password</button>
         <button>Create account</button></form>`)
+    if (req.url === '/odd')
+      return html(`<form><input id=hidden type=password style="visibility:hidden">
+        <fieldset disabled><input id=locked type=password aria-label=Locked></fieldset></form>`)
     if (req.url === '/login')
       return html(`<form method=post action=/login>
         <input name=email aria-label=Email>
@@ -214,30 +217,11 @@ test(
       screens.push(result.content[1].data)
       return result.content[1].data as string
     }
-    const blur = () => tool('click_point', { x: 1200, y: 760 })
 
     await tool('inspect_page')
     await tool('open_url', { url: origin + '/signup' })
     await tool('inspect_page')
-    // A screenshot of the form holding a known value of the same length, for
-    // comparison with the generated one below.
-    const dummy = 'x'.repeat(20)
-    await tool('fill_form', {
-      fields: [
-        { selector: ref('Email'), text: EMAIL },
-        { selector: ref('Password'), text: dummy },
-        { selector: ref('Confirm password'), text: dummy },
-      ],
-    })
-    await blur()
-    const known = await shot()
-    await tool('inspect_page')
-    await tool('fill_form', {
-      fields: [
-        { selector: ref('Password'), text: '' },
-        { selector: ref('Confirm password'), text: '' },
-      ],
-    })
+    await tool('fill_form', { fields: [{ selector: ref('Email'), text: EMAIL }] })
 
     // Only a password field takes one.
     await tool('inspect_page')
@@ -265,12 +249,12 @@ test(
       { selector: ref('Password'), account: EMAIL, new: true },
       true,
     )
-    await tool('inspect_page')
-    await blur()
-    // Bullets of the same length: the screenshot carries nothing of the value.
-    assert.equal(await shot(), known)
+    // While the password is in the page, even masked, no screenshot.
     await tool('inspect_page')
     const masked = r.state().tree as string
+    const refused = await tool('capture_screenshot', {}, true)
+    assert.match(refused.content[0].text, /still in the page/)
+    await tool('inspect_page')
     // The page's own toggle shows it as text: the tree masks it and a
     // screenshot is refused.
     await tool('click_element', { selector: '#show' })
@@ -284,6 +268,8 @@ test(
     await tool('click_element', { selector: ref('Create account') })
     await tool('inspect_page')
     assert.match(r.state().tree, /Account created/)
+    // Gone from the page: screenshots work again.
+    await shot()
     const secret = web.accounts.get(EMAIL)!
     assert.equal(secret.length, 20)
     assert.match(secret, /[a-z]/)
@@ -311,6 +297,23 @@ test(
     await tool('click_element', { selector: ref('Sign in') })
     await tool('inspect_page')
     assert.match(r.state().tree, /Signed in/)
+
+    // A field the page hides or disables takes nothing.
+    await tool('open_url', { url: origin + '/odd' })
+    for (const selector of ['#hidden', '#locked']) {
+      await tool('inspect_page')
+      assert.match(
+        (
+          await tool(
+            'fill_password',
+            { selector, account: EMAIL, new: false },
+            true,
+          )
+        ).content[0].text,
+        /disabled, read-only or hidden/,
+      )
+    }
+    await tool('inspect_page')
 
     // Another origin (same server, another name) has no saved password.
     await tool('open_url', { url: `http://localhost:${port}/login` })
@@ -346,7 +349,7 @@ test(
     assert.ok(r.transcript.length > 40)
     if (existsSync('/proc/self/cmdline')) assert.ok(watch.seen.size > 10)
     assert.ok(existsSync(join(r.dir, 'passwords.enc')))
-    assert.equal(screens.length, 2)
+    assert.equal(screens.length, 1)
   },
 )
 
