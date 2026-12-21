@@ -48,6 +48,8 @@ The command installs dependencies, builds the runtime and Rust helpers, and pack
 
 After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them. A `serve` run by systemd or launchd switches to the new version by itself once idle: agent control, no action in flight and nobody connected but watchers. It exits with status 75 and its service manager starts it again, so it must restart on failure. A browser paused for a person keeps running. Restart other sessions yourself; a restart loses open tabs. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
 
+Update Job Harness before Relay. Relay renamed its MCP tools, so `browser_handoff` is now `hand_off` and `browser_status` is `get_status`. The CAPTCHA guard in `jh browser mcp` knows the new names only from the first Job Harness release after 0.8.0; an older one lets a verification handoff under the new name through and pauses the browser. Relay still accepts the old names on `tools/call` without listing them, so an older Job Harness keeps working until it is updated.
+
 The installer deletes nothing. It refuses a `BROWSER_RELAY_HOME` that holds anything but `versions`, `current` and `previous`, such as a checkout, and a `browser-relay` link in `BIN_DIR` that another install made. After switching it runs `browser-relay --version`, and puts the earlier version back if that fails. An install from before `versions/` (`~/.local/share/browser-relay` holding `dist/` directly) is refused: move it away or remove it, remove `~/.local/bin/browser-relay` if it points into it, then install again. Sessions in `~/.browser-relay` are not affected.
 
 The browser binaries stay separate. The installed runtime holds only production dependencies.

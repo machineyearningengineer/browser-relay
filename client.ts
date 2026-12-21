@@ -245,12 +245,18 @@ export async function mcp(path: string, query = '') {
           },
         })
       else if (method === 'tools/call') {
+        // Installed Job Harness 0.8.0 and earlier still call browser_<op>, the names
+        // before the rename. Resolve one to a tool this caller already has, unlisted.
+        const legacy = listing.available.find(
+          (t) => 'browser_' + t.op === params?.name,
+        )
+        const call = legacy ? { ...params, name: legacy.schema.name } : params
         // A run can park in handoff, so like a waiting handoff it must not hold up
         // the requests behind it.
-        const task = callTool(id, params)
+        const task = callTool(id, call)
         if (
-          params?.name !== 'run_workflow' &&
-          (params?.name !== 'hand_off' || params?.arguments?.wait !== true)
+          call?.name !== 'run_workflow' &&
+          (call?.name !== 'hand_off' || call?.arguments?.wait !== true)
         )
           await task
       } else out({ id, error: { code: -32601, message: 'Method not found' } })
