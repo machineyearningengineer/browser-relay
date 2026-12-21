@@ -365,9 +365,11 @@ The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
 - **Forward to your own Chrome (separate spike).** `webAuthenticationProxy`
   in the agent's Chrome hands each request to the viewer. The viewer, on a
   dedicated HTTPS origin listed in the Chrome policy
-  `WebAuthenticationRemoteDesktopAllowedOrigins` (Chrome 136+ on Windows,
-  macOS, Linux, ChromeOS and Android; ignored under a managed account that
-  is not affiliated; a machine policy on a personal Mac), calls WebAuthn with
+  `WebAuthenticationRemoteDesktopAllowedOrigins` (a machine policy on a
+  personal Mac counts only from Chrome 161, behind a kill switch that is on
+  by default, `WebAuthnRemoteDesktopAllowedOriginsMachinePolicy`; earlier
+  versions need an enterprise-affiliated profile; lane X result in #41),
+  calls WebAuthn with
   `remoteDesktopClientOverride` and returns the result. Requests are
   authenticated end to end, cancellable, and confirmed by the person, who
   sees the requesting origin and agent. The W3C explainer says this
