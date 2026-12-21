@@ -1,0 +1,36 @@
+{
+  "context": {
+    "latch": {
+      "capabilities": [
+        "seam.core",
+        "seam.lease"
+      ],
+      "generation": "seam/v1"
+    },
+    "lease_state": {
+      "channel": "fronted",
+      "channel_agent": "claude-code",
+      "grant": {
+        "agent": "claude-code",
+        "direct": true,
+        "expired": false,
+        "identities": [
+          "work"
+        ],
+        "revoked": true,
+        "scopes": [
+          "act",
+          "observe"
+        ]
+      },
+      "unavailable": false
+    },
+    "refusal": "revoked"
+  },
+  "description": "The channel's agent session is revoked: revoked, before an Identity outside the grant.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"capabilities\":[\"seam.core\",\"seam.lease\"],\"generation\":\"seam/v1\",\"identities\":[\"personal\"],\"request_id\":\"lr-1\",\"scopes\":[\"act\"],\"session_key\":\"c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"lease_request\"}",
+  "message": "LeaseRequest"
+}

@@ -1,0 +1,19 @@
+{
+  "context": {
+    "latch": {
+      "capabilities": [
+        "seam.core",
+        "seam.lease"
+      ],
+      "generation": "seam/v1"
+    }
+  },
+  "description": "A request has no field for a grant or token: an unknown field is a schema failure.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"capabilities\":[\"seam.core\",\"seam.lease\"],\"generation\":\"seam/v1\",\"grant\":\"secret-grant\",\"request_id\":\"lr-1\",\"scopes\":[\"act\"],\"session_key\":\"c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"lease_request\"}",
+  "message": "LeaseRequest"
+}

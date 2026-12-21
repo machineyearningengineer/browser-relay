@@ -1,0 +1,23 @@
+{
+  "context": {
+    "latch": {
+      "capabilities": [
+        "seam.core",
+        "seam.lease"
+      ],
+      "generation": "seam/v1"
+    },
+    "lease_state": {
+      "channel": "fronted",
+      "channel_agent": "claude-code",
+      "unavailable": false
+    },
+    "refusal": "not_granted"
+  },
+  "description": "latch holds no grant for the channel's agent: not_granted, never a lease.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"capabilities\":[\"seam.core\",\"seam.lease\"],\"generation\":\"seam/v1\",\"request_id\":\"lr-1\",\"scopes\":[\"act\"],\"session_key\":\"c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI\",\"tool\":{\"name\":\"browser-relay\",\"version\":\"0.4.0\"},\"type\":\"lease_request\"}",
+  "message": "LeaseRequest"
+}

@@ -7,7 +7,7 @@
 
 use crate::types::{
     AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DispatchAck, ErrorTag,
-    Heartbeat, Receipt, Revoke,
+    Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Receipt, Revoke, Scope,
 };
 
 /// Version and capability negotiation for an `auth` frame against the
@@ -263,21 +263,37 @@ pub fn check_revoke(revoke: &Revoke, last_seq: u64) -> Result<(), ErrorTag> {
 }
 
 /// The relay host's check of a `revocations` answer, one page of at most
-/// 256 entries. Each verified entry applies in order, as [`check_revoke`].
-/// Then `latest_seq` below the last entry or below `head` is
-/// `meaning.stale_sequence`, and an empty page while `latest_seq` is
-/// above `applied` is `meaning.sequence_gap`. Returns the new position:
-/// when it is not synced, the page was partial and the relay host sends
-/// `revocation_sync` again from the new `applied`.
+/// 256 entries in order with no gaps between them. A page may answer an
+/// older request and repeat entries the relay host has since applied from
+/// live revokes: those at or below `applied` are skipped. The rest apply in
+/// order, as [`check_revoke`]. Then `latest_seq` below the last entry or
+/// below `head` is `meaning.stale_sequence`, and an empty page while
+/// `latest_seq` is above `applied` is `meaning.sequence_gap`. Returns the
+/// new position, and the relay host applies only the entries above the old
+/// `applied`: when it is not synced, the page was partial and the relay
+/// host sends `revocation_sync` again from the new `applied`.
 pub fn check_revocations(
     revokes: &[Revoke],
     latest_seq: u64,
     log: RevocationLog,
 ) -> Result<RevocationLog, ErrorTag> {
     let mut last = log.applied;
+    let mut previous: Option<u64> = None;
     for revoke in revokes {
+        let seq = *revoke.seq;
+        // The log starts at 1; nothing is ever applied at 0.
+        if seq == 0 {
+            return Err(ErrorTag::MeaningStaleSequence);
+        }
+        if let Some(p) = previous {
+            check_revoke(revoke, p)?;
+        }
+        previous = Some(seq);
+        if seq <= log.applied {
+            continue;
+        }
         check_revoke(revoke, last)?;
-        last = *revoke.seq;
+        last = seq;
     }
     if latest_seq < last || latest_seq < log.head {
         return Err(ErrorTag::MeaningStaleSequence);
@@ -330,12 +346,15 @@ pub struct Query<'a> {
 
 /// The provider's check of a `receipt_answer`. Order: a query ID other
 /// than the open query's (`meaning.unknown_operation`); then the
-/// operations the receipts and `missing` name together must be exactly
-/// the ones asked about, each once (`meaning.wrong_operation`); then each
-/// receipt as [`check_receipt`].
+/// operations the receipts, `pending` and `missing` name together must be
+/// exactly the ones asked about, each once (`meaning.wrong_operation`);
+/// then each receipt as [`check_receipt`]. The provider keeps a pending
+/// operation's hold as it is and asks again later; only a missing one,
+/// which the relay host can never dispatch, waits for a person.
 pub fn check_receipt_answer(
     query_id: &str,
     receipts: &[Receipt],
+    pending: &[&str],
     missing: &[&str],
     query: &Query<'_>,
     ledger: &Ledger<'_>,
@@ -347,6 +366,7 @@ pub fn check_receipt_answer(
     let named = receipts
         .iter()
         .map(|r| r.operation_id.as_str())
+        .chain(pending.iter().copied())
         .chain(missing.iter().copied());
     for op in named {
         if !query.operation_ids.contains(&op) || seen.contains(&op) {
@@ -372,4 +392,130 @@ pub fn check_receipt_ack(
         return Err(ErrorTag::MeaningUnknownOperation);
     }
     Ok(())
+}
+
+/// Latch's check of a `lease_request` against its own generation and
+/// capabilities: the request's lists must negotiate and include
+/// `seam.lease`. Returns the capabilities both sides use, in latch's order,
+/// which a `lease` reply carries. A failure here is an `error` reply and
+/// closes the channel; a refusal (`LeaseRefusal`) is decided after it.
+pub fn check_lease_request(
+    request: &LeaseRequest,
+    generation: &str,
+    capabilities: &[Capability],
+) -> Result<Vec<Capability>, ErrorTag> {
+    negotiate_for(
+        "seam.lease",
+        generation,
+        capabilities,
+        &request.generation,
+        &request.capabilities.0,
+    )
+}
+
+/// The lease channel a request arrived on.
+#[derive(Clone, Copy, Debug)]
+pub enum LeaseChannel<'a> {
+    /// fd 3 from `latch mcp serve`, bound to this agent session.
+    Fronted { agent: &'a str },
+    /// The latch daemon's lease socket.
+    Direct,
+}
+
+/// The grant latch holds for the agent a request names (direct) or the
+/// channel is bound to (fronted).
+#[derive(Clone, Debug)]
+pub struct LeaseGrant<'a> {
+    pub agent: &'a str,
+    pub identities: &'a [&'a str],
+    pub scopes: &'a [Scope],
+    /// The person made this grant eligible for direct issuance.
+    pub direct: bool,
+    pub revoked: bool,
+    pub expired: bool,
+}
+
+/// What latch knows when it decides a negotiated `lease_request`.
+#[derive(Clone, Debug)]
+pub struct LeaseState<'a> {
+    pub channel: LeaseChannel<'a>,
+    /// The grant for the named or bound agent, if latch has one.
+    pub grant: Option<LeaseGrant<'a>>,
+    /// Latch cannot sign now, for example while it is locked.
+    pub unavailable: bool,
+}
+
+/// Latch's decision on a negotiated `lease_request`: the refusal, in the
+/// order `LeaseRefusal` lists, or `None` to issue the lease. The direct path
+/// answers only `unavailable` or `not_granted`, so a caller learns nothing
+/// about which agents exist or were revoked.
+pub fn lease_refusal(request: &LeaseRequest, state: &LeaseState<'_>) -> Option<LeaseRefusal> {
+    if state.unavailable {
+        return Some(LeaseRefusal::Unavailable);
+    }
+    let grant = match state.channel {
+        LeaseChannel::Fronted { agent } => {
+            if request.agent.as_ref().is_some_and(|a| a.as_str() != agent) {
+                return Some(LeaseRefusal::WrongAgent);
+            }
+            let Some(grant) = state.grant.as_ref().filter(|g| g.agent == agent) else {
+                return Some(LeaseRefusal::NotGranted);
+            };
+            if grant.revoked {
+                return Some(LeaseRefusal::Revoked);
+            }
+            grant
+        }
+        LeaseChannel::Direct => {
+            let named = request.agent.as_ref().map(|a| a.as_str());
+            match state.grant.as_ref() {
+                Some(g) if Some(g.agent) == named && g.direct && !g.revoked => g,
+                _ => return Some(LeaseRefusal::NotGranted),
+            }
+        }
+    };
+    let identities_covered = request.identities.as_ref().is_none_or(|ids| {
+        ids.0
+            .iter()
+            .all(|id| grant.identities.contains(&id.as_str()))
+    });
+    let scopes_covered = request.scopes.0.iter().all(|s| grant.scopes.contains(s));
+    if grant.expired || !identities_covered || !scopes_covered {
+        return Some(LeaseRefusal::NotGranted);
+    }
+    None
+}
+
+/// The adapter's check of a lease reply against the request it has open:
+/// a `lease` or `refused` reply must name that request
+/// (`meaning.unknown_operation`), and a `lease` reply's capabilities must
+/// include `seam.lease` and name only capabilities the request offered
+/// (`meaning.no_common_capability`). The adapter does not open the lease;
+/// the relay host verifies it in the agent handshake.
+pub fn check_lease_reply(
+    reply: &LeaseReply,
+    open_request_id: &str,
+    offered: &[Capability],
+) -> Result<(), ErrorTag> {
+    match reply {
+        LeaseReply::Lease {
+            request_id,
+            capabilities,
+            ..
+        } => {
+            if request_id.as_str() != open_request_id {
+                return Err(ErrorTag::MeaningUnknownOperation);
+            }
+            if !capabilities.0.iter().any(|c| c.as_str() == "seam.lease")
+                || !capabilities.0.iter().all(|c| offered.contains(c))
+            {
+                return Err(ErrorTag::MeaningNoCommonCapability);
+            }
+            Ok(())
+        }
+        LeaseReply::Refused { request_id, .. } if request_id.as_str() != open_request_id => {
+            Err(ErrorTag::MeaningUnknownOperation)
+        }
+        LeaseReply::Refused { .. } | LeaseReply::Error { .. } => Ok(()),
+    }
 }

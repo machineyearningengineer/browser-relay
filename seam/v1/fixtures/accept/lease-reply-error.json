@@ -1,0 +1,15 @@
+{
+  "context": {
+    "offered": [
+      "seam.core",
+      "seam.lease"
+    ],
+    "request_id": "lr-1"
+  },
+  "description": "Latch could not negotiate the request; the channel closes.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"supported\":[\"seam/v1\"],\"tag\":\"meaning.version_mismatch\",\"type\":\"error\"}",
+  "message": "LeaseReply"
+}
