@@ -77,6 +77,20 @@ test('the launchd agent keeps a session alive after a non-zero exit', () => {
   }
 })
 
+test('the service never inherits the test-only keychain setting', () => {
+  for (const platform of ['linux', 'darwin'] as const) {
+    const { host, cleanup } = fake(platform)
+    try {
+      const env = { BROWSER_RELAY_MOCK_KEYCHAIN: '1', BROWSER_RELAY_FULL: '/opt/chrome' }
+      const unit = service({ ...host, env }, 'default')
+      assert.doesNotMatch(unit.text, /MOCK_KEYCHAIN/)
+      assert.match(unit.text, /BROWSER_RELAY_FULL/)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
 test('up installs and starts the unit once, then leaves a running service alone', () => {
   let active = false
   const { host, calls, lines, cleanup } = fake('linux', (_, args) => {

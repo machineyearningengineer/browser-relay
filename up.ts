@@ -83,12 +83,10 @@ export function localHost(): Host {
   }
 }
 
-// Settings the service needs from the shell that ran `up`.
-const passed = [
-  'BROWSER_RELAY_FULL',
-  'BROWSER_RELAY_SHELL',
-  'BROWSER_RELAY_MOCK_KEYCHAIN',
-]
+// Settings the service needs from the shell that ran `up`. Never
+// BROWSER_RELAY_MOCK_KEYCHAIN: it is for throwaway test profiles, and the
+// kept profile would switch password stores and lose its saved cookies.
+const passed = ['BROWSER_RELAY_FULL', 'BROWSER_RELAY_SHELL']
 
 // The first line of every file `up` writes. Other files there are left alone.
 const MADE = 'Made by browser-relay up; browser-relay down removes it.'
