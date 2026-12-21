@@ -23,6 +23,9 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use uuid::Uuid;
+// The password store helper. Not part of the fuzzed actor (fuzz/ builds this
+// file without the store's dependencies).
+#[cfg(not(fuzzing))]
 mod secret;
 type Id = u64;
 #[derive(Clone, Copy, PartialEq)]
@@ -655,6 +658,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // The driver's password store helper (src/secret.rs). It runs before the
     // runtime starts: the Secret Service client blocks on its own executor.
+    #[cfg(not(fuzzing))]
     if args.len() == 2 && args[0] == "--password-store" {
         return secret::main(Path::new(&args[1]));
     }

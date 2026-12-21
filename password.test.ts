@@ -19,13 +19,16 @@ import {
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { chrome } from './probes.js'
+import { openStore, passwordStore } from './passwords.js'
 
 const EMAIL = 'ada@example.test'
 // The synthetic site: sign up with a password and a confirm field, sign in,
 // and a "show password" toggle that turns the field into plain text.
 function site() {
   const accounts = new Map<string, string>()
-  const received: string[] = []
+  // Every form the site received, both password fields included.
+  const received: { url: string; password: string; confirm: string | null }[] =
+    []
   const page = (body: string) =>
     `<!doctype html><title>Synthetic</title><style>body{font:16px sans-serif}input{display:block;margin:8px}</style>${body}`
   const server = createServer(async (req, res) => {
@@ -37,7 +40,7 @@ function site() {
       const form = new URLSearchParams(raw)
       const email = form.get('email') ?? ''
       const password = form.get('password') ?? ''
-      if (password) received.push(password)
+      received.push({ url: req.url!, password, confirm: form.get('confirm') })
       if (req.url === '/signup') {
         if (!password) return html('<p>Missing password</p>')
         if (password !== form.get('confirm'))
@@ -381,6 +384,49 @@ test(
     await tool('click_element', { selector: ref('Create account') })
     await tool('inspect_page')
     assert.match(r.state().tree, /Missing password/)
-    assert.deepEqual(web.received, [])
+    assert.deepEqual(web.received, [
+      { url: '/signup', password: '', confirm: '' },
+    ])
+  },
+)
+
+test(
+  'the password store helper gets the secret on stdin only',
+  { skip: !existsSync('/proc/self/cmdline') },
+  async (t) => {
+    const home = mkdtempSync('/tmp/br-password-')
+    t.after(() => rmSync(home, { recursive: true, force: true }))
+    const creds = join(home, 'creds')
+    mkdirSync(creds)
+    writeFileSync(join(creds, 'browser-relay-passwords'), 'k'.repeat(32), {
+      mode: 0o600,
+    })
+    const before = process.env.CREDENTIALS_DIRECTORY
+    process.env.CREDENTIALS_DIRECTORY = creds
+    t.after(() => {
+      if (before === undefined) delete process.env.CREDENTIALS_DIRECTORY
+      else process.env.CREDENTIALS_DIRECTORY = before
+    })
+    const secret = 'Zq7#helper-boundary-Vx2'
+    const entry = { origin: 'https://example.test', account: EMAIL }
+    // The helper is running and waiting on stdin: its argv and environment
+    // are fixed by now, and the secret is in neither.
+    const store = openStore(home)
+    const pid = store.child.pid!
+    const argv = readFileSync(`/proc/${pid}/cmdline`, 'latin1')
+    const environ = readFileSync(`/proc/${pid}/environ`, 'latin1')
+    assert.match(argv, /--password-store/)
+    assert.ok(!argv.includes(secret) && !environ.includes(secret))
+    assert.deepEqual(await store.send({ op: 'create', ...entry, secret }), {
+      stored: 'credential',
+    })
+    assert.deepEqual(await passwordStore(home, { op: 'read', ...entry }), {
+      secret,
+    })
+    assert.deepEqual(
+      await passwordStore(home, { op: 'create', ...entry, secret: secret + '!' }),
+      { exists: true },
+    )
+    assert.ok(!readFileSync(join(home, 'passwords.enc'), 'latin1').includes(secret))
   },
 )

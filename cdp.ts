@@ -10,8 +10,6 @@ import {
 } from 'node:fs'
 import { join, relative, isAbsolute, basename, dirname } from 'node:path'
 import { createInterface } from 'node:readline'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
 import { randomInt } from 'node:crypto'
 
 import type { DriverAction } from './protocol.js'
@@ -19,7 +17,7 @@ import { launch, navigate } from './pipe.js'
 import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
 import { browsers, profile } from './layout.js'
-import { executable } from './relay.js'
+import { passwordStore } from './passwords.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -413,36 +411,6 @@ function generate(length: number) {
       return secret
   }
 }
-// One request per helper process, on its stdin: never argv or the environment.
-async function passwordStore(request: object) {
-  const child = spawn(
-    executable('browser-relay-core'),
-    ['--password-store', dir],
-    { stdio: ['pipe', 'pipe', 'ignore'] },
-  )
-  child.stdin.on('error', () => {})
-  child.stdin.end(JSON.stringify(request))
-  let out = ''
-  child.stdout.setEncoding('utf8')
-  child.stdout.on('data', (d: string) => (out += d))
-  const timer = setTimeout(() => child.kill(), 20000)
-  try {
-    await once(child, 'close')
-  } finally {
-    clearTimeout(timer)
-  }
-  try {
-    return JSON.parse(out) as {
-      error?: string
-      secret?: string
-      missing?: true
-      exists?: true
-      stored?: string
-    }
-  } catch {
-    return { error: 'The password store did not answer' }
-  }
-}
 const loopback = ['127.0.0.1', 'localhost', '[::1]']
 async function password(
   send: Send,
@@ -492,7 +460,7 @@ async function password(
   // locked or unreachable refuses with the page untouched.
   if (a.new) {
     secret = generate(length)
-    const saved = await passwordStore({ op: 'create', ...entry, secret })
+    const saved = await passwordStore(dir, { op: 'create', ...entry, secret })
     if (saved.exists)
       throw new Refused(
         'A password is already saved for this account on this site. Fill it with new set to false.',
@@ -501,7 +469,7 @@ async function password(
       throw new Refused(saved.error || 'The password store failed')
     created = true
   } else {
-    const found = await passwordStore({ op: 'read', ...entry })
+    const found = await passwordStore(dir, { op: 'read', ...entry })
     if (found.missing)
       throw new Refused('No saved password for this account on this site')
     if (typeof found.secret !== 'string')
@@ -519,8 +487,10 @@ async function password(
     `function(value,confirm){
     const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set
     const fields=[this]
-    if(confirm)for(const f of this.form?this.form.elements:document.querySelectorAll('input'))
-      if(f!==this&&f.tagName==='INPUT'&&f.type==='password'&&!f.disabled&&!f.readOnly&&!f.value&&f.getClientRects().length)fields.push(f)
+    // Only fields with the same form owner: a formless field pairs only with
+    // other formless fields, never with another form's.
+    if(confirm)for(const f of document.querySelectorAll('input'))
+      if(f!==this&&f.form===this.form&&f.type==='password'&&!f.disabled&&!f.readOnly&&!f.value&&f.getClientRects().length)fields.push(f)
     for(const f of fields){
       f.focus()
       set.call(f,value)

@@ -7,6 +7,7 @@ type Rule = {
   type: string
   enum?: string[]
   minLength?: number
+  maxLength?: number
   minimum?: number
   maximum?: number
   minItems?: number
@@ -65,6 +66,8 @@ export function invalid(
     return name + ' contains a broken character'
   else if ((value as string).length < (rule.minLength ?? 0))
     return name + ' must not be empty'
+  else if ((value as string).length > (rule.maxLength ?? Infinity))
+    return `${name} must be at most ${rule.maxLength} characters`
 }
 
 const groups = ['observe', 'navigate', 'interact', 'control', 'workflow']
@@ -266,9 +269,9 @@ export function catalog(
       'Fill a password field with the saved password for this site and account. With new true, generate a strong one, fill the empty confirm field and save it first. You never see the value.',
       {
         selector,
-        account: string,
+        account: { ...string, minLength: 1, maxLength: 200 },
         new: { type: 'boolean' },
-        length: { ...integer, minimum: 12 },
+        length: { ...integer, minimum: 12, maximum: 64 },
       },
       true,
       'length',

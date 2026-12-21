@@ -4,16 +4,20 @@
 //! stdin and writes one JSON reply on stdout, then exits. Secrets travel only on
 //! those pipes: never in argv, the environment, logs or files in the clear.
 //!
-//! Backends, chosen once per request:
+//! Backends:
 //! - macOS: the login Keychain through Security.framework.
 //! - Linux: the Secret Service (libsecret's D-Bus API, as gnome-keyring or
-//!   KeePassXC provide) when one answers; otherwise a file in the session
-//!   directory encrypted with a key the service manager hands the service as
-//!   the credential `browser-relay-passwords` (`$CREDENTIALS_DIRECTORY`).
+//!   KeePassXC provide) when one is running or activatable; otherwise a file in
+//!   the session directory sealed with a key the service manager hands the
+//!   service as the credential `browser-relay-passwords`
+//!   (`$CREDENTIALS_DIRECTORY`). The first saved password records which one
+//!   the Identity uses, and later requests use only that one, so a keyring that
+//!   is briefly unreachable never splits passwords across two stores.
 //! - With `BROWSER_RELAY_MOCK_KEYCHAIN=1` (tests only; the installed service
-//!   never has it) only the encrypted file, so a test never reaches an OS store.
+//!   never has it) only the sealed file, so a test never reaches an OS store.
 //!
-//! A missing or unreachable store is an error, never a fallback to plain text.
+//! One request at a time per session directory, under `passwords.lock`. A
+//! missing, locked or failing store is an error, never a fallback.
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chacha20poly1305::{
@@ -28,12 +32,17 @@ use std::{
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
 /// The name of the service manager credential holding the file key.
 pub const CREDENTIAL: &str = "browser-relay-passwords";
 const FILE: &str = "passwords.enc";
+/// Which backend this Identity's passwords live in, once one is saved.
+const CHOICE: &str = "password-store";
+const LOCK: &str = "passwords.lock";
+const EXISTS: &str = "exists";
 
 /// One saved password: an Identity's account on one origin.
 pub struct Entry<'a> {
@@ -45,14 +54,14 @@ pub struct Entry<'a> {
 pub trait Store {
     fn name(&self) -> &'static str;
     fn read(&self, entry: &Entry) -> Result<Option<Zeroizing<String>>>;
-    /// Saves a new password. Fails if one is already saved for the entry.
+    /// Saves a new password. Fails with "exists" if one is already saved.
     fn create(&self, entry: &Entry, secret: &str) -> Result<()>;
 }
 
-/// The encrypted-file store. The key comes from the service manager, so the
+/// The sealed-file store. The key comes from the service manager, so the
 /// file and its key never sit side by side in the session directory.
 pub struct Sealed {
-    file: PathBuf,
+    dir: PathBuf,
     key: Zeroizing<[u8; 32]>,
 }
 impl Sealed {
@@ -70,16 +79,14 @@ impl Sealed {
         hash.update(b"browser-relay passwords v1\0");
         hash.update(&material[..]);
         Ok(Self {
-            file: dir.join(FILE),
+            dir: dir.to_owned(),
             key: Zeroizing::new(hash.finalize().into()),
         })
     }
     fn load(&self, identity: &str) -> Result<BTreeMap<String, String>> {
-        let raw = match fs::read(&self.file) {
+        let raw = match fs::read(self.dir.join(FILE)) {
             Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new());
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(e) => return Err(e.into()),
         };
         let v: V = serde_json::from_slice(&raw).context("Unreadable password file")?;
@@ -120,19 +127,31 @@ impl Sealed {
             .ok()
             .context("Encryption failed")?;
         let body = json!({"v":1,"nonce":STANDARD.encode(nonce),"data":STANDARD.encode(data)});
-        let tmp = self.file.with_extension("tmp");
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(body.to_string().as_bytes())?;
-        f.sync_all()?;
-        fs::rename(tmp, &self.file)?;
-        Ok(())
+        durable_write(&self.dir, FILE, body.to_string().as_bytes())
     }
 }
+
+/// Writes a private file under a name no one else uses, then renames it over
+/// `name` and syncs the directory, so a crash leaves the old file or the new.
+fn durable_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, dir.join(name))?;
+        fs::File::open(dir)?.sync_all()
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
 fn key(entry: &Entry) -> String {
     format!("{} {}", entry.origin, entry.account)
 }
@@ -149,7 +168,7 @@ impl Store for Sealed {
     fn create(&self, entry: &Entry, secret: &str) -> Result<()> {
         let mut map = self.load(entry.identity)?;
         if map.contains_key(&key(entry)) {
-            bail!("exists")
+            bail!(EXISTS)
         }
         map.insert(key(entry), secret.into());
         self.save(entry.identity, &map)
@@ -159,8 +178,13 @@ impl Store for Sealed {
 #[cfg(target_os = "macos")]
 mod keychain {
     use super::*;
-    use security_framework::passwords;
+    use core_foundation::data::CFData;
+    use security_framework::{
+        item::{ItemAddOptions, ItemAddValue, ItemClass},
+        passwords,
+    };
     const NOT_FOUND: i32 = -25300; // errSecItemNotFound
+    const DUPLICATE: i32 = -25299; // errSecDuplicateItem
     pub struct Keychain;
     fn service(entry: &Entry) -> String {
         format!("Browser Relay ({})", entry.identity)
@@ -176,28 +200,99 @@ mod keychain {
                 Err(e) => bail!("The Keychain refused: {e}"),
             }
         }
+        /// Add only: an existing item is never updated.
         fn create(&self, entry: &Entry, secret: &str) -> Result<()> {
-            if self.read(entry)?.is_some() {
-                bail!("exists")
+            let mut item = ItemAddOptions::new(ItemAddValue::Data {
+                class: ItemClass::generic_password(),
+                data: CFData::from_buffer(secret.as_bytes()),
+            });
+            item.set_service(service(entry))
+                .set_account_name(key(entry))
+                .set_label(format!("Browser Relay: {}", key(entry)));
+            match item.add() {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == DUPLICATE => bail!(EXISTS),
+                Err(e) => bail!("The Keychain refused: {e}"),
             }
-            passwords::set_generic_password(&service(entry), &key(entry), secret.as_bytes())
-                .map_err(|e| anyhow::anyhow!("The Keychain refused: {e}"))
         }
     }
 }
 
+/// A minimal Secret Service client over D-Bus. It opens a "plain" session
+/// (the session bus is a private socket of this user) and never runs a
+/// prompt: a request that needs one is dismissed and refused.
 #[cfg(target_os = "linux")]
 pub mod secret_service {
     use super::*;
-    use ::secret_service::{EncryptionType, blocking::SecretService};
     use std::collections::HashMap;
-    pub struct Service(SecretService<'static>);
+    use zbus::{
+        blocking::{Connection, fdo::DBusProxy},
+        zvariant::{OwnedObjectPath, OwnedValue, Value},
+    };
+    const DEST: &str = "org.freedesktop.secrets";
+    const PATH: &str = "/org/freedesktop/secrets";
+    const SERVICE: &str = "org.freedesktop.Secret.Service";
+    const COLLECTION: &str = "org.freedesktop.Secret.Collection";
+    type Secret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
+    pub struct Service {
+        conn: Connection,
+        session: OwnedObjectPath,
+    }
     impl Service {
-        /// None when no Secret Service answers on the session bus.
-        pub fn connect() -> Option<Self> {
-            let service = SecretService::connect(EncryptionType::Dh).ok()?;
-            service.get_default_collection().ok()?;
-            Some(Self(service))
+        /// None only when no Secret Service runs or can be started on this
+        /// user's session bus. Any other failure is an error.
+        pub fn probe() -> Result<Option<Self>> {
+            let Ok(conn) = Connection::session() else {
+                return Ok(None);
+            };
+            let bus = DBusProxy::new(&conn)?;
+            let running = bus.name_has_owner(DEST.try_into()?)?;
+            let activatable = bus
+                .list_activatable_names()?
+                .iter()
+                .any(|n| n.as_str() == DEST);
+            if !running && !activatable {
+                return Ok(None);
+            }
+            let (_, session): (OwnedValue, OwnedObjectPath) = conn
+                .call_method(
+                    Some(DEST),
+                    PATH,
+                    Some(SERVICE),
+                    "OpenSession",
+                    &("plain", Value::from("")),
+                )
+                .context("The keyring did not open a session")?
+                .body()
+                .deserialize()?;
+            Ok(Some(Self { conn, session }))
+        }
+        fn call<B, R>(&self, path: &str, iface: &str, method: &str, body: &B) -> Result<R>
+        where
+            B: serde::ser::Serialize + zbus::zvariant::DynamicType,
+            R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+        {
+            Ok(self
+                .conn
+                .call_method(Some(DEST), path, Some(iface), method, body)?
+                .body()
+                .deserialize()?)
+        }
+        fn default_collection(&self) -> Result<OwnedObjectPath> {
+            let path: OwnedObjectPath = self.call(PATH, SERVICE, "ReadAlias", &("default",))?;
+            if path.as_str() == "/" {
+                bail!("The keyring has no default collection. Create one, then try again.")
+            }
+            let locked: OwnedValue = self.call(
+                path.as_str(),
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                &(COLLECTION, "Locked"),
+            )?;
+            if bool::try_from(locked)? {
+                bail!("The keyring is locked. Unlock it, then try again.")
+            }
+            Ok(path)
         }
     }
     fn attributes<'a>(entry: &'a Entry) -> HashMap<&'a str, &'a str> {
@@ -213,50 +308,92 @@ pub mod secret_service {
             "secret-service"
         }
         fn read(&self, entry: &Entry) -> Result<Option<Zeroizing<String>>> {
-            let found = self.0.search_items(attributes(entry))?;
-            if !found.locked.is_empty() {
+            let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
+                self.call(PATH, SERVICE, "SearchItems", &(attributes(entry),))?;
+            if !locked.is_empty() {
                 bail!("The keyring is locked. Unlock it, then try again.")
             }
-            match found.unlocked.first() {
-                None => Ok(None),
-                Some(item) => Ok(Some(Zeroizing::new(String::from_utf8(item.get_secret()?)?))),
-            }
+            let Some(item) = unlocked.first() else {
+                return Ok(None);
+            };
+            let found: HashMap<OwnedObjectPath, Secret> =
+                self.call(PATH, SERVICE, "GetSecrets", &(vec![item], &self.session))?;
+            let (_, _, value, _) = found.get(item).context("The keyring returned no secret")?;
+            Ok(Some(Zeroizing::new(String::from_utf8(value.clone())?)))
         }
         fn create(&self, entry: &Entry, secret: &str) -> Result<()> {
-            let collection = self.0.get_default_collection()?;
-            // Never unlock here: that would prompt on a screen nobody may watch.
-            if collection.is_locked()? {
-                bail!("The keyring is locked. Unlock it, then try again.")
-            }
+            let collection = self.default_collection()?;
             if self.read(entry)?.is_some() {
-                bail!("exists")
+                bail!(EXISTS)
             }
-            collection.create_item(
-                &format!("Browser Relay: {} {}", entry.origin, entry.account),
-                attributes(entry),
-                secret.as_bytes(),
-                false,
-                "text/plain",
+            let label = format!("Browser Relay: {}", key(entry));
+            let properties: HashMap<&str, Value> = HashMap::from([
+                (
+                    "org.freedesktop.Secret.Item.Label",
+                    Value::from(label.as_str()),
+                ),
+                (
+                    "org.freedesktop.Secret.Item.Attributes",
+                    Value::from(attributes(entry)),
+                ),
+            ]);
+            let value = Zeroizing::new(secret.as_bytes().to_vec());
+            let (item, prompt): (OwnedObjectPath, OwnedObjectPath) = self.call(
+                collection.as_str(),
+                COLLECTION,
+                "CreateItem",
+                &(
+                    properties,
+                    (&self.session, Vec::<u8>::new(), &*value, "text/plain"),
+                    false,
+                ),
             )?;
+            if item.as_str() == "/" {
+                // Never show a prompt on a screen nobody may watch.
+                let _ = self.call::<_, ()>(
+                    prompt.as_str(),
+                    "org.freedesktop.Secret.Prompt",
+                    "Dismiss",
+                    &(),
+                );
+                bail!("The keyring wants a prompt. Unlock it, then try again.")
+            }
             Ok(())
         }
     }
 }
 
-/// The store this process would use for the session directory `dir`.
+fn mocked() -> bool {
+    std::env::var_os("BROWSER_RELAY_MOCK_KEYCHAIN").is_some_and(|v| v == "1")
+}
+
+/// The store this Identity uses.
 pub fn store(dir: &Path) -> Result<Box<dyn Store>> {
     let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-    if std::env::var_os("BROWSER_RELAY_MOCK_KEYCHAIN").is_some_and(|v| v == "1") {
+    if mocked() {
         return Ok(Box::new(Sealed::open(dir, credentials.as_deref())?));
     }
     #[cfg(target_os = "macos")]
     return Ok(Box::new(keychain::Keychain));
     #[cfg(target_os = "linux")]
     {
-        if let Some(service) = secret_service::Service::connect() {
-            return Ok(Box::new(service));
+        let chosen = match fs::read_to_string(dir.join(CHOICE)) {
+            Ok(name) => Some(name.trim().to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        match chosen.as_deref() {
+            Some("credential") => Ok(Box::new(Sealed::open(dir, credentials.as_deref())?)),
+            Some("secret-service") => Ok(Box::new(
+                secret_service::Service::probe()?
+                    .context("The keyring that holds this browser's passwords is not running")?,
+            )),
+            Some(_) => bail!("Unknown password store recorded for this browser"),
+            None => match secret_service::Service::probe()? {
+                Some(service) => Ok(Box::new(service)),
+                None => Ok(Box::new(Sealed::open(dir, credentials.as_deref())?)),
+            },
         }
-        Ok(Box::new(Sealed::open(dir, credentials.as_deref())?))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     bail!("No password store on this platform")
@@ -276,7 +413,25 @@ fn valid(entry: &Entry) -> bool {
             .is_some_and(|host| !host.is_empty() && !host.contains('/'))
 }
 
-pub fn handle(store: &dyn Store, identity: &str, request: &V) -> V {
+fn create(dir: &Path, store: &dyn Store, entry: &Entry, secret: &str) -> Result<V> {
+    match store.create(entry, secret) {
+        Err(e) if e.to_string() == EXISTS => return Ok(json!({"exists":true})),
+        other => other?,
+    }
+    // Read it back, so a store that drops writes fails before typing.
+    match store.read(entry)? {
+        Some(saved) if *saved == secret => {}
+        _ => bail!("The password store did not keep the password"),
+    }
+    // Later requests use only this store.
+    if !mocked() && !dir.join(CHOICE).exists() {
+        durable_write(dir, CHOICE, store.name().as_bytes())?;
+    }
+    Ok(json!({"stored":store.name()}))
+}
+
+/// Answers one request. The caller holds the session's lock.
+pub fn handle(dir: &Path, store: &dyn Store, identity: &str, request: &V) -> V {
     let entry = Entry {
         identity,
         origin: request["origin"].as_str().unwrap_or(""),
@@ -291,26 +446,37 @@ pub fn handle(store: &dyn Store, identity: &str, request: &V) -> V {
             None => json!({"missing":true}),
         }),
         Some("create") => match request["secret"].as_str() {
-            Some(secret) if (12..=128).contains(&secret.len()) => store
-                .create(&entry, secret)
-                .and_then(|()| match store.read(&entry)? {
-                    // Read it back, so a store that drops writes fails before typing.
-                    Some(saved) if *saved == secret => Ok(json!({"stored":store.name()})),
-                    _ => bail!("The password store did not keep the password"),
-                })
-                .or_else(|e| {
-                    if e.to_string() == "exists" {
-                        Ok(json!({"exists":true}))
-                    } else {
-                        Err(e)
-                    }
-                }),
+            Some(secret) if (12..=128).contains(&secret.len()) => {
+                create(dir, store, &entry, secret)
+            }
             _ => Ok(json!({"error":"Invalid password"})),
         },
         _ => Ok(json!({"error":"Unknown password store operation"})),
     };
     // Errors name the store's problem, never the secret.
     outcome.unwrap_or_else(|e| json!({"error":e.to_string()}))
+}
+
+/// Holds the session's password lock, waiting up to ten seconds for another
+/// request to finish.
+fn lock(dir: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(LOCK))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(fs::TryLockError::WouldBlock) => bail!("The password store is busy"),
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// `browser-relay-core --password-store SESSION_DIR`
@@ -323,8 +489,8 @@ pub fn main(dir: &Path) -> Result<()> {
     let mut input = Zeroizing::new(String::new());
     std::io::stdin().take(4096).read_to_string(&mut input)?;
     let request: V = serde_json::from_str(&input).context("Invalid request")?;
-    let reply = match store(dir) {
-        Ok(store) => handle(&*store, &identity, &request),
+    let reply = match lock(dir).and_then(|held| Ok((held, store(dir)?))) {
+        Ok((_held, store)) => handle(dir, &*store, &identity, &request),
         Err(e) => json!({"error":e.to_string()}),
     };
     let reply = Zeroizing::new(reply.to_string());
@@ -350,41 +516,40 @@ mod tests {
         }
         v
     }
+    fn sealed(dir: &Path) -> Sealed {
+        fs::write(dir.join("creds").join(CREDENTIAL), [7u8; 32]).unwrap();
+        Sealed::open(dir, Some(&dir.join("creds"))).unwrap()
+    }
 
     #[test]
     fn sealed_file_round_trips_and_never_overwrites() -> Result<()> {
         let dir = temp();
-        fs::write(dir.join("creds").join(CREDENTIAL), [7u8; 32])?;
-        let store = Sealed::open(&dir, Some(&dir.join("creds")))?;
+        let store = sealed(&dir);
         let secret = "Correct-Horse-9-Battery";
+        let run = |v: &V| handle(&dir, &store, "demo", v);
+        assert_eq!(run(&request("read", None)), json!({"missing":true}));
         assert_eq!(
-            handle(&store, "demo", &request("read", None)),
-            json!({"missing":true})
-        );
-        assert_eq!(
-            handle(&store, "demo", &request("create", Some(secret))),
+            run(&request("create", Some(secret))),
             json!({"stored":"credential"})
         );
         assert_eq!(
-            handle(
-                &store,
-                "demo",
-                &request("create", Some("Another-1-password"))
-            ),
+            run(&request("create", Some("Another-1-password"))),
             json!({"exists":true})
         );
-        assert_eq!(
-            handle(&store, "demo", &request("read", None)),
-            json!({"secret":secret})
-        );
+        assert_eq!(run(&request("read", None)), json!({"secret":secret}));
         // At rest the file holds neither the secret nor the account in the clear.
         let disk = fs::read_to_string(dir.join(FILE))?;
         assert!(!disk.contains(secret) && !disk.contains("example.test"));
         // Another Identity, or another key, cannot open it.
-        assert!(handle(&store, "other", &request("read", None))["error"].is_string());
+        assert!(handle(&dir, &store, "other", &request("read", None))["error"].is_string());
         fs::write(dir.join("creds").join(CREDENTIAL), [8u8; 32])?;
         let wrong = Sealed::open(&dir, Some(&dir.join("creds")))?;
-        assert!(handle(&wrong, "demo", &request("read", None))["error"].is_string());
+        assert!(handle(&dir, &wrong, "demo", &request("read", None))["error"].is_string());
+        // No temporary file is left behind.
+        let names: Vec<_> = fs::read_dir(&dir)?
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -403,19 +568,87 @@ mod tests {
     #[test]
     fn rejects_malformed_entries_and_secrets() -> Result<()> {
         let dir = temp();
-        fs::write(dir.join("creds").join(CREDENTIAL), [7u8; 32])?;
-        let store = Sealed::open(&dir, Some(&dir.join("creds")))?;
+        let store = sealed(&dir);
         for bad in [
             json!({"op":"read","origin":"https://a.test/path","account":"x"}),
             json!({"op":"read","origin":"file:///etc","account":"x"}),
+            json!({"op":"read","origin":"http://","account":"x"}),
             json!({"op":"read","origin":"https://a.test","account":""}),
             json!({"op":"read","origin":"https://a.test","account":"a\nb"}),
             json!({"op":"create","origin":"https://a.test","account":"x","secret":"short"}),
             json!({"op":"delete","origin":"https://a.test","account":"x"}),
         ] {
-            assert!(handle(&store, "demo", &bad)["error"].is_string(), "{bad}");
+            assert!(
+                handle(&dir, &store, "demo", &bad)["error"].is_string(),
+                "{bad}"
+            );
         }
         assert!(!dir.join(FILE).exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A store that says it saved and then returns something else.
+    struct Forgetful;
+    impl Store for Forgetful {
+        fn name(&self) -> &'static str {
+            "forgetful"
+        }
+        fn read(&self, _: &Entry) -> Result<Option<Zeroizing<String>>> {
+            Ok(Some(Zeroizing::new("something-else-1".into())))
+        }
+        fn create(&self, _: &Entry, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn a_store_that_does_not_keep_the_password_fails() {
+        let dir = temp();
+        let reply = handle(
+            &dir,
+            &Forgetful,
+            "demo",
+            &request("create", Some("Correct-Horse-9-Battery")),
+        );
+        assert_eq!(
+            reply,
+            json!({"error":"The password store did not keep the password"})
+        );
+        assert!(!dir.join(CHOICE).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Overlapping helpers, as a retry or a second driver would start them:
+    /// every acknowledged password stays readable.
+    #[test]
+    fn concurrent_saves_keep_every_password() -> Result<()> {
+        let dir = temp();
+        let creds = dir.join("creds");
+        fs::write(creds.join(CREDENTIAL), [7u8; 32])?;
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let (dir, creds) = (dir.clone(), creds.clone());
+                std::thread::spawn(move || {
+                    let _held = lock(&dir).unwrap();
+                    let store = Sealed::open(&dir, Some(&creds)).unwrap();
+                    let mut v = request("create", Some(&format!("Password-number-{i:02}")));
+                    v["account"] = json!(format!("user{i}@example.test"));
+                    handle(&dir, &store, "demo", &v)
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap(), json!({"stored":"credential"}));
+        }
+        let store = sealed(&dir);
+        for i in 0..16 {
+            let mut v = request("read", None);
+            v["account"] = json!(format!("user{i}@example.test"));
+            assert_eq!(
+                handle(&dir, &store, "demo", &v),
+                json!({"secret":format!("Password-number-{i:02}")})
+            );
+        }
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -426,23 +659,26 @@ mod tests {
     #[test]
     #[ignore]
     fn secret_service_round_trip() -> Result<()> {
-        let store = secret_service::Service::connect().context("No Secret Service")?;
+        let dir = temp();
+        let store = secret_service::Service::probe()?.context("No Secret Service")?;
         let account = uuid::Uuid::new_v4().to_string();
         let entry = json!({"origin":"https://example.test","account":account});
         let mut create = entry.clone();
         create["op"] = json!("create");
         create["secret"] = json!("Correct-Horse-9-Battery");
         assert_eq!(
-            handle(&store, "ci", &create),
+            handle(&dir, &store, "ci", &create),
             json!({"stored":"secret-service"})
         );
-        assert_eq!(handle(&store, "ci", &create), json!({"exists":true}));
+        assert_eq!(handle(&dir, &store, "ci", &create), json!({"exists":true}));
+        assert_eq!(fs::read_to_string(dir.join(CHOICE))?, "secret-service");
         let mut read = entry;
         read["op"] = json!("read");
         assert_eq!(
-            handle(&store, "ci", &read),
+            handle(&dir, &store, "ci", &read),
             json!({"secret":"Correct-Horse-9-Battery"})
         );
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

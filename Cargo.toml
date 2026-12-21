@@ -25,10 +25,12 @@ quint-connect = { version = "=0.1.2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
 security-framework = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-secret-service = { version = "5", features = ["rt-tokio-crypto-rust"] }
+serde = "1"
+zbus = "5"
 
 [features]
 p4 = ["dep:itf", "dep:proptest", "dep:quint-connect", "dep:serde"]
