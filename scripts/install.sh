@@ -93,6 +93,6 @@ fi
 
 BROWSER_RELAY_HOME=$ROOT BIN_DIR=$BIN_DIR "$pkg/bin/node" "$pkg/scripts/install-local.mjs" --from "$pkg" --name "$release"
 case ":$PATH:" in
-  *":$BIN_DIR:"*) echo "Next: browser-relay serve" ;;
-  *) echo "Add $BIN_DIR to your PATH, then run: browser-relay serve" ;;
+  *":$BIN_DIR:"*) echo "Next: browser-relay up" ;;
+  *) echo "Add $BIN_DIR to your PATH, then run: browser-relay up" ;;
 esac

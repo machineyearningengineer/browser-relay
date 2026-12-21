@@ -9,7 +9,7 @@ A release archive bundles Node, so a machine needs neither Node nor Rust. On mac
 ```sh
 curl -fsSL https://github.com/machineyearningengineer/browser-relay/releases/latest/download/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-browser-relay serve --session demo
+browser-relay up
 ```
 
 The script checks the archive against the release's `SHA256SUMS.txt` before it installs anything. Run it again to update; it refuses to install an older version over a newer one. Set `BROWSER_RELAY_VERSION` to pin a version. To install an archive you already have, set `BROWSER_RELAY_TARBALL` to the archive and `BROWSER_RELAY_SUMS` to its checksum file.
@@ -21,6 +21,16 @@ brew install machineyearningengineer/tap/browser-relay
 ```
 
 Homebrew owns that copy. The install script refuses to replace a `browser-relay` it did not install, so use one or the other.
+
+## Run it as a service
+
+`browser-relay up` runs the `default` session as a user service and adds it to your agents. On macOS it is a launchd agent; on Linux, a systemd user unit. The service runs the `browser-relay` link on your PATH, so it follows updates. It restarts if it stops with an error, which includes the idle switch to a newer install described below. Run `up` again at any time. It changes nothing that is already set up, and it does not restart a running service. Add `--session NAME` for another Identity. Names use letters, digits, `-` and `_`, and never `__`.
+
+`up` adds an MCP server called `browser` (or `browser-NAME`) to Claude Code and Codex when their commands are on PATH, and to Cursor when `~/.cursor` exists. It never replaces an entry that already exists. If it finds no agent, it prints the entry to add yourself.
+
+`browser-relay down` stops the service and removes it. Session data in `~/.browser-relay/NAME` and agent settings stay.
+
+`browser-relay doctor` checks Node, the browser, session folder permissions, profiles, the service and Tailscale, and exits with status 1 when something needs fixing. On a Linux server without a desktop login, run `sudo loginctl enable-linger $USER` once so the service keeps running after you log out.
 
 ## From a checkout
 

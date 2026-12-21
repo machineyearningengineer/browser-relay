@@ -18,6 +18,8 @@ dist/direct.js
 dist/direct.d.ts
 dist/events.js
 dist/events.d.ts
+dist/layout.js
+dist/layout.d.ts
 dist/media.js
 dist/media.d.ts
 dist/pipe.js
@@ -34,3 +36,5 @@ dist/view.js
 dist/view.d.ts
 dist/viewer.js
 dist/viewer.d.ts
+dist/up.js
+dist/up.d.ts
