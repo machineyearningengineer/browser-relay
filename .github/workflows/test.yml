@@ -20,23 +20,9 @@ jobs:
       - run: cargo build --locked
       - run: npm ci
       - run: npm run browsers
-      # On Ubuntu 24.04 only profiled executables can create user namespaces.
-      # Limit the grant to the two pinned Chromium binaries on this disposable VM.
       - name: Check sandboxed Chromium startup
         timeout-minutes: 2
-        run: |
-          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
-            for binary in chrome chrome-headless-shell; do
-              exe=$(realpath "bin/$binary")
-              test -x "$exe"
-              sudo apparmor_parser -r <<PROFILE
-          abi <abi/4.0>,
-          profile relay-$binary "$exe" flags=(unconfined) {
-            userns,
-          }
-          PROFILE
-            done
-          fi
+        run: scripts/allow-chromium-userns.sh
       - run: npm test -- --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
         timeout-minutes: 4
       - name: Check standalone runtime
@@ -44,7 +30,7 @@ jobs:
           PROFILE=debug npm run package -- "$RUNNER_TEMP/relay"
           export BROWSER_RELAY_FULL="$(realpath bin/chrome)"
           cd "$RUNNER_TEMP/relay"
-          HOME="$(mktemp -d)" node --input-type=module <<'JS'
+          HOME="$(mktemp -d)" BROWSER_RELAY_MOCK_KEYCHAIN=1 node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
           import { mkdirSync } from 'node:fs'
           import { serve } from './dist/relay.js'
@@ -64,3 +50,26 @@ jobs:
         run: |
           sudo apt-get install -y libnss3-tools
           scripts/test-https.sh
+
+  # A fresh VM: install the archive a release would ship, with no Node, Rust
+  # or Cargo on PATH, then start a browser from the installed command.
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build
+      - run: cargo build --release --locked
+      - run: scripts/archive.sh linux-x64 "$RUNNER_TEMP/release"
+      - run: npm run browsers
+      - run: scripts/allow-chromium-userns.sh
+      - name: Install and start from the archive
+        timeout-minutes: 3
+        run: BROWSER_RELAY_FULL="$(realpath bin/chrome)" scripts/test-install.sh "$RUNNER_TEMP/release"
+      - name: Run as a service for a new user
+        timeout-minutes: 4
+        run: sudo BROWSER_RELAY_FULL="$(realpath bin/chrome)" scripts/test-up.sh "$RUNNER_TEMP/release"
