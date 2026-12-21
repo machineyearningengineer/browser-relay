@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -327,6 +328,89 @@ test('doctor does not show a browser override that is not an executable file', (
     const text = checks.map((c) => c.level + ' ' + c.text).join('\n')
     assert.match(text, /^fail BROWSER_RELAY_FULL is set but does not name an executable file$/m)
     assert.doesNotMatch(text, /secret-token/)
+  } finally {
+    cleanup()
+  }
+})
+
+// A fake host with Tailscale: `serve` is what tailscale serve status reports.
+function tailscaleHost(serve: Record<string, { Proxy?: string }> | undefined) {
+  const made = fake('linux', () => 0, ['systemctl', 'tailscale'])
+  const dns = 'box.tail1.ts.net'
+  const host: Host = {
+    ...made.host,
+    run: (command, args) => {
+      made.calls.push([command, ...args].join(' '))
+      if (command === 'tailscale' && args[0] === 'status')
+        return { status: 0, stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: dns + '.' } }) }
+      if (command === 'tailscale' && args.join(' ') === 'serve status --json')
+        return serve
+          ? { status: 0, stdout: JSON.stringify({ Web: { [dns + ':443']: { Handlers: serve } } }) }
+          : { status: 1, stdout: '' }
+      if (command === 'tailscale' && args.includes('--bg')) {
+        serve = { '/': { Proxy: args[args.length - 1] } }
+        return { status: 0, stdout: '' }
+      }
+      return { status: args[1] === 'get' ? 1 : 0, stdout: args[1] === 'get' ? `No MCP server named "${args[2]}"` : '' }
+    },
+  }
+  return { ...made, host, dns }
+}
+
+test('up publishes the phone viewer through Tailscale Serve once, and down takes it back', () => {
+  const { host, calls, lines, cleanup, dns } = tailscaleHost({})
+  try {
+    up(host, 'default')
+    const file = join(host.home, '.browser-relay', 'default', 'view.json')
+    const view = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(view.origin, 'https://' + dns)
+    assert.ok(view.port > 1023)
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    const publish = `tailscale serve --bg --https=443 http://127.0.0.1:${view.port}`
+    assert.equal(calls.filter((c) => c === publish).length, 1)
+    assert.ok(lines.some((l) => l === `Phone viewer: https://${dns}. Pair a device with: browser-relay pair`))
+    up(host, 'default')
+    assert.equal(calls.filter((c) => c === publish).length, 1, 'a second up publishes nothing new')
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), view)
+    down(host, 'default')
+    assert.ok(calls.includes('tailscale serve --https=443 off'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('up leaves alone what Tailscale Serve already publishes, and says what is missing', () => {
+  const other = tailscaleHost({ '/': { Proxy: 'http://127.0.0.1:3000' } })
+  try {
+    up(other.host, 'default')
+    assert.ok(!other.calls.some((c) => c.includes('--bg')))
+    assert.ok(!existsSync(join(other.host.home, '.browser-relay', 'default', 'view.json')))
+    assert.ok(other.lines.some((l) => /already publishes something else.*left as is/.test(l)))
+    down(other.host, 'default')
+    assert.ok(!other.calls.some((c) => c.endsWith(' off')))
+  } finally {
+    other.cleanup()
+  }
+  const none = fake('linux')
+  try {
+    up(none.host, 'default')
+    assert.ok(none.lines.some((l) => l.startsWith('Phone viewer: loopback only.')))
+    assert.ok(!existsSync(join(none.host.home, '.browser-relay', 'default', 'view.json')))
+  } finally {
+    none.cleanup()
+  }
+})
+
+test('BROWSER_RELAY_PAIR_ORIGIN names the phone origin, and must be an exact HTTPS origin', () => {
+  const { host, calls, cleanup } = fake('linux')
+  try {
+    const env = { ...host.env, BROWSER_RELAY_PAIR_ORIGIN: 'https://relay.test' }
+    up({ ...host, env }, 'jobs')
+    const view = JSON.parse(readFileSync(join(host.home, '.browser-relay', 'jobs', 'view.json'), 'utf8'))
+    assert.equal(view.origin, 'https://relay.test')
+    assert.ok(!calls.some((c) => c.startsWith('tailscale')))
+    for (const bad of ['http://relay.test', 'https://relay.test/path'])
+      assert.throws(() => up({ ...host, env: { ...env, BROWSER_RELAY_PAIR_ORIGIN: bad } }, 'jobs'), /exact HTTPS origin/)
   } finally {
     cleanup()
   }

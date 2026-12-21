@@ -46,6 +46,19 @@ const { positionals, values: v } = parseArgs({
 })
 const [cmd] = positionals
 const clean: Array<() => unknown> = []
+// A one-use pairing link for the session in dir, as a terminal QR and as text.
+async function showPair(dir: string, given?: string) {
+  const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
+  const origin = pairOrigin(dir, given)
+  const url = origin + '/#' + deviceStore(dir).invite(CLI_INVITE)
+  const { default: qr } = await import('qrcode')
+  console.log(await qr.toString(url, { type: 'terminal', small: true }))
+  console.log(
+    url +
+      '\nScan or open this once on the device to pair, within 15 minutes. Anyone with it can pair, so keep it private.',
+  )
+}
+
 function stop() {
   if (stopping) return
   stopping = true
@@ -118,7 +131,15 @@ async function main() {
     if (Object.keys(v).some((k) => k !== 'session'))
       throw Error(cmd + ' takes only --session')
     const host = localHost()
-    if (cmd !== 'doctor') return (cmd === 'up' ? up : down)(host, v.session)
+    if (cmd === 'down') return down(host, v.session)
+    if (cmd === 'up') {
+      up(host, v.session)
+      // The QR holds a pairing secret: show it only to a person at a terminal.
+      const dir = join(homedir(), '.browser-relay', v.session)
+      if (process.stdout.isTTY && existsSync(join(dir, 'view.json')))
+        await showPair(dir)
+      return
+    }
     const { sessions } = await import('./sdk.js')
     const live = new Set((await sessions()).map((s) => s.name))
     const checks = doctor(host, live)
@@ -141,7 +162,7 @@ async function main() {
       )
     const dir = join(homedir(), '.browser-relay', v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
+    const { deviceStore } = await import('./devices.js')
     const store = deviceStore(dir)
     if (cmd === 'devices') {
       for (const d of store.list())
@@ -161,14 +182,7 @@ async function main() {
         `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`,
       )
     }
-    const origin = pairOrigin(dir, v['pair-origin'])
-    const url = origin + '/#' + store.invite(CLI_INVITE)
-    const { default: qr } = await import('qrcode')
-    console.log(await qr.toString(url, { type: 'terminal', small: true }))
-    return console.log(
-      url +
-        '\nScan or open this once on the device to pair, within 15 minutes. Anyone with it can pair, so keep it private.',
-    )
+    return showPair(dir, v['pair-origin'])
   }
   if (
     cmd === 'approve'
@@ -472,6 +486,20 @@ async function main() {
         executablePath: process.env.BROWSER_RELAY_CHROMIUM,
       }),
     )
+    // up records the phone viewer's origin and loopback port in view.json.
+    let view
+    try {
+      view = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+    } catch {}
+    if (view?.origin) {
+      const ui = await viewer(join(dir, 'viewer.sock'), undefined, {
+        origin: view.origin,
+        port: view.port,
+        devices: dir,
+      })
+      clean.push(ui.close)
+      console.error('Phone viewer at ' + view.origin)
+    }
     console.error('Browser ready for session ' + v.session)
   } else if (cmd === 'terminal') {
     const { terminal } = await import('./terminal.js')

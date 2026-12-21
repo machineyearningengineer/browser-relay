@@ -16,10 +16,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { browsers, inspect, validName } from './layout.js'
+import { pairOrigin } from './devices.js'
 
 export type Host = {
   home: string
@@ -273,6 +274,7 @@ export function up(host: Host, session: string) {
   const unit = service(host, session)
   const old = ours(unit.path)
   const changed = old !== unit.text
+  const viewer = phone(host, session)
   if (unit.kind === 'systemd') {
     const systemctl = systemd(host)
     const shown = host.which('systemctl') && systemctl('show-environment')
@@ -318,7 +320,113 @@ export function up(host: Host, session: string) {
       host.log(`Service ${unit.name} unchanged, running`)
     }
   }
+  if (viewer.changed && viewer.running)
+    host.log(
+      'The phone viewer starts after browser-relay down, then up (closes open tabs)',
+    )
+  if (viewer.origin)
+    host.log(
+      `Phone viewer: ${viewer.origin}. Pair a device with: browser-relay pair` +
+        (session === 'default' ? '' : ' --session ' + session),
+    )
   agents(host, session)
+}
+
+// The tailnet name, when Tailscale is installed and connected.
+function tailnet(host: Host) {
+  if (!host.which('tailscale')) return { installed: false }
+  try {
+    const status = JSON.parse(
+      host.run('tailscale', ['status', '--json']).stdout || '{}',
+    )
+    const dns = String(status.Self?.DNSName || '').replace(/\.$/, '')
+    if (status.BackendState === 'Running' && dns)
+      return { installed: true, dns }
+  } catch {}
+  return { installed: true }
+}
+
+const LOOPBACK =
+  'Phone viewer: loopback only. For a phone, install Tailscale, enable HTTPS certificates in its admin console, then run up again'
+
+// What Tailscale Serve publishes at https://DNS/, by path.
+function served(host: Host, dns: string) {
+  const status = host.run('tailscale', ['serve', 'status', '--json'])
+  if (status.status !== 0) return undefined
+  try {
+    const web = JSON.parse(status.stdout || '{}').Web ?? {}
+    return (web[dns + ':443']?.Handlers ?? {}) as Record<string, { Proxy?: string }>
+  } catch {
+    return undefined
+  }
+}
+
+// The phone viewer: serve runs it on a loopback port when view.json names an
+// HTTPS origin. Tailscale Serve gives one on the tailnet; BROWSER_RELAY_PAIR_ORIGIN
+// names another, such as a proxy of your own or a test origin.
+function phone(host: Host, session: string) {
+  const dir = join(host.home, '.browser-relay', session)
+  const file = join(dir, 'view.json')
+  const before = read(file)
+  let port =
+    41000 + (createHash('sha256').update(session).digest().readUInt16BE(0) % 1000)
+  try {
+    const kept = JSON.parse(before ?? '').port
+    if (Number.isInteger(kept) && kept > 1023 && kept < 65536) port = kept
+  } catch {}
+  const proxy = 'http://127.0.0.1:' + port
+  let origin: string
+  if (host.env.BROWSER_RELAY_PAIR_ORIGIN)
+    origin = pairOrigin(dir, host.env.BROWSER_RELAY_PAIR_ORIGIN)
+  else {
+    const net = tailnet(host)
+    if (!net.dns) {
+      host.log(
+        net.installed
+          ? 'Phone viewer: Tailscale is not connected. Run tailscale up, then up again'
+          : LOOPBACK,
+      )
+      return {}
+    }
+    const handlers = served(host, net.dns)
+    if (!handlers) {
+      host.log(
+        'Phone viewer: could not read tailscale serve status. Enable HTTPS certificates for the tailnet, then run up again',
+      )
+      return {}
+    }
+    // Never replace what someone else published there.
+    if (Object.values(handlers).some((h) => h.Proxy !== proxy)) {
+      host.log(
+        `Phone viewer: Tailscale Serve already publishes something else at https://${net.dns}; left as is. Set BROWSER_RELAY_PAIR_ORIGIN to another HTTPS origin that forwards to ${proxy}`,
+      )
+      return {}
+    }
+    if (
+      !handlers['/'] &&
+      host.run('tailscale', ['serve', '--bg', '--https=443', proxy]).status !== 0
+    ) {
+      host.log(
+        'Phone viewer: tailscale serve failed. Enable HTTPS certificates in the Tailscale admin console, then run up again',
+      )
+      return {}
+    }
+    origin = 'https://' + net.dns
+  }
+  const text = JSON.stringify({ origin, port }) + '\n'
+  const changed = text !== before
+  if (changed) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (!writeAtomic(file, text, 0o600, before))
+      throw Error(`${file} changed while up ran; run up again`)
+  }
+  const unit = service(host, session)
+  const running =
+    unit.kind === 'systemd'
+      ? systemd(host)('is-active', '--quiet', unit.name).status === 0
+      : host.run('launchctl', ['print', 'gui/' + host.uid + '/' + unit.name])
+          .status === 0
+  return { origin, changed, running }
 }
 
 export function down(host: Host, session: string) {
@@ -342,6 +450,20 @@ export function down(host: Host, session: string) {
     )
       throw Error(`Could not stop ${unit.name}; kept ${unit.path}`)
     if (text !== undefined) rmSync(unit.path)
+  }
+  const net = tailnet(host)
+  let port
+  try {
+    port = JSON.parse(read(join(host.home, '.browser-relay', session, 'view.json')) ?? '').port
+  } catch {}
+  if (net.dns && port) {
+    const handlers = served(host, net.dns)
+    if (
+      handlers?.['/']?.Proxy === 'http://127.0.0.1:' + port &&
+      Object.keys(handlers).length === 1 &&
+      host.run('tailscale', ['serve', '--https=443', 'off']).status !== 0
+    )
+      host.log('Could not stop Tailscale Serve; run: tailscale serve --https=443 off')
   }
   host.log(
     `Stopped ${unit.name}. Session data in ~/.browser-relay/${session} and agent settings stay.`,
@@ -515,21 +637,20 @@ export function doctor(host: Host, live: Set<string>) {
   }
 
   // The phone viewer needs a private HTTPS origin.
-  const tailscale = host.which('tailscale')
-  const state = tailscale ? host.run('tailscale', ['status', '--json']) : undefined
-  let dns: string | undefined
+  let view
   try {
-    const status = JSON.parse(state?.stdout || '{}')
-    if (status.BackendState === 'Running')
-      dns = String(status.Self?.DNSName || '').replace(/\.$/, '') || undefined
+    view = JSON.parse(read(join(base, 'default', 'view.json')) ?? '').origin
   } catch {}
+  const net = tailnet(host)
   add(
-    dns ? 'ok' : 'warn',
-    dns
-      ? `Phone viewer: Tailscale Serve can publish https://${dns}`
-      : tailscale
-        ? 'Phone viewer: Tailscale is installed but not connected. Run: tailscale up'
-        : 'Phone viewer: loopback only. For a phone, install Tailscale and enable HTTPS certificates in its admin console',
+    view || net.dns ? 'ok' : 'warn',
+    view
+      ? `Phone viewer: ${view}`
+      : net.dns
+        ? `Phone viewer: Tailscale Serve can publish https://${net.dns}. Run: browser-relay up`
+        : net.installed
+          ? 'Phone viewer: Tailscale is installed but not connected. Run: tailscale up'
+          : LOOPBACK,
   )
   return checks
 }
