@@ -34,7 +34,7 @@ async function state(ws: WebSocket, mode: string) {
   for (;;) {
     const [raw, binary] = await once(ws, 'message', {
       signal: AbortSignal.timeout(3500),
-    })
+    }).catch((e) => { note('state(' + mode + ') TIMEOUT'); throw e })
     if (!binary) {
       const msg = JSON.parse(raw.toString())
       if (msg.mode === mode) { note('state(' + mode + ') end'); return msg }
@@ -165,7 +165,7 @@ test(
       assert.equal((await b.resume()).snapshot, undefined)
       ws.terminate()
       await once(ws, 'close')
-      ws = socket(path)
+      ws = tap(socket(path), 'ws2')
       const paused = await state(ws, 'paused')
       ws.send(JSON.stringify({ op: 'take', epoch: paused.epoch }))
       const again = await state(ws, 'human')
@@ -249,6 +249,10 @@ test(
       assert.equal(one.tabs?.length, 1)
       assert.match(one.tree!, /Alex/)
       await assert.rejects(b.act(one, 'close', { index: 0 }), /Keep one tab/)
+    } catch (e) {
+      note('FAILED ' + e)
+      console.log('DIAG TRACE\n' + trace.join('\n'))
+      throw e
     } finally {
       a.close()
       b?.close()

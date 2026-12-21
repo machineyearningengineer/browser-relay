@@ -40,7 +40,7 @@ jobs:
             echo "::group::run $i"
             npm test -- --test-concurrency=2 --test-timeout=60000 --test-reporter=spec > out.txt 2>&1 || fails=$((fails+1))
             grep -E '^(✖|✔) CDP session' out.txt || true
-            if grep -q '^✖' out.txt; then echo "FAILURE in run $i"; awk '/^✖ failing tests:/,0' out.txt | head -120; grep -E 'DIAG' out.txt | tail -150; fi
+            if grep -q '^✖' out.txt; then echo "FAILURE in run $i"; awk '/^✖ failing tests:/,0' out.txt | head -120; sed -n '/DIAG TRACE/,/^✖/p' out.txt | head -300; grep -E 'DIAG-MEDIA' out.txt | tail -80; fi
             echo "::endgroup::"
           done
           echo "failures: $fails"
