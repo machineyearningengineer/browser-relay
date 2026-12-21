@@ -1,0 +1,5 @@
+a0
+r0{"id":1,"op":"inspect","epoch":"$E"}
+d0{"result":{}}
+r0{"id":2,"op":"click","epoch":"$E","ticket":"$T"}
+d0{"result":{}}

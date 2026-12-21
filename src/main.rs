@@ -735,6 +735,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+// Model replay and property tests for spec/p4. Compiled only for `cargo test --features p4`.
+#[cfg(all(test, feature = "p4"))]
+mod p4;
+// The fuzz harness, for fuzz/ and the p4 tests. Never part of the service.
+#[cfg(any(fuzzing, all(test, feature = "p4")))]
+pub mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
