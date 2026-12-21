@@ -9,6 +9,7 @@ import {
   rmSync,
   existsSync,
   writeFileSync,
+  readFileSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
 import { client, mcp } from './client.js'
@@ -37,6 +38,7 @@ const { positionals, values: v } = parseArgs({
     uploads: { type: 'string' },
     'no-open': { type: 'boolean' },
     help: { type: 'boolean' },
+    version: { type: 'boolean' },
   },
 })
 const [cmd] = positionals
@@ -50,6 +52,12 @@ function stop() {
 }
 let stopping = false
 async function main() {
+  if (v.version && !cmd && process.argv.length === 3) {
+    const pkg = new URL('../package.json', import.meta.url)
+    return console.log(
+      'browser-relay ' + JSON.parse(readFileSync(pkg, 'utf8')).version,
+    )
+  }
   if (!cmd || v.help)
     return console.log(
       'browser-relay serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT]',

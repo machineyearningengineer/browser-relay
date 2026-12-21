@@ -1,8 +1,30 @@
 # Install Browser Relay
 
-Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install Chrome or Chromium. For a custom location, set `BROWSER_RELAY_FULL` to the executable. The optional headless shell uses `BROWSER_RELAY_SHELL`.
+Install Chrome or Chromium. For a custom location, set `BROWSER_RELAY_FULL` to the executable. The optional headless shell uses `BROWSER_RELAY_SHELL`.
 
-Install, and later update, from a checkout with one command:
+## From a release
+
+A release archive bundles Node, so a machine needs neither Node nor Rust. On macOS or Linux, x64 or arm64:
+
+```sh
+curl -fsSL https://github.com/machineyearningengineer/browser-relay/releases/latest/download/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+browser-relay serve --session demo
+```
+
+The script checks the archive against the release's `SHA256SUMS.txt` before it installs anything. Run it again to update; it refuses to install an older version over a newer one. Set `BROWSER_RELAY_VERSION` to pin a version. To install an archive you already have, set `BROWSER_RELAY_TARBALL` to the archive and `BROWSER_RELAY_SUMS` to its checksum file.
+
+With Homebrew:
+
+```sh
+brew install machineyearningengineer/tap/browser-relay
+```
+
+Homebrew owns that copy. The install script refuses to replace a `browser-relay` it did not install, so use one or the other.
+
+## From a checkout
+
+Install Node 22.13+, current stable Rust and a C++ compiler for Luau. Install, and later update, from a checkout with one command:
 
 ```sh
 git clone https://github.com/machineyearningengineer/browser-relay
@@ -12,11 +34,11 @@ export PATH="$HOME/.local/bin:$PATH"
 browser-relay serve --session demo
 ```
 
-The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions are deleted. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reuses the installed version without rebuilding. Uncommitted changes install as a separate `-dirty-<time>` version.
+The command installs dependencies, builds the runtime and Rust helpers, and packages them into `~/.local/share/browser-relay/versions/<version>-<commit>`. It then points `current` and `~/.local/bin/browser-relay` at the new version and keeps `previous`, the version that was current before. Older versions stay and are listed. Remove one only when no other link or running process uses it. To update, run `git pull` and `npm run install-local` again. Running it with no new commit reuses the installed version without rebuilding. Uncommitted changes install as a separate `-dirty-<time>` version.
 
 After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them. A `serve` run by systemd or launchd switches to the new version by itself once idle: agent control, no action in flight and nobody connected but watchers. It exits with status 75 and its service manager starts it again, so it must restart on failure. A browser paused for a person keeps running. Restart other sessions yourself; a restart loses open tabs. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
 
-An install from the old layout (`~/.local/share/browser-relay` holding `dist/` directly) is migrated automatically: the old directory moves to `versions/legacy`, which becomes `previous`.
+The installer deletes nothing. It refuses a `BROWSER_RELAY_HOME` that holds anything but `versions`, `current` and `previous`, such as a checkout, and a `browser-relay` link in `BIN_DIR` that another install made. After switching it runs `browser-relay --version`, and puts the earlier version back if that fails. An install from before `versions/` (`~/.local/share/browser-relay` holding `dist/` directly) is refused: move it away or remove it, remove `~/.local/bin/browser-relay` if it points into it, then install again. Sessions in `~/.browser-relay` are not affected.
 
 The browser binaries stay separate. The installed runtime holds only production dependencies.
 
