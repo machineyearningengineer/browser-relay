@@ -37,6 +37,13 @@ export interface Result extends Status {
   // A click after which nothing changed within 2 s: no navigation, DOM change,
   // focus move, new tab or control state change.
   effect?: 'none'
+  // fill_password's receipt: never the value (#33).
+  password?: {
+    origin: string
+    account: string
+    created: boolean
+    filled: number
+  }
 }
 export type Action = {
   op: string
@@ -57,4 +64,11 @@ export type DriverAction =
   | { op: 'click'; selector: string }
   | { op: 'select' | 'fill'; selector: string; text: string }
   | { op: 'upload'; selector: string; file: string }
+  | {
+      op: 'password'
+      selector: string
+      account: string
+      new?: boolean
+      length?: number
+    }
 export type Id = string | number

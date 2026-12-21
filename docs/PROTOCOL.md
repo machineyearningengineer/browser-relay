@@ -12,7 +12,7 @@ Run `browser-relay 'mcp?toolsets=observe,navigate' --session demo` or `browser-r
 |---|---|
 | observe | get_status, inspect_page, capture_screenshot |
 | navigate | open_url, go_back, switch_tab, close_tab |
-| interact | click_element, click_point, scroll_page, press_key, type_text, fill_form, upload_file |
+| interact | click_element, click_point, scroll_page, press_key, type_text, fill_form, fill_password, upload_file |
 | control | hand_off |
 | workflow | run_workflow |
 
@@ -66,11 +66,30 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 | click | selector |
 | fill, select | selector, text (label for select) |
 | upload | selector, file |
+| password | selector, account, new (boolean), length (12 to 64, default 20) |
 | point | x, y in a 1280 × 800 viewport |
 | scroll | dy |
 | key, text | key or text respectively |
 
 The MCP adapter adds `fill_form` when the driver supports fill or select. Its `fields` is a list of up to 50 `{selector, text, op}` entries, where op is fill (the default when supported) or select. Each entry runs as its own fill or select action on the previous result's ticket, so every edit keeps its receipt and only the model round trips between them go away. It stops at the first failure and says which field failed; earlier fields stay filled.
+
+### Passwords the agent never sees
+
+`fill_password` (driver operation `password`) fills a password field without the value passing through the agent. With `new: true` the driver generates a random password from lower and upper case letters, digits and `-_.!@#%+=`, at least one of each, then saves it for the Identity, the page's origin and the named `account` (for example the sign-up email), reads it back, and only then fills the field and any empty, visible password field in the same form, for its confirm field. It never replaces a saved password: a second `new: true` for the same account and origin is refused. With `new: false` it reads the saved password and fills only that field. The origin comes from the browser's own record of the page, not from the agent, so a password saved for one site is never typed into another. Only HTTPS pages qualify, plus plain HTTP on loopback for tests. The field must be a visible, editable `input type=password` in the top page, not in a frame.
+
+The result is `{ password: { origin, account, created, filled } }`. A store that is missing, locked or unreachable refuses before anything is typed, and so does a store that does not return the password it was given. Page trees show a password this driver filled as `[password]` wherever its text appears. While that password is anywhere in the page, masked in its field or not, a screenshot is refused; submitting or leaving the page ends that. The check reads field values, text and attributes in an isolated world, including open shadow roots and same-origin frames. A field must be visible (not `visibility: hidden`) and enabled (not in a disabled fieldset) when each value is written, so a confirm field the page hides or disables after the first is filled is left empty. A store helper that exits uncleanly counts as no answer.
+
+The driver saves through `browser-relay-core --password-store SESSION_DIR`, one JSON request on stdin and one reply on stdout, so the value is never in argv, the environment or a log. Where it is saved:
+
+| Host | Store |
+|---|---|
+| macOS | The login Keychain through Security.framework: a generic password, service `Browser Relay (IDENTITY)`, account `ORIGIN ACCOUNT` |
+| Linux with a Secret Service (gnome-keyring, KeePassXC) | That service's default collection, attributes `application=browser-relay`, `identity`, `origin`, `account`. A locked keyring refuses; Relay never prompts to unlock it |
+| Linux without one | `passwords.enc` in the session directory, XChaCha20-Poly1305 with the Identity as associated data, under a key the service manager provides as the credential `browser-relay-passwords` (`$CREDENTIALS_DIRECTORY`). Without that key the store refuses |
+
+On Linux the first saved password records its store in the session directory's `password-store` file (a keyring before its first item, the sealed file once written), and later requests use only that store: if it becomes unreachable they refuse rather than switch, and a sealed file that has gone missing refuses rather than start empty. The file store is chosen only when there is no session bus at all or the bus says no Secret Service runs or can be started; a bus that does not answer refuses. Relay never answers a keyring's prompts, so a save that would need one is refused. Saves never overwrite: the Keychain and Secret Service add an item only if none exists, and the file store takes a lock, writes a new file and renames it into place.
+
+The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so tests never reach an OS store. A person can still read a saved password in Keychain Access or the keyring. Relay has no operation that returns one.
 
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A tab switch or close rotates the epoch, so inspect again for fresh indexes. If the service restarts, the MCP adapter reconnects on the next tool call; the call that was in flight still reports a disconnect and is never replayed. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the protocol number, the identity (the session name, which a duplex keeps on the agent host), the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. A viewer `key` carries `key`, `code`, CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) and `mac`, the viewer's platform. The driver swaps Ctrl and Meta when that differs from its own, and copy or cut returns `{ copied }`. An agent names a key such as `Enter` or `PageDown`. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. References survive fill, select, upload, text, key and scroll. Other actions invalidate them. Alternate drivers can expose a subset. Read their selector semantics before use.
 

@@ -24,6 +24,11 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked
+      - name: Check the password store against a real Secret Service
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus gnome-keyring
+          dbus-run-session -- sh -c 'printf ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && cargo test --locked -- --ignored secret_service_round_trip'
       - run: npm ci
       - run: npm run browsers
       - name: Check sandboxed Chromium startup

@@ -23,6 +23,10 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use uuid::Uuid;
+// The password store helper. Not part of the fuzzed actor (fuzz/ builds this
+// file without the store's dependencies).
+#[cfg(not(fuzzing))]
+mod secret;
 type Id = u64;
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -650,9 +654,21 @@ fn current_link(exe: &Path) -> Option<PathBuf> {
 /// Exit status asking the supervisor to start the build `current` now names.
 const SWITCH_EXIT: i32 = 75;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // The driver's password store helper (src/secret.rs). It runs before the
+    // runtime starts: the Secret Service client blocks on its own executor.
+    #[cfg(not(fuzzing))]
+    if args.len() == 2 && args[0] == "--password-store" {
+        return secret::main(Path::new(&args[1]));
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(args))
+}
+
+async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     let dir = PathBuf::from(&args[0]);
     let lock = fs::File::create(dir.join("service.lock"))?;
     lock.try_lock().context("Session already running")?;

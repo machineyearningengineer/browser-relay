@@ -10,12 +10,14 @@ import {
 } from 'node:fs'
 import { join, relative, isAbsolute, basename, dirname } from 'node:path'
 import { createInterface } from 'node:readline'
+import { randomInt } from 'node:crypto'
 
 import type { DriverAction } from './protocol.js'
 import { launch, navigate } from './pipe.js'
 import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
 import { browsers, profile } from './layout.js'
+import { passwordStore } from './passwords.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -250,6 +252,13 @@ async function documentCheck(
     final,
   }
 }
+// Passwords this driver filled in this session (#33). No agent-visible output
+// carries one: page trees mask it, and a screenshot that would show it fails.
+const secrets = new Set<string>()
+function mask(text: string) {
+  for (const secret of secrets) text = text.replaceAll(secret, '[password]')
+  return text
+}
 async function inspect(send: Send, offset = 0) {
   refs.clear()
   const { nodes } = await send('Accessibility.getFullAXTree')
@@ -263,8 +272,8 @@ async function inspect(send: Send, offset = 0) {
       continue
     }
     const role = String(n.role?.value ?? ''),
-      name = String(n.name?.value ?? ''),
-      value = String(n.value?.value ?? '')
+      name = mask(String(n.name?.value ?? '')),
+      value = mask(String(n.value?.value ?? ''))
     const flags =
       n.properties
         ?.filter(
@@ -382,6 +391,152 @@ async function onNode<T>(
       () => {},
     )
   }
+}
+// Generated and saved passwords (#33). The value is made here, saved through
+// browser-relay-core's password store helper on a pipe, typed through CDP and
+// never returned: the agent gets only the account, the origin and a count.
+const PASSWORD_SETS = [
+  'abcdefghijkmnopqrstuvwxyz',
+  'ABCDEFGHJKLMNPQRSTUVWXYZ',
+  '23456789',
+  '-_.!@#%+=',
+]
+function generate(length: number) {
+  const all = PASSWORD_SETS.join('')
+  // Rejection sampling keeps every accepted password uniformly random.
+  for (;;) {
+    let secret = ''
+    for (let i = 0; i < length; i++) secret += all[randomInt(all.length)]
+    if (PASSWORD_SETS.every((set) => [...secret].some((c) => set.includes(c))))
+      return secret
+  }
+}
+const loopback = ['127.0.0.1', 'localhost', '[::1]']
+async function password(
+  send: Send,
+  backendNodeId: number,
+  a: { account: string; new?: boolean; length?: number },
+) {
+  const length = a.length ?? 20
+  if (!Number.isSafeInteger(length) || length < 12 || length > 64)
+    throw new Refused('Length must be 12 to 64')
+  if (
+    typeof a.account !== 'string' ||
+    !a.account ||
+    a.account.length > 200 ||
+    /\p{Cc}/u.test(a.account)
+  )
+    throw new Refused('Name the account, such as the sign-up email')
+  // The password belongs to the page's own origin, read from the browser, so a
+  // password saved for one site is never typed into another.
+  const { frame } = (await send('Page.getFrameTree')).frameTree
+  const origin = frame.securityOrigin
+  const url = URL.parse(origin)
+  if (
+    !url ||
+    url.origin !== origin ||
+    !(
+      url.protocol === 'https:' ||
+      (url.protocol === 'http:' && loopback.includes(url.hostname))
+    )
+  )
+    throw new Refused('Passwords are only for HTTPS pages')
+  const problem = await onNode<string>(
+    send,
+    backendNodeId,
+    `function(){
+    // Runs in the field's own realm: window and top are unforgeable, so a
+    // field inside any frame, same-origin or not, is refused here.
+    if(window!==window.top||this.ownerDocument!==document)return 'Expected a password field in the page itself, not a frame'
+    if(this.tagName!=='INPUT'||this.type!=='password')return 'Expected a password field'
+    if(!this.isConnected||this.matches(':disabled')||this.readOnly||!this.checkVisibility({visibilityProperty:true}))return 'Field is disabled, read-only or hidden'
+    return ''
+  }`,
+  )
+  if (problem) throw new Refused(problem)
+  const entry = { origin, account: a.account }
+  let secret: string, created: boolean
+  // Saved and read back before anything is typed: a store that is missing,
+  // locked or unreachable refuses with the page untouched.
+  if (a.new) {
+    secret = generate(length)
+    const saved = await passwordStore(dir, { op: 'create', ...entry, secret })
+    if (saved.exists)
+      throw new Refused(
+        'A password is already saved for this account on this site. Fill it with new set to false.',
+      )
+    if (!saved.stored)
+      throw new Refused(saved.error || 'The password store failed')
+    created = true
+  } else {
+    const found = await passwordStore(dir, { op: 'read', ...entry })
+    if (found.missing)
+      throw new Refused('No saved password for this account on this site')
+    if (typeof found.secret !== 'string')
+      throw new Refused(found.error || 'The password store failed')
+    secret = found.secret
+    created = false
+  }
+  secrets.add(secret)
+  await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
+  // A new password also goes into the form's empty confirm field. Focus leaves
+  // the fields afterwards, so no caret differs between two screenshots.
+  const filled = await onNode<number>(
+    send,
+    backendNodeId,
+    `function(value,confirm){
+    const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set
+    // Checked again right before each write: the page's own handlers may
+    // hide or disable a field after the one before it is filled.
+    const usable=f=>f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
+    const fields=[this]
+    // Only fields with the same form owner: a formless field pairs only with
+    // other formless fields, never with another form's.
+    if(confirm)for(const f of document.querySelectorAll('input'))
+      if(f!==this&&f.form===this.form&&!f.value&&usable(f))fields.push(f)
+    const done=[]
+    for(const f of fields){
+      f.focus()
+      // After focus, which may run the page's handlers, and before the write.
+      if(!usable(f)||(f!==this&&(f.value||f.form!==this.form))){if(f===this)break;continue}
+      set.call(f,value)
+      f.dispatchEvent(new Event('input',{bubbles:true}))
+      f.dispatchEvent(new Event('change',{bubbles:true}))
+      done.push(f)
+    }
+    document.activeElement?.blur()
+    // Counted only if every written field still holds it and is still usable.
+    return done.length&&done.every(f=>f.value===value&&usable(f))?done.length:0
+  }`,
+    [secret, a.new === true],
+  )
+  if (!filled) throw Error('Fill failed')
+  return { password: { ...entry, created, filled } }
+}
+// A screenshot is refused while a password this driver filled is anywhere in
+// the page, masked or not: in a field, its text or an attribute. Chromium can
+// paint a field's value without it reaching the accessibility tree, so this
+// reads the page itself, in an isolated world, so page script sees nothing and
+// cannot change the answer. It covers open shadow roots and same-origin
+// frames; other frames are checked once the page tree reads frames (#69).
+async function exposed(send: Send) {
+  if (!secrets.size) return false
+  const { frameTree } = await send('Page.getFrameTree')
+  const { executionContextId } = await send('Page.createIsolatedWorld', {
+    frameId: frameTree.frame.id,
+    worldName: 'browser-relay-passwords',
+  })
+  const { result } = await send('Runtime.evaluate', {
+    contextId: executionContextId,
+    returnByValue: true,
+    expression: `(()=>{const out=[];const walk=root=>{out.push((root.documentElement||root).textContent||'');for(const e of root.querySelectorAll('*')){if(typeof e.value==='string')out.push(e.value);for(const a of e.attributes)out.push(a.value);if(e.shadowRoot)walk(e.shadowRoot);let d=null;try{d=e.contentDocument}catch{}if(d)walk(d)}};walk(document);return out})()`,
+  })
+  const values: unknown = result?.value
+  // An answer that is not a list of strings refuses.
+  if (!Array.isArray(values)) return true
+  return values.some(
+    (v) => typeof v !== 'string' || [...secrets].some((s) => v.includes(s)),
+  )
 }
 // Rich-text editors (contenteditable) ignore value setters; they take typed text.
 const editable = (send: Send, backendNodeId: number) =>
@@ -729,12 +884,21 @@ async function operate(a: DriverAction, human: boolean) {
   )
     throw Error('Viewer operation')
   if (a.op === 'inspect') return inspect(send, a.offset)
-  if (a.op === 'screenshot')
-    return {
-      image: (
-        await send('Page.captureScreenshot', { format: 'jpeg', quality: 72 })
-      ).data,
-    }
+  if (a.op === 'screenshot') {
+    // Checked before and after the capture, so the frame falls between two
+    // clean reads; only the site's own script could show the password in
+    // between, and that script can read the field anyway (SECURITY.md).
+    const visible = new Refused(
+      'A password you filled is still in the page. Submit or leave the page, then take a screenshot',
+    )
+    if (await exposed(send)) throw visible
+    const { data } = await send('Page.captureScreenshot', {
+      format: 'jpeg',
+      quality: 72,
+    })
+    if (await exposed(send)) throw visible
+    return { image: data }
+  }
   if (a.op === 'goto' && !/^https?:$/.test(URL.parse(a.url)?.protocol ?? ''))
     throw new Refused('Invalid URL')
   if (a.op === 'goto') return navigate(events, send, id, a.url)
@@ -764,6 +928,7 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (!('selector' in a)) throw Error('Unsupported')
   const backendNodeId = await target(send, a.selector)
+  if (a.op === 'password') return password(send, backendNodeId, a)
   if (a.op === 'upload') {
     const lexical = root && !isAbsolute(a.file) && join(root, a.file)
     if (!lexical || relative(root, lexical).startsWith('..'))
@@ -846,6 +1011,7 @@ emit({
     'tab',
     'close',
     'select',
+    'password',
     'device_approval',
     ...(autoURL ? ['check_resume'] : []),
     ...(root ? ['upload'] : []),
@@ -886,6 +1052,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         'screenshot',
         'fill',
         'select',
+        'password',
         'upload',
         'text',
         'key',
