@@ -498,7 +498,7 @@ async function password(
     for(const f of fields){
       f.focus()
       // After focus, which may run the page's handlers, and before the write.
-      if(!usable(f)){if(f===this)break;continue}
+      if(!usable(f)||(f!==this&&(f.value||f.form!==this.form))){if(f===this)break;continue}
       set.call(f,value)
       f.dispatchEvent(new Event('input',{bubbles:true}))
       f.dispatchEvent(new Event('change',{bubbles:true}))
