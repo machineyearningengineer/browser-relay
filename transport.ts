@@ -31,7 +31,9 @@ export interface Transport {
   onMessage(handler: (message: string) => void): void
   // Sets the handler for loss of the channel: a stream error, an oversized
   // message, or for a WebSocket the socket closing. It may run more than once
-  // on a pipe (each stream reports its own error); callers must not care.
+  // on a pipe (each stream reports its own error); callers must not care. A
+  // pipe keeps delivering messages after an oversized one; the owner decides
+  // whether to stop reading.
   onClose(handler: (error?: Error) => void): void
   // Ends this side of the channel. It does not stop the browser.
   close(): void
@@ -48,11 +50,9 @@ export function pipeTransport(input: Writable, output: Readable): Transport {
   output.setEncoding('utf8')
   output.on('data', (chunk: string) => {
     buffer += chunk
-    if (buffer.length > MAX_MESSAGE) {
-      buffer = ''
-      lost(Error('CDP message too large'))
-      return
-    }
+    // Reports the loss but keeps framing, so a reply still arriving while
+    // the owner closes the browser is parsed whole, as before the split.
+    if (buffer.length > MAX_MESSAGE) lost(Error('CDP message too large'))
     let end
     while ((end = buffer.indexOf('\0')) !== -1) {
       const message = buffer.slice(0, end)
@@ -83,16 +83,30 @@ export async function webSocketTransport(
   url: string,
   options: { timeout?: number } = {},
 ): Promise<Transport> {
-  const protocol = new URL(url).protocol
+  // URL and ws errors keep the input (TypeError.input), so neither escapes.
+  let protocol
+  try {
+    protocol = new URL(url).protocol
+  } catch {
+    throw Error('Invalid CDP endpoint')
+  }
   if (protocol !== 'ws:' && protocol !== 'wss:')
     throw Error('CDP endpoint must be ws: or wss:')
-  const socket = new WebSocket(url, {
-    perMessageDeflate: false,
-    maxPayload: MAX_MESSAGE,
-    handshakeTimeout: options.timeout ?? 10000,
-    followRedirects: false,
-  })
-  let receive: (message: string) => void = () => {},
+  let socket: WebSocket
+  try {
+    socket = new WebSocket(url, {
+      perMessageDeflate: false,
+      maxPayload: MAX_MESSAGE,
+      handshakeTimeout: options.timeout ?? 10000,
+      followRedirects: false,
+    })
+  } catch {
+    throw Error('Invalid CDP endpoint')
+  }
+  // Messages that arrive before onMessage is set wait here, so an event sent
+  // right after the handshake is not lost.
+  const early: string[] = []
+  let receive: ((message: string) => void) | undefined,
     lost: (error?: Error) => void = () => {},
     gone = false
   const close = (error?: Error) => {
@@ -100,6 +114,11 @@ export async function webSocketTransport(
     gone = true
     lost(error)
   }
+  socket.on('message', (data, binary) => {
+    if (binary) return
+    if (receive) receive(data.toString())
+    else early.push(data.toString())
+  })
   await new Promise<void>((resolve, reject) => {
     socket.once('open', () => {
       socket.off('error', fail)
@@ -111,9 +130,6 @@ export async function webSocketTransport(
     }
     socket.once('error', fail)
   })
-  socket.on('message', (data, binary) => {
-    if (!binary) receive(data.toString())
-  })
   // The ws error can name the URL, so it is replaced with a fixed message.
   socket.on('error', () => close(Error('CDP connection failed')))
   socket.on('close', () => close())
@@ -124,6 +140,7 @@ export async function webSocketTransport(
     },
     onMessage(handler) {
       receive = handler
+      for (const message of early.splice(0)) handler(message)
     },
     onClose(handler) {
       lost = handler
@@ -148,6 +165,8 @@ export function connect(transport: Transport, onLost: () => void) {
   const pending = new Map<number, Reply>()
   let serial = 0,
     closing = false,
+    // Set once the channel is lost: later sends fail at once, not on timeout.
+    broken = false,
     // A cold start of a large profile on a busy machine can exceed 8 s.
     limit = 25000
   function drop() {
@@ -158,6 +177,7 @@ export function connect(transport: Transport, onLost: () => void) {
     pending.clear()
   }
   transport.onClose(() => {
+    broken = true
     drop()
     onLost()
   })
@@ -182,6 +202,7 @@ export function connect(transport: Transport, onLost: () => void) {
       const id = ++serial
       return new Promise((resolve, reject) => {
         if (closing || pending.size >= 64) return reject(Error('Unavailable'))
+        if (broken) return reject(Error('Chromium disconnected'))
         const timer = setTimeout(() => {
           pending.delete(id)
           reject(Error('CDP timeout: ' + method))

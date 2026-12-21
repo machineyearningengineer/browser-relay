@@ -4,6 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { inspect } from 'node:util'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
   connect,
@@ -30,21 +31,40 @@ async function fakeEndpoint(
   answer: (packet: any, socket: WebSocket) => void = () => {},
 ) {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
-  await once(server, 'listening')
+  try {
+    await once(server, 'listening')
+  } catch (error) {
+    server.close()
+    throw error
+  }
   const sockets: WebSocket[] = []
+  let greet: (socket: WebSocket) => void = () => {}
   server.on('connection', (socket) => {
     sockets.push(socket)
+    greet(socket)
     socket.on('message', (data) => answer(JSON.parse(data.toString()), socket))
   })
   const { port } = server.address() as { port: number }
   return {
     url: `ws://127.0.0.1:${port}/devtools/browser/secret-token`,
     sockets,
+    onConnection(handler: (socket: WebSocket) => void) {
+      greet = handler
+    },
     async close() {
       for (const socket of sockets) socket.terminate()
       server.close()
       await once(server, 'close')
     },
+  }
+}
+
+// Polls until ready() holds, failing after a second instead of hanging.
+async function until(ready: () => boolean) {
+  const deadline = Date.now() + 1000
+  while (!ready()) {
+    if (Date.now() > deadline) throw Error('Timed out waiting')
+    await new Promise((resolve) => setTimeout(resolve, 5))
   }
 }
 
@@ -74,12 +94,22 @@ test('pipe transport closes on an oversized message and on a stream error', asyn
   const { transport, replies, commands } = fakePipe()
   const closed: (string | undefined)[] = []
   transport.onClose((error) => closed.push(error?.message))
-  replies.write('x'.repeat(MAX_MESSAGE + 1))
+  const got = messages(transport)
+  // An oversized message is reported but still framed whole, so a reply
+  // read while the owner closes the browser is not cut in two.
+  const big = JSON.stringify({ id: 1, result: { data: 'x'.repeat(MAX_MESSAGE) } })
+  replies.write(big.slice(0, MAX_MESSAGE + 10))
+  replies.write(big.slice(MAX_MESSAGE + 10) + '\0')
   await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(closed, ['CDP message too large'])
+  // Reported once per oversized chunk, as before the split.
+  assert.ok(closed.length >= 1)
+  assert.ok(closed.every((message) => message === 'CDP message too large'))
+  closed.length = 0
+  assert.equal(got.length, 1)
+  assert.equal(got[0], big)
   commands.destroy(Error('EPIPE'))
   await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(closed, ['CDP message too large', 'EPIPE'])
+  assert.deepEqual(closed, ['EPIPE'])
 })
 
 test('WebSocket transport sends and receives text frames', async (t) => {
@@ -90,12 +120,12 @@ test('WebSocket transport sends and receives text frames', async (t) => {
   const transport = await webSocketTransport(endpoint.url)
   const got = messages(transport)
   transport.send('{"id":7}')
-  while (!got.length) await new Promise((resolve) => setTimeout(resolve, 5))
+  await until(() => got.length > 0)
   assert.deepEqual(got, ['{"echo":{"id":7}}'])
   // Binary frames are not CDP and are ignored.
   endpoint.sockets[0].send(Buffer.from('{"id":8}'), { binary: true })
   endpoint.sockets[0].send('{"id":9}')
-  while (got.length < 2) await new Promise((resolve) => setTimeout(resolve, 5))
+  await until(() => got.length >= 2)
   assert.deepEqual(got, ['{"echo":{"id":7}}', '{"id":9}'])
   const closed = new Promise((resolve) => transport.onClose(resolve))
   endpoint.sockets[0].close()
@@ -115,6 +145,24 @@ test('WebSocket transport keeps the URL out of errors', async () => {
     webSocketTransport('http://127.0.0.1:1/?token=secret-token'),
     /must be ws: or wss:/,
   )
+  // A malformed URL's TypeError keeps its input; ours must not.
+  await assert.rejects(webSocketTransport('ws://[secret-token'), (error: Error) => {
+    assert.equal(error.message, 'Invalid CDP endpoint')
+    assert.ok(!inspect(error).includes('secret-token'))
+    assert.ok(!JSON.stringify(error).includes('secret-token'))
+    return true
+  })
+})
+
+test('WebSocket transport keeps an event sent right after the handshake', async (t) => {
+  const endpoint = await fakeEndpoint()
+  t.after(() => endpoint.close())
+  endpoint.onConnection((socket) => socket.send('{"method":"Hello"}'))
+  const transport = await webSocketTransport(endpoint.url)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const got = messages(transport)
+  assert.deepEqual(got, ['{"method":"Hello"}'])
+  transport.close()
 })
 
 // The CDP client behaves the same over either transport.
@@ -138,9 +186,14 @@ const kinds = {
   async webSocket() {
     const received: any[] = []
     const endpoint = await fakeEndpoint((packet) => received.push(packet))
-    const transport = await webSocketTransport(endpoint.url)
-    while (!endpoint.sockets.length)
-      await new Promise((resolve) => setTimeout(resolve, 5))
+    let transport
+    try {
+      transport = await webSocketTransport(endpoint.url)
+      await until(() => endpoint.sockets.length > 0)
+    } catch (error) {
+      await endpoint.close()
+      throw error
+    }
     return {
       transport,
       sent: () => received,
@@ -161,12 +214,12 @@ for (const [kind, make] of Object.entries(kinds)) {
     const root = cdp.session(),
       page = cdp.session('S1')
     const version = root('Browser.getVersion')
-    const failed = page('Page.enable')
-    const until = async (n: number) => {
-      while (fake.sent().length < n)
-        await new Promise((resolve) => setTimeout(resolve, 5))
-    }
-    await until(2)
+    // Assert the rejection now, before the reply can arrive unhandled.
+    const failed = assert.rejects(page('Page.enable'), {
+      message: 'CDP command failed',
+    })
+    const sent = (n: number) => until(() => fake.sent().length >= n)
+    await sent(2)
     assert.deepEqual(fake.sent(), [
       { id: 1, method: 'Browser.getVersion' },
       { id: 2, sessionId: 'S1', method: 'Page.enable' },
@@ -178,7 +231,7 @@ for (const [kind, make] of Object.entries(kinds)) {
     fake.reply({ id: 2, error: { code: -32000, message: 'no' } })
     fake.reply({ id: 1, result: { product: 'Fake/1' } })
     assert.equal((await version).product, 'Fake/1')
-    await assert.rejects(failed, { message: 'CDP command failed' })
+    await failed
 
     cdp.timeout(20)
     await assert.rejects(root('Browser.getVersion'), {
@@ -186,12 +239,18 @@ for (const [kind, make] of Object.entries(kinds)) {
     })
 
     // Lost channel: in-flight requests reject and the owner hears once per loss.
-    const inflight = root('Browser.getVersion')
     cdp.timeout(25000)
-    await until(4)
+    const inflight = assert.rejects(root('Browser.getVersion'), {
+      message: 'Chromium disconnected',
+    })
+    await sent(4)
     fake.lose()
-    await assert.rejects(inflight, { message: 'Chromium disconnected' })
+    await inflight
     assert.ok(lost >= 1)
+    // After the loss a request fails at once instead of waiting to time out.
+    await assert.rejects(root('Browser.getVersion'), {
+      message: 'Chromium disconnected',
+    })
   })
 
   test(`CDP client over ${kind}: in-flight cap and closing`, async (t) => {
