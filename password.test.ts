@@ -71,12 +71,13 @@ function site() {
       return html(`<input id=pw type=password aria-label=Password oninput="frames[0].postMessage(this.value,'*');setTimeout(()=>{this.remove();document.body.append('Copied')},500)">${frame('/keeps')}`)
     if (req.url === '/keeps')
       return html(`<p id=p>Empty</p><button onclick="p.textContent='Empty'">Clear</button><script>onmessage=e=>p.textContent=e.data</script>`)
-    // Three sites deep, then the outermost frame is removed.
+    // Three other sites deep. Leaving it does not report every frame gone.
     if (req.url === '/deep')
-      return html(`<button onclick="frames.length&&document.querySelector('iframe').remove()">Remove</button>${frame('/deep2')}`)
-    if (req.url === '/deep2') return html(frame('/deep3'))
-    if (req.url === '/deep3') return html(frame('/deep4'))
+      return html(`<iframe src="http://b.localhost:${port}/deep2"></iframe>`)
+    if (req.url === '/deep2') return html(`<iframe src="http://c.localhost:${port}/deep3"></iframe>`)
+    if (req.url === '/deep3') return html(`<iframe src="http://d.localhost:${port}/deep4"></iframe>`)
     if (req.url === '/deep4') return html('<p>Deepest</p>')
+    if (req.url === '/plain') return html('<p>Plain</p>')
     if (req.url === '/hangs')
       return html(`<p>Page</p>${frame('/hung')}`)
     if (req.url === '/hung')
@@ -465,7 +466,7 @@ test(
     await see(/Deepest/)
     await tool('capture_screenshot')
     await tool('inspect_page')
-    await tool('click_element', { selector: ref('Remove') })
+    await tool('open_url', { url: origin + '/plain' })
     await tool('inspect_page')
     await tool('capture_screenshot')
     // A frame that cannot be read might hold it.
