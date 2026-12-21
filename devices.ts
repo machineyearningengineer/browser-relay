@@ -4,11 +4,11 @@
 // CLI (pair, devices, revoke) can change it at the same time.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
-  mkdirSync,
+  linkSync,
   readFileSync,
   renameSync,
-  rmdirSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
@@ -31,7 +31,22 @@ const SECRET = /^[0-9a-f]{64}$/
 export const VIEWER_INVITE = 60_000
 export const CLI_INVITE = 15 * 60_000
 
-export function deviceStore(dir: string, now = () => Date.now()) {
+// Whether a process still runs. EPERM means it runs as someone else.
+function alive(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+export function deviceStore(
+  dir: string,
+  now = () => Date.now(),
+  patience = 5000,
+) {
   const file = join(dir, 'devices.json')
   const read = (): Store => {
     let text: string
@@ -47,21 +62,53 @@ export function deviceStore(dir: string, now = () => Date.now()) {
       throw Error(`${file} is damaged. Remove it, then pair your devices again`)
     return store
   }
-  // A lock directory: mkdir is atomic. One left by a killed process is taken after 10 s.
+  // A lock file made with O_EXCL holds the pid of its owner and a nonce. A lock is taken
+  // over only when its owner has died, never because it is slow, and the owner checks
+  // that it still holds the lock just before it replaces the store.
   function change<T>(edit: (store: Store) => T): T {
     const lock = file + '.lock'
-    const until = Date.now() + 5000
+    const mine = process.pid + ' ' + randomBytes(8).toString('hex')
+    const until = Date.now() + patience
     for (;;) {
       try {
-        mkdirSync(lock, { mode: 0o700 })
+        writeFileSync(lock, mine, { flag: 'wx', mode: 0o600 })
         break
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+      }
+      let holder = ''
+      let age = 0
+      try {
+        holder = readFileSync(lock, 'utf8')
+        age = Date.now() - statSync(lock).mtimeMs
+      } catch {
+        continue
+      }
+      // An empty lock is one being written, unless its writer died long ago.
+      if (holder ? !alive(Number(holder.split(' ')[0])) : age > 10_000) {
+        const stale = lock + '.' + mine.split(' ')[1]
         try {
-          if (Date.now() - statSync(lock).mtimeMs > 10_000) rmdirSync(lock)
+          renameSync(lock, stale)
+          // Another process may have taken it over first: put a live lock back.
+          if (readFileSync(stale, 'utf8') !== holder)
+            try {
+              linkSync(stale, lock)
+            } catch {}
+          unlinkSync(stale)
         } catch {}
-        if (Date.now() > until) throw Error(`${lock} is held. Try again`)
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+        continue
+      }
+      if (Date.now() > until)
+        throw Error(
+          `${lock} is held by process ${holder.split(' ')[0]}. Try again`,
+        )
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+    }
+    const held = () => {
+      try {
+        return readFileSync(lock, 'utf8') === mine
+      } catch {
+        return false
       }
     }
     try {
@@ -72,10 +119,14 @@ export function deviceStore(dir: string, now = () => Date.now()) {
       writeFileSync(tmp, JSON.stringify(store, null, 1) + '\n', {
         mode: 0o600,
       })
+      if (!held()) {
+        unlinkSync(tmp)
+        throw Error(`${lock} was taken over; nothing changed. Try again`)
+      }
       renameSync(tmp, file)
       return result
     } finally {
-      rmdirSync(lock)
+      if (held()) unlinkSync(lock)
     }
   }
   return {

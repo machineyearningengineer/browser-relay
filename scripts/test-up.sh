@@ -21,9 +21,10 @@ id "$user" >/dev/null 2>&1 && { echo "User $user already exists" >&2; exit 1; }
 
 # Everything the new user reads, outside the runner's private home.
 work=$(mktemp -d /opt/relay-up.XXXXXX)
-site=
+site= held=
 cleanup() {
-  [ -z "$site" ] || kill "$site" 2>/dev/null || true
+  # Background helpers are sudo processes; sudo passes the signal on to node.
+  for pid in $site $held; do kill "$pid" 2>/dev/null || true; done
   loginctl disable-linger "$user" 2>/dev/null || true
   loginctl terminate-user "$user" 2>/dev/null || true
   userdel -r "$user" 2>/dev/null || true
@@ -46,6 +47,8 @@ for _ in $(seq 100); do [ -S "/run/user/$uid/systemd/private" ] && break; sleep 
 [ -S "/run/user/$uid/systemd/private" ] || fail "No systemd user manager for $user"
 bus=
 [ -S "/run/user/$uid/bus" ] && bus=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
+# as runs a command as the user. Background it with bg, so that $! is the sudo
+# process and a kill reaches the command.
 as() {
   sudo -u "$user" env -i HOME="$home" PATH="$home/.local/bin:/usr/bin:/bin" \
     XDG_RUNTIME_DIR="/run/user/$uid" $bus \
@@ -113,35 +116,47 @@ device() {
   as env PKG="$home/.local/share/browser-relay/current" ORIGIN=https://relay.test PORT="$port" \
     "$node" "$work/fresh-device.mjs" "$@"
 }
+bg() { # OUT ARGS...: run a fresh-device command in the background, output to OUT
+  out=$1
+  shift
+  sudo -u "$user" env -i HOME="$home" PKG="$home/.local/share/browser-relay/current" \
+    ORIGIN=https://relay.test PORT="$port" "$node" "$work/fresh-device.mjs" "$@" > "$out" 2>&1 &
+}
 pair() {
   as sh -c 'umask 077; browser-relay pair | grep "^https://relay.test/#" > "$1"' _ "$dev/invite-$1" || true
   [ -s "$dev/invite-$1" ] || fail "pair printed no link"
   device pair "$dev/invite-$1" "$dev/key-$1"
+}
+opened() { # FILE: wait until a held device is connected
+  for _ in $(seq 40); do grep -q '^open ' "$1" && return; sleep 0.25; done
+  cat "$1"; fail "A paired device could not connect"
 }
 closed() { # FILE: wait for a held device to be closed as revoked
   for _ in $(seq 40); do grep -q '^closed 4003$' "$1" && return; sleep 0.5; done
   cat "$1"; fail "A revoked device stayed connected"
 }
 site_port=47999
-as "$node" "$work/fresh-device.mjs" site "$site_port" "$dev/site.log" &
+bg "$dev/site.out" site "$site_port" "$dev/site.log"
 site=$!
 a=$(pair a)
-if device pair "$dev/invite-a" "$dev/key-again" 2>/dev/null; then fail "A pairing link worked twice"; fi
+device spent "$dev/invite-a"
 b=$(pair b)
 [ "$(device devices "$dev/key-b")" = "$b $a" ] || fail "Device b does not list both devices"
-device hold "$dev/key-a" > "$dev/hold-a" 2>&1 &
+bg "$dev/hold-a" hold "$dev/key-a"
 held=$!
-sleep 1
+opened "$dev/hold-a"
 device revoke "$dev/key-b" "$a"
 closed "$dev/hold-a"
 wait "$held" || true
+held=
 device rejected "$dev/key-a"
-device hold "$dev/key-b" > "$dev/hold-b" 2>&1 &
+bg "$dev/hold-b" hold "$dev/key-b"
 held=$!
-sleep 1
+opened "$dev/hold-b"
 as browser-relay revoke --device "$b"
 closed "$dev/hold-b"
 wait "$held" || true
+held=
 device rejected "$dev/key-b"
 # Recovery: with every device revoked, the host pairs a new one.
 c=$(pair c)

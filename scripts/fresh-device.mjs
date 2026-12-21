@@ -8,6 +8,7 @@
 //   hold TOKEN_FILE               stay connected; print the close code
 //   devices TOKEN_FILE            print the paired device ids, this one first
 //   revoke TOKEN_FILE ID          revoke a device from this one
+//   spent INVITE_FILE             succeed only if the viewer refuses this used link
 //   rejected TOKEN_FILE           succeed only if the viewer refuses this key
 //   signin TOKEN_FILE URL NAME    take control, sign in on URL as NAME, hand back
 //   signed URL NAME               as an agent: open URL and see NAME signed in
@@ -86,19 +87,22 @@ if (cmd === 'site') {
       ws.on('open', () => ws.send(secret))
       function push(msg) {
         const i = waiters.findIndex((w) => w.test(msg))
-        if (i >= 0) waiters.splice(i, 1)[0].resolve(msg)
-        else queue.push(msg)
+        if (i < 0) return queue.push(msg)
+        const [w] = waiters.splice(i, 1)
+        clearTimeout(w.timer)
+        w.resolve(msg)
       }
       const next = (test, ms = 15000) => {
         const i = queue.findIndex(test)
         if (i >= 0) return Promise.resolve(queue.splice(i, 1)[0])
         return new Promise((resolve, reject) => {
           const w = { test, resolve }
-          waiters.push(w)
-          setTimeout(() => {
-            waiters.splice(waiters.indexOf(w), 1)
+          w.timer = setTimeout(() => {
+            const at = waiters.indexOf(w)
+            if (at >= 0) waiters.splice(at, 1)
             reject(Error('Timed out waiting on the viewer'))
           }, ms)
+          waiters.push(w)
         })
       }
       const send = (op, status, params = {}) =>
@@ -117,7 +121,7 @@ if (cmd === 'site') {
       const link = key(inviteFile)
       const d = open(link.slice(link.indexOf('#') + 1))
       const paired = await d.next((m) => m.paired || m.closed)
-      if (!paired.paired) fail('Pairing was refused: ' + paired.closed)
+      if (!paired.paired) fail('Pairing was refused with ' + paired.closed)
       writeFileSync(tokenFile, paired.paired + '\n', { mode: 0o600 })
       console.log((await d.next((m) => m.device)).device)
       d.ws.close()
@@ -125,6 +129,7 @@ if (cmd === 'site') {
       const d = await device(args[0])
       console.log('open ' + d.id)
       console.log('closed ' + (await d.next((m) => m.closed, 3600000)).closed)
+      process.exit(0)
     } else if (cmd === 'devices' || cmd === 'revoke') {
       const d = await device(args[0])
       d.ws.send(cmd === 'devices' ? 'devices' : 'revoke ' + args[1])
@@ -138,6 +143,14 @@ if (cmd === 'site') {
         ),
       )
       d.ws.close()
+    } else if (cmd === 'spent') {
+      // A used pairing link: the viewer must close with 4003 and pair nothing.
+      const link = key(args[0])
+      const msg = await open(link.slice(link.indexOf('#') + 1)).next(
+        (m) => m.paired || m.device || m.closed,
+      )
+      if (msg.closed !== 4003) fail('A used pairing link was not refused')
+      console.log('refused with 4003')
     } else if (cmd === 'rejected') {
       const msg = await open(key(args[0])).next((m) => m.device || m.closed)
       if (msg.closed !== 4003) fail('A revoked key was accepted')
@@ -149,14 +162,16 @@ if (cmd === 'site') {
       d.send('take', watching)
       const mine = await d.next((m) => m.mode === 'human' && m.mine)
       await d.next((m) => m.frame)
-      d.send('goto', mine, { url })
-      await d
-        .next((m) => m.url?.startsWith(url) || m.title === 'Sign in', 20000)
-        .catch(() => {})
-      await new Promise((r) => setTimeout(r, 1500))
-      d.send('text', mine, { text: name })
-      d.send('key', mine, { key: 'Enter' })
-      await new Promise((r) => setTimeout(r, 2500))
+      // Each action answers with a result, or an error that fails the check.
+      const act = async (op, params) => {
+        d.send(op, mine, params)
+        const reply = await d.next((m) => m.result || m.error, 30000)
+        if (reply.error) fail(op + ' failed: ' + JSON.stringify(reply))
+      }
+      await act('goto', { url })
+      await act('text', { text: name })
+      await act('key', { key: 'Enter' })
+      await new Promise((r) => setTimeout(r, 2000))
       d.send('release', mine)
       await d.next((m) => m.mode && m.mode !== 'human')
       d.ws.close()

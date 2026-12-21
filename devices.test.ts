@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -100,6 +102,38 @@ test('pair needs an exact HTTPS origin, given or set by up', () => {
       JSON.stringify({ origin: 'https://h.example.ts.net' }),
     )
     assert.equal(pairOrigin(dir), 'https://h.example.ts.net')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a slow holder keeps the lock; a dead one loses it; a lost lock changes nothing', () => {
+  const dir = scratch()
+  const lock = join(dir, 'devices.json.lock')
+  try {
+    const store = deviceStore(dir, undefined, 200)
+    const a = store.redeem(store.invite(CLI_INVITE))!
+    // A live owner, however old its lock, is waited for and never displaced.
+    writeFileSync(lock, process.pid + ' other')
+    utimesSync(lock, new Date(0), new Date(0))
+    assert.throws(() => store.revoke(a.id), /is held by process/)
+    assert.equal(readFileSync(lock, 'utf8'), process.pid + ' other')
+    assert.equal(store.check(a.token), a.id)
+    // A lock whose process is gone is taken over.
+    writeFileSync(lock, '2147483646 gone')
+    assert.equal(store.revoke(a.id), 1)
+    assert.ok(!existsSync(lock))
+    // An owner that loses its lock mid-change writes nothing.
+    const b = store.redeem(store.invite(CLI_INVITE))!
+    store.invite(CLI_INVITE) // so the change reads the clock while it holds the lock
+    let calls = 0
+    const racing = deviceStore(dir, () => {
+      if (calls++ === 0) writeFileSync(lock, process.pid + ' thief')
+      return Date.now()
+    })
+    assert.throws(() => racing.revoke(b.id), /taken over/)
+    assert.equal(store.check(b.token), b.id)
+    assert.equal(readFileSync(lock, 'utf8'), process.pid + ' thief')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

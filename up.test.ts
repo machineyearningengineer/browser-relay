@@ -10,6 +10,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agents, doctor, down, service, up, type Host } from './up.js'
@@ -334,27 +335,64 @@ test('doctor does not show a browser override that is not an executable file', (
 })
 
 // A fake host with Tailscale: `serve` is what tailscale serve status reports.
-function tailscaleHost(serve: Record<string, { Proxy?: string }> | undefined) {
+function tailscaleHost(
+  serve: Record<string, { Proxy?: string }> | undefined,
+  publish?: () => { status: number | null; stdout: string; stderr?: string },
+  enable = 0,
+) {
   const made = fake('linux', () => 0, ['systemctl', 'tailscale'])
   const dns = 'box.tail1.ts.net'
+  const timeouts: (number | undefined)[] = []
   const host: Host = {
     ...made.host,
-    run: (command, args) => {
+    run: (command, args, options) => {
       made.calls.push([command, ...args].join(' '))
+      if (
+        command === 'tailscale' &&
+        args[0] === 'serve' &&
+        args[1] !== 'status'
+      )
+        timeouts.push(options?.timeout)
+      if (command === 'systemctl' && args[1] === 'enable')
+        return { status: enable, stdout: '' }
+      if (command === 'tailscale' && args.includes('--bg') && publish)
+        return publish()
       if (command === 'tailscale' && args[0] === 'status')
-        return { status: 0, stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: dns + '.' } }) }
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            BackendState: 'Running',
+            Self: { DNSName: dns + '.' },
+          }),
+        }
       if (command === 'tailscale' && args.join(' ') === 'serve status --json')
         return serve
-          ? { status: 0, stdout: JSON.stringify({ Web: { [dns + ':443']: { Handlers: serve } } }) }
+          ? {
+              status: 0,
+              stdout: JSON.stringify({
+                Web: { [dns + ':443']: { Handlers: serve } },
+              }),
+            }
           : { status: 1, stdout: '' }
       if (command === 'tailscale' && args.includes('--bg')) {
         serve = { '/': { Proxy: args[args.length - 1] } }
         return { status: 0, stdout: '' }
       }
-      return { status: args[1] === 'get' ? 1 : 0, stdout: args[1] === 'get' ? `No MCP server named "${args[2]}"` : '' }
+      if (
+        command === 'tailscale' &&
+        args.join(' ') === 'serve --https=443 off'
+      ) {
+        serve = {}
+        return { status: 0, stdout: '' }
+      }
+      return {
+        status: args[1] === 'get' ? 1 : 0,
+        stdout: args[1] === 'get' ? `No MCP server named "${args[2]}"` : '',
+      }
     },
   }
-  return { ...made, host, dns }
+  const set = (next: typeof serve) => (serve = next)
+  return { ...made, host, dns, timeouts, set }
 }
 
 test('up publishes the phone viewer through Tailscale Serve once, and down takes it back', () => {
@@ -411,6 +449,173 @@ test('BROWSER_RELAY_PAIR_ORIGIN names the phone origin, and must be an exact HTT
     assert.ok(!calls.some((c) => c.startsWith('tailscale')))
     for (const bad of ['http://relay.test', 'https://relay.test/path'])
       assert.throws(() => up({ ...host, env: { ...env, BROWSER_RELAY_PAIR_ORIGIN: bad } }, 'jobs'), /exact HTTPS origin/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('down turns off only the route up published, and only while it is all Serve holds', () => {
+  const { host, calls, cleanup, set } = tailscaleHost({})
+  try {
+    up(host, 'default')
+    const file = join(host.home, '.browser-relay', 'default', 'view.json')
+    const view = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(view.served, true)
+    // Someone adds a route of their own on the same name.
+    set({
+      '/': { Proxy: 'http://127.0.0.1:' + view.port },
+      '/app': { Proxy: 'http://127.0.0.1:3000' },
+    })
+    down(host, 'default')
+    assert.ok(
+      !calls.some((c) => c.endsWith(' off')),
+      'a route someone else added survives down',
+    )
+    assert.ok(!existsSync(file), 'down forgets the origin')
+  } finally {
+    cleanup()
+  }
+  // A route to our port that this up did not publish is not ours to turn off.
+  const other = tailscaleHost({})
+  try {
+    const dir = join(other.host.home, '.browser-relay', 'default')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(
+      join(dir, 'view.json'),
+      JSON.stringify({ origin: 'https://' + other.dns, port: 41500 }),
+    )
+    other.set({ '/': { Proxy: 'http://127.0.0.1:41500' } })
+    down(other.host, 'default')
+    assert.ok(!other.calls.some((c) => c.endsWith(' off')))
+  } finally {
+    other.cleanup()
+  }
+})
+
+test('a conflict or a failed serve leaves no view.json, and no QR origin', () => {
+  const stale = (host: Host) => {
+    const dir = join(host.home, '.browser-relay', 'default')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(
+      join(dir, 'view.json'),
+      JSON.stringify({ origin: 'https://old.example', port: 41500, served: true }),
+    )
+    return join(dir, 'view.json')
+  }
+  const taken = tailscaleHost({ '/': { Proxy: 'http://127.0.0.1:3000' } })
+  try {
+    const file = stale(taken.host)
+    assert.equal(up(taken.host, 'default'), undefined)
+    assert.ok(!existsSync(file), 'an old origin does not outlive its route')
+  } finally {
+    taken.cleanup()
+  }
+  const hung = tailscaleHost({}, () => ({
+    status: null,
+    stdout:
+      'Serve is not enabled on your tailnet. To enable, visit: https://login.tailscale.com/f/serve?node=abc',
+  }))
+  try {
+    const file = stale(hung.host)
+    assert.equal(up(hung.host, 'default'), undefined)
+    assert.ok(!existsSync(file))
+    assert.ok(
+      hung.timeouts.every((t) => typeof t === 'number' && t > 0),
+      'tailscale serve has a time limit',
+    )
+    assert.ok(
+      hung.lines.some((l) =>
+        /did not finish.*https:\/\/login\.tailscale\.com\/f\/serve/.test(l),
+      ),
+    )
+  } finally {
+    hung.cleanup()
+  }
+})
+
+test('a service that fails to start leaves nothing published', () => {
+  const { host, calls, cleanup } = tailscaleHost({}, undefined, 1)
+  try {
+    assert.throws(() => up(host, 'default'), /Could not start/)
+    assert.ok(calls.some((c) => c.includes('--bg')))
+    assert.ok(calls.includes('tailscale serve --https=443 off'))
+    assert.ok(
+      !existsSync(join(host.home, '.browser-relay', 'default', 'view.json')),
+    )
+  } finally {
+    cleanup()
+  }
+})
+
+test('the phone port skips ports other sessions keep and ports in use', () => {
+  const { host, cleanup } = fake('linux')
+  try {
+    const env = { ...host.env, BROWSER_RELAY_PAIR_ORIGIN: 'https://relay.test' }
+    const port = (session: string) =>
+      JSON.parse(
+        readFileSync(
+          join(host.home, '.browser-relay', session, 'view.json'),
+          'utf8',
+        ),
+      ).port
+    // default and jobs227 hash to the same port.
+    up({ ...host, env }, 'default')
+    up({ ...host, env }, 'jobs227')
+    assert.notEqual(port('jobs227'), port('default'))
+    const first =
+      41000 +
+      (createHash('sha256').update('busy').digest().readUInt16BE(0) % 1000)
+    up({ ...host, env, free: (p) => p !== first }, 'busy')
+    assert.notEqual(port('busy'), first)
+    // A running service keeps the port it listens on; a stopped one moves off a taken port.
+    const kept = port('default')
+    up({ ...host, env, free: (p) => p !== kept }, 'default')
+    assert.equal(port('default'), kept)
+    const stopped: Host = {
+      ...host,
+      env,
+      free: (p) => p !== kept,
+      run: (command, args) => ({
+        status: args[1] === 'is-active' ? 3 : args[1] === 'get' ? 1 : 0,
+        stdout: '',
+      }),
+    }
+    up(stopped, 'default')
+    assert.notEqual(port('default'), kept)
+  } finally {
+    cleanup()
+  }
+})
+
+test('doctor fails when Serve no longer publishes the route up recorded', () => {
+  const { host, cleanup, set } = tailscaleHost({})
+  try {
+    up(host, 'default')
+    const ok = doctor(host, new Set(['default'])).find((c) =>
+      c.text.startsWith('Phone viewer'),
+    )
+    assert.equal(ok?.level, 'ok')
+    set({})
+    const gone = doctor(host, new Set(['default'])).find((c) =>
+      c.text.startsWith('Phone viewer'),
+    )
+    assert.equal(gone?.level, 'fail')
+  } finally {
+    cleanup()
+  }
+})
+
+test('a custom origin is remembered by a later up and kept by down', () => {
+  const { host, cleanup } = fake('linux')
+  try {
+    const file = join(host.home, '.browser-relay', 'default', 'view.json')
+    const env = { ...host.env, BROWSER_RELAY_PAIR_ORIGIN: 'https://relay.test' }
+    assert.equal(up({ ...host, env }, 'default'), 'https://relay.test')
+    const view = readFileSync(file, 'utf8')
+    assert.equal(up(host, 'default'), 'https://relay.test')
+    assert.equal(readFileSync(file, 'utf8'), view)
+    down(host, 'default')
+    assert.equal(readFileSync(file, 'utf8'), view)
   } finally {
     cleanup()
   }

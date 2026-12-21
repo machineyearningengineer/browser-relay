@@ -260,11 +260,18 @@ function connect() {
             const item = document.createElement('li'),
               name = document.createElement('span'),
               revoke = document.createElement('button')
+            // Two phones of one kind differ by when they paired and their id,
+            // the one browser-relay devices and revoke use.
             name.textContent =
               d.label +
               (d.id === msg.you ? ' (this device)' : '') +
+              ' · paired ' +
+              new Date(d.paired).toLocaleString([], {
+                dateStyle: 'medium',
+                timeStyle: 'short',
+              }) +
               ' · ' +
-              new Date(d.paired).toLocaleDateString()
+              d.id
             revoke.textContent = 'Revoke'
             revoke.onclick = () => ws.send('revoke ' + d.id)
             item.append(name, revoke)

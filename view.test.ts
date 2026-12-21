@@ -16,7 +16,12 @@ test(
     const dir = mkdtempSync('/tmp/br-view-')
     const relay = createServer().listen(join(dir, 'viewer.sock'))
     const wss = new WebSocketServer({ server: relay })
-    wss.on('connection', (ws) => ws.send(JSON.stringify({ mode: 'agent' })))
+    // What reached the relay: a revoked device must add nothing here.
+    const got: string[] = []
+    wss.on('connection', (ws) => {
+      ws.on('message', (data) => got.push(data.toString()))
+      ws.send(JSON.stringify({ mode: 'agent' }))
+    })
     await once(relay, 'listening')
     const probe = createServer().listen(0, '127.0.0.1')
     await once(probe, 'listening')
@@ -91,15 +96,36 @@ test(
     assert.equal(await a.closed, 4003)
     assert.equal(await (await device(aToken)).closed, 4003)
 
-    // The host revokes B: B is dropped at its next ping.
+    // The host revokes B from another process: B's next command is refused and
+    // never reaches the browser; without one, B is dropped at its next ping.
     store.revoke(bId)
+    b.ws.send(JSON.stringify({ op: 'take', epoch: 'b' }))
     assert.equal(await b.closed, 4003)
+    await new Promise((r) => setTimeout(r, 100))
+    assert.ok(!got.some((m) => m.includes('"epoch":"b"')))
 
     // Recovery: with every device gone, a new invite pairs again.
     assert.equal(store.list().length, 0)
     const c = await device(store.invite(CLI_INVITE))
     await c.next('paired')
+    const cId = (await c.next('device')).device as string
     await c.next('mode')
     assert.equal(store.list().length, 1)
+
+    // A device that revokes itself can do nothing more, even before it closes.
+    const d = await device(store.invite(CLI_INVITE))
+    const dId = (await d.next('device')).device as string
+    await d.next('mode')
+    c.ws.send('revoke ' + cId)
+    c.ws.send('revoke ' + dId)
+    c.ws.send(JSON.stringify({ op: 'take', epoch: 'c' }))
+    assert.equal(await c.closed, 4003)
+    await new Promise((r) => setTimeout(r, 100))
+    assert.deepEqual(
+      store.list().map((x) => x.id),
+      [dId],
+    )
+    assert.ok(!got.some((m) => m.includes('"epoch":"c"')))
+    assert.equal(d.ws.readyState, WebSocket.OPEN)
   },
 )

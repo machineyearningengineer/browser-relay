@@ -133,11 +133,10 @@ async function main() {
     const host = localHost()
     if (cmd === 'down') return down(host, v.session)
     if (cmd === 'up') {
-      up(host, v.session)
-      // The QR holds a pairing secret: show it only to a person at a terminal.
-      const dir = join(homedir(), '.browser-relay', v.session)
-      if (process.stdout.isTTY && existsSync(join(dir, 'view.json')))
-        await showPair(dir)
+      // The QR holds a pairing secret: show it only to a person at a terminal,
+      // and only for an origin this run of up checked.
+      if ((await up(host, v.session)) && process.stdout.isTTY)
+        await showPair(join(homedir(), '.browser-relay', v.session))
       return
     }
     const { sessions } = await import('./sdk.js')
@@ -257,6 +256,12 @@ async function main() {
       throw Error('Viewer sockets require a local view command')
     path = v['viewer-socket']
   }
+  // Paired devices are kept per session on this host, so they may reach only this
+  // host's own browser for that session.
+  if (v['pair-origin'] && (v.ssh || v['viewer-socket']))
+    throw Error(
+      'Pair devices on the browser host: --pair-origin works only with its own session',
+    )
   if (v.ssh && !/^[a-zA-Z0-9_][a-zA-Z0-9_@.-]*$/.test(v.ssh))
     throw Error('Use an SSH host alias')
   if (network) {

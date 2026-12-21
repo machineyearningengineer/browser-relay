@@ -27,17 +27,28 @@ export async function viewer(
   )
     throw Error('Pairing needs an exact HTTPS origin and loopback port')
   // Paired devices live in the session's devices.json, so the CLI can pair and revoke
-  // too. Each open connection of a device is checked against it on every ping.
+  // too. A device's connection is checked against it on every message and every ping.
   const store = deviceDir ? deviceStore(deviceDir) : undefined
-  const paired = new Map<import('ws').WebSocket, string>()
-  function drop() {
-    for (const [ws, id] of paired) {
-      let kept = false
-      try {
-        kept = store!.has(id)
-      } catch {}
-      if (!kept) ws.close(4003)
+  const paired = new Map<
+    import('ws').WebSocket,
+    { id: string; remote?: import('ws').WebSocket }
+  >()
+  const kept = (id: string) => {
+    try {
+      return store!.has(id)
+    } catch {
+      return false
     }
+  }
+  // A revoked device loses the browser at once, before its close handshake ends.
+  function cut(ws: import('ws').WebSocket) {
+    paired.get(ws)?.remote?.terminate()
+    paired.delete(ws)
+    ws.close(4003)
+    setTimeout(() => ws.terminate(), 1000).unref()
+  }
+  function drop() {
+    for (const [ws, { id }] of paired) if (!kept(id)) cut(ws)
   }
   function list(ws: import('ws').WebSocket) {
     let devices
@@ -46,7 +57,7 @@ export async function viewer(
     } catch (e) {
       return ws.send(JSON.stringify({ error: (e as Error).message }))
     }
-    ws.send(JSON.stringify({ devices, you: paired.get(ws) }))
+    ws.send(JSON.stringify({ devices, you: paired.get(ws)?.id }))
   }
   function channel(req: import('node:http').IncomingMessage) {
     if (req.url !== '/') return
@@ -108,23 +119,19 @@ export async function viewer(
           if (!id) return ws.close(4003)
           if (made) ws.send(JSON.stringify({ paired: made.token }))
           ws.send(JSON.stringify({ device: id }))
-          paired.set(ws, id)
+          paired.set(ws, { id })
         }
         clearTimeout(idle)
         const remote = socket(path)
+        if (!local) paired.get(ws)!.remote = remote
         let alive = true
         ws.on('pong', () => {
           alive = true
         })
         const ping = setInterval(() => {
           if (!alive) return ws.terminate()
-          if (!local) {
-            try {
-              if (!store!.has(paired.get(ws)!)) return ws.close(4003)
-            } catch {
-              return ws.close(4003)
-            }
-          }
+          if (!local && !(paired.has(ws) && kept(paired.get(ws)!.id)))
+            return cut(ws)
           alive = false
           ws.ping()
         }, 4000)
@@ -137,12 +144,19 @@ export async function viewer(
         remote.on('error', () => remote.terminate())
         remote.on('close', () => ws.close())
         remote.on('message', (data, binary) => {
+          if (!local && !paired.has(ws)) return
           if (ws.readyState === 1 && (!binary || ws.bufferedAmount < 256000))
             ws.send(data, { binary })
         })
         ws.on('message', async (data) => {
           // Device commands, from this host or any paired device. Only this host invites.
           const text = data.toString()
+          // Acks only pace frames; anything else from a device needs it still paired.
+          if (!local) {
+            const me = paired.get(ws)
+            if (!me) return
+            if (text !== '{"op":"ack"}' && !kept(me.id)) return cut(ws)
+          }
           if (origin && /^(pair|devices|revoke( [0-9a-f]{8})?)$/.test(text)) {
             if (text === 'devices') return void list(ws)
             if (text.startsWith('revoke ') || (local && text === 'revoke')) {
