@@ -32,6 +32,8 @@ dist/relay.js
 dist/relay.d.ts
 dist/sdk.js
 dist/sdk.d.ts
+dist/transport.js
+dist/transport.d.ts
 dist/terminal.js
 dist/terminal.d.ts
 dist/view.js

@@ -1,14 +1,20 @@
 // Only the Chromium child inherits these two pipes. No debugging port or public evaluate API.
 import { spawn } from 'node:child_process'
-import { once, EventEmitter } from 'node:events'
-import type { ProtocolMapping } from 'devtools-protocol/types/protocol-mapping.js'
-type Commands = ProtocolMapping.Commands
-type Reply = {
-  resolve: (value: unknown) => void
-  reject: (err: Error) => void
-  timer: NodeJS.Timeout
+import { once, type EventEmitter } from 'node:events'
+import type { Readable, Writable } from 'node:stream'
+import { connect, pipeTransport } from './transport.js'
+
+// Tests and disposable profiles: never touch the OS keychain or keyring,
+// which would prompt on a desktop and fail on a fresh VM.
+function mockKeychain() {
+  if (process.env.BROWSER_RELAY_MOCK_KEYCHAIN !== '1') return []
+  return process.platform === 'darwin'
+    ? ['--use-mock-keychain']
+    : ['--password-store=basic']
 }
 
+// Launches Chromium as a child over inherited pipes (transport.ts) and owns
+// its lifetime: an unexpected exit or loss of the pipe ends Relay.
 export async function launch(
   executable: string,
   profile: string,
@@ -24,80 +30,26 @@ export async function launch(
       '--disable-background-networking',
       '--disable-sync',
       '--disable-blink-features=AutomationControlled',
-      // Tests and disposable profiles: never touch the OS keychain or keyring,
-      // which would prompt on a desktop and fail on a fresh VM.
-      ...(process.env.BROWSER_RELAY_MOCK_KEYCHAIN === '1'
-        ? process.platform === 'darwin'
-          ? ['--use-mock-keychain']
-          : ['--password-store=basic']
-        : []),
+      ...mockKeychain(),
       '--user-data-dir=' + profile,
       'about:blank',
     ],
     { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] },
   )
   const exited = once(child, 'exit')
-  const events = new EventEmitter()
-  const pending = new Map<number, Reply>()
-  const input = child.stdio[3] as import('node:stream').Writable,
-    output = child.stdio[4] as import('node:stream').Readable
-  let serial = 0,
-    buffer = '',
-    closing = false,
-    // A cold start of a large profile on a busy machine can exceed 8 s.
-    limit = 25000
+  const cdp = connect(
+    pipeTransport(child.stdio[3] as Writable, child.stdio[4] as Readable),
+    lost,
+  )
+  const { session, events } = cdp
+  function lost() {
+    if (!cdp.closing) process.exit(1)
+  }
   function stop() {
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timer)
-      entry.reject(Error('Chromium disconnected'))
-    }
-    pending.clear()
-    if (!closing) process.exit(1)
+    cdp.drop()
+    lost()
   }
   exited.then(stop, stop)
-  input.on('error', stop)
-  output.on('error', stop)
-  output.setEncoding('utf8')
-  output.on('data', (chunk: string) => {
-    buffer += chunk
-    if (buffer.length > 32 * 1024 * 1024) stop()
-    let end
-    while ((end = buffer.indexOf('\0')) !== -1) {
-      const packet = JSON.parse(buffer.slice(0, end))
-      buffer = buffer.slice(end + 1)
-      if (!packet.id) {
-        events.emit(packet.method, packet.params, packet.sessionId)
-        continue
-      }
-      const reply = pending.get(packet.id)
-      if (!reply) continue
-      pending.delete(packet.id)
-      clearTimeout(reply.timer)
-      if (packet.error) reply.reject(Error('CDP command failed'))
-      else reply.resolve(packet.result)
-    }
-  })
-  function session(sessionId?: string) {
-    return function send<M extends keyof Commands>(
-      method: M,
-      ...[params]: Commands[M]['paramsType']
-    ): Promise<Commands[M]['returnType']> {
-      const id = ++serial
-      return new Promise((resolve, reject) => {
-        if (closing || pending.size >= 64) return reject(Error('Unavailable'))
-        const timer = setTimeout(() => {
-          pending.delete(id)
-          reject(Error('CDP timeout: ' + method))
-        }, limit)
-        pending.set(id, {
-          resolve: (value) => resolve(value as Commands[M]['returnType']),
-          reject,
-          timer,
-        })
-        input.write(JSON.stringify({ id, sessionId, method, params }) + '\0')
-      })
-    }
-  }
   const root = session()
   await root('Browser.setDownloadBehavior', { behavior: 'deny' })
   const attach = async (targetId: string) =>
@@ -108,7 +60,7 @@ export async function launch(
     events,
     attach,
     ready() {
-      limit = 8000
+      cdp.timeout(8000)
     },
     async newCDPSession(page: { targetId: string }) {
       const other = await attach(page.targetId)
@@ -133,7 +85,7 @@ export async function launch(
     },
     async close() {
       const request = root('Browser.close')
-      closing = true
+      cdp.close()
       const timeout = setTimeout(() => child.kill(), 3000)
       try {
         await request.catch(() => {})

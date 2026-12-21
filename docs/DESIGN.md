@@ -2,6 +2,10 @@
 
 One Rust actor owns each browser's control state. Clients can disappear independently. The service accepts commands on a private agent socket and separate viewer and approval sockets. Driver code runs outside the actor. The CLI, MCP adapter and web viewer use Node. The TypeScript driver speaks CDP over inherited pipes to Chromium. It attaches a separate screencast session only while someone watches. One unacknowledged frame per viewer bounds visual backlog. Input is ordered. Normal browsing doesn't require a viewer.
 
+## Reach the browser
+
+The driver talks CDP through two layers. `transport.ts` moves whole messages and reports when the channel is gone. `pipeTransport` frames them with NUL bytes on the inherited pipes of a launched Chromium, and `webSocketTransport` carries text frames to a browser-level `ws:` or `wss:` URL, never naming that URL in an error because it can hold a bearer token. `connect()` turns either into a CDP client with numbered requests, per-request timeouts, at most 64 in flight and events by method name. Neither layer exits the process or stops a browser. `pipe.ts` owns a launched Chromium's lifetime: its flags, its exit, and ending Relay when the pipe is lost unexpectedly. A borrowed or cloud browser gets its own lifecycle over the same client.
+
 ## What transfers from other projects
 
 - [Rex program resume](https://www.superlogical.com/rex/docs/build/program-resume) distinguishes a resume description from permission to execute. Reconnect by session name and verify state before driving.
