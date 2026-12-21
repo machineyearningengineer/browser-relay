@@ -105,8 +105,7 @@ in `chrome/browser/webauthn/chrome_web_authentication_delegate_base.cc`:
   only adds an origin after the affiliation check has passed.
 
 So R10's "a machine policy on a personal Mac" holds only from Chrome 161.
-Relay `docs/PLAN.md` R10 should say "Chrome 161+" instead of "Chrome 136+"
-(this PR leaves PLAN.md alone; it is the doc only).
+Relay `docs/PLAN.md` R10 now says so.
 
 ### What the passing runs showed
 
