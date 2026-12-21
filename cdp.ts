@@ -277,6 +277,14 @@ async function documentCheck(
     final,
   }
 }
+// A frame can hang without the page hanging, so waits on frames are short.
+function within<T>(ms: number, work: Promise<T>) {
+  let timer: NodeJS.Timeout
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Error('Frame did not answer')), ms)
+  })
+  return Promise.race([work, late]).finally(() => clearTimeout(timer))
+}
 // A document on show: the page itself, or a frame with the element that holds it.
 // Node ids belong to the frame's own session; input always goes to the page's.
 type Frame = {
@@ -310,12 +318,19 @@ async function frames(top: Send, session: string) {
   }
   async function visit(send: Send, session: string, owner?: Frame['owner']) {
     await local(send, (await send('Page.getFrameTree')).frameTree, owner)
-    for (const [id, r] of [...remote])
-      if (r.parent === session)
-        await r.ready
-          .then(() => hold(send, id, r.holder))
-          .then((o) => visit(browser.session(r.session), r.session, o))
-          .catch(() => {})
+    const held = [...remote].filter(([, r]) => r.parent === session)
+    // Side by side, so many hung frames cost one wait. Few enough at a time to
+    // stay under the limit on requests in flight.
+    while (held.length)
+      await Promise.all(
+        held.splice(0, 16).map(async ([id, r]) => {
+          const inner = browser.session(r.session)
+          await within(1500, r.ready)
+          const owner = await hold(send, id, r.holder)
+          await within(1500, inner('Page.getFrameTree'))
+          await visit(inner, r.session, owner)
+        }).map((work) => work.catch(() => {})),
+      )
   }
   await visit(top, session)
   return [...found.values()]
@@ -329,7 +344,7 @@ async function* trees(send: Send) {
       frameId: frame.id,
     })
     const { nodes } = await (frame.owner
-      ? read.catch(() => ({ nodes: [] }))
+      ? within(3000, read).catch(() => ({ nodes: [] }))
       : read)
     const shown = new Set(
       nodes.filter((n) => !n.ignored).map((n) => n.backendDOMNodeId),
@@ -416,6 +431,11 @@ async function inspect(send: Send, offset = 0) {
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
 class Refused extends Error {}
+// For steps that only look or scroll: if one fails, nothing has been sent.
+const before = <T>(step: Promise<T>, message = 'Inspect again') =>
+  step.catch((e) => {
+    throw e instanceof Refused ? e : new Refused(message)
+  })
 async function target(send: Send, selector: string) {
   if (selector.startsWith('@')) {
     const ref = refs.get(selector)
@@ -466,14 +486,13 @@ const HIT = `function (px, py, w, h0) {
     x = r.left + kx * (this.clientLeft + l + px / w * (this.clientWidth - l - n(s.paddingRight)))
     y = r.top + ky * (this.clientTop + t + py / h0 * (this.clientHeight - t - n(s.paddingBottom)))
   }
-  let h = document.elementFromPoint(x, y)
-  while (h && h.shadowRoot) {
-    const d = h.shadowRoot.elementFromPoint(x, y)
-    if (!d || d === h) break
-    h = d
+  // On top in its own tree, then each shadow host on top in the tree around it.
+  for (let t = this; t; t = t.getRootNode().host) {
+    let h = t.getRootNode().elementFromPoint(x, y)
+    while (h && h !== t) h = h.parentNode
+    if (!h) return null
   }
-  for (let n = h; n; n = n.parentNode || n.host) if (n === this) return [x, y, innerWidth, innerHeight]
-  return null
+  return [x, y, innerWidth, innerHeight]
 }`
 async function onNode<T>(
   send: Send,
@@ -508,12 +527,52 @@ const editable = (send: Send, backendNodeId: number) =>
     return this.isConnected&&this.isContentEditable&&this.getAttribute('aria-disabled')!=='true'&&this.getClientRects().length>0
   }`,
   )
+async function enter(
+  send: Send,
+  backendNodeId: number,
+  text: string,
+  framed: boolean,
+) {
+  // Rich editors split typed newlines unpredictably; they all handle a paste.
+  const pasted =
+    text.includes('\n') &&
+    (await onNode<boolean>(
+      send,
+      backendNodeId,
+      `function(text){
+    const data=new DataTransfer()
+    data.setData('text/plain',text)
+    const event=new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})
+    ;(document.activeElement||this).dispatchEvent(event)
+    return event.defaultPrevented
+  }`,
+      [text],
+    ))
+  // Typed input goes to whichever frame has focus when it arrives. In a frame,
+  // check and insert in one step, so another frame cannot take it in between.
+  if (!pasted && framed) {
+    const done = await onNode<boolean>(
+      send,
+      backendNodeId,
+      `function(text){
+    const active=document.activeElement,at=getSelection().anchorNode
+    return !!active&&(active===this||this.contains(active))&&this.contains(at)&&document.execCommand('insertText',false,text)
+  }`,
+      [text],
+    )
+    if (!done) throw Error('Fill failed')
+  } else if (!pasted) await send('Input.insertText', { text })
+  return onNode<string>(
+    send,
+    backendNodeId,
+    `function(){return this.innerText}`,
+  )
+}
 async function fillEditor(
   send: Send,
   backendNodeId: number,
   text: string,
-  input: Send,
-  frame?: Frame,
+  framed: boolean,
 ) {
   // Focus and select the editor's own contents so typing replaces only this field.
   const ready = await onNode<boolean>(
@@ -531,36 +590,11 @@ async function fillEditor(
     return true
   }`,
   )
-  // Typed text goes to the focused frame, so every holder must have focus too.
-  let focused = ready
-  for (let o = frame?.owner; focused && o; o = o.frame.owner)
-    focused = await onNode<boolean>(
-      o.frame.send,
-      o.node,
-      'function(){return this.getRootNode().activeElement===this}',
-    )
-  if (!focused) throw new Refused('Editor did not take focus')
-  // Rich editors split typed newlines unpredictably; they all handle a paste.
-  const pasted =
-    text.includes('\n') &&
-    (await onNode<boolean>(
-      send,
-      backendNodeId,
-      `function(text){
-    const data=new DataTransfer()
-    data.setData('text/plain',text)
-    const event=new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})
-    ;(document.activeElement||this).dispatchEvent(event)
-    return event.defaultPrevented
-  }`,
-      [text],
-    ))
-  if (!pasted) await input('Input.insertText', { text })
-  const typed = await onNode<string>(
-    send,
-    backendNodeId,
-    `function(){return this.innerText}`,
-  )
+  if (!ready) throw new Refused('Editor did not take focus')
+  // From here text may have arrived, so no failure can claim that it did not.
+  const typed = await enter(send, backendNodeId, text, framed).catch(() => {
+    throw Error('Fill failed')
+  })
   const plain = (s: string) =>
     s
       .replace(/[\u200b\ufeff]/g, '')
@@ -581,7 +615,9 @@ const WATCH = `function () {
 }`
 const SEEN = `function () {
   const t = this.t, d = t.ownerDocument, a = d.activeElement
-  const moved = a !== this.f && !t.contains(a) && !(a && a.contains(t))
+  let own = t.contains(a)
+  for (let n = t; a && n && !own; n = n.getRootNode().host) own = a.contains(n)
+  const moved = a !== this.f && !own
   return this.n > 0 || moved || d.location.href !== this.u || !t.isConnected ||
     t.checked !== this.c || t.value !== this.v || t.open !== this.o
 }`
@@ -660,10 +696,11 @@ async function locate(send: Send, backendNodeId: number, frame: Frame) {
 async function settle(send: Send, backendNodeId: number, frame: Frame) {
   let last: { x: number; y: number } | undefined
   let problem = new Refused('Its frame is still moving')
-  for (let i = 0; i < 12; i++) {
+  const end = Date.now() + 2000
+  for (let i = 0; i < 12 && Date.now() < end; i++) {
     if (i) await new Promise((resolve) => setTimeout(resolve, 50))
     try {
-      const at = await locate(send, backendNodeId, frame)
+      const at = await within(1000, locate(send, backendNodeId, frame))
       if (at.x === last?.x && at.y === last.y) return at
       last = at
     } catch (e) {
@@ -688,21 +725,16 @@ async function click(
     const { x, y } = await settle(send, backendNodeId, frame)
     return point(input, x, y)
   }
-  const box = await send('DOM.getBoxModel', { backendNodeId }).catch(() => {
-    throw new Refused('Not visible')
-  })
-  const q = box.model.content
-  const x = Math.floor((q[0] + q[4]) / 2),
-    y = Math.floor((q[1] + q[5]) / 2)
-  // Hit-test in the page's own viewport, the space input lands in.
-  // A label or icon inside a button is a valid hit. An overlapping sibling isn't.
-  const hit = await onNode<unknown>(send, backendNodeId, HIT).catch((e) => {
-    throw e instanceof Refused
-      ? e
-      : new Refused('Could not check what is under it')
-  })
+  await before(send('DOM.getBoxModel', { backendNodeId }), 'Not visible')
+  // Hit-test in the page's own viewport, the space input lands in, and click the
+  // very point tested. A label or icon inside a button is a valid hit. An
+  // overlapping sibling isn't.
+  const hit = await before(
+    onNode<number[] | null>(send, backendNodeId, HIT),
+    'Could not check what is under it',
+  )
   if (!hit) throw new Refused('Covered by another element; close it or scroll')
-  await point(input, x, y)
+  await point(input, hit[0], hit[1])
 }
 async function fillField(
   send: Send,
@@ -993,21 +1025,26 @@ async function operate(a: DriverAction, human: boolean) {
     await own('DOM.setFileInputFiles', { backendNodeId, files: [path] })
     return
   }
-  await own('DOM.scrollIntoViewIfNeeded', { backendNodeId })
+  await before(
+    own('DOM.scrollIntoViewIfNeeded', { backendNodeId }),
+    'Not visible',
+  )
   if (a.op === 'fill' || a.op === 'select') {
-    const { node } = await own('DOM.describeNode', { backendNodeId })
+    const { node } = await before(
+      own('DOM.describeNode', { backendNodeId }),
+    )
     const rich =
       a.op === 'fill' && !['INPUT', 'TEXTAREA'].includes(node.nodeName)
     if (a.op === 'select' && node.nodeName !== 'SELECT')
       throw new Refused('Expected a select')
     if (rich) {
-      if (await editable(own, backendNodeId))
-        return fillEditor(own, backendNodeId, a.text, send, frame)
-      if (!(await clickToEdit(own, backendNodeId)))
+      if (await before(editable(own, backendNodeId)))
+        return fillEditor(own, backendNodeId, a.text, !!frame)
+      if (!(await before(clickToEdit(own, backendNodeId))))
         throw new Refused('Expected a text field')
       // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
       // After the click, input has reached the page: any failure is uncertain.
-      const focused = await focusedField(own, backendNodeId)
+      const focused = await before(focusedField(own, backendNodeId))
       await click(own, backendNodeId, send, frame)
       try {
         const field = await focused()
@@ -1017,7 +1054,7 @@ async function operate(a: DriverAction, human: boolean) {
         })
         return ['INPUT', 'TEXTAREA'].includes(f.nodeName)
           ? await fillField(own, field, { op: 'fill', text: a.text })
-          : await fillEditor(own, field, a.text, send, frame)
+          : await fillEditor(own, field, a.text, !!frame)
       } catch {
         throw Error('Fill failed')
       }

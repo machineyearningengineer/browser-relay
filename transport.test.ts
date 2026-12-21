@@ -323,3 +323,19 @@ for (const [kind, make] of Object.entries(kinds)) {
     fake.transport.close()
   })
 }
+
+test('requests to a detached session fail at once', { timeout: 5000 }, async () => {
+  const { transport, replies } = fakePipe()
+  const cdp = connect(transport, () => {})
+  const gone = cdp.session('A')('Page.enable')
+  const kept = cdp.session('B')('Page.enable')
+  replies.write(
+    JSON.stringify({
+      method: 'Target.detachedFromTarget',
+      params: { sessionId: 'A' },
+    }) + '\0',
+  )
+  await assert.rejects(gone, /detached/)
+  replies.write(JSON.stringify({ id: 2, sessionId: 'B', result: {} }) + '\0')
+  await kept
+})

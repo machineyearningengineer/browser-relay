@@ -51,6 +51,15 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/scaled': `<title>Top</title>${report}<iframe ${style.replace('border', 'transform-origin:0 0;transform:scale(.5);border')} src="${other}/inner"></iframe>`,
       '/turned': `<title>Top</title>${report}<iframe ${style.replace('border', 'margin:200px;transform:rotate(30deg);border')} src="${other}/inner"></iframe>`,
       '/covered': `<title>Top</title>${report}<iframe ${style} src="${url.search ? other : ''}/inner"></iframe><div id=cover style="position:fixed;inset:0;background:white"></div>`,
+      // The page takes focus back from the frame as soon as the editor has it.
+      '/thief': `<title>Top</title><input id=mine aria-label=Mine><iframe ${style} src=/victim></iframe>`,
+      '/victim': `<div contenteditable role=textbox aria-label=Note style="height:20px" onfocus="setTimeout(()=>parent.mine.focus(),${url.searchParams.get('ms') ?? 0})"></div>`,
+      '/gone': `<title>Top</title><iframe id=f ${style} src="${other}/goes"></iframe><script>onmessage=()=>f.remove()</script>`,
+      '/goes': `${report}<div contenteditable role=textbox aria-label=Note style="height:20px" oninput="say('typed');parent.postMessage(1,'*')"></div>`,
+      '/hung': `<title>Top</title>${report}<button id=top>Page</button>${`<iframe ${style} src="${other}/busy"></iframe>`.repeat(3)}`,
+      '/busy': `<button>Stuck</button><script>onload=()=>setTimeout(()=>{for(;;);},300)</script>`,
+      '/shadow': `<title>Top</title>${report}<div id=open></div><div id=closed></div><script>for(const mode of ['open','closed']){document.getElementById(mode).attachShadow({mode}).innerHTML='<iframe ${style} src="${other}/inner?'+mode+'"></iframe>'}</script>`,
+      '/tabs': `<title>Top</title><a target=_blank href=/next>Other</a><iframe ${style} src="${other}/inner"></iframe>`,
       '/hidden': `<title>Top</title><iframe style="display:none" src=/inner></iframe><p>Shown</p>`,
       '/leaves': `<title>Top</title>${report}<iframe ${style} src="${url.search ? other : ''}/form"></iframe>`,
       '/form': `<title>Form</title>${report}<button id=go>Go</button><input aria-label=Name onchange="location='/next'">`,
@@ -201,9 +210,66 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     await see(/Told/)
   })
 
+  await t.test('text never reaches a field that was not named', async () => {
+    for (const ms of [0, 4, 8, 12, 16]) {
+      await open('/thief')
+      await see(/textbox "Note"/)
+      // Whether or not the fill succeeds, the page's own field stays empty.
+      await on('fill', 'textbox "Note"', { text: 'Secret' + ms }).catch(() => {})
+      const s = await a.inspect()
+      assert.doesNotMatch(s.tree!, /"Mine" "Secret/)
+    }
+  })
+
+  await t.test('text that arrived is never called refused', async () => {
+    await open('/gone')
+    await assert.rejects(
+      on('fill', 'textbox "Note"', { text: 'x' }),
+      (e: Error) => !/Refused|Nothing reached/.test(e.message),
+    )
+    await heard('typed')
+  })
+
+  await t.test('frames in shadow roots, open or closed', async () => {
+    await open('/shadow')
+    const { tree } = await see(/Dead[^]*Dead/)
+    assert.equal(tree!.match(/button "Go"/g)!.length, 2)
+    for (const index of [0, 1]) {
+      const s = await a.inspect()
+      const all = [...s.tree!.matchAll(/(@e\d+) button "Dead"/g)]
+      const done = await a.act(s, 'click', { selector: all[index][1] })
+      assert.equal(done.effect, 'none')
+      await heard('Inner:dead')
+    }
+  })
+
   await t.test('hidden frames stay out', async () => {
     await open('/hidden')
     const s = await see(/Shown/)
     assert.ok(!s.tree!.includes('Inner'), s.tree)
+  })
+  await t.test('frames are found again after changing tabs', async () => {
+    await open('/tabs')
+    await on('click', 'link "Other"').catch(() => {})
+    for (let i = 0; i < 40 && (await a.inspect()).tabs!.length < 2; i++)
+      await wait(50)
+    for (const index of [1, 0]) await a.act(await a.inspect(), 'tab', { index })
+    said.length = 0
+    await on('click', 'button "Go"')
+    await heard('Inner:go')
+    await a.act(await a.inspect(), 'close', { index: 1 })
+    await on('click', 'button "Dead"')
+    await heard('Inner:dead')
+  })
+
+  // Last, because the hung process never recovers.
+  await t.test('hung frames do not hold up the page', async () => {
+    await open('/hung')
+    await wait(1500)
+    const start = Date.now()
+    const s = await a.inspect()
+    assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`)
+    await a.act(s, 'click', { selector: ref(s.tree!, 'button "Page"') })
+    await heard('Top:top')
   })
 })

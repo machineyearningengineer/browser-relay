@@ -177,6 +177,7 @@ type Reply = {
   resolve: (value: unknown) => void
   reject: (err: Error) => void
   timer: NodeJS.Timeout
+  sessionId?: string
 }
 
 // A CDP client over any Transport. session(id) returns a typed send bound to a
@@ -206,6 +207,14 @@ export function connect(transport: Transport, onLost: () => void) {
   transport.onMessage((message) => {
     const packet = JSON.parse(message)
     if (!packet.id) {
+      // A detached session never replies, so fail its requests now.
+      if (packet.method === 'Target.detachedFromTarget')
+        for (const [id, entry] of pending)
+          if (entry.sessionId === packet.params.sessionId) {
+            pending.delete(id)
+            clearTimeout(entry.timer)
+            entry.reject(Error('Target detached'))
+          }
       events.emit(packet.method, packet.params, packet.sessionId)
       return
     }
@@ -233,6 +242,7 @@ export function connect(transport: Transport, onLost: () => void) {
           resolve: (value) => resolve(value as Commands[M]['returnType']),
           reject,
           timer,
+          sessionId,
         })
         transport.send(JSON.stringify({ id, sessionId, method, params }))
       })

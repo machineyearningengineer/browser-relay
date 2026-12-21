@@ -20,7 +20,9 @@ const page =
   '<button onclick="document.title=\'far\'">Far</button>' +
   '<div style="height:1500px"></div>' +
   '<div style="position:relative"><button onclick="document.title=\'covered\'">Hidden</button><div style="position:absolute;inset:0;background:white"></div></div>' +
-  '<div style="height:1500px"></div>'
+  '<div style="height:1500px"></div>' +
+  // Its middle is clear, but the middle of its content is under something else.
+  '<div style="position:relative;width:600px"><button style="width:600px;padding-left:400px" onclick="document.title=\'padded\'">Padded</button><div onclick="document.title=\'wrong\'" style="position:absolute;left:400px;right:0;top:0;bottom:0"></div></div>'
 
 test('clicks after scrolling land; a covered button is refused', { timeout: 30000 }, async (t) => {
   const home = mkdtempSync('/tmp/br-click-'),
@@ -61,6 +63,9 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   assert.equal((await click('Slow')).effect, undefined)
   await click('Up')
   assert.equal(await title(), 'up')
+  await click('Padded')
+  assert.equal(await title(), 'padded')
+  await click('Up')
   await assert.rejects(click('Hidden'), /Refused before acting: Covered/)
   assert.equal(await title(), 'up')
 })
