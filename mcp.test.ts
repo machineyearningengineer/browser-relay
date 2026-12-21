@@ -24,6 +24,10 @@ const examples: Record<string, [string, object]> = {
   press_key: ['key', { key: 'Tab' }],
   type_text: ['text', { text: 'Ada' }],
   fill_form: ['fill', { fields }],
+  fill_password: [
+    'password',
+    { selector: '#pw', account: 'ada@example.test', new: true, length: 16 },
+  ],
   upload_file: ['upload', { selector: 'input', file: 'sample.txt' }],
   hand_off: ['handoff', { purpose: 'question', wait: false }],
   run_workflow: ['inspect', { source: 'return browser("inspect")' }],
@@ -62,6 +66,7 @@ const operations = [
   'fill',
   'upload',
   'select',
+  'password',
 ]
 function valid(name: string) {
   const [, extra] = examples[name]
@@ -84,6 +89,7 @@ const interact = [
   'press_key',
   'type_text',
   'fill_form',
+  'fill_password',
   'upload_file',
 ]
 const all = Object.keys(examples)
@@ -198,7 +204,8 @@ test(
         for (const name of all.filter((n) => !names.includes(n))) {
           assert.ok(!instructions.includes(name))
           await reject(name, valid(name), /Unknown tool/)
-          await reject(legacy[name], valid(name), /Unknown tool/)
+          if (legacy[name])
+            await reject(legacy[name], valid(name), /Unknown tool/)
         }
         for (const {
           name,
@@ -222,6 +229,7 @@ test(
               'type_text',
               'press_key',
               'fill_form',
+              'fill_password',
               'upload_file',
               'run_workflow',
             ].includes(name),
@@ -294,7 +302,9 @@ test(
             assert.deepEqual(sent, { ...args, epoch: 'e' })
           if (name === 'capture_screenshot')
             assert.equal(r.content[1].type, 'image')
-          // Accepted under its old name too, with the same arguments, but never listed.
+          // Accepted under its old name too, with the same arguments, but never
+          // listed. Tools added since the rename have no old name.
+          if (!legacy[name]) continue
           assert.ok(!names.includes(legacy[name]))
           const again = calls.length
           const old = await call(legacy[name], args)
@@ -556,7 +566,7 @@ test(
         .end(
           req.url === '/labels'
             ? '<title>Failed</title><p>Failed</p><ul aria-label="Sold out"><li>Sold out</li><li>In stock</li></ul><section aria-label="Done"><div>Status: <b>Done</b></div></section><button><span>Pay</span></button>'
-            : req.url === '/dense' ? `<table>${rows}</table>` : '<input id="name"><input type=file><button>OK</button><a target=_blank href="/other">Open</a>',
+            : req.url === '/dense' ? `<table>${rows}</table>` : '<input id="name"><form><input id="pw" type=password aria-label="Password"></form><input type=file><button>OK</button><a target=_blank href="/other">Open</a>',
         ),
     ).listen(0, '127.0.0.1')
     let cleanup: (() => Promise<void>) | undefined
@@ -572,6 +582,10 @@ test(
     const url =
       'http://127.0.0.1:' +
       (site.address() as import('node:net').AddressInfo).port
+    // The password store's key, as the service manager would provide it.
+    mkdirSync(home + '/creds')
+    writeFileSync(home + '/creds/browser-relay-passwords', 'k'.repeat(32))
+    process.env.CREDENTIALS_DIRECTORY = home + '/creds'
     const stop = await serve(dir, { uploads })
     const proc = spawn(process.execPath, ['cli.js', 'mcp'], {
       env: { ...process.env, HOME: home, BROWSER_RELAY_MCP_TOOLS: undefined },
@@ -609,6 +623,13 @@ test(
     await act('open_url', { url })
     await use('capture_screenshot', { epoch: state.epoch })
     await act('fill_form', { fields: [{ selector: '#name', text: 'Ada' }] })
+    await act('fill_password')
+    assert.deepEqual(state.password, {
+      origin: url,
+      account: 'ada@example.test',
+      created: true,
+      filled: 1,
+    })
     await act('click_element', { selector: '#name' })
     await act('type_text')
     await act('press_key')

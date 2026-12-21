@@ -1,0 +1,386 @@
+// #33: an agent signs up with a generated password and later signs in with it,
+// and the value never reaches the agent, its tool arguments, logs, argv, the
+// environment, screenshots or accessibility snapshots.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { chrome } from './probes.js'
+
+const EMAIL = 'ada@example.test'
+// The synthetic site: sign up with a password and a confirm field, sign in,
+// and a "show password" toggle that turns the field into plain text.
+function site() {
+  const accounts = new Map<string, string>()
+  const received: string[] = []
+  const page = (body: string) =>
+    `<!doctype html><title>Synthetic</title><style>body{font:16px sans-serif}input{display:block;margin:8px}</style>${body}`
+  const server = createServer(async (req, res) => {
+    const html = (body: string) =>
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end(page(body))
+    if (req.method === 'POST') {
+      let raw = ''
+      for await (const chunk of req) raw += chunk
+      const form = new URLSearchParams(raw)
+      const email = form.get('email') ?? ''
+      const password = form.get('password') ?? ''
+      if (password) received.push(password)
+      if (req.url === '/signup') {
+        if (!password) return html('<p>Missing password</p>')
+        if (password !== form.get('confirm'))
+          return html('<p>Passwords differ</p>')
+        accounts.set(email, password)
+        return html('<p>Account created</p>')
+      }
+      return html(
+        accounts.get(email) === password && password
+          ? '<p>Signed in</p>'
+          : '<p>Wrong password</p>',
+      )
+    }
+    if (req.url === '/signup')
+      return html(`<form method=post action=/signup>
+        <input name=email aria-label=Email>
+        <input id=pw name=password type=password aria-label=Password>
+        <input id=confirm name=confirm type=password aria-label="Confirm password">
+        <button type=button id=show onclick="for(const f of document.querySelectorAll('[type=password],[data-shown]')){f.dataset.shown=1;f.type=f.type==='password'?'text':'password'}">Show password</button>
+        <button>Create account</button></form>`)
+    if (req.url === '/login')
+      return html(`<form method=post action=/login>
+        <input name=email aria-label=Email>
+        <input id=pw name=password type=password aria-label=Password>
+        <button>Sign in</button></form>`)
+    res.writeHead(404).end()
+  }).listen(0, '127.0.0.1')
+  return { server, accounts, received }
+}
+
+// Every distinct argv and environment of this user's processes, sampled while
+// the test runs. Linux only (CI); elsewhere it records nothing.
+function processes() {
+  const seen = new Set<string>()
+  const sample = () => {
+    if (!existsSync('/proc/self/cmdline')) return
+    for (const pid of readdirSync('/proc')) {
+      if (!/^\d+$/.test(pid)) continue
+      for (const file of ['cmdline', 'environ'])
+        try {
+          seen.add(readFileSync(`/proc/${pid}/${file}`, 'latin1'))
+        } catch {}
+    }
+  }
+  const timer = setInterval(sample, 5)
+  return {
+    seen,
+    stop() {
+      clearInterval(timer)
+      sample()
+    },
+  }
+}
+
+function files(dir: string, skip: string[]): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name)
+    if (skip.includes(name)) return []
+    const s = statSync(path)
+    if (s.isDirectory()) return files(path, skip)
+    return s.isFile() ? [readFileSync(path, 'latin1')] : []
+  })
+}
+
+async function relay(
+  home: string,
+  env: NodeJS.ProcessEnv,
+  after: (fn: () => Promise<void>) => void,
+) {
+  const dir = join(home, '.browser-relay', 'default')
+  mkdirSync(dir, { recursive: true })
+  const logs: string[] = []
+  const service = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { serve } from './relay.js'
+      const stop = await serve(${JSON.stringify(dir)}, { executablePath: ${JSON.stringify(chrome)} })
+      console.log('ready')
+      process.stdin.on('end', async () => { await stop(); process.exit(0) })
+      process.stdin.resume()`,
+    ],
+    { env: { ...env, HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] },
+  )
+  after(async () => {
+    if (service.exitCode === null) {
+      service.stdin.end()
+      await once(service, 'close')
+    }
+  })
+  service.stdout.on('data', (d) => logs.push(String(d)))
+  service.stderr.on('data', (d) => logs.push(String(d)))
+  for (let i = 0; i < 300 && !logs.join('').includes('ready'); i++) {
+    if (service.exitCode !== null) throw Error(logs.join(''))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  const proc = spawn(process.execPath, ['cli.js', 'mcp'], {
+    env: { ...env, HOME: home },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  after(async () => {
+    proc.stdin.end()
+    if (proc.exitCode === null) await once(proc, 'close')
+  })
+  proc.stderr.on('data', (d) => logs.push(String(d)))
+  const transcript: string[] = []
+  const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]()
+  let id = 0
+  async function rpc(method: string, params = {}) {
+    const line = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params })
+    transcript.push(line)
+    proc.stdin.write(line + '\n')
+    const reply = (await lines.next()).value!
+    transcript.push(reply)
+    return JSON.parse(reply).result
+  }
+  await rpc('initialize')
+  let state: any
+  // A tool call; actions carry the epoch and the latest ticket. A refusal
+  // needs a fresh inspect_page before the next action.
+  async function tool(name: string, args: object = {}, fails = false) {
+    if (!['get_status', 'inspect_page'].includes(name))
+      args = {
+        ...args,
+        epoch: state.epoch,
+        ...(name === 'capture_screenshot' ? {} : { ticket: state.last.next }),
+      }
+    const result = await rpc('tools/call', { name, arguments: args })
+    assert.equal(!!result.isError, fails, name + ' ' + result.content[0].text)
+    if (!fails) state = JSON.parse(result.content[0].text)
+    return result
+  }
+  const ref = (name: string) =>
+    state.tree.match(new RegExp(`(@e\\d+) \\w+ "${name}"`))[1]
+  return { tool, ref, transcript, logs, state: () => state, dir }
+}
+
+test(
+  'an agent signs up and signs in with a password it never sees',
+  { timeout: 120000 },
+  async (t) => {
+    const home = mkdtempSync('/tmp/br-password-')
+    const creds = join(home, 'creds')
+    mkdirSync(creds)
+    // The key the service manager hands the service ($CREDENTIALS_DIRECTORY).
+    writeFileSync(join(creds, 'browser-relay-passwords'), 'k'.repeat(32), {
+      mode: 0o600,
+    })
+    const web = site()
+    await once(web.server, 'listening')
+    const port = (web.server.address() as import('node:net').AddressInfo).port
+    const origin = `http://127.0.0.1:${port}`
+    const watch = processes()
+    const cleanups: (() => Promise<void>)[] = []
+    t.after(async () => {
+      for (const fn of cleanups.reverse()) await fn()
+      watch.stop()
+      web.server.close()
+      rmSync(home, { recursive: true, force: true })
+    })
+    const r = await relay(
+      home,
+      { ...process.env, CREDENTIALS_DIRECTORY: creds },
+      (fn) => cleanups.push(fn),
+    )
+    const { tool, ref } = r
+    const screens: string[] = []
+    const shot = async () => {
+      const result = await tool('capture_screenshot')
+      screens.push(result.content[1].data)
+      return result.content[1].data as string
+    }
+    const blur = () => tool('click_point', { x: 1200, y: 760 })
+
+    await tool('inspect_page')
+    await tool('open_url', { url: origin + '/signup' })
+    await tool('inspect_page')
+    // A screenshot of the form holding a known value of the same length, for
+    // comparison with the generated one below.
+    const dummy = 'x'.repeat(20)
+    await tool('fill_form', {
+      fields: [
+        { selector: ref('Email'), text: EMAIL },
+        { selector: ref('Password'), text: dummy },
+        { selector: ref('Confirm password'), text: dummy },
+      ],
+    })
+    await blur()
+    const known = await shot()
+    await tool('inspect_page')
+    await tool('fill_form', {
+      fields: [
+        { selector: ref('Password'), text: '' },
+        { selector: ref('Confirm password'), text: '' },
+      ],
+    })
+
+    // Only a password field takes one.
+    await tool('inspect_page')
+    await tool(
+      'fill_password',
+      { selector: ref('Email'), account: EMAIL, new: true },
+      true,
+    )
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: EMAIL,
+      new: true,
+    })
+    assert.deepEqual(r.state().password, {
+      origin,
+      account: EMAIL,
+      created: true,
+      filled: 2,
+    })
+    // A second new password for the same account never replaces the first.
+    await tool('inspect_page')
+    await tool(
+      'fill_password',
+      { selector: ref('Password'), account: EMAIL, new: true },
+      true,
+    )
+    await tool('inspect_page')
+    await blur()
+    // Bullets of the same length: the screenshot carries nothing of the value.
+    assert.equal(await shot(), known)
+    await tool('inspect_page')
+    const masked = r.state().tree as string
+    // The page's own toggle shows it as text: the tree masks it and a
+    // screenshot is refused.
+    await tool('click_element', { selector: '#show' })
+    await tool('inspect_page')
+    const shown = r.state().tree as string
+    assert.match(shown, /\[password\]/)
+    await tool('capture_screenshot', {}, true)
+    await tool('inspect_page')
+    await tool('click_element', { selector: '#show' })
+    await tool('inspect_page')
+    await tool('click_element', { selector: ref('Create account') })
+    await tool('inspect_page')
+    assert.match(r.state().tree, /Account created/)
+    const secret = web.accounts.get(EMAIL)!
+    assert.equal(secret.length, 20)
+    assert.match(secret, /[a-z]/)
+    assert.match(secret, /[A-Z]/)
+    assert.match(secret, /[0-9]/)
+    assert.match(secret, /[-_.!@#%+=]/)
+
+    // Later: sign in with the saved password.
+    await tool('open_url', { url: origin + '/login' })
+    await tool('inspect_page')
+    await tool('fill_form', { fields: [{ selector: ref('Email'), text: EMAIL }] })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: EMAIL,
+      new: false,
+    })
+    assert.deepEqual(r.state().password, {
+      origin,
+      account: EMAIL,
+      created: false,
+      filled: 1,
+    })
+    await tool('inspect_page')
+    await tool('click_element', { selector: ref('Sign in') })
+    await tool('inspect_page')
+    assert.match(r.state().tree, /Signed in/)
+
+    // Another origin (same server, another name) has no saved password.
+    await tool('open_url', { url: `http://localhost:${port}/login` })
+    await tool('inspect_page')
+    const other = await tool(
+      'fill_password',
+      { selector: ref('Password'), account: EMAIL, new: false },
+      true,
+    )
+    assert.match(other.content[0].text, /No saved password/)
+    // An unknown account on the right origin has none either.
+    await tool('inspect_page')
+    await tool('open_url', { url: origin + '/login' })
+    await tool('inspect_page')
+    await tool(
+      'fill_password',
+      { selector: ref('Password'), account: 'eve@example.test', new: false },
+      true,
+    )
+
+    watch.stop()
+    const leaks = {
+      transcript: r.transcript.join('\n'),
+      logs: r.logs.join(''),
+      masked,
+      shown,
+      processes: [...watch.seen].join('\n'),
+      // Everything Relay keeps outside the browser profile.
+      session: files(r.dir, ['profile', 'native-profile']).join('\n'),
+    }
+    for (const [where, text] of Object.entries(leaks))
+      assert.ok(!text.includes(secret), 'The password appears in ' + where)
+    assert.ok(r.transcript.length > 40)
+    if (existsSync('/proc/self/cmdline')) assert.ok(watch.seen.size > 10)
+    assert.ok(existsSync(join(r.dir, 'passwords.enc')))
+    assert.equal(screens.length, 2)
+  },
+)
+
+test(
+  'without a reachable password store nothing is typed',
+  { timeout: 60000 },
+  async (t) => {
+    const home = mkdtempSync('/tmp/br-password-')
+    const web = site()
+    await once(web.server, 'listening')
+    const port = (web.server.address() as import('node:net').AddressInfo).port
+    const env = { ...process.env }
+    delete env.CREDENTIALS_DIRECTORY
+    const cleanups: (() => Promise<void>)[] = []
+    t.after(async () => {
+      for (const fn of cleanups.reverse()) await fn()
+      web.server.close()
+      rmSync(home, { recursive: true, force: true })
+    })
+    const r = await relay(home, env, (fn) => cleanups.push(fn))
+    const { tool, ref } = r
+    await tool('inspect_page')
+    await tool('open_url', { url: `http://127.0.0.1:${port}/signup` })
+    await tool('inspect_page')
+    await tool('fill_form', { fields: [{ selector: ref('Email'), text: EMAIL }] })
+    await tool('inspect_page')
+    const refused = await tool(
+      'fill_password',
+      { selector: ref('Password'), account: EMAIL, new: true },
+      true,
+    )
+    assert.match(refused.content[0].text, /No password store.*Nothing reached/)
+    // The form goes out with both password fields still empty.
+    await tool('inspect_page')
+    await tool('click_element', { selector: ref('Create account') })
+    await tool('inspect_page')
+    assert.match(r.state().tree, /Missing password/)
+    assert.deepEqual(web.received, [])
+  },
+)

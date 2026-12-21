@@ -261,6 +261,20 @@ export function catalog(
     ),
     tool(
       'interact',
+      'password',
+      'fill_password',
+      'Fill a password field with the saved password for this site and account. With new true, generate a strong one, fill the empty confirm field and save it first. You never see the value.',
+      {
+        selector,
+        account: string,
+        new: { type: 'boolean' },
+        length: { ...integer, minimum: 12 },
+      },
+      true,
+      'length',
+    ),
+    tool(
+      'interact',
       'upload',
       'upload_file',
       'Attach a reviewed file relative to the configured upload directory. Target a hidden file input with CSS input[type=file].',
@@ -321,6 +335,8 @@ export function catalog(
       'Call inspect_page before acting. Its @refs survive edits, keys and scrolling. Inspect again after a click, navigation, tab change or handback.',
     tools.some((t) => t.inputSchema.properties.ticket) &&
       'Pass epoch and the latest last.next as ticket. Never retry uncertain actions.',
+    has('fill_password') &&
+      'Use fill_password for every password; it never shows you the value.',
     has('hand_off') && 'Use hand_off for login.',
     has('hand_off') &&
       has('get_status') &&
@@ -347,7 +363,8 @@ export function content(
   data: Result & { filled?: number; truncated?: boolean; offset?: number },
   offset = 0,
 ) {
-  const { mode, identity, effect, purpose, busy, epoch, last, filled } = data
+  const { password, mode, identity, effect, purpose, busy, epoch, last, filled } =
+    data
   let { tabs, tree } = data
   const { truncated } = data
   let cut = false
@@ -357,6 +374,7 @@ export function content(
   const encode = (extra: object) =>
     JSON.stringify(
       {
+        password,
         mode,
         identity,
         effect,
