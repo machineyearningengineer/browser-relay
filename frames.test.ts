@@ -57,6 +57,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       // Keeps its own model from beforeinput, like many rich editors.
       '/model': `<title>Top</title><iframe ${style} src="${other}/modelled"></iframe>`,
       '/modelled': `${report}<div id=e contenteditable role=textbox aria-label=Note style="height:20px"></div><script>e.onbeforeinput=(v)=>{say('model '+v.data)}</script>`,
+      '/list': `<title>Top</title><iframe ${style} src=/item></iframe>`,
+      '/item': '<ul><li contenteditable role=textbox aria-label=Note>x</li></ul>',
       '/inside': `<title>Top</title><iframe ${style} src=/nest></iframe>`,
       '/nest': `<div contenteditable role=textbox aria-label=Note style="height:40px" onfocus="setTimeout(()=>(${url.search ? 'n' : 'm'}).focus())">x<input id=n aria-label=Inner></div><div id=m contenteditable role=textbox aria-label=Other style="height:20px"></div>`,
       '/gone': `<title>Top</title><iframe id=f ${style} src="${other}/goes"></iframe><script>onmessage=()=>f.remove()</script>`,
@@ -109,9 +111,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     assert.ok(found, `${what} not in\n${tree}`)
     return found[1]
   }
-  async function on(op: string, what: string, more: object = {}) {
+  async function on(op: string, what: string, more: object = {}, tries = 3) {
     const s = await see(new RegExp(what))
-    return a.act(s, op as 'click', { selector: ref(s.tree!, what), ...more } as { selector: string })
+    const args = { selector: ref(s.tree!, what), ...more }
+    return a.act(s, op, args).catch((e: Error) => {
+      // The frame finished loading while it was read. Look again, as told.
+      if (!/: Inspect again\. Nothing/.test(e.message) || !tries) throw e
+      return on(op, what, more, tries - 1)
+    }) as ReturnType<typeof a.act>
   }
   // The page tells the server about a click just after it lands.
   async function heard(message: string) {
@@ -234,6 +241,12 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
         const { tree } = await a.inspect()
         assert.doesNotMatch(tree!, /"(Inner|Other)" "Secret/, tree)
       }
+  })
+
+  await t.test('an editable list item is an editor', async () => {
+    await open('/list')
+    await on('fill', 'textbox "Note"', { text: 'Typed' })
+    await see(/textbox "Note" "Typed"/)
   })
 
   await t.test('editors in frames see beforeinput', async () => {

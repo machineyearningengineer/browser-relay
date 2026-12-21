@@ -672,9 +672,15 @@ async function exposed(send: Send) {
   const top = id
   const all = await frames(send, top)
   const read = new Set(all.map((f) => f.id))
-  const sessions = new Set([top, ...[...remote.values()].map((r) => r.session)])
-  for (const [key, r] of remote)
-    if (sessions.has(r.parent) && !read.has(key)) return true
+  // Only frames still held by this page: entries of a removed frame's own
+  // children, or of another tab, can outlive it and say nothing about this one.
+  const sessions = new Set([top])
+  for (const session of sessions)
+    for (const [key, r] of remote)
+      if (r.parent === session) {
+        if (!read.has(key)) return true
+        sessions.add(r.session)
+      }
   for (const frame of all) {
     const found = holdsSecret(frame)
     if (await (frame.owner ? within(3000, found).catch(() => true) : found))
@@ -710,7 +716,7 @@ const editable = (send: Send, backendNodeId: number) =>
   )
 // The editor itself has focus, not a sibling or a plain field nested inside it.
 const FOCUSED = `const active=document.activeElement
-    if(!active||!(active===this||this.contains(active))||'value' in active)return false`
+    if(!active||!(active===this||this.contains(active))||['INPUT','TEXTAREA','SELECT'].includes(active.tagName))return false`
 async function enter(
   send: Send,
   backendNodeId: number,
@@ -952,7 +958,8 @@ async function fillField(
    }`,
     [a.text],
   )
-  if (problem) throw new Refused(problem)
+  // It can quote the page's option labels, so mask it like the tree.
+  if (problem) throw new Refused(mask(problem))
   // Keep focus, selection and input on the same element. No caller-provided code.
   const done = await onNode<boolean>(
     send,
