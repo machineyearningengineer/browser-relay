@@ -135,6 +135,11 @@ class Probe {
   }
   async click(selector: string) {
     await this.waitForSelector(selector)
+    // As a person would: scroll it into view first, such as a button low in a dialog.
+    await this.evaluate(
+      (s) => document.querySelector(s)!.scrollIntoView({ block: 'nearest' }),
+      selector,
+    )
     const box = await rect(this, selector)
     await this.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
   }
