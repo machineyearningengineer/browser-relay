@@ -24,6 +24,8 @@ dist/layout.js
 dist/layout.d.ts
 dist/media.js
 dist/media.d.ts
+dist/passwords.js
+dist/passwords.d.ts
 dist/pipe.js
 dist/pipe.d.ts
 dist/protocol.js
