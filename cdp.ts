@@ -815,6 +815,10 @@ async function operate(a: DriverAction, human: boolean) {
 }
 emit({
   protocol: 1,
+  keys: [
+    ...Object.keys(virtual).filter((key) => agentKeys.test(key)),
+    ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
+  ],
   engine,
   operations: [
     'tab',

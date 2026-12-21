@@ -36,7 +36,7 @@ keys and OAuth for the same agent.
 - Viewer: tap to take control, control bar, keyboard passthrough, handback
   grants inspect only.
 - Approval and passkey handoff (`auth/`), `duplex --passkeys`, pinned-TLS
-  `share --direct/--listen`, `--ssh`, Luau `browser_run`, MCP, SDK.
+  `share --direct/--listen`, `--ssh`, Luau `run_workflow`, MCP, SDK.
 - Install: `npm run install-local` from a checkout (#17). It needs Node
   22.13+, Rust and a C++ compiler, keeps versioned installs with `previous`
   for rollback, and a supervised `serve` switches to a new version once idle
@@ -156,7 +156,7 @@ accessibility snapshots.
   Action lifecycle, replacing the single latest-action record; on restart,
   anything in `dispatching` becomes `unknown`.
 - Descriptor variants `action`, `observe`, `page` and `human` (SEAM C3).
-- A gated operation inside `browser_run` waits under the 120-second handoff
+- A gated operation inside `run_workflow` waits under the 120-second handoff
   timer, not the 15-second watchdog (`luau/src/main.rs:20`); calls, not
   only events, can be cancelled.
 - Three policy levels, the same as latch (SEAM C3, D7): `strict`, `default`
@@ -172,7 +172,7 @@ accessibility snapshots.
   handback (`src/main.rs`), receipts. Only a person raises the level, in the
   viewer or inbox.
 - Built-in consequence policy enforced in the host for every operation,
-  including each step of `browser_run`, forms, keys, uploads and redirects,
+  including each step of `run_workflow`, forms, keys, uploads and redirects,
   plus page-initiated navigations and requests through CDP's Fetch domain.
   Uncertain steps are `unknown` and become human steps. Defaults are SEAM
   C3's policy matrix, the same vectors latch runs, so behaviour does not
@@ -324,13 +324,13 @@ device from any other paired device. The hosted route stays unbuilt (D4).
      Most checks never show a puzzle to a browser that looks real.
   2. **Click.** Relay detects checkbox challenges (Turnstile, reCAPTCHA v2,
      hCaptcha) and clicks them with real input inside the challenge frame.
-  3. **Agent tries.** For a puzzle, `browser_status` reports the challenge
+  3. **Agent tries.** For a puzzle, `get_status` reports the challenge
      and Relay returns a screenshot cropped to it; the agent's own model
      picks tiles or drags with ordinary input. Two attempts, then step 4,
      so a looping agent cannot lock the account out. No keys, no third
      party; the cost is the agent's own tokens.
   4. **The person** takes over in the viewer (shipped: Take over, Return
-     control, `browser_handoff`), through the one inbox when latch is
+     control, `hand_off`), through the one inbox when latch is
      present.
   `strict` skips steps 2 and 3. Tests use the challenge providers'
   published test site keys and local fixtures. On cloud backends the provider's built-in

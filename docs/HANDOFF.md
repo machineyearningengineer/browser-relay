@@ -40,7 +40,7 @@ Stop share to revoke live access. Rotate by creating a new pair in fresh directo
 
 ## Dedicated approval client
 
-A participating site supplies a short-lived [device link](#optional-site-integration). For an approval-only connection, repeat the pairing above with a fresh directory named `demo-approval`. The agent inspects the page and waits with Luau `browser("handoff")`, MCP `browser_handoff` with `wait: true`, or SDK `handoff(snapshot, { wait: true })`.
+A participating site supplies a short-lived [device link](#optional-site-integration). For an approval-only connection, repeat the pairing above with a fresh directory named `demo-approval`. The agent inspects the page and waits with Luau `browser("handoff")`, MCP `hand_off` with `wait: true`, or SDK `handoff(snapshot, { wait: true })`.
 
 ```sh
 # Browser host

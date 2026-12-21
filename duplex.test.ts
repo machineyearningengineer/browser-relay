@@ -247,7 +247,7 @@ test(
       }
     }
     await call('initialize')
-    const status = () => call('tools/call', { name: 'browser_status', arguments: {} })
+    const status = () => call('tools/call', { name: 'get_status', arguments: {} })
     assert.match((await status()).content[0].text, /"identity":"mac"/)
 
     // The network drops: the tunnel dies, and the duplex cannot reach the host to clean up.

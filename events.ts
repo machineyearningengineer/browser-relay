@@ -88,7 +88,7 @@ export function eventChannel(out: (message: object) => void) {
         requested,
       })
     if (method === 'server/discover') {
-      const capabilities: Record<string, object> = { tools: {} }
+      const capabilities: Record<string, object> = { tools: { listChanged: true } }
       if (history)
         capabilities.extensions = { 'io.modelcontextprotocol/events': {} }
       return done({ ...cache, supportedVersions: supported, capabilities })

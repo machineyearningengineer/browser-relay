@@ -99,15 +99,15 @@ test(
     assert.equal(beat.method, 'notifications/events/heartbeat')
     assert.equal(beat.params.cursor, start.cursor)
     rpc.send(undefined, 'notifications/cancelled', { requestId: 4 })
-    rpc.send(5, 'tools/call', { name: 'browser_inspect', arguments: {} })
+    rpc.send(5, 'tools/call', { name: 'inspect_page', arguments: {} })
     const { epoch } = JSON.parse((await rpc.next()).result.content[0].text)
     rpc.send('invalid', 'tools/call', {
-      name: 'browser_handoff',
+      name: 'hand_off',
       arguments: { epoch, purpose: 'private text' },
     })
     assert.equal((await rpc.next()).result.isError, true)
     rpc.send(6, 'tools/call', {
-      name: 'browser_handoff',
+      name: 'hand_off',
       arguments: { epoch, wait: true, purpose: 'question' },
     }, { 'org.job-harness/acp-session': acpSession })
     const records: string[] = []
@@ -121,7 +121,7 @@ test(
       records.push(e.params.eventId)
     }
     await event('paused', 'handoff', { purpose: 'question' })
-    rpc.send(9, 'tools/call', { name: 'browser_status' })
+    rpc.send(9, 'tools/call', { name: 'get_status' })
     assert.equal(
       JSON.parse((await rpc.next()).result.content[0].text).purpose,
       'question',

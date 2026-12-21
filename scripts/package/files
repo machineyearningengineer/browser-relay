@@ -36,6 +36,8 @@ dist/transport.js
 dist/transport.d.ts
 dist/terminal.js
 dist/terminal.d.ts
+dist/tools.js
+dist/tools.d.ts
 dist/view.js
 dist/view.d.ts
 dist/viewer.js
