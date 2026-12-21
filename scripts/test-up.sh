@@ -79,6 +79,11 @@ cat "$unit"
 grep -q "^ExecStart=\"$home/.local/bin/browser-relay\" \"serve\"" "$unit" || fail "The unit does not run the stable command"
 ! grep -q 'versions/' "$unit" || fail "The unit names a versioned path"
 grep -q '"browser"' "$home/.cursor/mcp.json" || fail "Cursor was not set up"
+# #33: with no keyring, the service gets the key that seals generated passwords
+# from the service manager, and the key stays private to the user.
+grep -Eq '^LoadCredential(Encrypted)?=browser-relay-passwords:' "$unit" || fail "The unit loads no password key"
+key=$(ls "$home/.config/browser-relay/"default-passwords.*)
+[ "$(stat -c %a%U "$key")" = "600$user" ] || fail "The password key is not private"
 
 status=
 for _ in $(seq 60); do
@@ -92,6 +97,9 @@ case $status in *'"identity":"default"'*) ;; *)
     as systemctl --user show-environment | grep '^XDG_' || true
     fail "The service did not start" ;;
 esac
+pid=$(as systemctl --user show -p MainPID --value browser-relay-default.service)
+creds=$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^CREDENTIALS_DIRECTORY=//p')
+[ -n "$creds" ] && [ "$(stat -c %s "$creds/browser-relay-passwords")" = 32 ] || fail "The service has no password key"
 
 # Identity names never contain __: the duplex route joins its parts with it.
 if out=$(as browser-relay status --session a__b 2>&1); then fail "A name with __ was accepted"; fi

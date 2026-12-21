@@ -125,6 +125,84 @@ test('up installs and starts the unit once, then leaves a running service alone'
   }
 })
 
+test('up gives the Linux service a password key once, encrypted when systemd can', () => {
+  const ok = (_: string, args: string[]) => (args.includes('is-active') ? 3 : args[1] === 'get' ? 1 : 0)
+  // Without systemd-creds: a private key file, loaded as a plain credential.
+  const plain = fake('linux', ok)
+  try {
+    up(plain.host, 'default')
+    const key = join(plain.host.home, '.config', 'browser-relay', 'default-passwords.key')
+    assert.equal(statSync(key).mode & 0o777, 0o600)
+    assert.equal(statSync(dirname(key)).mode & 0o777, 0o700)
+    const bytes = readFileSync(key)
+    assert.equal(bytes.length, 32)
+    const unit = service(plain.host, 'default')
+    assert.match(unit.text, new RegExp(`^LoadCredential=browser-relay-passwords:${key}$`, 'm'))
+    // A second up never replaces it: that would lose every saved password.
+    up(plain.host, 'default')
+    assert.deepEqual(readFileSync(key), bytes)
+    down(plain.host, 'default')
+    assert.deepEqual(readFileSync(key), bytes)
+  } finally {
+    plain.cleanup()
+  }
+  // With systemd-creds that can encrypt for the user manager.
+  const inputs: string[] = []
+  const sealed = fake(
+    'linux',
+    (command, args) => {
+      if (command !== 'systemd-creds') return ok(command, args)
+      inputs.push(args[3])
+      assert.deepEqual(args.slice(0, 3), ['--user', 'encrypt', '--name=browser-relay-passwords'])
+      assert.equal(readFileSync(args[3]).length, 32)
+      writeFileSync(args[4], 'sealed')
+      return 0
+    },
+    ['systemctl', 'claude', 'systemd-creds'],
+  )
+  try {
+    sealed.host.env.XDG_RUNTIME_DIR = join(sealed.host.home, 'run')
+    mkdirSync(sealed.host.env.XDG_RUNTIME_DIR, { mode: 0o700 })
+    up(sealed.host, 'default')
+    const dir = join(sealed.host.home, '.config', 'browser-relay')
+    assert.equal(readFileSync(join(dir, 'default-passwords.cred'), 'utf8'), 'sealed')
+    assert.ok(!existsSync(join(dir, 'default-passwords.key')))
+    assert.equal(inputs.length, 1)
+    assert.ok(!existsSync(inputs[0]), 'the plain key left the runtime directory')
+    assert.match(
+      service(sealed.host, 'default').text,
+      new RegExp(`^LoadCredentialEncrypted=browser-relay-passwords:${join(dir, 'default-passwords.cred')}$`, 'm'),
+    )
+  } finally {
+    sealed.cleanup()
+  }
+  // systemd 255 and older cannot encrypt for a user manager: a key file instead.
+  const old = fake('linux', (command, args) => (command === 'systemd-creds' ? 1 : ok(command, args)), [
+    'systemctl',
+    'claude',
+    'systemd-creds',
+  ])
+  try {
+    old.host.env.XDG_RUNTIME_DIR = join(old.host.home, 'run')
+    mkdirSync(old.host.env.XDG_RUNTIME_DIR, { mode: 0o700 })
+    up(old.host, 'default')
+    assert.ok(existsSync(join(old.host.home, '.config', 'browser-relay', 'default-passwords.key')))
+  } finally {
+    old.cleanup()
+  }
+  // macOS keeps passwords in the Keychain: no key.
+  const mac = fake('darwin', (_, args) => (args[1] === 'get' ? 1 : args[0] === 'print' ? 1 : 0))
+  try {
+    try {
+      up(mac.host, 'default')
+    } catch {}
+    assert.ok(!existsSync(join(mac.host.home, '.config', 'browser-relay')))
+    assert.doesNotMatch(service(mac.host, 'default').text, /Credential/)
+  } finally {
+    mac.cleanup()
+  }
+})
+
 test('up refuses a versioned command and a missing user session', () => {
   const { host, cleanup } = fake('linux', (_, args) => (args.includes('show-environment') ? 1 : 0))
   try {

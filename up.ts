@@ -93,6 +93,46 @@ const TEST_ONLY = 'BROWSER_RELAY_MOCK_KEYCHAIN'
 // The first line of every file `up` writes. Other files there are left alone.
 const MADE = 'Made by browser-relay up; browser-relay down removes it.'
 
+// The key that seals generated passwords on Linux when no Secret Service runs
+// (#33, src/secret.rs). The service manager hands it to the service as this
+// credential, so the sealed file and its key never share a directory. An
+// encrypted credential (systemd 256 and later) is used when it can be made.
+const PASSWORD_KEY = 'browser-relay-passwords'
+function passwordKey(host: Host, session: string) {
+  const config = host.env.XDG_CONFIG_HOME || join(host.home, '.config')
+  const base = join(config, 'browser-relay', session + '-passwords')
+  return { encrypted: base + '.cred', plain: base + '.key' }
+}
+// Made once and never replaced: a new key would lose every saved password.
+function ensurePasswordKey(host: Host, session: string) {
+  const key = passwordKey(host, session)
+  if (existsSync(key.encrypted) || existsSync(key.plain)) return
+  mkdirSync(dirname(key.plain), { recursive: true, mode: 0o700 })
+  const secret = randomBytes(32)
+  const runtime = host.env.XDG_RUNTIME_DIR
+  if (host.which('systemd-creds') && runtime && existsSync(runtime)) {
+    // The plain key exists only on the runtime tmpfs, for the encrypt call.
+    const input = join(runtime, `browser-relay-${randomBytes(6).toString('hex')}.key`)
+    const output = key.encrypted + '.tmp'
+    writeFileSync(input, secret, { mode: 0o600, flag: 'wx' })
+    try {
+      const made = host.run(
+        'systemd-creds',
+        ['--user', 'encrypt', '--name=' + PASSWORD_KEY, input, output],
+        { timeout: 10000 },
+      )
+      if (made.status === 0 && existsSync(output)) {
+        renameSync(output, key.encrypted)
+        return
+      }
+    } finally {
+      rmSync(input, { force: true })
+      rmSync(output, { force: true })
+    }
+  }
+  writeFileSync(key.plain, secret, { mode: 0o600, flag: 'wx' })
+}
+
 // Unit files are line-based and plists are XML: neither can carry these.
 const unsafe =
   /[\u0000-\u001f\u007f\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
@@ -164,6 +204,14 @@ ${Object.entries(env)
   }
   const name = 'browser-relay-' + session + '.service'
   const config = host.env.XDG_CONFIG_HOME || join(host.home, '.config')
+  const key = passwordKey(host, session)
+  // systemd splits these settings on whitespace and cannot quote them.
+  const credential = /\s/.test(key.plain)
+    ? ''
+    : (existsSync(key.encrypted)
+        ? `LoadCredentialEncrypted=${PASSWORD_KEY}:${key.encrypted}`
+        : `LoadCredential=${PASSWORD_KEY}:${key.plain}`
+      ).replaceAll('%', '%%') + '\n'
   return {
     kind: 'systemd' as const,
     name,
@@ -181,7 +229,7 @@ ${Object.entries(env)
   .map(([k, v]) => 'Environment=' + quote(k + '=' + v))
   .join('\n')}
 UnsetEnvironment=${TEST_ONLY}
-Restart=on-failure
+${credential}Restart=on-failure
 RestartSec=2
 KillMode=mixed
 
@@ -295,6 +343,7 @@ export function up(host: Host, session: string) {
       'Run up through the installed browser-relay command, so the service follows upgrades',
     )
   duplexed(host, session)
+  if (host.platform !== 'darwin') ensurePasswordKey(host, session)
   const unit = service(host, session)
   const old = ours(unit.path)
   const changed = old !== unit.text
