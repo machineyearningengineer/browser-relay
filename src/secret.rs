@@ -257,9 +257,14 @@ pub mod secret_service {
         /// user's session bus. Any other failure is an error.
         pub fn probe() -> Result<Option<Self>> {
             // No session bus at all is the one absence known without asking.
-            let socket = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(|d| Path::new(&d).join("bus"))
-                .is_some_and(|p| p.exists());
+            // try_exists: a directory that cannot be read is an error, not "no bus".
+            let socket = match std::env::var_os("XDG_RUNTIME_DIR") {
+                Some(d) => Path::new(&d)
+                    .join("bus")
+                    .try_exists()
+                    .context("Cannot check the session bus")?,
+                None => false,
+            };
             if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && !socket {
                 return Ok(None);
             }

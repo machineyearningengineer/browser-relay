@@ -64,6 +64,11 @@ function site() {
     if (req.url === '/odd')
       return html(`<form><input id=hidden type=password style="visibility:hidden">
         <fieldset disabled><input id=locked type=password aria-label=Locked></fieldset></form>`)
+    // A confirm field that disables itself on focus, and one whose input
+    // handler clears the first field.
+    if (req.url === '/focus' || req.url === '/clear')
+      return html(`<form><input id=pw type=password aria-label=Password>
+        <input id=confirm type=password aria-label=Confirm ${req.url === '/focus' ? 'onfocus="this.disabled=true"' : `oninput="document.getElementById('pw').value=''"`}></form>`)
     if (req.url === '/login')
       return html(`<form method=post action=/login>
         <input name=email aria-label=Email>
@@ -313,6 +318,22 @@ test(
         /disabled, read-only or hidden/,
       )
     }
+    await tool('inspect_page')
+    await tool('open_url', { url: origin + '/focus' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: '#pw',
+      account: 'focus@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 1)
+    await tool('open_url', { url: origin + '/clear' })
+    await tool('inspect_page')
+    await tool(
+      'fill_password',
+      { selector: '#pw', account: 'clear@example.test', new: true },
+      true,
+    )
     await tool('inspect_page')
 
     // Another origin (same server, another name) has no saved password.

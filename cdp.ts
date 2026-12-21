@@ -494,18 +494,19 @@ async function password(
     // other formless fields, never with another form's.
     if(confirm)for(const f of document.querySelectorAll('input'))
       if(f!==this&&f.form===this.form&&!f.value&&usable(f))fields.push(f)
-    let filled=0
+    const done=[]
     for(const f of fields){
-      if(!usable(f)){if(f===this)break;continue}
       f.focus()
+      // After focus, which may run the page's handlers, and before the write.
+      if(!usable(f)){if(f===this)break;continue}
       set.call(f,value)
       f.dispatchEvent(new Event('input',{bubbles:true}))
       f.dispatchEvent(new Event('change',{bubbles:true}))
-      if(f.value!==value){filled=0;break}
-      filled++
+      done.push(f)
     }
     document.activeElement?.blur()
-    return filled
+    // Counted only if every written field still holds it and is still usable.
+    return done.length&&done.every(f=>f.value===value&&usable(f))?done.length:0
   }`,
     [secret, a.new === true],
   )
@@ -884,15 +885,19 @@ async function operate(a: DriverAction, human: boolean) {
     throw Error('Viewer operation')
   if (a.op === 'inspect') return inspect(send, a.offset)
   if (a.op === 'screenshot') {
-    if (await exposed(send))
-      throw new Refused(
-        'A password you filled is still in the page. Submit or leave the page, then take a screenshot',
-      )
-    return {
-      image: (
-        await send('Page.captureScreenshot', { format: 'jpeg', quality: 72 })
-      ).data,
-    }
+    // Checked before and after the capture, so the frame falls between two
+    // clean reads; only the site's own script could show the password in
+    // between, and that script can read the field anyway (SECURITY.md).
+    const visible = new Refused(
+      'A password you filled is still in the page. Submit or leave the page, then take a screenshot',
+    )
+    if (await exposed(send)) throw visible
+    const { data } = await send('Page.captureScreenshot', {
+      format: 'jpeg',
+      quality: 72,
+    })
+    if (await exposed(send)) throw visible
+    return { image: data }
   }
   if (a.op === 'goto' && !/^https?:$/.test(URL.parse(a.url)?.protocol ?? ''))
     throw new Refused('Invalid URL')
