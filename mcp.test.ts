@@ -28,6 +28,25 @@ const examples: Record<string, [string, object]> = {
   hand_off: ['handoff', { purpose: 'question', wait: false }],
   run_workflow: ['inspect', { source: 'return browser("inspect")' }],
 }
+// The names before the rename, still called by installed Job Harness 0.8.0.
+const legacy: Record<string, string> = {
+  get_status: 'browser_status',
+  inspect_page: 'browser_inspect',
+  capture_screenshot: 'browser_screenshot',
+  open_url: 'browser_goto',
+  go_back: 'browser_back',
+  switch_tab: 'browser_tab',
+  close_tab: 'browser_close',
+  click_element: 'browser_click',
+  click_point: 'browser_point',
+  scroll_page: 'browser_scroll',
+  press_key: 'browser_key',
+  type_text: 'browser_text',
+  fill_form: 'browser_form',
+  upload_file: 'browser_upload',
+  hand_off: 'browser_handoff',
+  run_workflow: 'browser_run',
+}
 const operations = [
   'inspect',
   'screenshot',
@@ -179,6 +198,7 @@ test(
         for (const name of all.filter((n) => !names.includes(n))) {
           assert.ok(!instructions.includes(name))
           await reject(name, valid(name), /Unknown tool/)
+          await reject(legacy[name], valid(name), /Unknown tool/)
         }
         for (const {
           name,
@@ -274,6 +294,13 @@ test(
             assert.deepEqual(sent, { ...args, epoch: 'e' })
           if (name === 'capture_screenshot')
             assert.equal(r.content[1].type, 'image')
+          // Accepted under its old name too, with the same arguments, but never listed.
+          assert.ok(!names.includes(legacy[name]))
+          const again = calls.length
+          const old = await call(legacy[name], args)
+          assert.ok(!old.isError, JSON.stringify(old))
+          assert.ok(calls.slice(again).includes(op as string))
+          await reject(legacy[name], { ...args, unknown: true })
         }
         if (expected === all) {
           // Bounds hold on what the client receives, not only in the helpers.

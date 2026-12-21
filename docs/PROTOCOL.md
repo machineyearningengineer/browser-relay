@@ -16,7 +16,7 @@ Run `browser-relay 'mcp?toolsets=observe,navigate' --session demo` or `browser-r
 | control | hand_off |
 | workflow | run_workflow |
 
-Refresh tool discovery when migrating from the old names, and update any client permission rules that list them. An old name returns `Unknown tool`.
+Refresh tool discovery when migrating from the old names, and update any client permission rules that list them. Until every caller is updated, `tools/call` still accepts an old name for a tool the caller has, with the same arguments, and never lists it. `browser_fill` and `browser_select` took other arguments and return `Unknown tool`: use `fill_form`.
 
 | Old | New |
 |---|---|

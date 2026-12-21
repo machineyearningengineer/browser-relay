@@ -94,14 +94,15 @@ test(
       ticket: page.last.next,
     })
 
-    // A run parked in handoff leaves other requests answered.
+    // A run parked in handoff leaves other requests answered, also when started by
+    // its name from before the rename.
     const paused = new Promise<string>((resolve) =>
       h.on('message', (data, binary) => {
         const state = !binary && JSON.parse(data.toString())
         if (state?.mode === 'paused') resolve(state.epoch)
       }),
     )
-    const waiting = tool('run_workflow', {
+    const waiting = tool('browser_run', {
       source:
         'browser("inspect"); return string.match(browser("handoff"), \'heading "([^"]+)"\')',
     })
