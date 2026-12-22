@@ -13,12 +13,13 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { connect } from 'node:net'
+import { once } from 'node:events'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Duplex } from 'node:stream'
 import { executable } from './relay.js'
 import { grantStore, notices } from './grants.js'
-import { client } from './client.js'
+import { client, socket } from './client.js'
 import { checkNewSession } from './layout.js'
 import {
   LeaseRefused,
@@ -177,7 +178,13 @@ test('a person grants, lists and revokes with clear errors', async (t) => {
   )
   assert.deepEqual(store.list(), {
     grants: [],
-    ungranted: { agents: [], unnamed: [], since_ms: null, complete: true },
+    ungranted: {
+      agents: [],
+      unnamed: [],
+      since_ms: null,
+      acted_since_ms: null,
+      complete: true,
+    },
     ineligible: [],
   })
 })
@@ -321,6 +328,7 @@ test("notices keep a grant's limits, and say when the record is incomplete", () 
       ],
       unnamed: [],
       since_ms: 1,
+      acted_since_ms: 1,
       complete: false,
     },
     ineligible: ['Batch_1'],
@@ -377,4 +385,64 @@ test('a new session must be one grants can cover; an existing one keeps working'
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('the core records which agents act, so an observe-only grant is flagged for them', async (t) => {
+  const { base, dir } = await core(t)
+  const store = grantStore(base)
+  store.grant('actor', ['observe'], { days: 1 })
+  store.grant('watcher', ['observe'], { days: 1 })
+  const agent = join(dir, 'agent.sock')
+  // A watcher: status, which also subscribes to events.
+  const watch = socket(agent, 'watcher')
+  await once(watch, 'open')
+  watch.send(JSON.stringify({ id: 1, op: 'status', watch: true }))
+  // An agent that acts: anything but status.
+  const act = socket(agent, 'actor')
+  await once(act, 'open')
+  act.send(JSON.stringify({ id: 1, op: 'inspect', epoch: 'e' }))
+  let listing = store.list()
+  for (let i = 0; i < 100 && !listing.ungranted.agents.length; i++) {
+    await sleep(25)
+    listing = store.list()
+  }
+  watch.close()
+  act.close()
+  assert.deepEqual(
+    listing.ungranted.agents.map((a) => [a.agent, a.grant, a.sessions]),
+    [['actor', 'observe_only', ['work']]],
+  )
+  assert.ok(
+    notices(listing).some(
+      (l) =>
+        l.startsWith('actor asked work for operations that need act') &&
+        l.includes('run browser-relay grant --agent actor;'),
+    ),
+  )
+})
+
+test('an agent with both kinds of gap gets one command that closes both', () => {
+  const gap = (grant: 'observe_only' | 'other_sessions', session: string) => ({
+    agent: 'jh',
+    sessions: [session],
+    more_sessions: 0,
+    last_seen_ms: Date.UTC(2027, 0, 1),
+    grant,
+    scopes: ['observe'],
+    identities: ['work'],
+  })
+  const lines = notices({
+    grants: [],
+    ungranted: {
+      agents: [gap('other_sessions', 'jobs-a1'), gap('observe_only', 'work')],
+      unnamed: [],
+      since_ms: 1,
+      acted_since_ms: 1,
+      complete: true,
+    },
+    ineligible: [],
+  })
+  assert.equal(lines.length, 2)
+  for (const line of lines)
+    assert.ok(line.includes('run browser-relay grant --agent jh;'), line)
 })
