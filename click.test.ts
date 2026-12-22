@@ -37,6 +37,7 @@ const page =
   '<x-d role=button aria-label=Sealed style="display:block;width:60px;height:30px"></x-d><script>document.querySelector("x-d").attachShadow({mode:"closed"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\">Delete</button>"</script>' +
   // Text the page puts inside a component's button, and a control with a fallback role.
   '<x-e role=button aria-label=Slots style="display:block;width:60px;height:30px"><span>Remove</span></x-e><script>document.querySelector("x-e").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\"><slot></slot></button>"</script>' +
+  '<x-l role=button aria-label=Bare style="display:block;width:60px;height:30px">Remove</x-l><script>document.querySelector("x-l").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\"><slot></slot></button>"</script>' +
   '<div role=button aria-label=Fallback style="width:60px"><span role="switch checkbox" style="display:block;width:60px">On</span></div>' +
   // More than one answer from the browser can carry.
   '<div role=button aria-label=Heavy style="width:60px">Heavy<i></i></div><script>document.querySelector("[aria-label=Heavy] i").setAttribute("data-p","A".repeat(17e6))</script>' +
@@ -50,6 +51,7 @@ const page =
   '<div role=button aria-label=Parts style="width:200px" onclick="document.title=window.ran||\'parts\'">Parts<x-k></x-k></div><script>Object.defineProperty(document.querySelector("x-k"),"shadowRoot",{get(){window.ran="ran root";return null}})</script>' +
   // What changes is beside the button, inside the same component.
   '<x-o></x-o><script>document.querySelector("x-o").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"this.nextSibling.textContent=\'Accepted\'\\">Send</button><b></b>"</script>' +
+  '<x-p><button onclick="document.querySelector(\'x-p\').shadowRoot.querySelector(\'b\').textContent=\'Accepted\'">Post</button></x-p><script>document.querySelector("x-p").attachShadow({mode:"open"}).innerHTML="<slot></slot><b></b>"</script>' +
   // An icon that is a component of its own is part of its button.
   '<button onclick="document.title=\'icon\'"><x-i aria-label=Icon style="display:block;width:40px;height:20px"></x-i></button><script>document.querySelector("x-i").attachShadow({mode:"open"}).innerHTML="<svg width=40 height=20></svg>"</script>' +
   // In the viewport, but scrolled out of the list that holds it.
@@ -107,7 +109,7 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   await assert.rejects(click('Named'), /Refused before acting: Covered/)
   await click('Tile')
   assert.equal(await title(), 'tile')
-  for (const name of ['Tagged', 'Sealed', 'Slots', 'Fallback', 'Drawing'])
+  for (const name of ['Tagged', 'Sealed', 'Slots', 'Bare', 'Fallback', 'Drawing'])
     await assert.rejects(click(name), /\(?Covered/)
   assert.equal(await title(), 'tile')
   for (const name of ['Heavy', 'Strip'])
@@ -116,7 +118,8 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
     await click(name)
     assert.equal(await title(), name.toLowerCase())
   }
-  assert.equal((await click('Send')).effect, undefined)
+  for (const name of ['Send', 'Post'])
+    assert.equal((await click(name)).effect, undefined)
   await click('Lazy')
   assert.equal(await title(), 'lazy')
   await click('Icon')

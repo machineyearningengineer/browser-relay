@@ -726,8 +726,17 @@ const HIT = `function (px, py, w, h0) {
   }
   const deep = (e, x, y) => {
     const at = e.shadowRoot && e.shadowRoot.elementFromPoint(x, y)
-    // It can answer with the host itself, or with what is slotted into it.
-    return !at || at.getRootNode() !== e.shadowRoot || free(at, e, x, y)
+    if (at && at.getRootNode() === e.shadowRoot) return free(at, e, x, y)
+    // Otherwise it is what is slotted in. For bare text the answer never names
+    // the slot, though a click there goes to whatever is around that slot.
+    return !e.shadowRoot || [...e.shadowRoot.querySelectorAll('slot')].every((slot) =>
+      !slot.assignedNodes({ flatten: true }).some((n) => n.nodeType === 3 && covers(n, x, y)) ||
+        free(slot, e, x, y))
+  }
+  const covers = (text, x, y) => {
+    const range = text.ownerDocument.createRange()
+    range.selectNodeContents(text)
+    return [...range.getClientRects()].some((b) => x >= b.left && x < b.right && y >= b.top && y < b.bottom)
   }
   const on = (x, y) => {
     if (!isFinite(x + y)) return false
@@ -1110,7 +1119,7 @@ const WATCH = `function () {
   s.m = new MutationObserver((r) => { s.n += r.length })
   const all = { subtree: true, childList: true, attributes: true, characterData: true }
   // A component shows its state inside its own root, and may be in another's.
-  for (let n = this; n; n = hostOf(n)) s.m.observe(n.getRootNode(), all)
+  for (let n = this; n; n = n.assignedSlot || n.parentElement || hostOf(n)) s.m.observe(n.getRootNode(), all)
   if (this.shadowRoot) s.m.observe(this.shadowRoot, all)
   return s
 }`
@@ -1246,6 +1255,41 @@ async function scan(send: Send, { id, closed }: Root) {
   }
   return roots
 }
+// Text slotted into a closed root may sit inside a control there, and no script
+// can tell. So a component around it must not hold any.
+async function refuseSlotted(send: Send, backendNodeId: number) {
+  const objectGroup = 'around'
+  try {
+    const { object } = await resolve(send, backendNodeId, objectGroup)
+    const { result: list } = await send('Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      objectGroup,
+      functionDeclaration: `function(){
+      ${HOST}
+      const out=[]
+      for(let e=this.parentElement||hostOf(this);e;e=e.assignedSlot||e.parentElement||hostOf(e))if(!e.shadowRoot)out.push(e)
+      return out}`,
+    })
+    const { result: around } = await send('Runtime.getProperties', {
+      objectId: list.objectId!,
+      ownProperties: true,
+    })
+    await batches(
+      around.filter((p) => p.value?.subtype === 'node'),
+      async (p) => {
+        const { node } = await send('DOM.describeNode', {
+          objectId: p.value!.objectId,
+          depth: 0,
+        })
+        for (const root of node.shadowRoots ?? [])
+          if (root.shadowRootType === 'closed')
+            await scan(send, { id: root.backendNodeId, closed: true })
+      },
+    )
+  } finally {
+    send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+  }
+}
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
 async function locate(send: Send, backendNodeId: number, frame: Frame) {
@@ -1373,6 +1417,7 @@ async function fillField(
     backendNodeId,
     a.op === 'select'
       ? `function(label){
+     if(this.ownerDocument!==document)return false
      const match=Array.from(this.options).find(o=>o.label===label&&!o.disabled)
      this.selectedIndex=match.index
      this.dispatchEvent(new Event('input',{bubbles:true}))
@@ -1525,7 +1570,8 @@ async function focusedField(send: Send, backendNodeId: number) {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
   // Spaces, case and number formatting can differ between a cell and its editor.
-  const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff,$€£¥%]/g,'').toLowerCase()`
+  const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff,$€£¥%]/g,'').toLowerCase()
+      const short=(s)=>/^-?\\d+\\.\\d+$/.test(s)?s.replace(/\\.?0+$/,''):s`
   const setUp = async () => {
     const { object } = await resolve(send, backendNodeId, objectGroup)
     return send('Runtime.callFunctionOn', {
@@ -1534,7 +1580,7 @@ async function focusedField(send: Send, backendNodeId: number) {
       functionDeclaration: `function(){
       ${plain}
       const d=this.ownerDocument,r=this.getBoundingClientRect(),old=new Set()
-      const add=root=>{for(const e of root.querySelectorAll('*')){old.add(e);if(e.shadowRoot)add(e.shadowRoot)}}
+      const add=root=>{for(const e of root.querySelectorAll('*')){old.add(e);if(e.shadowRoot)add(e.shadowRoot);if(/^I?FRAME$/.test(e.tagName)&&e.contentDocument)add(e.contentDocument)}}
       add(d)
       return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.innerText),old}}`,
     })
@@ -1554,7 +1600,7 @@ async function focusedField(send: Send, backendNodeId: number) {
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
       if(a!==c&&(this.old.has(a)||a.contains(c)))return null
       const held=plain(a.isContentEditable?a.textContent:a.value)
-      if(held&&held!==this.text&&!(this.text&&+held===+this.text))return null
+      if(held&&short(held)!==short(this.text))return null
       if(a.isContentEditable&&a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
       if(a===c)return a
       if(c.isConnected&&c.getClientRects().length){
@@ -1685,11 +1731,12 @@ async function operate(a: DriverAction, human: boolean) {
       !statSync(path).isFile()
     )
       throw new Refused('Invalid upload')
+    // Checked after the wait, in which the page can move it to another document.
     if (
       !(await onNode<boolean>(
         own,
         backendNodeId,
-        `function(){return this.isConnected&&this.type==='file'&&!this.disabled}`,
+        `function(){return this.isConnected&&this.ownerDocument===document&&this.type==='file'&&!this.disabled}`,
       ))
     )
       throw new Refused('Expected a file input')
@@ -1711,6 +1758,7 @@ async function operate(a: DriverAction, human: boolean) {
         return fillEditor(own, backendNodeId, a.text, !!frame)
       if (!(await before(clickToEdit(own, backendNodeId))))
         throw new Refused('Expected a text field')
+      await before(refuseSlotted(own, backendNodeId))
       // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
       // After the click, input has reached the page: any failure is uncertain.
       const editor = await before(focusedField(own, backendNodeId))
