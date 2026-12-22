@@ -84,10 +84,10 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/offs': '<fieldset disabled><select aria-label=Ship><option>Standard<option>Express</select></fieldset><select aria-label=Speed><option>Standard<optgroup disabled label=Later><option>Express</optgroup></select>',
       // Scrolling to the choices offers another one of the same name.
       '/ships': `<title>Top</title><iframe ${style} src="${other}/carriers"></iframe>`,
-      '/carriers': `${report}<div style="height:2000px"></div><select aria-label=Carrier onchange="say('chose '+value)"><option>Standard<option value=A disabled id=first>Express<option value=B>Express</select><script>onscroll=()=>first.disabled=false</script>`,
+      '/carriers': `${report}<div style="height:2000px"></div><select aria-label=Carrier onchange="say('chose '+selectedIndex)"><option>Standard<option disabled id=first>Express<option>Express</select><script>onscroll=()=>first.disabled=false</script>`,
       // One is replaced as it is reached, one drops the choice once made.
       '/swaps': `<title>Top</title><iframe ${style} src="${other}/swap"></iframe>`,
-      '/swap': `<select aria-label=Drops onchange="options[1].remove()"><option>Standard<option>Express</select><select aria-label=Turns onchange="options[1].disabled=false;options[2].disabled=true;selectedIndex=1"><option>Standard<option value=A disabled>Express<option value=B>Express</select><div style="height:2000px"></div><select id=s aria-label=Swaps><option>Standard<option>Express</select><script>onscroll=()=>{onscroll=null;s.replaceWith(s.cloneNode(true))}</script>`,
+      '/swap': `<select aria-label=Drops onchange="options[1].remove()"><option>Standard<option>Express</select><select aria-label=Turns onchange="options[1].disabled=false;options[2].disabled=true;selectedIndex=1"><option>Standard<option disabled>Express<option>Express</select><div style="height:2000px"></div><select id=s aria-label=Swaps><option>Standard<option>Express</select><script>onscroll=()=>{onscroll=null;s.replaceWith(s.cloneNode(true))}</script>`,
       '/locks': `<title>Top</title><iframe ${style} src="${other}/lock"></iframe>`,
       '/lock': `<input aria-label=Date value=Before onfocus="this.readOnly=true">`,
       '/fine': '<button>Healthy</button>',
@@ -378,7 +378,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       assert.match(e.message, /Outcome uncertain/),
     )
     await wait(200)
-    assert.ok(!said.includes('chose A'), said.join())
+    assert.ok(!said.includes('chose 1'), said.join())
     for (const name of ['Drops', 'Turns', 'Swaps']) {
       await open('/swaps')
       await on('select', `combobox "${name}"`, { text: 'Express' }).then(

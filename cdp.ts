@@ -741,6 +741,7 @@ const HIT = `function (px, py, w, h0) {
     return true
   }
   const deep = (e, x, y) => {
+    passed.add(e)
     const at = e.shadowRoot && e.shadowRoot.elementFromPoint(x, y)
     if (at && at.getRootNode() === e.shadowRoot) return free(at, e, x, y)
     // Otherwise it is what is slotted in. For bare text the answer never names
@@ -754,7 +755,9 @@ const HIT = `function (px, py, w, h0) {
     range.selectNodeContents(text)
     return [...range.getClientRects()].some((b) => x >= b.left && x < b.right && y >= b.top && y < b.bottom)
   }
+  let passed
   const on = (x, y) => {
+    globalThis.passed = passed = new Set()
     if (!isFinite(x + y)) return false
     // On top in its own tree, then each shadow host on top in the tree around it.
     // Slotted content is not the target's own: it may be a control of its own.
@@ -1240,61 +1243,68 @@ async function documentOf(send: Send, backendNodeId: number) {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
 }
-const HEAVY = 16_000_000
-// About how long the browser's description of a node is, without the shadow roots
-// and frames inside it. It may be up to twice this, still within the transport's
-// limit. Text has entries of its own unless blank, a slot lists all it shows, and
-// a character outside ASCII takes six.
-const WEIGHT = `function () {
-  const html = this.outerHTML || this.innerHTML || ''
-  if (html.length > ${HEAVY}) return html.length
-  let texts = 0, shown = 0
-  for (const walk = document.createTreeWalker(this, NodeFilter.SHOW_TEXT); walk.nextNode(); )
-    if (/[^ \\t\\n\\f\\r]/.test(walk.currentNode.data)) texts++
-  const slots = [...this.querySelectorAll('slot')]
-  if (this.localName === 'slot') slots.push(this)
-  for (const slot of slots) shown += slot.assignedNodes({ flatten: true }).length
-  return html.length + 5 * html.replace(/[\\n\\r\\t -~]+/g, '').length +
-    400 * this.querySelectorAll('*').length + 150 * texts + 80 * shown
-}`
-const SEALED =
-  /^(A|AREA|BUTTON|INPUT|SELECT|TEXTAREA|LABEL|SUMMARY|I?FRAME|OBJECT|EMBED|AUDIO|VIDEO)$/i
-type Root = { id: number; closed: boolean }
 // Page script cannot see into a closed shadow root, so a control there would take
-// the click unnoticed. Its own reference is the way to it.
-async function refuseSealed(send: Send, backendNodeId: number) {
-  for (let roots: Root[] = [{ id: backendNodeId, closed: false }]; roots.length; )
-    roots = (await batches(roots, (root) => scan(send, root))).flat()
-}
-// Refuses a control in this closed root. Returns the roots inside, each read by
-// itself: one answer over the transport's limit would end the connection.
-async function scan(send: Send, { id, closed }: Root) {
-  if ((await onNode<number>(send, id, WEIGHT)) > HEAVY)
-    throw new Refused('Too much inside it to check; use something inside it')
-  const { node } = await send('DOM.describeNode', {
-    backendNodeId: id,
-    depth: -1,
-  })
-  const roots: Root[] = []
-  const ahead = [node]
-  for (let n = ahead.pop(); n; n = ahead.pop()) {
-    const has = (name: string) =>
-      n!.attributes?.some((a, i) => i % 2 === 0 && a === name)
-    if (
-      closed &&
-      (SEALED.test(n.localName) ||
-        ['role', 'onclick', 'contenteditable'].some(has))
+// the click unnoticed. Its own reference is the way to it. The browser is asked
+// only about elements that can have a root and show none, each by itself.
+const MAYBE = `const maybe = (e) => !e.shadowRoot && (e.localName.includes('-') ||
+  /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/.test(e.localName))
+const ask = (all) => {
+  let size = 0
+  for (const e of all) for (const a of e.attributes) size += a.name.length + a.value.length
+  return all.length > 2000 || size > 5e6 ? 'much' : all
+}`
+// What HIT passed on its way from the point to the target.
+const PASSED = `function () {
+  ${MAYBE}
+  return globalThis.passed ? ask([...globalThis.passed].filter(maybe)) : 'gone'
+}`
+// Everything in a closed root, whose drawing cannot be followed from outside.
+const WITHIN = `function () {
+  ${MAYBE}
+  const all = []
+  const control = (root) => !!root.querySelector('a,area,button,input,select,textarea,label,summary,iframe,frame,object,embed,audio,video,[role],[onclick],[contenteditable]') ||
+    [...root.querySelectorAll('*')].some((e) => {
+      if (maybe(e)) all.push(e)
+      return e.shadowRoot && control(e.shadowRoot)
+    })
+  return control(this) ? 'control' : ask(all)
+}`
+let asked = 0
+async function closedRoots(send: Send, id: number, fn: string) {
+  const objectGroup = 'closed' + ++asked
+  try {
+    const { object } = await resolve(send, id, objectGroup)
+    const { result } = await send('Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      objectGroup,
+      functionDeclaration: fn,
+    })
+    if (result.value === 'control') throw new Refused(COVERED)
+    if (result.value === 'much')
+      throw new Refused('Too much inside it to check; use something inside it')
+    if (result.subtype !== 'array') throw new Refused('Inspect again')
+    const { result: items } = await send('Runtime.getProperties', {
+      objectId: result.objectId!,
+      ownProperties: true,
+    })
+    const hosts = items.filter((item) => /^\d+$/.test(item.name))
+    const nodes = await batches(hosts, (item) =>
+      send('DOM.describeNode', { objectId: item.value!.objectId }),
     )
-      throw new Refused(COVERED)
-    ahead.push(...(n.children ?? []))
-    for (const root of n.shadowRoots ?? [])
-      if (root.shadowRootType !== 'user-agent')
-        roots.push({
-          id: root.backendNodeId,
-          closed: closed || root.shadowRootType === 'closed',
-        })
+    return nodes.flatMap(({ node }) =>
+      (node.shadowRoots ?? [])
+        .filter((root) => root.shadowRootType === 'closed')
+        .map((root) => root.backendNodeId),
+    )
+  } finally {
+    send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
-  return roots
+}
+// Right after HIT, for the point it found.
+async function refuseSealed(send: Send, backendNodeId: number) {
+  const roots = await closedRoots(send, backendNodeId, PASSED)
+  for (let id = roots.pop(); id; id = roots.pop())
+    roots.push(...(await closedRoots(send, id, WITHIN)))
 }
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
@@ -1400,7 +1410,7 @@ async function fillField(
   a: { op: 'fill' | 'select'; text: string },
 ) {
   // Check first, without side effects, so a mismatch is refused rather than uncertain.
-  const checked = await onNode<string | { value: string }>(
+  const problem = await onNode<string>(
     send,
     backendNodeId,
     a.op === 'select'
@@ -1408,7 +1418,8 @@ async function fillField(
      if(!this.isConnected||this.matches(':disabled'))return 'Field is disabled'
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      if(matches.length!==1)return 'No single option labelled '+JSON.stringify(label)+'. Options: '+JSON.stringify(Array.from(this.options,o=>o.label).slice(0,50))
-     return{value:matches[0].value}
+     globalThis.picked=matches[0]
+     return ''
    }`
       : `function(){
      if(!this.isConnected||this.matches(':disabled')||this.readOnly)return 'Field is disabled or read-only'
@@ -1419,8 +1430,7 @@ async function fillField(
     [a.text],
   )
   // It can quote the page's option labels, so mask it like the tree.
-  if (typeof checked === 'string' && checked)
-    throw new Refused(mask(checked))
+  if (problem) throw new Refused(mask(problem))
   await commit()
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   // Keep focus, selection and input on the same element. No caller-provided code.
@@ -1428,17 +1438,17 @@ async function fillField(
     send,
     backendNodeId,
     a.op === 'select'
-      ? `function(label,picked){
+      ? `function(label){
      if(!this.isConnected||this.ownerDocument!==document||this.matches(':disabled'))return false
      // Scrolling to it may have changed the choices.
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      const match=matches[0]
-     if(matches.length!==1||match.value!==picked.value)return false
+     if(matches.length!==1||match!==globalThis.picked)return false
      this.selectedIndex=match.index
      this.dispatchEvent(new Event('input',{bubbles:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
      // The page may have changed the choices in answer.
-     return this.isConnected&&this.options[this.selectedIndex]?.label===label&&this.value===picked.value
+     return this.isConnected&&this.options[this.selectedIndex]===match&&match.label===label
    }`
       : `function(value){
      this.focus()
@@ -1452,7 +1462,7 @@ async function fillField(
      this.dispatchEvent(new Event('change',{bubbles:true}))
      return this.value===value
    }`,
-    [a.text, checked],
+    [a.text],
   )
   if (!done) throw Error('Fill failed')
 }

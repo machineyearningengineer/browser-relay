@@ -35,11 +35,15 @@ const page =
   // A label that acts by itself, and a control no script can see.
   '<div role=button aria-label=Tagged style="width:60px"><label onclick="document.title=\'removed\'" style="display:block;width:60px">Remove</label></div>' +
   '<x-d role=button aria-label=Sealed style="display:block;width:60px;height:30px"></x-d><script>document.querySelector("x-d").attachShadow({mode:"closed"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\">Delete</button>"</script>' +
+  // One closed root in another, one drawn around the page's own text, and one beside the point.
+  '<x-r role=button aria-label=Nested style="display:block;width:60px;height:30px"></x-r><script>{const i=document.createElement("div");i.attachShadow({mode:"closed"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\">Delete</button>";document.querySelector("x-r").attachShadow({mode:"closed"}).append(i)}</script>' +
+  '<div role=button aria-label=Wrapped style="width:60px"><x-s style="display:block;width:60px;height:30px"><b>Remove</b></x-s></div><script>document.querySelector("x-s").attachShadow({mode:"closed"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\"><slot></slot></button>"</script>' +
+  '<div role=button aria-label=Aside style="position:relative;width:200px;height:30px">Aside<x-t style="position:absolute;right:0;top:0;width:20px;height:20px"></x-t></div><script>document.querySelector("x-t").attachShadow({mode:"closed"}).innerHTML="<button style=\\"width:20px;height:20px\\">x</button>"</script>' +
   // Text the page puts inside a component's button, and a control with a fallback role.
   '<x-e role=button aria-label=Slots style="display:block;width:60px;height:30px"><span>Remove</span></x-e><script>document.querySelector("x-e").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\"><slot></slot></button>"</script>' +
   '<x-l role=button aria-label=Bare style="display:block;width:60px;height:30px">Remove</x-l><script>document.querySelector("x-l").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\"><slot></slot></button>"</script>' +
   '<div role=button aria-label=Fallback style="width:60px"><span role="switch checkbox" style="display:block;width:60px">On</span></div>' +
-  // More than one answer from the browser can carry.
+  // More than one answer from the browser can carry, away from the point.
   '<div role=button aria-label=Heavy style="width:60px">Heavy<i></i></div><script>document.querySelector("[aria-label=Heavy] i").setAttribute("data-p","A".repeat(17e6))</script>' +
   // Reading a component's own properties runs the page's code.
   '<x-g role=button aria-label=Lazy style="display:block;width:60px;height:30px" onclick="document.title=window.ran||\'lazy\'">Lazy</x-g><script>for(const p of ["value","checked","open","control"])Object.defineProperty(document.querySelector("x-g"),p,{get(){window.ran="ran "+p}})</script>' +
@@ -61,13 +65,12 @@ const page =
   // In the viewport, but scrolled out of the list that holds it.
   '<div style="height:60px;overflow:auto"><div style="height:400px"></div><button onclick="document.title=\'listed\'">Listed</button></div>'
 
-// Pages that grow large on a key press, after they were listed.
+// Pages that grow large on a key press, after they were listed. More than one
+// answer could carry if a click asked for all of it.
 const large: Record<string, string> = {
-  // Many short texts, the same shown through a slot, and shapes with blank text between.
-  Log: '<div role=button aria-label=Log style="width:60px">Log<pre hidden id=p></pre></div><script>onkeydown=()=>{for(let i=0;i<11e4;i++)p.append("x")}</script>',
+  Log: '<div role=button aria-label=Log style="width:60px" onclick="p.remove();document.title=\'log\'">Log<pre hidden id=p></pre></div><script>onkeydown=()=>{for(let i=0;i<3e5;i++)p.append("x",document.createComment(""))}</script>',
   Shown:
-    '<div id=q></div><script>q.attachShadow({mode:"open"}).innerHTML="<div role=button aria-label=Shown style=width:60px>Shown<span hidden><slot></slot></span></div>";onkeydown=()=>{for(let i=0;i<21e4;i++)q.append("x")}</script>',
-  Plot: '<div role=button aria-label=Plot style="width:60px" onclick="document.title=\'plot\';v.remove()">Plot<svg id=v style="display:none"></svg></div><script>onkeydown=()=>{v.innerHTML="<circle r=1 />\\n".repeat(26e3)}</script>',
+    '<div id=q></div><script>q.attachShadow({mode:"open"}).innerHTML="<div role=button aria-label=Shown style=width:60px>Shown<span hidden><slot></slot></span></div>";q.onclick=()=>{q.textContent="";document.title="shown"};onkeydown=()=>{for(let i=0;i<6e5;i++)q.append("x")}</script>',
 }
 
 test('clicks after scrolling land; a covered button is refused', { timeout: 60000 }, async (t) => {
@@ -124,11 +127,11 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 6000
   await assert.rejects(click('Named'), /Refused before acting: Covered/)
   await click('Tile')
   assert.equal(await title(), 'tile')
-  for (const name of ['Tagged', 'Sealed', 'Slots', 'Bare', 'Fallback', 'Drawing'])
+  for (const name of ['Tagged', 'Sealed', 'Slots', 'Bare', 'Fallback', 'Drawing', 'Nested', 'Wrapped'])
     await assert.rejects(click(name), /\(?Covered/)
   assert.equal(await title(), 'tile')
-  for (const name of ['Heavy', 'Strip'])
-    await assert.rejects(click(name), /Too much inside it/)
+  for (const name of ['Heavy', 'Strip', 'Aside'])
+    assert.equal((await click(name)).effect, 'none')
   for (const name of ['Price', 'Parts']) {
     await click(name)
     assert.equal(await title(), name.toLowerCase())
@@ -153,15 +156,13 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 6000
     /Outcome uncertain or page changed \(Covered by another element/,
   )
   assert.equal(await title(), 'up')
-  for (const name of ['Log', 'Shown', 'Plot'])
+  for (const name of ['Log', 'Shown'])
     await t.test(name, async () => {
       await a.act(await a.inspect(), 'goto', { url: url + '/' + name })
       const s = await a.inspect()
       const selector = s.tree!.match(new RegExp(`(@e\\d+) button "${name}"`))![1]
       const { last } = await a.act(s, 'key', { key: 'F2' })
-      const done = a.act({ ...s, last }, 'click', { selector })
-      if (name !== 'Plot') return assert.rejects(done, /Too much inside it/)
-      await done
-      assert.equal(await title(), 'plot')
+      await a.act({ ...s, last }, 'click', { selector })
+      assert.equal(await title(), name.toLowerCase())
     })
 })
