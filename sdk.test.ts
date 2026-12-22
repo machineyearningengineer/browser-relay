@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { once } from 'node:events'
 import { serve } from './relay.js'
 import { run } from './sdk.js'
 import { socket } from './client.js'
+import { grantTestAgent } from './testing.js'
 
 test(
   'SDK limits steps, revokes callbacks and cannot resume through takeover',
@@ -15,6 +16,7 @@ test(
       dir = join(home, '.browser-relay', 'demo')
     const old = process.env.HOME
     mkdirSync(dir, { recursive: true })
+    grantTestAgent(dirname(dir))
     const stop = await serve(dir)
     process.env.HOME = home
     const human = socket(join(dir, 'viewer.sock'))

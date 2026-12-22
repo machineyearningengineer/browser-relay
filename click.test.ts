@@ -1,12 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { chrome } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
+import { grantTestAgent } from './testing.js'
 
 // Long forms put Submit below the fold. Chrome's own hit test misread scrolled
 // pages, so every such click failed before input and looked like a dead submit.
@@ -84,6 +85,7 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 6000
       .end(large[req.url!.slice(1)] ?? page),
   ).listen(0, '127.0.0.1')
   await once(site, 'listening')
+  grantTestAgent(dirname(dir))
   const stop = await serve(dir, { executablePath: chrome })
   process.env.HOME = home
   const a = await connect('click')

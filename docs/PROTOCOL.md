@@ -120,8 +120,8 @@ directory (mode 0600, made at its first lease, never replaced). It signs
 session leases. `BROWSER_RELAY_AGENT` names the agent a client process speaks
 for, as granted; it is a name, not a credential.
 
-Until the handshake enforces grants, a client sends that name, when it is a
-valid agent name, in the `x-browser-relay-agent` header when it opens
+A client sends that name, when it is a valid agent name, in the
+`x-browser-relay-agent` header when it opens
 `agent.sock`: everything built on `client()` (the MCP adapter, the SDK,
 `status`, and `browser-relay luau` locally, over `--direct` or over
 `--ssh`, whose runner calls through that connection). The core records, in
@@ -197,8 +197,28 @@ its agent socket, and the share end tells a lease request (starting with
 `{`) from an agent connection (its HTTP upgrade). A route started without
 `--agent` passes no lease: `duplex` carries no lease socket and a direct
 route refuses every request. While it runs, `grants`, `status` and the
-upgrade guard name it with the command to restart it, because its agents
-get no lease once grants are enforced. The host side comes next (PLAN R4).
+upgrade guard name it with the command to restart it, and a client there is
+told the route must name its agent.
+
+The core runs the host half on every agent connection to a session in
+`~/.browser-relay`; a session outside an account directory, such as a
+test's or an embedder's, has no grants and no handshake. It sends `hello`
+and waits 10 seconds for `auth`. It admits the connection only if the lease
+verifies against the session's provider key, names this Identity, comes from
+the agent's current grant (the same grant id) and that grant is still valid
+and covers this session and the scope. `welcome` carries the agent, the lease
+id, the scope, a connection id and an epoch, a Uint53 counting the
+session's tab changes (operations still use the epoch `status` returns). An
+`observe` lease gets `status` and events; any other operation is refused
+with the reason and recorded as acting. Every 6 seconds the core checks that
+the lease has not expired and its grant is still valid, and closes the
+connection otherwise, so a revoke takes effect within 6 seconds and a
+connection lasts no longer than its lease (an hour); the client asks for a
+new lease when it reconnects. A client from before the handshake, which
+sends an operation instead of `auth`, gets an error asking to update
+Browser Relay on its machine, and the connection closes. The installer
+switches to the first version that enforces grants only when nothing it
+would cut off was seen lately ([INSTALL](INSTALL.md)).
 
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A tab switch or close rotates the epoch, so inspect again for fresh indexes. If the service restarts, the MCP adapter reconnects on the next tool call; the call that was in flight still reports a disconnect and is never replayed. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the protocol number, the identity (the session name, which a duplex keeps on the agent host), the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. A viewer `key` carries `key`, `code`, CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) and `mac`, the viewer's platform. The driver swaps Ctrl and Meta when that differs from its own, and copy or cut returns `{ copied }`. An agent names a key such as `Enter` or `PageDown`. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. References survive fill, select, upload, text, key and scroll. Other actions invalidate them. Alternate drivers can expose a subset. Read their selector semantics before use.
 

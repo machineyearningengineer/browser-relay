@@ -43,6 +43,7 @@ const { positionals, values: v } = parseArgs({
     device: { type: 'string' },
     agent: { type: 'string', multiple: true },
     observe: { type: 'boolean' },
+    ready: { type: 'boolean' },
     days: { type: 'string' },
     port: { type: 'string' },
     'exit-on-close': { type: 'boolean' },
@@ -214,7 +215,7 @@ async function main() {
   ) {
     const allowed: string[] = {
       grant: ['session', 'agent', 'observe', 'days'],
-      grants: [],
+      grants: ['ready'],
       revoke: ['agent'],
     }[cmd]
     if (
@@ -225,11 +226,11 @@ async function main() {
       (v.days !== undefined && !/^[1-9][0-9]{0,2}$/.test(v.days))
     )
       throw Error(
-        'Use grant --agent NAME [--observe] [--days N] [--session NAME], revoke --agent NAME, or grants',
+        'Use grant --agent NAME [--observe] [--days N] [--session NAME], revoke --agent NAME, or grants [--ready]',
       )
     const base = join(homedir(), '.browser-relay')
     mkdirSync(base, { recursive: true, mode: 0o700 })
-    const { grantStore, notices } = await import('./grants.js')
+    const { grantStore, notices, readiness } = await import('./grants.js')
     const store = grantStore(base)
     const until = (ms: number) => new Date(ms).toISOString()
     const where = (ids: string[] | null) =>
@@ -263,6 +264,14 @@ async function main() {
           : `${agents[0]} has no grant.`,
       )
     const listing = store.list()
+    // The installer asks before switching to a build that enforces grants.
+    if (v.ready) {
+      const { ready, lines } = readiness(listing, openRoutes(base))
+      for (const line of lines) console.log(line)
+      if (!ready) process.exitCode = 3
+      else console.log('Every agent seen lately has a grant that covers it.')
+      return
+    }
     for (const g of listing.grants)
       console.log(
         `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.expiring ? 'expiring' : g.state}  until ${until(g.expires_at_ms)}`,

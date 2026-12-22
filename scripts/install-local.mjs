@@ -132,14 +132,32 @@ export function runVersion(command, release) {
     throw new Error(`The installed command does not run (${command} --version)`)
 }
 
+// A package whose package.json says so refuses agents without a grant (SEAM handshake).
+export const enforcesGrants = dir => {
+  try { return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).browserRelay?.enforcesGrants === true } catch { return false }
+}
+
+// Before the first switch to a build that enforces grants, that build's `grants --ready`
+// says whether every agent seen lately has a grant covering it (grants.ts readiness).
+// Exit 0 is ready; anything else keeps the version in use, with what to run.
+export function readyToEnforce(dir) {
+  const launcher = join(dir, 'bin', 'browser-relay')
+  const [command, args] = lstat(launcher) ? [launcher, []] : [process.execPath, [join(dir, 'dist', 'cli.js')]]
+  const result = spawnSync(command, [...args, 'grants', '--ready'], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+  if (result.status === 0) return
+  const said = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim() || `${command} grants --ready did not run`
+  throw new Error(`${said}\n\nKept the Browser Relay in use. This version lets in only agents with a grant, and the lines above would lose access. Run what they say, then install again. To switch anyway, set BROWSER_RELAY_ENFORCE_NOW=1.`)
+}
+
 // Packages the checkout with the old `npm run package -- DEST` step, then swaps links.
 // `build(dest)` must create the new directory dest; tests pass a stub. `restore(dest)`
 // gives back a directory build moved in, if the install then fails. A version already
 // installed is reused, not rebuilt, so files under running processes are never replaced.
 // `verify(binLink)` runs the installed command before the install counts as done.
 // One install at a time per home and per bin directory: `before()` runs under both locks,
-// before anything changes. Nothing is ever deleted from versions/.
-export function publish({ home, bin, name, build, restore, listProcesses = psLines, check = checkVersion, verify = command => runVersion(command), before = () => {} }) {
+// before anything changes. Nothing is ever deleted from versions/. `ready(dir)` runs when
+// the new version enforces grants and the one in use does not, and throws to keep it.
+export function publish({ home, bin, name, build, restore, listProcesses = psLines, check = checkVersion, verify = command => runVersion(command), before = () => {}, ready = readyToEnforce }) {
   mkdirSync(dirname(home), { recursive: true })
   mkdirSync(bin, { recursive: true })
   const unlockHome = lock(`${home}.lock`)
@@ -147,12 +165,12 @@ export function publish({ home, bin, name, build, restore, listProcesses = psLin
     const unlockBin = lock(join(bin, '.browser-relay.lock'))
     try {
       before()
-      return publishLocked({ home, bin, name, build, restore, listProcesses, check, verify })
+      return publishLocked({ home, bin, name, build, restore, listProcesses, check, verify, ready })
     } finally { unlockBin() }
   } finally { unlockHome() }
 }
 
-function publishLocked({ home, bin, name, build, restore, listProcesses, check, verify }) {
+function publishLocked({ home, bin, name, build, restore, listProcesses, check, verify, ready }) {
   const { current: cur = {}, previous: prev = {} } = layout(home)
   const versions = join(home, 'versions')
   const dest = join(versions, name)
@@ -200,6 +218,10 @@ function publishLocked({ home, bin, name, build, restore, listProcesses, check, 
   try {
     if (fresh) build(pkg)
     check(fresh ? pkg : dest)
+    // The version in use: current, or the one the bin link runs if current is gone.
+    const active = cur.dir ?? binNow.dir
+    if (active && enforcesGrants(fresh ? pkg : dest) && !enforcesGrants(active) && process.env.BROWSER_RELAY_ENFORCE_NOW !== '1')
+      ready(fresh ? pkg : dest)
     // A package has a launcher that finds its bundled Node; older ones need Node on PATH.
     const command = lstat(join(fresh ? pkg : dest, 'bin', 'browser-relay')) ? join(dest, 'bin', 'browser-relay') : join(dest, 'dist', 'cli.js')
     mkdirSync(versions, { recursive: true })
@@ -209,8 +231,6 @@ function publishLocked({ home, bin, name, build, restore, listProcesses, check, 
       // put back, since it may still point here.
       undo.push(() => { if (!failures.length) renameSync(dest, pkg) })
     }
-    // The version in use: current, or the one the bin link runs if current is gone.
-    const active = cur.dir ?? binNow.dir
     const keep = active && active !== dest ? active : prev.dir
     commit(previous, keep, prev.seen)
     commit(current, dest, cur.seen)

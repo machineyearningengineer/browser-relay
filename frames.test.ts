@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline'
 import { chrome } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
+import { grantTestAgent } from './testing.js'
 import type { Result } from './protocol.js'
 
 // Content inside frames is read and acted on like the page's own. 127.0.0.1 and
@@ -122,6 +123,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   await once(site, 'listening')
   port = (site.address() as import('node:net').AddressInfo).port
   const old = process.env.HOME
+  grantTestAgent(dirname(dir))
   const stop = await serve(dir, { executablePath: chrome, uploads })
   process.env.HOME = home
   const a = await connect('frames')

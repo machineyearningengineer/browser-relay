@@ -36,6 +36,8 @@ export type Ungranted = {
     identities: string[] | null
   }[]
   unnamed: { session: string; last_seen_ms: number }[]
+  /** Sessions used lately whose names no lease can carry. */
+  ineligible_used: string[]
   /** When recording began; null before anything was recorded. */
   since_ms: number | null
   /** When recording which agents act began; null if an older core dropped it. */
@@ -176,4 +178,46 @@ export function grantStore(account: string) {
       return { grants, ungranted, ineligible }
     },
   }
+}
+
+/** How long the record must cover before a switch to enforcing grants. */
+export const READY_RECORD_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * Whether this account can switch to a build that enforces grants without
+ * cutting off an agent that connected lately. Not ready while any agent
+ * seen lately lacks a grant covering where it went and what it did, a
+ * client named no agent, a session used lately has a name no grant can
+ * cover, a route from another machine names no agent (`routes`, from
+ * layout.ts openRoutes), or the record is incomplete or younger than
+ * READY_RECORD_MS. `lines` says what to run, ready or not.
+ */
+export function readiness(
+  listing: Listing,
+  routes: string[],
+  now = Date.now(),
+): { ready: boolean; lines: string[] } {
+  const u = listing.ungranted
+  const lines = [...notices(listing), ...routes]
+  for (const name of u.ineligible_used ?? [])
+    lines.push(
+      `Session ${name} was used lately, and no agent gets in there once grants are enforced. Move that work to a session named with lower-case letters, digits and -.`,
+    )
+  const since = u.acted_since_ms ?? u.since_ms
+  const young = since === null || now - since < READY_RECORD_MS
+  if (young)
+    lines.push(
+      since === null
+        ? 'Nothing has recorded which agents connect here yet, so whom enforcing grants would cut off is unknown. Use this version for a week, then install again.'
+        : `The record of which agents connect here began on ${day(since)}; install again after ${day(since + READY_RECORD_MS)}, once it covers a week.`,
+    )
+  const ready =
+    !young &&
+    !u.agents.length &&
+    !u.unnamed.length &&
+    !(u.ineligible_used ?? []).length &&
+    !routes.length &&
+    u.complete &&
+    !u.error
+  return { ready, lines }
 }

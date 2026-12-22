@@ -16,10 +16,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { chrome } from './probes.js'
 import { openStore, passwordStore } from './passwords.js'
+import { TEST_AGENT, grantTestAgent } from './testing.js'
 
 const EMAIL = 'ada@example.test'
 // The synthetic site: sign up with a password and a confirm field, sign in,
@@ -164,6 +165,7 @@ async function relay(
 ) {
   const dir = join(home, '.browser-relay', 'default')
   mkdirSync(dir, { recursive: true })
+  grantTestAgent(dirname(dir))
   const logs: string[] = []
   const service = spawn(
     process.execPath,
@@ -191,7 +193,7 @@ async function relay(
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
   const proc = spawn(process.execPath, ['cli.js', 'mcp'], {
-    env: { ...env, HOME: home },
+    env: { ...env, HOME: home, BROWSER_RELAY_AGENT: TEST_AGENT },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
   after(async () => {
@@ -270,7 +272,9 @@ test(
     await tool('inspect_page')
     await tool('open_url', { url: origin + '/signup' })
     await tool('inspect_page')
-    await tool('fill_form', { fields: [{ selector: ref('Email'), text: EMAIL }] })
+    await tool('fill_form', {
+      fields: [{ selector: ref('Email'), text: EMAIL }],
+    })
 
     // Only a password field takes one.
     await tool('inspect_page')
@@ -338,7 +342,9 @@ test(
     // Later: sign in with the saved password.
     await tool('open_url', { url: origin + '/login' })
     await tool('inspect_page')
-    await tool('fill_form', { fields: [{ selector: ref('Email'), text: EMAIL }] })
+    await tool('fill_form', {
+      fields: [{ selector: ref('Email'), text: EMAIL }],
+    })
     await tool('inspect_page')
     await tool('fill_password', {
       selector: ref('Password'),
@@ -616,7 +622,9 @@ test(
     await tool('inspect_page')
     await tool('open_url', { url: `http://127.0.0.1:${port}/signup` })
     await tool('inspect_page')
-    await tool('fill_form', { fields: [{ selector: ref('Email'), text: EMAIL }] })
+    await tool('fill_form', {
+      fields: [{ selector: ref('Email'), text: EMAIL }],
+    })
     await tool('inspect_page')
     const refused = await tool(
       'fill_password',
@@ -669,9 +677,15 @@ test(
       secret,
     })
     assert.deepEqual(
-      await passwordStore(home, { op: 'create', ...entry, secret: secret + '!' }),
+      await passwordStore(home, {
+        op: 'create',
+        ...entry,
+        secret: secret + '!',
+      }),
       { exists: true },
     )
-    assert.ok(!readFileSync(join(home, 'passwords.enc'), 'latin1').includes(secret))
+    assert.ok(
+      !readFileSync(join(home, 'passwords.enc'), 'latin1').includes(secret),
+    )
   },
 )

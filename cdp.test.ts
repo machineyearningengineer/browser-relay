@@ -7,7 +7,7 @@ import {
   writeFileSync,
   symlinkSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { chrome } from './probes.js'
@@ -17,6 +17,7 @@ import { connect, sessions } from './sdk.js'
 import { input, pixels } from './terminal.js'
 import type { Status } from './protocol.js'
 import type { WebSocket } from 'ws'
+import { grantTestAgent } from './testing.js'
 
 // ws emits the messages of one read synchronously, so a listener added
 // between awaits misses some. Each viewer socket queues from the start.
@@ -101,6 +102,7 @@ test(
     writeFileSync(join(home, 'outside.txt'), 'out of scope')
     symlinkSync('../outside.txt', join(uploads, 'link.txt'))
     symlinkSync('..', join(uploads, 'up'))
+    grantTestAgent(dirname(dir))
     const stop = await serve(dir, { executablePath: chrome, uploads })
     process.env.HOME = home
     const a = await connect('demo')

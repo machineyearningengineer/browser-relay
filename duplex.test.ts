@@ -21,6 +21,7 @@ import { grantStore } from './grants.js'
 import { LeaseRefused, leaseFromSocket, sessionKey } from './lease.js'
 import { openRoutes } from './layout.js'
 import { createInterface } from 'node:readline'
+import { TEST_AGENT, grantTestAgent } from './testing.js'
 
 // Stands in for ssh: commands run against REMOTE_HOME, -R and -L forward Unix sockets.
 const fakeSsh = `#!${process.execPath}
@@ -111,6 +112,7 @@ test(
       PATH: bin + ':' + process.env.PATH,
     }
     mkdirSync(join(local, '.browser-relay', 'mac'), { recursive: true })
+    grantTestAgent(join(local, '.browser-relay'))
     stop = await serve(join(local, '.browser-relay', 'mac'))
 
     // A tunnel that dropped left its socket and marker behind.
@@ -119,7 +121,7 @@ test(
     writeFileSync(join(named, 'duplex'), '')
     writeFileSync(join(named, 'agent.sock'), '')
     writeFileSync(join(named, 'lease.sock'), '')
-    run = duplex(env, 'mac', '--agent', 'remote-agent')
+    run = duplex(env, 'mac', '--agent', 'remote-agent', '--agent', TEST_AGENT)
     assert.match(await run.ready(), /browser-relay mcp --session mac\n/)
     const c = await client(join(named, 'agent.sock'))
     const status = await c.call({ op: 'status' })
@@ -162,6 +164,17 @@ test(
     await run.ready()
     assert.ok(existsSync(join(named, 'agent.sock')))
     assert.ok(!existsSync(join(named, 'lease.sock')))
+    // The browser host checks grants, so an agent there is told why (one
+    // with no lease cached from the named route above).
+    process.env.BROWSER_RELAY_AGENT = 'remote-agent'
+    try {
+      await assert.rejects(
+        client(join(named, 'agent.sock')),
+        /no lease reaches this machine.*must name it too: --agent remote-agent/,
+      )
+    } finally {
+      process.env.BROWSER_RELAY_AGENT = TEST_AGENT
+    }
     const [notice] = openRoutes(join(local, '.browser-relay'))
     assert.match(
       notice,

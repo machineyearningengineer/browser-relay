@@ -22,9 +22,15 @@ import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Duplex } from 'node:stream'
 import { executable } from './relay.js'
-import { grantStore, notices } from './grants.js'
+import {
+  grantStore,
+  notices,
+  readiness,
+  READY_RECORD_MS,
+  type Listing,
+} from './grants.js'
 import { client, socket } from './client.js'
-import { checkNewSession } from './layout.js'
+import { checkNewSession, leaseSocket } from './layout.js'
 import { SEAM_HEADER } from './handshake.js'
 import { direct, identity as createIdentity, share } from './direct.js'
 import {
@@ -187,6 +193,7 @@ test('a person grants, lists and revokes with clear errors', async (t) => {
     ungranted: {
       agents: [],
       unnamed: [],
+      ineligible_used: [],
       since_ms: null,
       acted_since_ms: null,
       complete: true,
@@ -245,10 +252,14 @@ test('the core records which agents connect, and grants lists who still needs on
   for (const name of ['granted', 'stranger', undefined, 'not a name']) {
     if (name === undefined) delete process.env.BROWSER_RELAY_AGENT
     else process.env.BROWSER_RELAY_AGENT = name
-    const c = await client(join(dir, 'agent.sock'))
-    c.close()
+    // Recorded at connect, even when the handshake then turns it away.
+    await client(join(dir, 'agent.sock')).then(
+      (c) => c.close(),
+      () => {},
+    )
   }
-  // The workflow runner names the agent its adapter speaks for.
+  // The workflow runner, run directly on the socket, names its agent too,
+  // though it cannot pass the handshake.
   const run = spawnSync(
     executable('browser-relay-luau'),
     [join(dir, 'agent.sock')],
@@ -258,7 +269,7 @@ test('the core records which agents connect, and grants lists who still needs on
       env: { ...process.env, BROWSER_RELAY_AGENT: 'runner' },
     },
   )
-  assert.equal(run.status, 0, run.stderr)
+  assert.notEqual(run.status, 0)
   let listing = store.list()
   for (let i = 0; i < 100; i++) {
     listing = store.list()
@@ -292,6 +303,87 @@ test('the core records which agents connect, and grants lists who still needs on
     lines.some((l) => l.includes('browser-relay grant --agent stranger')),
   )
   assert.ok(lines.some((l) => l.includes('BROWSER_RELAY_AGENT')))
+})
+
+test('grants --ready says whether every agent seen lately has a grant, and what to run', async (t) => {
+  const { base, dir } = await core(t)
+  const ready = () =>
+    spawnSync(process.execPath, ['cli.js', 'grants', '--ready'], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: dirname(base) },
+    })
+  // Before anything is recorded, whom enforcing would cut off is unknown.
+  let r = ready()
+  assert.equal(r.status, 3, r.stderr)
+  assert.match(r.stdout, /Nothing has recorded which agents connect/)
+  asAgent(t)('stranger')
+  await client(join(dir, 'agent.sock')).then(
+    (c) => c.close(),
+    () => {},
+  )
+  const seenFile = join(base, 'agents-seen.json')
+  for (let i = 0; i < 100 && !existsSync(seenFile); i++) await sleep(25)
+  r = ready()
+  assert.equal(r.status, 3)
+  assert.match(r.stdout, /stranger connected to work .* without a grant/)
+  assert.match(
+    r.stdout,
+    /install again after \d{4}-\d\d-\d\d, once it covers a week/,
+  )
+  // A week of record, and a grant for the one agent seen: ready.
+  const seen = JSON.parse(readFileSync(seenFile, 'utf8'))
+  seen.since_ms = seen.acted_since_ms = Date.now() - READY_RECORD_MS - 1000
+  writeFileSync(seenFile, JSON.stringify(seen), { mode: 0o600 })
+  r = ready()
+  assert.equal(r.status, 3)
+  assert.doesNotMatch(r.stdout, /install again after/)
+  grantStore(base).grant('stranger', ['act', 'observe'])
+  r = ready()
+  assert.equal(r.status, 0, r.stdout)
+  assert.match(r.stdout, /Every agent seen lately has a grant that covers it/)
+})
+
+test('readiness waits for routes that name no agent and sessions no lease can carry', () => {
+  const old = Date.now() - READY_RECORD_MS - 1000
+  const listing = (over: Partial<Listing['ungranted']> = {}): Listing => ({
+    grants: [],
+    ungranted: {
+      agents: [],
+      unnamed: [],
+      ineligible_used: [],
+      since_ms: old,
+      acted_since_ms: old,
+      complete: true,
+      ...over,
+    },
+    ineligible: ['Batch_1'],
+  })
+  // An unused session with such a name is noted but does not block.
+  const fine = readiness(listing(), [])
+  assert.equal(fine.ready, true)
+  assert.ok(fine.lines.some((l) => l.includes('Session Batch_1')))
+  const route = 'browser-relay duplex host (pid 7) names no agent'
+  assert.deepEqual(readiness(listing(), [route]), {
+    ready: false,
+    lines: [...fine.lines, route],
+  })
+  const used = readiness(listing({ ineligible_used: ['Batch_1'] }), [])
+  assert.equal(used.ready, false)
+  assert.ok(used.lines.some((l) => /Batch_1 was used lately/.test(l)))
+  assert.equal(readiness(listing({ complete: false }), []).ready, false)
+  assert.equal(readiness(listing({ error: 'damaged' }), []).ready, false)
+  assert.equal(
+    readiness(
+      listing({ unnamed: [{ session: 'work', last_seen_ms: old }] }),
+      [],
+    ).ready,
+    false,
+  )
+  // The record of who acts must cover the week too.
+  assert.equal(
+    readiness(listing({ acted_since_ms: Date.now() }), []).ready,
+    false,
+  )
 })
 
 test("notices keep a grant's limits, and say when the record is incomplete", () => {
@@ -333,6 +425,7 @@ test("notices keep a grant's limits, and say when the record is incomplete", () 
         },
       ],
       unnamed: [],
+      ineligible_used: [],
       since_ms: 1,
       acted_since_ms: 1,
       complete: false,
@@ -350,6 +443,7 @@ test("notices keep a grant's limits, and say when the record is incomplete", () 
 
 test('browser-relay luau gives a standalone workflow its agent name', async (t) => {
   const { base, dir } = await core(t)
+  grantStore(base).grant('standalone', ['act', 'observe'], { days: 1 })
   const run = spawnSync(
     process.execPath,
     ['cli.js', 'luau', '--session', 'work'],
@@ -399,14 +493,15 @@ test('the core records which agents act, so an observe-only grant is flagged for
   store.grant('actor', ['observe'], { days: 1 })
   store.grant('watcher', ['observe'], { days: 1 })
   const agent = join(dir, 'agent.sock')
+  const as = asAgent(t)
   // A watcher: status, which also subscribes to events.
-  const watch = socket(agent, 'watcher')
-  await once(watch, 'open')
-  watch.send(JSON.stringify({ id: 1, op: 'status', watch: true }))
-  // An agent that acts: anything but status.
-  const act = socket(agent, 'actor')
-  await once(act, 'open')
-  act.send(JSON.stringify({ id: 1, op: 'inspect', epoch: 'e' }))
+  as('watcher')
+  const watch = await client(agent)
+  await watch.call({ op: 'status', watch: true } as never)
+  // An agent that asks to act, refused but recorded: anything but status.
+  as('actor')
+  const act = await client(agent)
+  await assert.rejects(act.call({ op: 'inspect', epoch: 'e' } as never))
   let listing = store.list()
   for (let i = 0; i < 100 && !listing.ungranted.agents.length; i++) {
     await sleep(25)
@@ -442,6 +537,7 @@ test('an agent with both kinds of gap gets one command that closes both', () => 
     ungranted: {
       agents: [gap('other_sessions', 'jobs-a1'), gap('observe_only', 'work')],
       unnamed: [],
+      ineligible_used: [],
       since_ms: 1,
       acted_since_ms: 1,
       complete: true,
@@ -545,6 +641,30 @@ async function seamHost(
   await once(http, 'listening')
   return seen
 }
+// Stands in for ssh: runs commands with HOME at `root`, the remote host's,
+// and serves each -L forward.
+const fakeSsh = (root: string) => `#!${process.execPath}
+import { spawnSync } from 'node:child_process'
+import { connect, createServer } from 'node:net'
+import { writeFileSync } from 'node:fs'
+const args = process.argv.slice(2), rest = [], forwards = []
+let control
+for (let i = 0; i < args.length; i++) {
+  if (['-o', '-i'].includes(args[i])) i++
+  else if (args[i] === '-S') control = args[++i]
+  else if (args[i] === '-L') forwards.push(args[++i].split(':'))
+  else if (!args[i].startsWith('-')) rest.push(args[i])
+}
+if (forwards.length) {
+  let left = forwards.length
+  for (const [listen, to] of forwards)
+    createServer((s) => s.pipe(connect(to)).pipe(s)).listen(listen, () => --left || writeFileSync(control, ''))
+  process.on('SIGTERM', () => process.exit())
+} else {
+  const r = spawnSync('sh', ['-c', rest[1]], { env: { ...process.env, HOME: ${JSON.stringify(root)} }, stdio: 'inherit' })
+  process.exit(r.status ?? 1)
+}
+`
 function asAgent(t: import('node:test').TestContext) {
   const before = process.env.BROWSER_RELAY_AGENT
   t.after(() => {
@@ -590,14 +710,28 @@ test('a client proves the lease from beside the agent socket to a host that asks
   as('stranger')
   await assert.rejects(
     client(path),
-    /stranger has no grant that covers this browser\. On the browser host, run browser-relay grants to see why, or browser-relay grant --agent stranger to let it act on every session there\.$/,
+    /stranger has no grant that covers this browser\. On the browser host, run browser-relay grants to see why, or browser-relay grant --agent stranger to let it act on every session there\. If this machine reaches the browser through browser-relay duplex or share, that command must name it too: --agent stranger$/,
   )
   as(undefined)
   await assert.rejects(client(path), /^Error: Set BROWSER_RELAY_AGENT/)
 
   // A host that predates grants gets no handshake.
   as('claude-code')
-  const old = await client(join(dir, 'agent.sock'))
+  const plain = join(dir, 'plain.sock')
+  const http = createServer().listen(plain)
+  const wss = new WebSocketServer({ server: http })
+  wss.on('connection', (ws) =>
+    ws.on('message', (raw) => {
+      const { id } = JSON.parse(raw.toString())
+      ws.send(JSON.stringify({ id, result: { protocol: 1 } }))
+    }),
+  )
+  t.after(() => {
+    wss.close()
+    http.close()
+  })
+  await once(http, 'listening')
+  const old = await client(plain)
   assert.equal(old.welcome, undefined)
   assert.equal((await old.call({ op: 'status' })).protocol, 1)
   old.close()
@@ -649,33 +783,7 @@ test('an agent reaches its lease over SSH', async (t) => {
   t.after(() => rmSync(local, { recursive: true, force: true }))
   const bin = join(local, 'bin')
   mkdirSync(bin)
-  // Stands in for ssh: runs commands with HOME at the remote root, and
-  // serves each -L forward.
-  writeFileSync(
-    join(bin, 'ssh'),
-    `#!${process.execPath}
-import { spawnSync } from 'node:child_process'
-import { connect, createServer } from 'node:net'
-import { writeFileSync } from 'node:fs'
-const args = process.argv.slice(2), rest = [], forwards = []
-let control
-for (let i = 0; i < args.length; i++) {
-  if (['-o', '-i'].includes(args[i])) i++
-  else if (args[i] === '-S') control = args[++i]
-  else if (args[i] === '-L') forwards.push(args[++i].split(':'))
-  else if (!args[i].startsWith('-')) rest.push(args[i])
-}
-if (forwards.length) {
-  let left = forwards.length
-  for (const [listen, to] of forwards)
-    createServer((s) => s.pipe(connect(to)).pipe(s)).listen(listen, () => --left || writeFileSync(control, ''))
-  process.on('SIGTERM', () => process.exit())
-} else {
-  const r = spawnSync('sh', ['-c', rest[1]], { env: { ...process.env, HOME: ${JSON.stringify(root)} }, stdio: 'inherit' })
-  process.exit(r.status ?? 1)
-}
-`,
-  )
+  writeFileSync(join(bin, 'ssh'), fakeSsh(root))
   chmodSync(join(bin, 'ssh'), 0o755)
   // Not spawnSync: the host above answers from this process.
   const stdout = await new Promise<string>((resolve, reject) =>
@@ -746,6 +854,7 @@ function luau(
 
 test('browser-relay luau fails a stalled start, bad source and an interrupted run', async (t) => {
   const { base } = await core(t)
+  grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })
   const home = dirname(base)
   // A socket that accepts and never upgrades.
   const stalled = join(base, 'stall')
@@ -781,6 +890,13 @@ test('browser-relay luau fails a stalled start, bad source and an interrupted ru
   // runner's own 15 seconds.
   // A fresh browser: the interrupted inspect above is still pending there.
   const fresh = dirname((await core(t)).base)
+  grantStore(join(fresh, '.browser-relay')).grant(
+    'claude-code',
+    ['act', 'observe'],
+    {
+      days: 1,
+    },
+  )
   const started = Date.now()
   const slow = await luau(fresh, 'work', Buffer.from('browser("inspect")'))
   assert.equal(slow.code, 1)
@@ -817,8 +933,10 @@ test('a direct agent route asks for leases only for the agents it names', async 
         agents,
       }),
     )
-    const near = join(ids, 'p' + port + '.sock')
-    const lease = join(ids, 'l' + port + '.sock')
+    // As a client finds it: lease.sock beside the agent socket.
+    const near = join(ids, 'p' + port, 'agent.sock')
+    const lease = leaseSocket(near)
+    mkdirSync(dirname(near), { mode: 0o700 })
     t.after(await direct({ ...route, dir: device, path: near, lease }))
     routes.push({ near, lease })
   }
@@ -834,12 +952,15 @@ test('a direct agent route asks for leases only for the agents it names', async 
     ask(unnamed.lease, 'claude-code'),
     (e) => e instanceof LeaseRefused && e.reason === 'not_granted',
   )
-  // Both still reach the agent socket.
-  for (const { near } of routes) {
-    const c = await client(near)
-    assert.equal((await c.call({ op: 'status' })).protocol, 1)
-    c.close()
-  }
+  // The named route lets claude-code in; the other gets no lease, so no agent.
+  asAgent(t)('claude-code')
+  const c = await client(named.near)
+  assert.equal((await c.call({ op: 'status' })).protocol, 1)
+  c.close()
+  await assert.rejects(
+    client(unnamed.near),
+    /must name it too: --agent claude-code/,
+  )
   await assert.rejects(
     share({
       host: '127.0.0.1',
@@ -852,4 +973,125 @@ test('a direct agent route asks for leases only for the agents it names', async 
     }),
     /Only an agent route/,
   )
+})
+
+test('the core lets in only an agent whose lease its grant still allows', async (t) => {
+  const { base, dir } = await core(t)
+  const store = grantStore(base)
+  store.grant('claude-code', ['act', 'observe'], { days: 1 })
+  store.grant('watcher', ['observe'], { days: 1 })
+  store.grant('elsewhere', ['act', 'observe'], { identity: 'other' })
+  const as = asAgent(t)
+  const path = join(dir, 'agent.sock')
+
+  as('claude-code')
+  const c = await client(path)
+  assert.equal(c.welcome?.agent, 'claude-code')
+  assert.equal(c.welcome?.scope, 'act')
+  assert.equal(c.welcome?.connection_id.startsWith('conn-'), true)
+  assert.equal(typeof c.welcome?.epoch, 'number')
+  assert.equal((await c.call({ op: 'status' })).protocol, 1)
+
+  as('watcher')
+  const w = await client(path)
+  assert.equal(w.welcome?.scope, 'observe')
+  assert.equal((await w.call({ op: 'status' })).protocol, 1)
+  await assert.rejects(
+    w.call({ op: 'inspect' } as never),
+    /watcher may only observe here: its grant has no act/,
+  )
+  w.close()
+
+  for (const [agent, why] of [
+    ['stranger', /stranger has no grant that covers this browser/],
+    ['elsewhere', /elsewhere has no grant that covers this browser/],
+  ] as const) {
+    as(agent)
+    await assert.rejects(client(path), why)
+  }
+  as(undefined)
+  await assert.rejects(client(path), /Set BROWSER_RELAY_AGENT/)
+
+  // An adapter from before grants hears what to update.
+  const old = socket(path)
+  const said = new Promise<any>((resolve) =>
+    old.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString())
+      if (msg.id === 7) resolve(msg)
+    }),
+  )
+  await once(old, 'open')
+  old.send(JSON.stringify({ id: 7, op: 'status' }))
+  assert.match(
+    (await said).error,
+    /predates the browser host's.*Update Browser Relay on this machine/,
+  )
+  await once(old, 'close')
+  // So does the workflow runner, run directly on the socket.
+  const runner = spawnSync(executable('browser-relay-luau'), [path], {
+    input: 'return 1',
+    encoding: 'utf8',
+  })
+  assert.notEqual(runner.status, 0)
+
+  // A revoke closes the agent's connection at the next heartbeat.
+  const started = Date.now()
+  assert.equal(store.revoke('claude-code'), true)
+  for (let i = 0; i < 150 && c.open(); i++) await sleep(100)
+  assert.equal(c.open(), false, 'still open after revoke')
+  assert.ok(Date.now() - started < 15000)
+  // Its lease, still unexpired, no longer opens one.
+  as('claude-code')
+  await assert.rejects(client(path), /claude-code/)
+})
+
+test('an agent over SSH proves its lease to the browser host, and an old adapter there hears what to update', async (t) => {
+  const { base, dir } = await core(t)
+  grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })
+  asAgent(t)('claude-code')
+  const root = dirname(base)
+  const local = mkdtempSync('/tmp/br-near-')
+  t.after(() => rmSync(local, { recursive: true, force: true }))
+  const bin = join(local, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'ssh'), fakeSsh(root))
+  chmodSync(join(bin, 'ssh'), 0o755)
+  const env = {
+    ...process.env,
+    HOME: local,
+    PATH: bin + ':' + process.env.PATH,
+  }
+  const stdout = await new Promise<string>((resolve, reject) =>
+    execFile(
+      process.execPath,
+      ['cli.js', 'status', '--session', 'work', '--ssh', 'desk'],
+      { timeout: 20000, env },
+      (error, out, err) =>
+        error ? reject(Error(err || error.message)) : resolve(out),
+    ),
+  )
+  assert.equal(JSON.parse(stdout).identity, 'work')
+
+  // An adapter from before grants, through the same kind of tunnel.
+  const ctl = join(local, 'ctl')
+  const near = join(local, 'old.sock')
+  const tunnel = spawn(join(bin, 'ssh'), [
+    '-S',
+    ctl,
+    '-L',
+    near + ':' + join(dir, 'agent.sock'),
+    'desk',
+  ])
+  t.after(() => tunnel.kill())
+  for (let i = 0; i < 100 && !existsSync(ctl); i++) await sleep(50)
+  const old = socket(near)
+  await once(old, 'open')
+  const said = new Promise<any>((resolve) =>
+    old.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString())
+      if (msg.id === 1) resolve(msg)
+    }),
+  )
+  old.send(JSON.stringify({ id: 1, op: 'status', watch: true }))
+  assert.match((await said).error, /Update Browser Relay on this machine/)
 })
