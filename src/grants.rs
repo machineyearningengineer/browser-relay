@@ -13,6 +13,11 @@
 //!   signs that Identity's session leases; the agent handshake verifies them
 //!   against its public half. SECURITY.md says why it is a file and not in
 //!   the OS secret store.
+//! - `agents-seen.json` in the account directory: which agents connected to
+//!   which session's agent socket, by the name their client sent
+//!   (`x-browser-relay-agent`, from `BROWSER_RELAY_AGENT`), and which
+//!   connections sent none. A label, never authority: it tells a person,
+//!   and an upgrade to a build that enforces grants, who still needs one.
 //! - `lease.sock`: the built-in lease channel, the Direct topology of C1. One
 //!   `lease_request` and one reply per connection, from this OS user only. A
 //!   lease is delegated to the session key the request names, for the scopes
@@ -32,6 +37,7 @@ use latch_seam::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{ErrorKind, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -50,6 +56,19 @@ pub const LEASE_MS: u64 = 60 * 60 * 1000;
 const MAX_DAYS: u64 = 366;
 const DEFAULT_DAYS: u64 = 90;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Grants this close to expiry are flagged, so a person renews in time.
+pub const EXPIRING_MS: u64 = 14 * DAY_MS;
+pub const SEEN: &str = "agents-seen.json";
+/// How recently a connection must have been seen to count.
+pub const RECENT_MS: u64 = 30 * DAY_MS;
+/// A sighting younger than this is not written again.
+const SEEN_REFRESH_MS: u64 = 60 * 60 * 1000;
+/// Names are the client's to choose: keep the newest few agents, and the
+/// newest sessions of each.
+const SEEN_MAX: usize = 256;
+const SEEN_SESSIONS: usize = 64;
+/// Sessions listed per agent.
+const SHOWN: usize = 8;
 /// What the built-in lease channel offers.
 const CAPABILITIES: [&str; 2] = ["seam.core", "seam.lease"];
 
@@ -78,6 +97,10 @@ impl Grant {
     pub fn live(&self, now: u64) -> bool {
         self.revoked_at_ms.is_none() && now < self.expires_at_ms
     }
+    /// What a lease needs: live, and already issued by the clock now.
+    pub fn valid(&self, now: u64) -> bool {
+        self.live(now) && now >= self.issued_at_ms
+    }
     pub fn covers(&self, identity: &str) -> bool {
         self.identities
             .as_ref()
@@ -94,6 +117,23 @@ impl Grants {
     pub fn of(&self, agent: &str) -> Option<&Grant> {
         self.grants.iter().rev().find(|g| g.agent == agent)
     }
+}
+
+/// Sessions in the account directory whose names grants cannot cover
+/// (SEAM's Identity names are narrower than session names). They keep
+/// working until grants are enforced; nothing renames or deletes them.
+pub fn ineligible(account: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(account) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.') && !valid_identity(n))
+        .collect();
+    names.sort();
+    names
 }
 
 /// SEAM's `IdentityName`: `^[a-z0-9][a-z0-9-]{0,62}$`, narrower than a
@@ -223,6 +263,169 @@ fn open_lock(dir: &Path) -> Result<fs::File> {
         .open(dir.join(LOCK))?)
 }
 
+/// When each agent last connected to each session, and when each session
+/// last had a connection that named no agent.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+pub struct Seen {
+    /// When recording began. A file without it is not a history.
+    pub since_ms: u64,
+    /// The newest sighting dropped to stay within the caps, if any: the
+    /// history is incomplete while that is recent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_ms: Option<u64>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub unnamed: BTreeMap<String, u64>,
+}
+
+/// The recorded history; `None` before anything was recorded.
+pub fn load_seen(account: &Path) -> Result<Option<Seen>> {
+    let damaged = || anyhow::anyhow!("agents-seen.json is damaged");
+    match fs::read(account.join(SEEN)) {
+        Ok(bytes) => {
+            let seen: Seen = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
+            if seen.since_ms == 0 {
+                return Err(damaged());
+            }
+            Ok(Some(seen))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Drops the oldest entries past `max`, returning the newest time dropped.
+fn trim<V>(map: &mut BTreeMap<String, V>, max: usize, last: impl Fn(&V) -> u64) -> Option<u64> {
+    let mut dropped = None;
+    while map.len() > max {
+        let Some((key, at)) = map
+            .iter()
+            .map(|(k, v)| (k.clone(), last(v)))
+            .min_by_key(|(_, at)| *at)
+        else {
+            break;
+        };
+        map.remove(&key);
+        dropped = dropped.max(Some(at));
+    }
+    dropped
+}
+
+/// Records a connection to `session`'s agent socket. A name that is not a
+/// valid agent name counts as none.
+pub fn saw(account: &Path, session: &str, agent: Option<&str>, now: u64) -> Result<()> {
+    let agent = agent.filter(|a| valid_agent(a));
+    let last = |seen: &Seen| match agent {
+        Some(a) => seen.agents.get(a).and_then(|s| s.get(session)).copied(),
+        None => seen.unnamed.get(session).copied(),
+    };
+    let fresh = |seen: &Option<Seen>| {
+        seen.as_ref()
+            .and_then(last)
+            .is_some_and(|t| now.saturating_sub(t) < SEEN_REFRESH_MS)
+    };
+    if fresh(&load_seen(account)?) {
+        return Ok(());
+    }
+    let _held = lock(account)?;
+    let seen = load_seen(account)?;
+    if fresh(&seen) {
+        return Ok(());
+    }
+    let mut seen = seen.unwrap_or(Seen {
+        since_ms: now,
+        ..Seen::default()
+    });
+    let dropped = match agent {
+        Some(a) => {
+            let sessions = seen.agents.entry(a.into()).or_default();
+            sessions.insert(session.into(), now);
+            let d = trim(sessions, SEEN_SESSIONS, |t| *t);
+            d.max(trim(&mut seen.agents, SEEN_MAX, |s| {
+                s.values().copied().max().unwrap_or(0)
+            }))
+        }
+        None => {
+            seen.unnamed.insert(session.into(), now);
+            trim(&mut seen.unnamed, SEEN_SESSIONS, |t| *t)
+        }
+    };
+    seen.dropped_ms = seen.dropped_ms.max(dropped);
+    durable_write(account, SEEN, &serde_json::to_vec_pretty(&seen)?)
+}
+
+/// What a person types to renew or widen a grant, keeping its limits.
+pub fn grant_command(agent: &str, scopes: &[Scope], identities: Option<&[String]>) -> String {
+    let mut out = format!("browser-relay grant --agent {agent}");
+    if !scopes.contains(&Scope::Act) {
+        out.push_str(" --observe")
+    }
+    if let Some([identity]) = identities {
+        out.push_str(&format!(" --session {identity}"))
+    }
+    out
+}
+
+/// Agents seen lately on a session no valid grant of theirs covers, and
+/// sessions with connections that named no agent: what enforcing grants
+/// would cut off. `complete` is false when recent sightings were dropped
+/// to stay within the caps.
+///
+/// It cannot tell which scope a client needs, so an observe-only grant
+/// counts as covering; the handshake asks for its scope.
+pub fn ungranted(grants: &Grants, seen: Option<&Seen>, now: u64) -> V {
+    let recent = |t: u64| now.saturating_sub(t) < RECENT_MS;
+    let Some(seen) = seen else {
+        return json!({"agents": [], "unnamed": [], "since_ms": null, "complete": true});
+    };
+    let agents: Vec<V> = seen
+        .agents
+        .iter()
+        .filter_map(|(agent, sessions)| {
+            let grant = grants.of(agent);
+            let mut missing: Vec<(&String, u64)> = sessions
+                .iter()
+                .filter(|(s, t)| recent(**t) && !grant.is_some_and(|g| g.valid(now) && g.covers(s)))
+                .map(|(s, t)| (s, *t))
+                .collect();
+            if missing.is_empty() {
+                return None;
+            }
+            missing.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+            let state = match grant {
+                None => "none",
+                Some(g) if g.revoked_at_ms.is_some() => "revoked",
+                Some(g) if now >= g.expires_at_ms => "expired",
+                Some(g) if now < g.issued_at_ms => "not_yet_valid",
+                Some(_) => "other_sessions",
+            };
+            Some(json!({
+                "agent": agent,
+                // The newest few: Job Harness makes a session per application.
+                "sessions": missing.iter().take(SHOWN).map(|(s, _)| s).collect::<Vec<_>>(),
+                "more_sessions": missing.len().saturating_sub(SHOWN),
+                "last_seen_ms": missing[0].1,
+                "grant": state,
+                "scopes": grant.map(|g| &g.scopes),
+                "identities": grant.and_then(|g| g.identities.as_ref()),
+            }))
+        })
+        .collect();
+    let unnamed: Vec<V> = seen
+        .unnamed
+        .iter()
+        .filter(|(_, t)| recent(**t))
+        .map(|(s, t)| json!({"session": s, "last_seen_ms": t}))
+        .collect();
+    json!({
+        "agents": agents,
+        "unnamed": unnamed,
+        "since_ms": seen.since_ms,
+        "complete": !seen.dropped_ms.is_some_and(recent),
+    })
+}
+
 fn scopes(request: &V) -> Result<Vec<Scope>> {
     let Some(list) = request.get("scopes") else {
         return Ok(vec![Scope::Act, Scope::Observe]);
@@ -318,7 +521,21 @@ pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
                     None => latest.push(g),
                 }
             }
-            Ok(json!({"grants": latest.iter().map(|g| summary(g, now)).collect::<Vec<_>>()}))
+            // A damaged history still lists the grants, and says so.
+            let (seen, history_error) = match load_seen(dir) {
+                Ok(seen) => (seen, None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            let mut gaps = ungranted(&grants, seen.as_ref(), now);
+            if let Some(e) = history_error {
+                gaps["complete"] = json!(false);
+                gaps["error"] = json!(e);
+            }
+            Ok(json!({
+                "grants": latest.iter().map(|g| summary(g, now)).collect::<Vec<_>>(),
+                "ungranted": gaps,
+                "ineligible": ineligible(dir),
+            }))
         }
         _ => bail!("Unknown request"),
     }
@@ -329,7 +546,9 @@ fn summary(g: &Grant, now: u64) -> V {
         "agent": g.agent,
         "scopes": g.scopes,
         "identities": g.identities,
+        "renew": grant_command(&g.agent, &g.scopes, g.identities.as_deref()),
         "expires_at_ms": g.expires_at_ms,
+        "expiring": g.live(now) && g.expires_at_ms - now < EXPIRING_MS,
         "state": if g.revoked_at_ms.is_some() { "revoked" } else if now >= g.expires_at_ms { "expired" } else { "live" },
     })
 }
@@ -414,6 +633,15 @@ fn answer(dir: &Path, line: &[u8], clock: impl FnOnce() -> u64) -> V {
         unavailable: false,
     };
     if let Some(reason) = lease_refusal(&request, &state) {
+        // The agent learns only `not_granted`; the person reading the
+        // service's log learns why, and how to fix it.
+        if let Some(g) = grant.filter(|g| g.revoked_at_ms.is_none() && now >= g.expires_at_ms) {
+            eprintln!(
+                "Browser Relay: {}'s grant expired; renew it on this host with {}",
+                g.agent,
+                grant_command(&g.agent, &g.scopes, g.identities.as_deref())
+            );
+        }
         return json!({"type": "refused", "request_id": request.request_id, "reason": reason});
     }
     let Some(grant) = grant else {
@@ -891,5 +1119,170 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sightings_say_who_enforcing_grants_would_cut_off() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        let now = 1_800_000_000_000;
+        handle(account, &json!({"op":"grant","agent":"all","days":1}), now).unwrap();
+        handle(
+            account,
+            &json!({"op":"grant","agent":"one","identity":"work","days":1}),
+            now,
+        )
+        .unwrap();
+        for (session, agent) in [
+            ("work", Some("all")),
+            ("jobs-a1", Some("all")),
+            ("work", Some("one")),
+            ("jobs-a1", Some("one")),
+            ("work", Some("new")),
+            ("work", None),
+            ("work", Some("bad name")),
+        ] {
+            saw(account, session, agent, now).unwrap();
+        }
+        let seen = load_seen(account).unwrap().unwrap();
+        assert_eq!(seen.since_ms, now);
+        assert_eq!(
+            seen.agents.keys().collect::<Vec<_>>(),
+            ["all", "new", "one"]
+        );
+        assert_eq!(seen.unnamed.keys().collect::<Vec<_>>(), ["work"]);
+        let gaps = ungranted(&load(account).unwrap(), Some(&seen), now);
+        assert_eq!(
+            gaps["agents"],
+            json!([
+                {"agent":"new","sessions":["work"],"more_sessions":0,"last_seen_ms":now,
+                 "grant":"none","scopes":null,"identities":null},
+                {"agent":"one","sessions":["jobs-a1"],"more_sessions":0,"last_seen_ms":now,
+                 "grant":"other_sessions","scopes":["act","observe"],"identities":["work"]},
+            ])
+        );
+        assert_eq!(gaps["complete"], true);
+        // A grant not yet issued by the clock (a clock moved back) covers nothing.
+        let gaps = ungranted(&load(account).unwrap(), Some(&seen), now - 1);
+        assert_eq!(gaps["agents"][0]["grant"], "not_yet_valid");
+        assert_eq!(
+            gaps["unnamed"],
+            json!([{"session":"work","last_seen_ms":now}])
+        );
+        // A sighting within the hour is not written again; an old one ages out.
+        let before = fs::metadata(account.join(SEEN))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        saw(account, "work", Some("new"), now + 1000).unwrap();
+        assert_eq!(
+            fs::metadata(account.join(SEEN))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
+        let later = now + RECENT_MS;
+        handle(
+            account,
+            &json!({"op":"grant","agent":"all","days":366}),
+            later,
+        )
+        .unwrap();
+        let gaps = ungranted(
+            &load(account).unwrap(),
+            load_seen(account).unwrap().as_ref(),
+            later,
+        );
+        assert_eq!(
+            gaps,
+            json!({"agents": [], "unnamed": [], "since_ms": now, "complete": true})
+        );
+        // Expiring grants are flagged in the listing.
+        let listed = handle(account, &json!({"op":"list"}), later - DAY_MS).unwrap();
+        assert_eq!(listed["grants"][0]["expiring"], false);
+        let listed = handle(account, &json!({"op":"list"}), now + DAY_MS - 1).unwrap();
+        assert_eq!(listed["grants"][1]["expiring"], true);
+    }
+
+    #[test]
+    fn sessions_grants_cannot_cover_are_listed_and_left_alone() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        for name in ["Batch_1", "jobs-ok", ".hidden"] {
+            fs::create_dir(account.join(name)).unwrap();
+        }
+        fs::write(account.join("Not_a_dir"), "").unwrap();
+        assert_eq!(ineligible(account), ["Batch_1"]);
+        let listed = handle(account, &json!({"op":"list"}), 1).unwrap();
+        assert_eq!(listed["ineligible"], json!(["Batch_1"]));
+        assert!(account.join("Batch_1").is_dir());
+    }
+
+    #[test]
+    fn a_history_past_its_caps_or_damaged_says_it_is_incomplete() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        let now = 1_800_000_000_000;
+        // One agent on more sessions than kept, the oldest dropped.
+        for i in 0..SEEN_SESSIONS + 3 {
+            saw(account, &format!("jobs-{i}"), Some("jh"), now + i as u64).unwrap();
+        }
+        let seen = load_seen(account).unwrap().unwrap();
+        assert_eq!(seen.agents["jh"].len(), SEEN_SESSIONS);
+        assert_eq!(seen.dropped_ms, Some(now + 2));
+        let listed = handle(account, &json!({"op":"list"}), now + 100).unwrap();
+        let gaps = &listed["ungranted"];
+        assert_eq!(gaps["complete"], false);
+        assert_eq!(
+            gaps["agents"][0]["sessions"].as_array().unwrap().len(),
+            SHOWN
+        );
+        assert_eq!(gaps["agents"][0]["more_sessions"], SEEN_SESSIONS - SHOWN);
+        assert_eq!(
+            gaps["agents"][0]["last_seen_ms"],
+            now + SEEN_SESSIONS as u64 + 2
+        );
+        // Damaged, or not a history at all: grants still list, marked incomplete.
+        handle(account, &json!({"op":"grant","agent":"jh","days":1}), now).unwrap();
+        for text in ["{", "{}"] {
+            fs::write(account.join(SEEN), text).unwrap();
+            let listed = handle(account, &json!({"op":"list"}), now).unwrap();
+            assert_eq!(listed["grants"][0]["agent"], "jh");
+            assert_eq!(listed["ungranted"]["complete"], false);
+            assert!(
+                listed["ungranted"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("damaged")
+            );
+            assert!(saw(account, "work", Some("jh"), now).is_err());
+        }
+    }
+
+    #[test]
+    fn renew_commands_keep_a_grants_limits() {
+        assert_eq!(
+            grant_command("w", &[Scope::Observe], Some(&["work".into()])),
+            "browser-relay grant --agent w --observe --session work"
+        );
+        assert_eq!(
+            grant_command("a", &[Scope::Act, Scope::Observe], None),
+            "browser-relay grant --agent a"
+        );
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        handle(
+            account,
+            &json!({"op":"grant","agent":"w","scopes":["observe"],"identity":"work","days":1}),
+            1,
+        )
+        .unwrap();
+        let listed = handle(account, &json!({"op":"list"}), 1).unwrap();
+        assert_eq!(
+            listed["grants"][0]["renew"],
+            "browser-relay grant --agent w --observe --session work"
+        );
     }
 }

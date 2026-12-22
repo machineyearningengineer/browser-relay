@@ -11,7 +11,94 @@ export type GrantSummary = {
   scopes: string[]
   identities: string[] | null
   expires_at_ms: number
+  expiring: boolean
   state: 'live' | 'revoked' | 'expired'
+  /** The command that renews it, keeping --observe and --session. */
+  renew: string
+}
+
+/** Who connected lately without a grant covering them (src/grants.rs). */
+export type Ungranted = {
+  agents: {
+    agent: string
+    sessions: string[]
+    more_sessions: number
+    last_seen_ms: number
+    grant: 'none' | 'revoked' | 'expired' | 'not_yet_valid' | 'other_sessions'
+    scopes: string[] | null
+    identities: string[] | null
+  }[]
+  unnamed: { session: string; last_seen_ms: number }[]
+  /** When recording began; null before anything was recorded. */
+  since_ms: number | null
+  /** False when sightings were dropped or the history is damaged. */
+  complete: boolean
+  error?: string
+}
+
+export type Listing = {
+  grants: GrantSummary[]
+  ungranted: Ungranted
+  /** Existing sessions whose names grants cannot cover. */
+  ineligible: string[]
+}
+
+const day = (ms: number) => new Date(ms).toISOString().slice(0, 10)
+
+/**
+ * What a person should act on: grants about to expire or expired, agents
+ * that connected without a grant, and connections that named no agent.
+ * Grants are not enforced yet; these are what enforcing them would cut off.
+ */
+export function notices({ grants, ungranted, ineligible }: Listing): string[] {
+  const out: string[] = []
+  for (const g of grants) {
+    if (g.state === 'expired')
+      out.push(
+        `${g.agent}'s grant expired on ${day(g.expires_at_ms)}. Renew it: ${g.renew}`,
+      )
+    else if (g.expiring)
+      out.push(
+        `${g.agent}'s grant expires on ${day(g.expires_at_ms)}. Renew it: ${g.renew}`,
+      )
+  }
+  for (const a of ungranted.agents) {
+    const where =
+      a.sessions.join(', ') +
+      (a.more_sessions ? ` and ${a.more_sessions} more` : '')
+    const seen = `${a.agent} connected to ${where} (last ${day(a.last_seen_ms)})`
+    // An expired grant is named above, with its renew command.
+    if (a.grant === 'expired') continue
+    if (a.grant === 'other_sessions')
+      out.push(
+        `${seen}, outside its grant, which covers only ${a.identities!.join(', ')}. To cover every session, run browser-relay grant --agent ${a.agent}${a.scopes!.includes('act') ? '' : ' --observe'}; that replaces its grant.`,
+      )
+    else if (a.grant === 'not_yet_valid')
+      out.push(
+        `${seen}, but its grant starts later than this host's clock. Check the clock, then grant it again.`,
+      )
+    else
+      out.push(
+        `${seen} without a grant. Grant it: browser-relay grant --agent ${a.agent}, with --observe if it only reads.`,
+      )
+  }
+  for (const name of ineligible)
+    out.push(
+      `Session ${name} has a name no grant can cover once grants are enforced. Use a session named with lower-case letters, digits and -, starting with a letter or digit; ${name}'s profile stays untouched.`,
+    )
+  for (const u of ungranted.unnamed)
+    out.push(
+      `A client on ${u.session} named no agent (last ${day(u.last_seen_ms)}). Set BROWSER_RELAY_AGENT in its launch config, then grant that name.`,
+    )
+  if (ungranted.error)
+    out.push(
+      `The record of connecting agents can't be read (${ungranted.error}), so this list may miss some.`,
+    )
+  else if (!ungranted.complete)
+    out.push(
+      'More agents and sessions connected than the record keeps, so this list may miss some.',
+    )
+  return out
 }
 
 export function grantStore(account: string) {
@@ -23,6 +110,7 @@ export function grantStore(account: string) {
         input: JSON.stringify(request),
         encoding: 'utf8',
         timeout: 20000,
+        maxBuffer: 16 * 1024 * 1024,
         stdio: ['pipe', 'pipe', 'ignore'],
       },
     )
@@ -50,6 +138,9 @@ export function grantStore(account: string) {
         ...(identity === undefined ? {} : { identity }),
       }).granted,
     revoke: (agent: string): boolean => ask({ op: 'revoke', agent }).revoked,
-    list: (): GrantSummary[] => ask({ op: 'list' }).grants,
+    list: (): Listing => {
+      const { grants, ungranted, ineligible } = ask({ op: 'list' })
+      return { grants, ungranted, ineligible }
+    },
   }
 }

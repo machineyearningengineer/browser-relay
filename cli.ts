@@ -12,10 +12,10 @@ import {
   readFileSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
-import { client, mcp } from './client.js'
+import { agentName, client, mcp } from './client.js'
 import { viewer } from './view.js'
 import { serve, executable } from './relay.js'
-import { checkName } from './layout.js'
+import { checkName, checkNewSession } from './layout.js'
 import { doctor, down, localHost, up } from './up.js'
 
 process.umask(0o077)
@@ -71,6 +71,14 @@ function stop() {
   })()
 }
 let stopping = false
+/**
+ * The Luau runner's environment: empty, except the agent it speaks for, so a
+ * standalone workflow is attributed like its adapter's calls.
+ */
+function runnerEnv(): Record<string, string> {
+  const agent = agentName()
+  return agent ? { BROWSER_RELAY_AGENT: agent } : {}
+}
 async function main() {
   if (v.version && !cmd && process.argv.length === 3) {
     const pkg = new URL('../package.json', import.meta.url)
@@ -172,7 +180,7 @@ async function main() {
       )
     const base = join(homedir(), '.browser-relay')
     mkdirSync(base, { recursive: true, mode: 0o700 })
-    const { grantStore } = await import('./grants.js')
+    const { grantStore, notices } = await import('./grants.js')
     const store = grantStore(base)
     const until = (ms: number) => new Date(ms).toISOString()
     const where = (ids: string[] | null) =>
@@ -190,9 +198,14 @@ async function main() {
           identity: named ? v.session : undefined,
         },
       )
-      return console.log(
+      console.log(
         `Granted ${g.agent} ${g.scopes.join(' and ')} ${where(g.identities)} until ${until(g.expires_at_ms)}.`,
       )
+      if (!g.identities)
+        console.log(
+          'It covers every current and future session here. To limit it to one, run grant again with --session NAME.',
+        )
+      return
     }
     if (cmd === 'revoke')
       return console.log(
@@ -200,10 +213,12 @@ async function main() {
           ? `Revoked ${v.agent}. It gets no new lease; grant it again to let it back.`
           : `${v.agent} has no grant.`,
       )
-    for (const g of store.list())
+    const listing = store.list()
+    for (const g of listing.grants)
       console.log(
-        `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.state}  until ${until(g.expires_at_ms)}`,
+        `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.expiring ? 'expiring' : g.state}  until ${until(g.expires_at_ms)}`,
       )
+    for (const line of notices(listing)) console.log(line)
     return
   }
   if (cmd === 'pair' || cmd === 'devices' || cmd === 'revoke') {
@@ -220,6 +235,7 @@ async function main() {
         'Use pair [--pair-origin HTTPS_ORIGIN], devices, revoke --device ID|all, or revoke --agent NAME',
       )
     const dir = join(homedir(), '.browser-relay', v.session)
+    checkNewSession(dir, v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const { deviceStore } = await import('./devices.js')
     const store = deviceStore(dir)
@@ -298,6 +314,10 @@ async function main() {
   const base = join(homedir(), '.browser-relay')
   const dir = join(base, v.session)
   if (!network && cmd !== 'luau' && !sharing) {
+    // A client reaching a browser over SSH or a given socket only makes a
+    // folder for forwarded sockets; the session lives on the other host.
+    if ((!v.ssh || cmd === 'duplex') && !v['viewer-socket'])
+      checkNewSession(dir, v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(base, 0o700)
   }
@@ -419,7 +439,7 @@ async function main() {
   if (cmd === 'luau' && network) {
     const child = spawn(executable('browser-relay-luau'), [path], {
       stdio: 'inherit',
-      env: {},
+      env: runnerEnv(),
     })
     clean.push(() => {
       if (child.exitCode === null) child.kill()
@@ -432,7 +452,7 @@ async function main() {
   }
   if (cmd === 'luau' && !v.ssh) {
     const program = executable('browser-relay-luau')
-    const env = {}
+    const env = runnerEnv()
     if (process.execve) process.execve(program, [program, path], env)
     const result = spawnSync(program, [path], { stdio: 'inherit', env })
     process.exitCode = result.status ?? 1
@@ -463,7 +483,15 @@ async function main() {
     if (cmd === 'luau') {
       const result = spawnSync(
         'ssh',
-        [...opts, '-T', v.ssh, 'browser-relay luau --session ' + v.session],
+        [
+          ...opts,
+          '-T',
+          v.ssh,
+          // A checked name, so it is safe in the remote shell command.
+          (agentName() ? 'BROWSER_RELAY_AGENT=' + agentName() + ' ' : '') +
+            'browser-relay luau --session ' +
+            v.session,
+        ],
         { stdio: 'inherit' },
       )
       process.exitCode = result.status ?? 1
@@ -588,6 +616,16 @@ async function main() {
     const c = await client(path)
     console.log(JSON.stringify(await c.call({ op: 'status' })))
     c.close()
+    // On the browser host, what needs a person's attention about grants. A
+    // duplex session's socket leads to a browser on another host.
+    if (!network && !v.ssh && !existsSync(join(dir, 'duplex')))
+      try {
+        const { grantStore, notices } = await import('./grants.js')
+        const base = join(homedir(), '.browser-relay')
+        for (const line of notices(grantStore(base).list())) console.error(line)
+      } catch (e) {
+        console.error('Could not read grants: ' + (e as Error).message)
+      }
     await stop()
   }
 }
