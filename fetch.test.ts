@@ -7,12 +7,7 @@ import { createServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import {
-  intercept,
-  register,
-  reset,
-  type PausedRequest,
-} from './fetch.js'
+import { intercept, register, reset, type PausedRequest } from './fetch.js'
 import { launch, navigate } from './pipe.js'
 import { chrome } from './probes.js'
 
@@ -37,7 +32,9 @@ function fake() {
     )
   const settled = async (n: number) => {
     for (let i = 0; i < 100; i++) {
-      const done = calls.filter(([m]) => /^Fetch\.(continue|fail)Request$/.test(m))
+      const done = calls.filter(([m]) =>
+        /^Fetch\.(continue|fail)Request$/.test(m),
+      )
       if (done.length >= n) return done
       await new Promise((r) => setTimeout(r, 5))
     }
@@ -71,10 +68,20 @@ test('the first verdict wins and a failing handler blocks', async () => {
     },
   })
   register({ name: 'later', decide: () => ({ block: 'never reached first' }) })
-  assert.throws(() => register({ name: 'later', decide: () => undefined }), /already/)
+  assert.throws(
+    () => register({ name: 'later', decide: () => undefined }),
+    /already/,
+  )
   const f = fake()
   const lines: string[] = []
-  await intercept(f.events, f.send, 's1', 'main', (u) => u === 'https://a.test/', (l) => lines.push(l))
+  await intercept(
+    f.events,
+    f.send,
+    's1',
+    'main',
+    (u) => u === 'https://a.test/',
+    (l) => lines.push(l),
+  )
   assert.deepEqual(f.calls[0], [
     'Fetch.enable',
     { patterns: [{ urlPattern: '*', requestStage: 'Request' }] },
@@ -94,7 +101,10 @@ test('the first verdict wins and a failing handler blocks', async () => {
   // A redirect to the agent's URL is still the page's.
   assert.equal(seen[2].redirect, true)
   assert.equal(seen[2].initiator, 'page')
-  assert.ok(lines.every((l) => !l.includes('secret')), 'logs carry no URL')
+  assert.ok(
+    lines.every((l) => !l.includes('secret')),
+    'logs carry no URL',
+  )
   reset()
 })
 
@@ -106,7 +116,8 @@ test(
     const hits: string[] = []
     const server = createServer((req, res) => {
       hits.push(req.url!)
-      if (req.url === '/r') return res.writeHead(302, { Location: '/final' }).end()
+      if (req.url === '/r')
+        return res.writeHead(302, { Location: '/final' }).end()
       const body: Record<string, string> = {
         '/': `<title>start</title><script>
           fetch('/blocked').then(() => document.title = 'leaked', () => document.title = 'blocked')
@@ -114,7 +125,9 @@ test(
         '/go': `<title>go</title><script>location.href = '/r'</script>`,
         '/final': '<title>final</title>',
       }
-      res.writeHead(200, { 'Content-Type': 'text/html' }).end(body[req.url!] ?? '')
+      res
+        .writeHead(200, { 'Content-Type': 'text/html' })
+        .end(body[req.url!] ?? '')
     }).listen(0, '127.0.0.1')
     await once(server, 'listening')
     const origin = `http://127.0.0.1:${(server.address() as any).port}`
@@ -141,14 +154,22 @@ test(
     await send('Page.enable')
     await send('Page.setLifecycleEventsEnabled', { enabled: true })
     let goto: string | undefined
-    await intercept(browser.events, send, sessionId, target!.targetId, (url) => {
-      const mine = url === goto
-      goto = undefined
-      return mine
-    })
+    await intercept(
+      browser.events,
+      send,
+      sessionId,
+      target!.targetId,
+      (url) => {
+        const mine = url === goto
+        goto = undefined
+        return mine
+      },
+    )
     const title = async (want: string) => {
       for (let i = 0; i < 100; i++) {
-        const { result } = await send('Runtime.evaluate', { expression: 'document.title' })
+        const { result } = await send('Runtime.evaluate', {
+          expression: 'document.title',
+        })
         if (result.value === want) return
         await new Promise((r) => setTimeout(r, 50))
       }
@@ -157,9 +178,14 @@ test(
     goto = origin + '/'
     await navigate(browser.events, send, sessionId, origin + '/')
     await title('blocked')
-    assert.ok(!hits.includes('/blocked'), 'the blocked request reached the server')
+    assert.ok(
+      !hits.includes('/blocked'),
+      'the blocked request reached the server',
+    )
+    // /go moves on by script before it finishes loading, so it is started
+    // directly rather than awaited as a finished navigation.
     goto = origin + '/go'
-    await navigate(browser.events, send, sessionId, origin + '/go')
+    await send('Page.navigate', { url: origin + '/go' })
     await title('final')
     const docs = seen
       .filter((r) => r.navigation)
@@ -170,6 +196,8 @@ test(
       ['/r', 'page', false],
       ['/final', 'page', true],
     ])
-    assert.ok(seen.some((r) => r.resourceType === 'Fetch' && !r.navigation))
+    // The page's own request was decided too, and is no navigation. (Chromium
+    // reports fetch() as XHR or Fetch depending on version.)
+    assert.ok(seen.some((r) => r.url.endsWith('/blocked') && !r.navigation))
   },
 )

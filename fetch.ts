@@ -31,7 +31,9 @@ export type Verdict =
 
 export interface FetchHandler {
   name: string
-  decide(request: PausedRequest): Verdict | undefined | Promise<Verdict | undefined>
+  decide(
+    request: PausedRequest,
+  ): Verdict | undefined | Promise<Verdict | undefined>
 }
 
 export const DEADLINE = 5000
@@ -105,7 +107,8 @@ export async function intercept(
       frameId: event.frameId,
       navigation: main,
       redirect,
-      initiator: main && !redirect && agent(event.request.url) ? 'agent' : 'page',
+      initiator:
+        main && !redirect && agent(event.request.url) ? 'agent' : 'page',
     }
     const verdict = await decide(request)
     try {
@@ -129,4 +132,3 @@ export async function intercept(
     events.off('Fetch.requestPaused', paused)
   }
 }
-
