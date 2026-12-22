@@ -97,6 +97,11 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       // The cell is in a frame, and the filter in the page around it.
       '/lifts': `<title>Top</title><input aria-label=Filter value=March><iframe src="/lifted"></iframe>`,
       '/lifted': `<div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=parent.document.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div>`,
+      // Two frames of one site, side by side in a page of another.
+      '/pair': `<title>Top</title><iframe ${style} src="http://pair.localhost:${port}/grid"></iframe><iframe ${style} src="http://pair.localhost:${port}/shared"></iframe>`,
+      '/grid': `<div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=parent.frames[1].document.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div>`,
+      '/shared': `<input aria-label=Filter value=March>`,
+      '/french': `<title>Top</title><div role=textbox aria-label=Grid style="width:200px;height:24px" onclick="const i=document.createElement('input');i.value='1 234 567';this.replaceChildren(i);i.focus()">1 234,567</div>`,
       '/doubled': `<title>Top</title><div id=h><div role=textbox aria-label=Grid>Renew</div></div><script>const r=h.attachShadow({mode:'closed'});r.innerHTML='<div><slot></slot></div>';r.firstChild.attachShadow({mode:'open'}).innerHTML='<button onclick="document.title=\\'Secret\\'"><slot></slot></button>'</script>`,
       '/sealed': `<title>Top</title><div id=h><div role=textbox aria-label=Grid>Renew</div></div><script>h.attachShadow({mode:'closed'}).innerHTML='<button onclick="document.title=\\'Secret\\'"><slot></slot></button>'</script>`,
       '/caption': `<title>Top</title><div role=MenuItemCheckbox onclick="document.title='Secret'"><div role=textbox aria-label=Grid>Renew</div></div>`,
@@ -321,8 +326,9 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor a neighbour of a cell that opens an editor', async () => {
-    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes', '/drafts', '/drafts?hidden', '/picker', '/mover', '/ids', '/decimals', '/lifts']) {
+    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes', '/drafts', '/drafts?hidden', '/picker', '/mover', '/ids', '/decimals', '/french', '/lifts', '/pair']) {
       await open(path)
+      if (path === '/pair') await see(/"Grid"[^]*"Filter"/)
       await assert.rejects(
         on('fill', 'textbox "Grid"', { text: 'Secret' }),
         /Outcome uncertain/,

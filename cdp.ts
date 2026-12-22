@@ -475,10 +475,8 @@ async function* trees(send: Send, missed = { any: false }) {
         }
         return within(Math.min(patience, end - Date.now()), asked).catch(
           (e: Error) => {
-            if (e.message === LATE) {
-              stuck.add(frame.send)
-              missed.any = true
-            }
+            missed.any = true
+            if (e.message === LATE) stuck.add(frame.send)
             return []
           },
         )
@@ -1272,7 +1270,8 @@ async function scan(send: Send, { id, closed }: Root) {
   }
   return roots
 }
-// The closed shadow roots of a node and of everything it is drawn inside.
+// The closed shadow roots of a node and of everything it is drawn inside, or
+// nothing if one of those has too much in its attributes to be described.
 async function closedAround(send: Send, backendNodeId: number) {
   const objectGroup = 'around'
   try {
@@ -1282,12 +1281,18 @@ async function closedAround(send: Send, backendNodeId: number) {
       objectGroup,
       functionDeclaration: `function(){
       ${HOST}
-      const out=[]
-      for(let e=this;e;e=up(e))if(!e.shadowRoot)out.push(e)
+      const attributes=native(Element,'attributes'),out=[]
+      for(let e=this;e;e=up(e)){
+        let n=0
+        for(const a of attributes(e))n+=a.value.length
+        if(n>${HEAVY})return null
+        if(!e.shadowRoot)out.push(e)
+      }
       return out}`,
     })
+    if (!list.objectId) return
     const { result: around } = await send('Runtime.getProperties', {
-      objectId: list.objectId!,
+      objectId: list.objectId,
       ownProperties: true,
     })
     const roots = await batches(
@@ -1591,9 +1596,15 @@ async function focusedField(send: Send, backendNodeId: number) {
   // Spacing, case and number formatting can differ between a cell and its editor.
   // Two different numbers never pass for one.
   const plain = `const plain=(s)=>s.replace(/[\\u200b\\ufeff]/g,'').replace(/\\s+/g,' ').trim().toLowerCase()
+      // Written the way the page's language does, with one separator throughout.
+      const comma=(()=>{for(const l of [document.documentElement.lang,navigator.language])
+        try{if(l)return new Intl.NumberFormat(l).format(1.5).includes(',')}catch{}})()
+      const shape=comma
+        ?/^(-?)([$€£¥]?) ?(-?)(\\d{1,3}([ .])\\d{3}(?:\\5\\d{3})*|\\d+)(,\\d+)?(?: ?([$€£¥%]))?$/
+        :/^(-?)([$€£¥]?) ?(-?)(\\d{1,3}([ ,])\\d{3}(?:\\5\\d{3})*|\\d+)(\\.\\d+)?(?: ?([$€£¥%]))?$/
       const number=(s)=>{
-        const m=/^(-?)([$€£¥]?) ?(-?)(\\d{1,3}(?:[ ,]\\d{3})+|\\d+)(\\.\\d+)?(?: ?([$€£¥%]))?$/.exec(s)
-        return m&&{digits:m[1]+m[3]+m[4].replace(/[ ,]/g,'')+(m[5]||'').replace(/\\.?0+$/,''),unit:m[2]+(m[6]||'')}
+        const m=shape.exec(s)
+        return m&&{digits:m[1]+m[3]+m[4].replace(/[ .,]/g,'')+(m[6]||'').replace(/[.,]?0+$/,''),unit:m[2]+(m[7]||'')}
       }
       const alike=(a,b)=>{
         if(a===b)return true
@@ -1612,8 +1623,10 @@ async function focusedField(send: Send, backendNodeId: number) {
       const d=this.ownerDocument,r=this.getBoundingClientRect(),old=new Set()
       const add=root=>{if(old.has(root))return;old.add(root);for(const e of root.querySelectorAll('*')){old.add(e);if(e.shadowRoot)add(e.shadowRoot);if(/^(I?FRAME|OBJECT)$/.test(e.tagName)&&e.contentDocument)add(e.contentDocument)}}
       add(d)
-      // And the documents around this one, as far as they share its origin.
-      for(let w=d.defaultView;w&&w!==w.parent;){w=w.parent;try{add(w.document)}catch{}}
+      // And every other document in the tab that shares its origin, which can sit
+      // beside or inside ones that do not.
+      const each=w=>{try{add(w.document)}catch{};for(let i=0;i<w.length;i++)each(w[i])}
+      if(d.defaultView)each(d.defaultView.top)
       return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.innerText),old}}`,
     })
   }
@@ -1794,7 +1807,10 @@ async function operate(a: DriverAction, human: boolean) {
       // Text slotted into a closed root may sit inside a control there, and no
       // script can tell. So a component around it must not hold any.
       await before(
-        closedAround(own, backendNodeId).then((r) => refuseSealed(own, r)),
+        closedAround(own, backendNodeId).then((roots) => {
+          if (!roots) throw new Refused('Too much around it to check')
+          return refuseSealed(own, roots)
+        }),
       )
       // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
       // After the click, input has reached the page: any failure is uncertain.
@@ -1826,9 +1842,8 @@ async function operate(a: DriverAction, human: boolean) {
   }
   // A change inside a closed root goes unseen, so none can be ruled out there.
   const sealed = await closedAround(own, backendNodeId).catch(() => [])
-  const changed = sealed.length
-    ? undefined
-    : await watch(own, backendNodeId, frame)
+  const changed =
+    sealed?.length === 0 ? await watch(own, backendNodeId, frame) : undefined
   try {
     await click(own, backendNodeId, send, frame)
   } catch (e) {
