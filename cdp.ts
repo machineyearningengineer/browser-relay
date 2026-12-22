@@ -423,7 +423,7 @@ async function* trees(send: Send) {
   // process is not asked again.
   const turns = new Map<Send, Promise<unknown>>()
   const stuck = new Set<Send>()
-  const end = Date.now() + 8000
+  const end = start + 4500
   let done = false
   function read(frame: Frame): Promise<Read> {
     const answer = (turns.get(frame.send) ?? Promise.resolve()).then(
@@ -673,16 +673,20 @@ const HIT = `function (px, py, w, h0) {
     r.left + kx * (this.clientLeft + l + fx * (this.clientWidth - l - n(s.paddingRight))),
     r.top + ky * (this.clientTop + t + fy * (this.clientHeight - t - n(s.paddingBottom)))]
   ${HOST}
-  const area = (e) => {
+  // How much of the target something covers.
+  const share = (e) => {
     const b = e.getBoundingClientRect()
-    return b.width * b.height
+    const across = Math.min(b.right, r.right) - Math.max(b.left, r.left)
+    const down = Math.min(b.bottom, r.bottom) - Math.max(b.top, r.top)
+    return Math.max(0, across) * Math.max(0, down) / (r.width * r.height)
   }
   // A label's field, and the button that a component is made of, are the target.
+  // A label without a field does nothing.
   const own = (e) => {
-    if (e === this.control) return true
+    if (e === this.control || e.tagName === 'LABEL' && !e.control) return true
     let h = e
     while (h && h !== this && !this.contains(h)) h = hostOf(h)
-    return h === this && area(e) * 2 >= area(this)
+    return h === this && share(e) >= .5
   }
   // A control between the point and the target would take the click.
   const free = (at, top, x, y) => {
@@ -774,6 +778,14 @@ function generate(length: number) {
   }
 }
 const loopback = ['127.0.0.1', 'localhost', '[::1]']
+// Script cannot see into a closed shadow root, so exposed() could not either.
+const CLOSED = `(f)=>{
+      for(let n=f;;){
+        const root=n.getRootNode()
+        if(root===n.ownerDocument||!root.host)return false
+        if(root.mode!=='open')return true
+        n=root.host
+      }}`
 async function password(
   send: Send,
   backendNodeId: number,
@@ -817,6 +829,7 @@ async function password(
     // field inside any frame, same-origin or not, is refused here.
     const current=(this.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
     if(fresh&&current)return 'This field is for the current password, not a new one'
+    if((${CLOSED})(this))return 'Fields in a closed shadow root cannot be checked before a screenshot'
     if(window!==window.top||this.ownerDocument!==document)return 'Expected a password field in the page itself, not a frame'
     if(this.tagName!=='INPUT'||this.type!=='password')return 'Expected a password field'
     if(!this.isConnected||this.matches(':disabled')||this.readOnly||!this.checkVisibility({visibilityProperty:true}))return 'Field is disabled, read-only or hidden'
@@ -868,7 +881,8 @@ async function password(
     // They may also move it into a frame, before or after this code starts.
     // A new password never goes where the current one belongs.
     const current=f=>(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
-    const usable=f=>!(confirm&&current(f))&&window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
+    const closed=${CLOSED}
+    const usable=f=>!(confirm&&current(f))&&!closed(f)&&window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
     const fields=[this]
     // Only fields of the same form. Without a form nothing says which fields
     // belong together.
@@ -1394,8 +1408,8 @@ async function press(
 }
 // Set up before the click, which may replace the cell. The field that takes focus
 // is the cell's own editor only if it is the cell itself, or if it is new and in
-// the cell's place: on top of its middle, or of the point clicked if the cell is
-// gone. A field that was there before is something else, even inside the cell or
+// the cell's place: on top of what was its middle, wherever the cell is now, or of
+// the point clicked if the cell is gone. The cell may have grown around more. A field that was there before is something else, even inside the cell or
 // over it. So is an editor around the cell or with more in it than plain text of
 // the cell's: filling it would replace that.
 async function focusedField(send: Send, backendNodeId: number) {
@@ -1414,8 +1428,8 @@ async function focusedField(send: Send, backendNodeId: number) {
       objectGroup,
       functionDeclaration: `function(){
       ${plain}
-      const d=this.ownerDocument
-      return{d,cell:this,text:plain(this.textContent),old:new Set(d.querySelectorAll('*'))}}`,
+      const d=this.ownerDocument,r=this.getBoundingClientRect()
+      return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.textContent),old:new Set(d.querySelectorAll('*'))}}`,
     })
   }
   const { result: cell } = await setUp().catch((e) => {
@@ -1433,17 +1447,13 @@ async function focusedField(send: Send, backendNodeId: number) {
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
       if(a===c)return a
       if(this.old.has(a))return null
-      const within=c.contains(a)
-      if(!within&&a.isContentEditable){
+      if(!c.contains(a)&&a.isContentEditable){
         if(a.contains(c)||!this.text.includes(plain(a.textContent)))return null
         if(a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
       }
       if(c.isConnected&&c.getClientRects().length){
         const r=c.getBoundingClientRect()
-        x=(r.left+r.right)/2;y=(r.top+r.bottom)/2
-        // A tall cell can hold a shorter editor.
-        const b=a.getBoundingClientRect(),mx=(b.left+b.right)/2,my=(b.top+b.bottom)/2
-        if(within&&mx>=r.left&&mx<r.right&&my>=r.top&&my<r.bottom)return a
+        x=r.left+this.dx;y=r.top+this.dy
       }
       return a.contains(this.d.elementFromPoint(x,y))?a:null}`,
       })

@@ -31,6 +31,7 @@ const page =
   // The same in a web component, and with a label for a field elsewhere.
   '<x-c role=button aria-label=Kit onclick="document.title=\'kit\'" style="display:block;position:relative;width:200px;height:30px;padding-left:400px"></x-c><script>document.querySelector("x-c").attachShadow({mode:"open"}).innerHTML="Order<button onclick=\\"event.stopPropagation();document.title=\'delete\'\\" style=\\"position:absolute;left:250px;width:100px;top:0;height:30px\\">Delete</button>"</script>' +
   '<div role=button aria-label=Named style="width:60px"><label for=far style="display:block;width:60px">Far</label></div><input type=checkbox id=far onchange="document.title=\'far\'">' +
+  '<div role=button aria-label=Tile style="width:60px" onclick="document.title=\'tile\'"><label style="display:block;width:60px">Tile</label></div>' +
   // An icon that is a component of its own is part of its button.
   '<button onclick="document.title=\'icon\'"><x-i aria-label=Icon style="display:block;width:40px;height:20px"></x-i></button><script>document.querySelector("x-i").attachShadow({mode:"open"}).innerHTML="<svg width=40 height=20></svg>"</script>' +
   // In the viewport, but scrolled out of the list that holds it.
@@ -86,6 +87,8 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   await click('Kit')
   assert.equal(await title(), 'kit')
   await assert.rejects(click('Named'), /Refused before acting: Covered/)
+  await click('Tile')
+  assert.equal(await title(), 'tile')
   await click('Icon')
   assert.equal(await title(), 'icon')
   await click('Listed')

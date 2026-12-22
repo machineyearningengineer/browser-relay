@@ -74,6 +74,8 @@ function site() {
     // Separate panels, with no form to say what belongs together.
     if (req.url === '/panels')
       return html(`<input type=password aria-label=New><input type=password aria-label=Token><input type=password autocomplete="section-a current-password" aria-label=Current>`)
+    if (req.url === '/closed')
+      return html(`<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML='<input type=password aria-label=Password>'</script>`)
     // A field that moves into a frame when it takes focus.
     if (req.url === '/flees')
       return html(`<iframe></iframe><input id=pw type=password aria-label=Password onfocus="frames[0].document.body.append(this)">`)
@@ -486,6 +488,16 @@ test(
       new: true,
     })
     assert.equal(r.state().password.filled, 1)
+    // A closed shadow root would hide the password from the screenshot check.
+    await tool('open_url', { url: origin + '/closed' })
+    await tool('inspect_page')
+    const closed = await tool(
+      'fill_password',
+      { selector: ref('Password'), account: EMAIL, new: false },
+      true,
+    )
+    assert.match(closed.content[0].text, /closed shadow root.*Nothing reached/)
+    await tool('inspect_page')
     // Nothing is typed once the field has moved into a frame.
     await tool('open_url', { url: origin + '/flees' })
     await tool('inspect_page')

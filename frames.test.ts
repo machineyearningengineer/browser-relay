@@ -80,6 +80,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/shifts': `<title>Top</title><input id=near aria-label=Near style="display:none;width:200px;height:40px"><div role=textbox aria-label=Grid style="width:90px;height:20px" onclick="near.style.display='block';near.focus()">cell</div>`,
       // The cell holds a search field, outside its own box.
       '/picks': `<title>Top</title><div role=textbox aria-label=Grid style="position:relative;width:90px;height:20px" onclick="q.focus()">cell<input id=q aria-label=Near onchange="document.title='Secret'" style="position:absolute;top:60px;left:0"></div>`,
+      // The cell grows, with a search field below where it was.
+      '/grows': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="this.style.height='60px';const i=document.createElement('input');i.setAttribute('aria-label','Near');i.onchange=()=>document.title='Secret';i.style='display:block;margin-top:8px;height:34px;width:80px;box-sizing:border-box';this.append(i);i.focus()">cell</div>`,
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
       '/stall': `<button onclick="setTimeout(()=>{for(;;);},50)">Go</button>`,
       // Clicking the cell focuses a neighbour that touches its border, or opens
@@ -299,7 +301,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor a neighbour of a cell that opens an editor', async () => {
-    for (const path of ['/cells', '/shifts', '/picks']) {
+    for (const path of ['/cells', '/shifts', '/picks', '/grows']) {
       await open(path)
       await assert.rejects(
         on('fill', 'textbox "Grid"', { text: 'Secret' }),
