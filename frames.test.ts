@@ -79,9 +79,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/parts': `<title>Top</title><iframe ${style} src="${other}/part"></iframe>`,
       '/part': `${report}<div id=h></div><article contenteditable aria-label=Article onfocus="say('focus')"><h2>Title</h2></article><script>h.attachShadow({mode:'open'}).innerHTML='<input aria-label=Card><div contenteditable role=textbox aria-label=Rich>x</div>'</script>`,
       // XHTML writes its element names in lower case.
-      '/strict': `<title>Top</title><iframe ${style} src="data:application/xhtml+xml,${encodeURIComponent('<html xmlns="http://www.w3.org/1999/xhtml"><body><div role="button" aria-label="Details" style="width:60px"><label for="c" style="display:block;width:60px">More</label></div><input id="c" type="checkbox" aria-label="Cancel"/><input aria-label="Name"/></body></html>')}"></iframe>`,
+      '/strict': `<title>Top</title><iframe ${style} src="data:application/xhtml+xml,${encodeURIComponent('<html xmlns="http://www.w3.org/1999/xhtml"><body><div role="button" aria-label="Details" style="width:60px"><label for="c" style="display:block;width:60px">More</label></div><h:div xmlns:h="http://www.w3.org/1999/xhtml" id="k" role="button" aria-label="Booking" style="display:block;width:60px;height:30px"></h:div><script>const r=document.getElementById("k").attachShadow({mode:"closed"});const b=document.createElementNS("http://www.w3.org/1999/xhtml","h:button");b.textContent="Cancel";b.style="width:60px;height:30px";b.onclick=()=>document.getElementById("c").click();r.append(b)</script><input id="c" type="checkbox" aria-label="Cancel"/><input aria-label="Name"/></body></html>')}"></iframe>`,
       '/off': `<title>Top</title><iframe ${style} src="${other}/offs"></iframe>`,
       '/offs': '<fieldset disabled><select aria-label=Ship><option>Standard<option>Express</select></fieldset><select aria-label=Speed><option>Standard<optgroup disabled label=Later><option>Express</optgroup></select>',
+      // Scrolling to the choices offers another one of the same name.
+      '/ships': `<title>Top</title><iframe ${style} src="${other}/carriers"></iframe>`,
+      '/carriers': `${report}<div style="height:2000px"></div><select aria-label=Carrier onchange="say('chose '+value)"><option>Standard<option value=A disabled id=first>Express<option value=B>Express</select><script>onscroll=()=>first.disabled=false</script>`,
+      '/locks': `<title>Top</title><iframe ${style} src="${other}/lock"></iframe>`,
+      '/lock': `<input aria-label=Date value=Before onfocus="this.readOnly=true">`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -347,7 +352,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
 
   await t.test('XHTML keeps the same rules', async () => {
     await open('/strict')
-    await assert.rejects(on('click', 'button "Details"'), /Refused before acting: Covered/)
+    for (const name of ['Details', 'Booking'])
+      await assert.rejects(on('click', `button "${name}"`), /Refused before acting: Covered/)
     await on('fill', 'textbox "Name"', { text: 'Ada' })
     const { tree } = await see(/textbox "Name" "Ada"/)
     assert.doesNotMatch(tree!, /checked=true/)
@@ -361,6 +367,21 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
         /Refused before acting/,
       )
     assert.doesNotMatch((await a.inspect()).tree!, /combobox "[^"]*" "Express"/)
+  })
+
+  await t.test('nor ones that change as they are reached', async () => {
+    await open('/ships')
+    await on('select', 'combobox "Carrier"', { text: 'Express' }).catch((e: Error) =>
+      assert.match(e.message, /Outcome uncertain/),
+    )
+    await wait(200)
+    assert.ok(!said.includes('chose A'), said.join())
+    await open('/locks')
+    await assert.rejects(
+      on('fill', 'textbox "Date"', { text: 'After' }),
+      /Outcome uncertain/,
+    )
+    await see(/textbox "Date" "Before"/)
   })
 
   await t.test('an editable list item is an editor', async () => {

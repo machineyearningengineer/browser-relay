@@ -74,6 +74,8 @@ function site() {
     // Separate panels, with no form to say what belongs together.
     if (req.url === '/panels')
       return html(`<input type=password aria-label=New><input type=password aria-label=Token><input type=password autocomplete="section-a current-password" aria-label=Current>`)
+    if (req.url === '/component')
+      return html(`<div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<form><input type=password aria-label=Password><input type=password aria-label=Confirm></form>'</script>`)
     if (req.url === '/closed')
       return html(`<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML='<input type=password aria-label=Password>'</script>`)
     // A field that moves into a frame when it takes focus.
@@ -488,6 +490,16 @@ test(
       new: true,
     })
     assert.equal(r.state().password.filled, 1)
+    // A form inside a component has its confirm field there too.
+    await tool('open_url', { url: origin + '/component' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: 'component@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 2)
+    await tool('inspect_page')
     // A closed shadow root would hide the password from the screenshot check.
     await tool('open_url', { url: origin + '/closed' })
     await tool('inspect_page')

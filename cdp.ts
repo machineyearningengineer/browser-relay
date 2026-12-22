@@ -966,7 +966,7 @@ async function password(
     const fields=[this]
     // Only fields of the same form. Without a form nothing says which fields
     // belong together.
-    if(confirm&&this.form)for(const f of document.querySelectorAll('input'))
+    if(confirm&&this.form)for(const f of this.getRootNode().querySelectorAll('input'))
       if(f!==this&&f.form===this.form&&!f.value&&usable(f))fields.push(f)
     const done=[]
     for(const f of fields){
@@ -1271,7 +1271,7 @@ async function scan(send: Send, { id, closed }: Root) {
       n!.attributes?.some((a, i) => i % 2 === 0 && a === name)
     if (
       closed &&
-      (SEALED.test(n.nodeName) ||
+      (SEALED.test(n.localName) ||
         ['role', 'onclick', 'contenteditable'].some(has))
     )
       throw new Refused(COVERED)
@@ -1389,7 +1389,7 @@ async function fillField(
   a: { op: 'fill' | 'select'; text: string },
 ) {
   // Check first, without side effects, so a mismatch is refused rather than uncertain.
-  const problem = await onNode<string>(
+  const checked = await onNode<string | { value: string }>(
     send,
     backendNodeId,
     a.op === 'select'
@@ -1397,7 +1397,7 @@ async function fillField(
      if(!this.isConnected||this.matches(':disabled'))return 'Field is disabled'
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      if(matches.length!==1)return 'No single option labelled '+JSON.stringify(label)+'. Options: '+JSON.stringify(Array.from(this.options,o=>o.label).slice(0,50))
-     return ''
+     return{value:matches[0].value}
    }`
       : `function(){
      if(!this.isConnected||this.matches(':disabled')||this.readOnly)return 'Field is disabled or read-only'
@@ -1408,7 +1408,8 @@ async function fillField(
     [a.text],
   )
   // It can quote the page's option labels, so mask it like the tree.
-  if (problem) throw new Refused(mask(problem))
+  if (typeof checked === 'string' && checked)
+    throw new Refused(mask(checked))
   await commit()
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   // Keep focus, selection and input on the same element. No caller-provided code.
@@ -1416,9 +1417,12 @@ async function fillField(
     send,
     backendNodeId,
     a.op === 'select'
-      ? `function(label){
+      ? `function(label,picked){
      if(this.ownerDocument!==document||this.matches(':disabled'))return false
-     const match=Array.from(this.options).find(o=>o.label===label&&!o.matches(':disabled'))
+     // Scrolling to it may have changed the choices.
+     const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
+     const match=matches[0]
+     if(matches.length!==1||match.value!==picked.value)return false
      this.selectedIndex=match.index
      this.dispatchEvent(new Event('input',{bubbles:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
@@ -1428,13 +1432,15 @@ async function fillField(
      this.focus()
      // Inside a component, the page itself sees only the component as focused.
      if(this.ownerDocument!==document||this.getRootNode().activeElement!==this)return false
+     // Focus runs the page's handlers, which may lock it.
+     if(this.matches(':disabled')||this.readOnly)return false
      const proto=this.localName==='input'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
      Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
      this.dispatchEvent(new Event('input',{bubbles:true,composed:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
      return this.value===value
    }`,
-    [a.text],
+    [a.text, checked],
   )
   if (!done) throw Error('Fill failed')
 }
