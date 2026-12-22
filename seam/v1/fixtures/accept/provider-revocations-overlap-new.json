@@ -1,0 +1,21 @@
+{
+  "context": {
+    "after": {
+      "applied": 3,
+      "head": 3
+    },
+    "keys": [
+      "provider"
+    ],
+    "revocation": {
+      "applied": 2,
+      "head": 2
+    }
+  },
+  "description": "A page that repeats entry 2 and continues with 3: only 3 applies.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"latest_seq\":3,\"revokes\":[{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MiwidGFyZ2V0Ijp7ImxlYXNlX2lkIjoibGVhc2UtMSIsInR5cGUiOiJsZWFzZSJ9LCJ0eXBlIjoicmV2b2tlIn0\",\"payload_type\":\"revoke\",\"sig\":\"HLe81b8Y7WPmdnXKWHsG5A8NNGPxCl0-Mf2HSmNkTMw03A2lmMJDsbJdhDZlj2Zm6di3dDb8dpFFuyLt16NMDA\"},{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTk1MDAsInNlcSI6MywidGFyZ2V0Ijp7ImFnZW50IjoiY2xhdWRlLWNvZGUiLCJ0eXBlIjoiYWdlbnQifSwidHlwZSI6InJldm9rZSJ9\",\"payload_type\":\"revoke\",\"sig\":\"-9WoHAtA70s7PGXjDsDccQTNcSCJeE7y15izjIitk5ODCW1MZyCLtC0r-pRkB0yn_bsbVj-__2ZZV_Ce70DABA\"}],\"type\":\"revocations\"}",
+  "message": "ProviderToHost"
+}

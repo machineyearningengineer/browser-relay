@@ -414,7 +414,14 @@ pub fn accept_cases() -> Vec<Case> {
             "provider-receipt-answer",
             HostToProvider,
             "The answer to a receipt query: one receipt, one operation the relay host never saw.",
-            json!({ "type": "receipt_answer", "query_id": "q-1", "receipts": [build::receipt(json!({ "type": "done" }))], "missing": ["op-9"] }),
+            json!({ "type": "receipt_answer", "query_id": "q-1", "receipts": [build::receipt(json!({ "type": "done" }))], "pending": [], "missing": ["op-9"] }),
+            Some(query_context()),
+        ),
+        ok(
+            "provider-receipt-answer-pending",
+            HostToProvider,
+            "One receipt, and one operation the relay host has in its log unfinished: the provider keeps that hold and asks again later.",
+            json!({ "type": "receipt_answer", "query_id": "q-1", "receipts": [build::receipt(json!({ "type": "done" }))], "pending": ["op-9"], "missing": [] }),
             Some(query_context()),
         ),
         ok(
@@ -533,6 +540,31 @@ pub fn accept_cases() -> Vec<Case> {
                 "latest_seq": 3,
             }),
             Some(sync_context((1, 1), (2, 3))),
+        ),
+        ok(
+            "provider-revocations-overlap",
+            ProviderToHost,
+            "A page answering an older request repeats entry 2, which the relay host applied from a live revoke: it is skipped, and the page's latest_seq still raises head to 3, so the relay host asks again after 2.",
+            json!({
+                "type": "revocations",
+                "revokes": [signed("provider", PayloadType::Revoke, &lease_revoke(2))],
+                "latest_seq": 3,
+            }),
+            Some(sync_context((2, 2), (2, 3))),
+        ),
+        ok(
+            "provider-revocations-overlap-new",
+            ProviderToHost,
+            "A page that repeats entry 2 and continues with 3: only 3 applies.",
+            json!({
+                "type": "revocations",
+                "revokes": [
+                    signed("provider", PayloadType::Revoke, &lease_revoke(2)),
+                    signed("provider", PayloadType::Revoke, &revoke(3, json!({ "type": "agent", "agent": "claude-code" }))),
+                ],
+                "latest_seq": 3,
+            }),
+            Some(sync_context((2, 2), (3, 3))),
         ),
         ok(
             "provider-revocations-empty",

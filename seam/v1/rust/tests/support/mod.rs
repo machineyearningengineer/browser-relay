@@ -18,6 +18,7 @@
 pub mod accept;
 pub mod build;
 pub mod ed25519;
+pub mod lease;
 pub mod pairing;
 pub mod provider;
 pub mod provider_reject;
@@ -31,8 +32,9 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use latch_seam::decode::{b64url_decode, b64url_encode, decode_value};
 use latch_seam::meaning::{
     Channel, Clock, Held, Intent, Ledger, Query, RevocationLog, check_approval, check_decision,
-    check_dispatch_ack, check_heartbeat, check_receipt, check_receipt_ack, check_receipt_answer,
-    check_revocations, check_revoke, check_welcome, negotiate, negotiate_for,
+    check_dispatch_ack, check_heartbeat, check_lease_reply, check_lease_request, check_receipt,
+    check_receipt_ack, check_receipt_answer, check_revocations, check_revoke, check_welcome,
+    negotiate, negotiate_for,
 };
 use latch_seam::pairing::{
     Keys, Parties, Point, Secrets, check_confirmation, context as pairing_context, prover_finish,
@@ -44,8 +46,8 @@ use latch_seam::sign::{
 };
 use latch_seam::types::{
     AdapterEvidence, Approval, Capability, ChannelBinding, Decision, Descriptor, DispatchAck,
-    Envelope, ErrorTag, Handshake, Heartbeat, HostToProvider, Pairing, PayloadType,
-    ProviderHandshake, ProviderToHost, Receipt, Revoke, SessionLease,
+    Envelope, ErrorTag, Handshake, Heartbeat, HostToProvider, LeaseReply, LeaseRequest, Pairing,
+    PayloadType, ProviderHandshake, ProviderToHost, Receipt, Revoke, SessionLease,
 };
 use latch_seam::validate::Target;
 use serde_json::{Value, json};
@@ -128,7 +130,7 @@ impl Input {
 }
 
 /// The runner's own reading of the state a reject leaves, from the receiver's
-/// situation rather than the builder's label: a handshake reject closes the
+/// situation rather than the builder's label: a handshake or lease-channel reject closes the
 /// connection; a pairing reject aborts the pairing; a reject for an
 /// operation the receiver holds, or one waiting on a dispatch ack, refuses
 /// that operation; a provider message showing the host has missed revocation
@@ -136,7 +138,15 @@ impl Input {
 /// message alone.
 pub fn disposition(fixture: &Value, tag: ErrorTag) -> &'static str {
     let context = &fixture["context"];
-    if fixture["message"] == "Handshake" || fixture["message"] == "ProviderHandshake" {
+    if [
+        "Handshake",
+        "ProviderHandshake",
+        "LeaseRequest",
+        "LeaseReply",
+    ]
+    .iter()
+    .any(|m| fixture["message"] == *m)
+    {
         CLOSED
     } else if fixture["message"] == "Pairing" {
         PAIRING_ABORTED
@@ -262,6 +272,25 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
         Target::ProviderToHost => run_provider_to_host(from(&value), ctx, &trusted, now_ms)?,
         Target::HostToProvider => run_host_to_provider(from(&value), ctx)?,
         Target::Pairing => run_pairing(&value, ctx, keys)?,
+        Target::LeaseRequest => {
+            let request: LeaseRequest = from(&value);
+            let latch = &ctx["latch"];
+            let capabilities: Vec<Capability> = from(&latch["capabilities"]);
+            let generation = latch["generation"].as_str().expect("generation");
+            check_lease_request(&request, generation, &capabilities)?;
+            if let Some(st) = ctx.get("lease_state") {
+                lease::check_refusal(&request, st, ctx.get("refusal"));
+            }
+        }
+        Target::LeaseReply => {
+            let reply: LeaseReply = from(&value);
+            let offered: Vec<Capability> = from(&ctx["offered"]);
+            check_lease_reply(
+                &reply,
+                ctx["request_id"].as_str().expect("request_id"),
+                &offered,
+            )?;
+        }
         _ => {}
     }
     Ok(())
@@ -517,6 +546,7 @@ fn run_host_to_provider(message: HostToProvider, ctx: &Value) -> Result<(), Erro
         HostToProvider::ReceiptAnswer {
             query_id,
             receipts,
+            pending,
             missing,
         } => {
             let approvals = str_pairs(&ctx["approvals"]);
@@ -527,10 +557,12 @@ fn run_host_to_provider(message: HostToProvider, ctx: &Value) -> Result<(), Erro
                 .iter()
                 .map(|v| v.as_str().expect("operation_id"))
                 .collect();
+            let pending: Vec<&str> = pending.0.iter().map(|id| id.as_str()).collect();
             let missing: Vec<&str> = missing.0.iter().map(|id| id.as_str()).collect();
             check_receipt_answer(
                 &query_id,
                 &receipts.0,
+                &pending,
                 &missing,
                 &Query {
                     query_id: q["query_id"].as_str().expect("query_id"),
@@ -668,5 +700,7 @@ fn round_trip(target: Target, value: &Value) {
         Target::Revoke => check::<Revoke>(value),
         Target::Heartbeat => check::<Heartbeat>(value),
         Target::Pairing => check::<Pairing>(value),
+        Target::LeaseRequest => check::<LeaseRequest>(value),
+        Target::LeaseReply => check::<LeaseReply>(value),
     }
 }

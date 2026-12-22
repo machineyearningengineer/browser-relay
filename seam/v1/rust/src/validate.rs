@@ -35,11 +35,15 @@ pub enum Target {
     Heartbeat,
     /// Every frame on a pairing connection.
     Pairing,
+    /// The adapter's request on a lease channel.
+    LeaseRequest,
+    /// Latch's answer on a lease channel.
+    LeaseReply,
 }
 
 impl Target {
     /// Every target, in schema order.
-    pub const ALL: [Target; 14] = [
+    pub const ALL: [Target; 16] = [
         Target::Handshake,
         Target::Envelope,
         Target::SessionLease,
@@ -54,6 +58,8 @@ impl Target {
         Target::Revoke,
         Target::Heartbeat,
         Target::Pairing,
+        Target::LeaseRequest,
+        Target::LeaseReply,
     ];
 
     /// The schema definition name, as fixtures spell it.
@@ -73,6 +79,8 @@ impl Target {
             Target::Revoke => "Revoke",
             Target::Heartbeat => "Heartbeat",
             Target::Pairing => "Pairing",
+            Target::LeaseRequest => "LeaseRequest",
+            Target::LeaseReply => "LeaseReply",
         }
     }
 
@@ -98,6 +106,8 @@ impl Target {
             Target::Revoke => Revoke::is_valid(value),
             Target::Heartbeat => Heartbeat::is_valid(value),
             Target::Pairing => Pairing::is_valid(value),
+            Target::LeaseRequest => LeaseRequest::is_valid(value),
+            Target::LeaseReply => LeaseReply::is_valid(value),
         }
     }
 }
@@ -130,4 +140,6 @@ validators! {
     Revoke => "/$defs/Revoke",
     Heartbeat => "/$defs/Heartbeat",
     Pairing => "/$defs/Pairing",
+    LeaseRequest => "/$defs/LeaseRequest",
+    LeaseReply => "/$defs/LeaseReply",
 }

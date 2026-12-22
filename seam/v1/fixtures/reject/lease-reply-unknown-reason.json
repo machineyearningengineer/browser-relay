@@ -1,0 +1,17 @@
+{
+  "context": {
+    "offered": [
+      "seam.core",
+      "seam.lease"
+    ],
+    "request_id": "lr-1"
+  },
+  "description": "The refusal reasons are a closed set.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "connection_closed_no_operation"
+  },
+  "input": "{\"reason\":\"busy\",\"request_id\":\"lr-1\",\"type\":\"refused\"}",
+  "message": "LeaseReply"
+}
