@@ -332,14 +332,18 @@ class Refused extends Error {}
 // action was admitted (SEAM, P6). Human actions and reads have no operation.
 let operation: string | undefined
 let committed = false
+// Set when stdin closes: no answer can come, so every ask is a no.
+let closed = false
 const answers = new Map<string, (ok: boolean) => void>()
 async function commit() {
   if (!operation || committed) return
   const asked = operation
-  const ok = await new Promise<boolean>((resolve) => {
-    answers.set(asked, resolve)
-    emit({ dispatch: asked })
-  })
+  const ok =
+    !closed &&
+    (await new Promise<boolean>((resolve) => {
+      answers.set(asked, resolve)
+      emit({ dispatch: asked })
+    }))
   answers.delete(asked)
   if (!ok) throw new Refused('Control changed before acting')
   committed = true
@@ -477,14 +481,19 @@ async function password(
   // Saved and read back before anything is typed: a store that is missing,
   // locked or unreachable refuses with the page untouched.
   if (a.new) {
-    secret = generate(length)
-    const saved = await passwordStore(dir, { op: 'create', ...entry, secret })
-    if (saved.exists)
+    // Checked before dispatch; created after it, so a denied dispatch leaves
+    // nothing saved. A store that fails after dispatch is uncertain.
+    const found = await passwordStore(dir, { op: 'read', ...entry })
+    if (typeof found.secret === 'string')
       throw new Refused(
         'A password is already saved for this account on this site. Fill it with new set to false.',
       )
-    if (!saved.stored)
-      throw new Refused(saved.error || 'The password store failed')
+    if (!found.missing)
+      throw new Refused(found.error || 'The password store failed')
+    await commit()
+    secret = generate(length)
+    const saved = await passwordStore(dir, { op: 'create', ...entry, secret })
+    if (!saved.stored) throw Error('The password store failed')
     created = true
   } else {
     const found = await passwordStore(dir, { op: 'read', ...entry })
@@ -568,6 +577,7 @@ const editable = (send: Send, backendNodeId: number) =>
   )
 async function fillEditor(send: Send, backendNodeId: number, text: string) {
   await commit()
+  await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   // Focus and select the editor's own contents so typing replaces only this field.
   const ready = await onNode<boolean>(
     send,
@@ -670,12 +680,26 @@ async function watch(send: Send, backendNodeId: number) {
   }
 }
 // Click the centre of a node, refusing before input if something else covers it.
-// Nothing reaches the page until point(), so every failure before it is Refused.
+// A node already in view is checked untouched, so a failure before point() is
+// Refused; one outside it is scrolled to after dispatch.
 async function click(send: Send, backendNodeId: number) {
-  const box = await send('DOM.getBoxModel', { backendNodeId }).catch(() => {
-    throw new Refused('Not visible')
-  })
-  const q = box.model.content
+  const box = () =>
+    send('DOM.getBoxModel', { backendNodeId }).then(
+      ({ model }) => model.content as number[],
+      () => {
+        throw new Refused('Not visible')
+      },
+    )
+  let q = await box()
+  // Scrolling runs the page's handlers, so a node outside the viewport is
+  // scrolled to only after dispatch; a later refusal is then uncertain.
+  const cx = (q[0] + q[4]) / 2,
+    cy = (q[1] + q[5]) / 2
+  if (!(cx >= 0 && cx < width && cy >= 0 && cy < height)) {
+    await commit()
+    await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
+    q = await box()
+  }
   const x = Math.floor((q[0] + q[4]) / 2),
     y = Math.floor((q[1] + q[5]) / 2)
   // Hit-test in the node's own frame and viewport, the space input lands in.
@@ -715,6 +739,7 @@ async function fillField(
   )
   if (problem) throw new Refused(problem)
   await commit()
+  await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   // Keep focus, selection and input on the same element. No caller-provided code.
   const done = await onNode<boolean>(
     send,
@@ -991,7 +1016,7 @@ async function operate(a: DriverAction, human: boolean) {
     await send('DOM.setFileInputFiles', { backendNodeId, files: [path] })
     return
   }
-  await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
+  // Nothing scrolls before dispatch: each path below asks first.
   if (a.op === 'fill' || a.op === 'select') {
     const { node } = await send('DOM.describeNode', { backendNodeId })
     const rich =
@@ -1070,8 +1095,12 @@ input.on('line', (line) => {
     answers.get(msg.dispatch)?.(msg.ok === true)
     return
   }
+  // A stream change waits for the action before it, so a takeover never
+  // streams a tab the action is about to leave (and `page` is read then).
   if (msg.stream !== undefined) {
-    void stream(msg.stream ? page : null, msg.epoch)
+    queue = queue.then(() => {
+      void stream(msg.stream ? page : null, msg.epoch)
+    })
     return
   }
   queue = queue.then(() => act(msg))
@@ -1090,11 +1119,14 @@ async function act(msg: {
     await commit()
     emit({ result: result ?? {} })
   } catch (error) {
-    // After commit, input may have reached the page: never a refusal.
+    // After commit, input may have reached the page: never a refusal, but
+    // the reason still helps (a node found covered once scrolled to).
     emit(
-      error instanceof Refused && !committed
-        ? { error: true, refused: error.message }
-        : { error: true },
+      !(error instanceof Refused)
+        ? { error: true }
+        : committed
+          ? { error: true, reason: error.message }
+          : { error: true, refused: error.message },
     )
   } finally {
     operation = undefined
@@ -1117,5 +1149,7 @@ async function act(msg: {
   }
 }
 await new Promise((resolve) => input.once('close', resolve))
+closed = true
+for (const answer of answers.values()) answer(false)
 await queue
 await browser.close()

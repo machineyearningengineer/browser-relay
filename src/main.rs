@@ -576,9 +576,9 @@ impl Session {
             let pending = self.pending.take().context("Unexpected driver event")?;
             let id = pending.peer;
             let human = pending.human;
-            let failed = v.get("error").is_some();
+            let mut failed = v.get("error").is_some();
             // The driver refuses only before any input reaches the page.
-            let refused = v["refused"]
+            let mut refused = v["refused"]
                 .as_str()
                 .filter(|_| self.epoch == pending.epoch);
             let state = self.last["state"].as_str().unwrap_or("");
@@ -589,12 +589,19 @@ impl Session {
                 // Refused only before `dispatching`; after it, only done or
                 // unknown (SEAM Action lifecycle). A driver that finishes
                 // without asking to dispatch broke protocol: unknown.
-                self.record(match (state, failed, refused) {
+                let outcome = match (state, failed, refused) {
                     ("admitted", true, _) => "refused",
                     ("admitted", false, _) => "unknown",
                     (_, false, None) => "completed",
                     _ => "unknown",
-                })?;
+                };
+                self.record(outcome)?;
+                // The caller hears what the log says: a refusal only if
+                // nothing was dispatched, and never success for `unknown`.
+                if outcome != "refused" {
+                    refused = None;
+                }
+                failed |= outcome == "unknown";
             }
             if let Some(reason) = refused {
                 self.observed = false;
@@ -604,7 +611,17 @@ impl Session {
                 self.reject(id, &pending.request, &reason)
             } else if failed || self.epoch != pending.epoch {
                 self.observed = false;
-                self.reject(id,&pending.request,"Outcome uncertain or page changed. Inspect before continuing. Never retry a submission.")
+                // A driver may say why it stopped after dispatching, such as
+                // an element found covered once scrolled to.
+                let why = v["reason"]
+                    .as_str()
+                    .or(v["refused"].as_str())
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                let reason = format!(
+                    "Outcome uncertain or page changed{why}. Inspect before continuing. Never retry a submission."
+                );
+                self.reject(id, &pending.request, &reason)
             } else {
                 if !human {
                     if pending.op == "inspect" {
@@ -1024,7 +1041,20 @@ mod tests {
         let (tx, mut driver) = mpsc::channel(64);
         let mut s = Session::new(dir.clone(), tx, vec!["inspect".into(), "click".into()])?;
         s.dispatch = true;
-        let (send, _screen) = mpsc::channel(64);
+        let (send, mut screen) = mpsc::channel(64);
+        // What the agent was told about its click (request 2).
+        let mut told = || {
+            let mut last = V::Null;
+            while let Ok(m) = screen.try_recv() {
+                if let Message::Text(t) = m {
+                    let v: V = serde_json::from_str(&t).unwrap();
+                    if v["id"] == 2 {
+                        last = v
+                    }
+                }
+            }
+            last
+        };
         let peer = |role| Peer {
             role,
             tx: send.clone(),
@@ -1078,6 +1108,7 @@ mod tests {
         assert!(drain(&mut driver).contains(&json!({"dispatch":op,"ok":true})));
         s.driver_event(json!({"result":{}}))?;
         assert_eq!(states(&dir)?, ["admitted", "dispatching", "done"]);
+        assert!(told().get("result").is_some());
         // A takeover first: dispatching is refused, and so is the action.
         let op = click(&mut s)?;
         let epoch = s.epoch.clone();
@@ -1086,6 +1117,8 @@ mod tests {
         assert!(drain(&mut driver).contains(&json!({"dispatch":op,"ok":false})));
         s.driver_event(json!({"error":true,"refused":"Control changed"}))?;
         assert_eq!(states(&dir)?[3..], ["admitted", "refused"]);
+        // Under a new epoch the agent hears the page may have changed.
+        assert!(told()["error"].as_str().unwrap().contains("page changed"));
         let epoch = s.epoch.clone();
         s.request(2, json!({"id":4,"op":"release","epoch":epoch}))?;
         // A refusal after dispatching is not a refusal: unknown.
@@ -1094,11 +1127,20 @@ mod tests {
         s.driver_event(json!({"dispatch":op}))?;
         s.driver_event(json!({"error":true,"refused":"Late"}))?;
         assert_eq!(states(&dir)?[5..], ["admitted", "dispatching", "unknown"]);
+        // The agent hears what the log says: uncertain, not refused, and why.
+        let error = told()["error"].as_str().unwrap().to_owned();
+        assert!(error.starts_with("Outcome uncertain or page changed (Late)"));
         // Finishing without asking broke protocol: unknown.
         inspect(&mut s)?;
         click(&mut s)?;
         s.driver_event(json!({"result":{}}))?;
         assert_eq!(states(&dir)?[8..], ["admitted", "unknown"]);
+        assert!(
+            told()["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Outcome uncertain")
+        );
         fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -6,7 +6,7 @@
 //! `a`, `v`, `p` join an agent, viewer or approver; `g` disconnects the slot; `r` sends the
 //! rest of the line as one WebSocket text message; `d` sends it as one driver line; `x`
 //! restarts the service. In a payload `"$E"` becomes the current epoch, `"$T"` the
-//! current ticket and `"$O"` the current operation, so short inputs reach deep states.
+//! current ticket and `"$O"` the operation on the last action the driver received, so short inputs reach deep states.
 use super::*;
 use std::collections::HashSet;
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
@@ -29,6 +29,8 @@ pub struct Harness {
     next: Id,
     /// Actions sent to the driver and not yet answered.
     inflight: usize,
+    /// The operation ID on the last action the driver received.
+    delivered: V,
     tickets: HashSet<String>,
 }
 
@@ -44,6 +46,7 @@ impl Default for Harness {
             slots: HashMap::new(),
             next: 0,
             inflight: 0,
+            delivered: V::Null,
             tickets: HashSet::new(),
         }
     }
@@ -62,7 +65,7 @@ impl Harness {
         let text = String::from_utf8_lossy(payload)
             .replace("\"$E\"", &json!(self.session.epoch).to_string())
             .replace("\"$T\"", &self.session.last["next"].to_string())
-            .replace("\"$O\"", &self.session.last["operation_id"].to_string());
+            .replace("\"$O\"", &self.delivered.to_string());
         text.into_bytes()
     }
     fn gone(&mut self, slot: u8) {
@@ -172,6 +175,7 @@ impl Harness {
                 continue;
             }
             self.inflight += 1;
+            self.delivered = v["operation"].clone();
             let op = v["action"]["op"].as_str().unwrap_or("");
             if v["human"] == false && !matches!(op, "inspect" | "screenshot") {
                 assert!(observed_before, "an agent acted without inspecting: {v}");

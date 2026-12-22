@@ -267,15 +267,18 @@ module p4 {
       val st0 = { ...st, pending: Idle, inflight: st.inflight - 1 }
       // The sender's role as admitted: a person who has since left is still a person.
       val human = p.human
-      val failed = outcome != "ok"
-      val refused = outcome == "refused" and st0.epoch == p.epoch
+      val mutation = st0.lastState.in(Set(Admitted, Pending)) and not(human) and not(p.op.in(Set("inspect", "screenshot")))
       // Refused only before dispatching; after it, only Completed or Unknown.
       // A driver that finishes without asking to dispatch broke protocol: Unknown.
       val outcomeOf =
-        if (st0.lastState == Admitted) (if (failed) Refused else Unknown)
-        else if (failed) Unknown else Completed
+        if (st0.lastState == Admitted) (if (outcome != "ok") Refused else Unknown)
+        else if (outcome != "ok") Unknown else Completed
+      // The caller hears what the receipt says: a refusal only if nothing was
+      // dispatched, and never success for Unknown.
+      val failed = outcome != "ok" or (mutation and outcomeOf == Unknown)
+      val refused = outcome == "refused" and st0.epoch == p.epoch and (not(mutation) or outcomeOf == Refused)
       val st1 =
-        if (st0.lastState.in(Set(Admitted, Pending)) and not(human) and not(p.op.in(Set("inspect", "screenshot"))))
+        if (mutation)
           { ...record(st0, outcomeOf), misattributed: st0.misattributed or p.human }
         else st0
       val st2 =

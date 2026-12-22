@@ -130,36 +130,46 @@ impl Log {
     /// outcome is written; the result says whether it ran.
     pub fn open(dir: &Path, review: impl FnOnce() -> Result<()>) -> Result<(Self, bool)> {
         let path = dir.join(FILE);
-        let existed = path.exists();
         let (lines, whole) = read(&path)?;
         let latest = fold(lines);
         // Carry over the record this log replaces. It exists only if an older
-        // version ran since this log was last written, so it is the newest.
+        // version ran since this log was last written, so it goes last and
+        // is the newest. Its ID comes from its ticket, so a crash before the
+        // old file is removed never imports it twice.
         let legacy = dir.join(LEGACY);
-        let mut carried = vec![];
+        let mut imported = None;
         if legacy.exists() {
             let last: V = serde_json::from_slice(&fs::read(&legacy)?)?;
-            let state = match last["state"].as_str() {
-                Some("pending") => Some("dispatching"),
-                Some("completed") => Some("done"),
-                Some(s @ ("unknown" | "refused")) => Some(s),
-                _ => None,
+            let state = match &last["state"] {
+                // Only `next`: no action was ever recorded.
+                V::Null => None,
+                V::String(s) => Some(match s.as_str() {
+                    "pending" => "dispatching",
+                    "completed" => "done",
+                    "unknown" => "unknown",
+                    "refused" => "refused",
+                    _ => bail!("Damaged {LEGACY}: unknown state"),
+                }),
+                _ => bail!("Damaged {LEGACY}: unknown state"),
             };
             if let Some(state) = state {
-                carried.push(json!({"operation_id":uuid::Uuid::new_v4().to_string(),
-                    "ticket":last["ticket"],"state":state,"time":now()}));
+                let ticket = last["ticket"]
+                    .as_str()
+                    .context("Damaged last.json: no ticket")?;
+                let id = format!("legacy-{ticket}");
+                if !latest.iter().any(|v| v["operation_id"] == id.as_str()) {
+                    imported = Some(json!({"operation_id":id,"ticket":ticket,
+                        "state":state,"time":now()}));
+                }
             }
         }
         let mut cut = false;
-        // An operation whose latest line is carried over is finished there.
-        let finishing: Vec<V> = latest
-            .iter()
-            .chain(carried.iter())
-            .filter(|v| !finished(v["state"].as_str().unwrap_or("")))
-            .cloned()
-            .collect();
-        for v in finishing {
+        let mut carried = vec![];
+        let mut finish = |v: &V, carried: &mut Vec<V>| {
             let state = v["state"].as_str().unwrap_or("");
+            if finished(state) {
+                return;
+            }
             let outcome = if matches!(state, "dispatching" | "reserved") {
                 "unknown"
             } else {
@@ -170,6 +180,13 @@ impl Log {
                 json!({"operation_id":v["operation_id"],"ticket":v["ticket"],
                 "state":outcome,"time":now()}),
             );
+        };
+        for v in &latest {
+            finish(v, &mut carried);
+        }
+        if let Some(v) = imported {
+            carried.push(v.clone());
+            finish(&v, &mut carried);
         }
         if cut {
             review()?;
@@ -184,11 +201,10 @@ impl Log {
             file.set_len(whole)?;
             file.sync_all()?;
         }
-        // A new log's name must survive a crash before anything relies on it.
-        if !existed {
-            file.sync_all()?;
-            sync_dir(dir)?;
-        }
+        // The log's name must survive a crash before anything relies on it,
+        // even if an earlier start died between creating and syncing it.
+        file.sync_all()?;
+        sync_dir(dir)?;
         let lines = read(&path)?.0.len();
         let mut log = Self {
             path,
@@ -402,13 +418,35 @@ mod tests {
             json!({"ticket":"t0","state":"completed","operation_id":log.last().unwrap()["operation_id"]})
         );
         log.record("a", &json!("t1"), &["admitted", "dispatching", "done"])?;
+        // Left admitted, then an older version ran and crashed mid-action:
+        // its record is newest, after this log's own unfinished operation.
+        log.record("b", &json!("t2"), &["admitted"])?;
         drop(log);
-        // An older version ran since and crashed mid-action: its record is newest.
         fs::write(dir.join(LEGACY), r#"{"ticket":"t9","state":"pending"}"#)?;
         let (log, cut) = open(&dir)?;
         assert!(cut);
         assert_eq!(log.last().unwrap()["ticket"], "t9");
         assert_eq!(receipt(&dir)?["state"], "unknown");
+        let b = fold(read(&dir.join(FILE))?.0);
+        assert!(
+            b.iter()
+                .any(|v| v["operation_id"] == "b" && v["state"] == "refused")
+        );
+        drop(log);
+        // A crash before the old file was removed imports it only once.
+        fs::write(dir.join(LEGACY), r#"{"ticket":"t9","state":"pending"}"#)?;
+        let before = read(&dir.join(FILE))?.0.len();
+        let (_, cut) = open(&dir)?;
+        assert!(!cut && !dir.join(LEGACY).exists());
+        assert_eq!(read(&dir.join(FILE))?.0.len(), before);
+        // A record in no state it ever wrote refuses to start, and stays.
+        fs::write(dir.join(LEGACY), r#"{"ticket":"t8","state":"pendIng"}"#)?;
+        assert!(open(&dir).is_err());
+        assert!(dir.join(LEGACY).exists());
+        // One with only `next` recorded nothing.
+        fs::write(dir.join(LEGACY), r#"{"next":"t7"}"#)?;
+        open(&dir)?;
+        assert_eq!(receipt(&dir)?["ticket"], "t9");
         fs::remove_dir_all(dir)?;
         Ok(())
     }

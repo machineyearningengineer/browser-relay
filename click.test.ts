@@ -61,6 +61,11 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   assert.equal((await click('Slow')).effect, undefined)
   await click('Up')
   assert.equal(await title(), 'up')
-  await assert.rejects(click('Hidden'), /Refused before acting: Covered/)
+  // Out of view, it is scrolled to only after dispatch, so the refusal comes
+  // as an uncertain outcome that still says why.
+  await assert.rejects(
+    click('Hidden'),
+    /Outcome uncertain or page changed \(Covered by another element/,
+  )
   assert.equal(await title(), 'up')
 })

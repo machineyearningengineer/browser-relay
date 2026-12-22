@@ -267,6 +267,9 @@ struct P4 {
     dir: Option<PathBuf>,
     session: Option<Session>,
     pipe: Option<Receiver<V>>,
+    /// The operation ID on the last action the driver received, as cdp.ts
+    /// reads it, so replay checks the ID the core sends, not its memory.
+    delivered: V,
     peers: BTreeMap<Id, Receiver<Message>>,
     slots: HashMap<String, Id>,
     conns: Id,
@@ -389,9 +392,8 @@ impl P4 {
     }
     /// The driver asks to dispatch the action in flight, by its operation ID.
     fn dispatch(&mut self) -> Result<()> {
-        let s = self.session()?;
-        let op = s.last["operation_id"].clone();
-        s.driver_event(json!({"dispatch":op}))
+        let op = self.delivered.clone();
+        self.session()?.driver_event(json!({"dispatch":op}))
     }
     fn frame(&mut self, current: bool) -> Result<()> {
         let epoch = self.epoch(current)?;
@@ -457,6 +459,7 @@ impl P4 {
                     epoch: self.epochs.number(&v["epoch"]),
                 })
             } else {
+                self.delivered = v["operation"].clone();
                 DriverMsg::Action(ActionMsg {
                     op: v["action"]["op"].as_str().context("No op")?.into(),
                     human: v["human"].as_bool().context("No human flag")?,
