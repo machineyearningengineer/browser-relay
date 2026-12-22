@@ -314,6 +314,8 @@ for (const [kind, make] of Object.entries(kinds)) {
       root('Browser.getVersion').catch((error) => error),
     )
     await assert.rejects(root('Browser.getVersion'), { message: 'Unavailable' })
+    // Another session has its own share.
+    held.push(cdp.session('other')('Page.enable').catch((error) => error) as never)
     cdp.drop()
     for (const error of await Promise.all(held))
       assert.equal(error.message, 'Chromium disconnected')

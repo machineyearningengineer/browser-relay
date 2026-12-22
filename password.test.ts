@@ -71,6 +71,9 @@ function site() {
       return html(`<input id=pw type=password aria-label=Password oninput="frames[0].postMessage(this.value,'*');setTimeout(()=>{this.remove();document.body.append('Copied')},500)">${frame('/keeps')}`)
     if (req.url === '/keeps')
       return html(`<p id=p>Empty</p><button onclick="p.textContent='Empty'">Clear</button><script>onmessage=e=>p.textContent=e.data</script>`)
+    // A dropdown that shows the password as an option.
+    if (req.url === '/label')
+      return html(`<input id=pw type=password aria-label=Password oninput="pick.options[0].label=this.value"><select id=pick aria-label=Pick><option>One</option></select>`)
     // Three other sites deep. Leaving it does not report every frame gone.
     if (req.url === '/deep')
       return html(`<iframe src="http://b.localhost:${port}/deep2"></iframe>`)
@@ -461,6 +464,22 @@ test(
     await tool('click_element', { selector: ref('Clear') })
     await see(/Empty/)
     await tool('capture_screenshot')
+    // The refusal that lists a dropdown's options masks the password too.
+    await tool('open_url', { url: origin + '/label' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: EMAIL,
+      new: false,
+    })
+    await tool('inspect_page')
+    const options = await tool(
+      'fill_form',
+      { fields: [{ selector: ref('Pick'), op: 'select', text: 'Two' }] },
+      true,
+    )
+    assert.match(options.content[0].text, /Options: \["\[password\]"\]/)
+    await tool('inspect_page')
     // Frames that are gone, with those inside them, refuse nothing.
     await tool('open_url', { url: origin + '/deep' })
     await see(/Deepest/)

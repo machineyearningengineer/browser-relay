@@ -52,7 +52,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/turned': `<title>Top</title>${report}<iframe ${style.replace('border', 'margin:200px;transform:rotate(30deg);border')} src="${other}/inner"></iframe>`,
       '/covered': `<title>Top</title>${report}<iframe ${style} src="${url.search ? other : ''}/inner"></iframe><div id=cover style="position:fixed;inset:0;background:white"></div>`,
       // The page takes focus back from the frame as soon as the editor has it.
-      '/thief': `<title>Top</title><input id=mine aria-label=Mine><iframe ${style} src=/victim></iframe>`,
+      '/thief': `<title>Top</title><input id=mine aria-label=Mine><iframe ${style} src="/victim${url.search}"></iframe>`,
       '/victim': `<div contenteditable role=textbox aria-label=Note style="height:20px" onfocus="setTimeout(()=>parent.mine.focus(),${url.searchParams.get('ms') ?? 0})"></div>`,
       // Keeps its own model from beforeinput, like many rich editors.
       '/model': `<title>Top</title><iframe ${style} src="${other}/modelled"></iframe>`,
@@ -63,7 +63,13 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/nest': `<div contenteditable role=textbox aria-label=Note style="height:40px" onfocus="setTimeout(()=>(${url.search ? 'n' : 'm'}).focus())">x<input id=n aria-label=Inner></div><div id=m contenteditable role=textbox aria-label=Other style="height:20px"></div>`,
       '/gone': `<title>Top</title><iframe id=f ${style} src="${other}/goes"></iframe><script>onmessage=()=>f.remove()</script>`,
       '/goes': `${report}<div contenteditable role=textbox aria-label=Note style="height:20px" oninput="say('typed');parent.postMessage(1,'*')"></div>`,
-      '/hung': `<title>Top</title>${report}<button id=top>Page</button>${`<iframe ${style} src="${other}/busy"></iframe>`.repeat(40)}`,
+      '/hung': `<title>Top</title>${report}<button id=top>Page</button>${`<iframe ${style} src="${other}/busy"></iframe>`.repeat(70)}<iframe ${style} src="http://fine.localhost:${port}/fine"></iframe>`,
+      '/fine': '<button>Healthy</button>',
+      // Either frame can be kept busy, so that it answers after the other.
+      '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
+      '/busied': `<p>${url.search.slice(1)}</p><script>onmessage=()=>{const end=Date.now()+900;while(Date.now()<end);}</script>`,
+      // Moves focus on a paste, without handling it.
+      '/moves': `<title>Top</title><div contenteditable role=textbox aria-label=Note style="height:20px" onpaste="mine.focus()"></div>${url.search ? '<div id=mine contenteditable role=textbox aria-label=Mine style="height:20px"></div>' : '<textarea id=mine aria-label=Mine></textarea>'}<div contenteditable role=textbox aria-label=Plain style="height:40px"></div>`,
       '/busy': `<button>Stuck</button><script>onload=()=>setTimeout(()=>{for(;;);},300)</script>`,
       '/shadow': `<title>Top</title>${report}<div id=open></div><div id=closed></div><script>for(const mode of ['open','closed']){document.getElementById(mode).attachShadow({mode}).innerHTML='<iframe ${style} src="${other}/inner?'+mode+'"></iframe>'}</script>`,
       '/tabs': `<title>Top</title><a target=_blank href=/next>Other</a><iframe ${style} src="${other}/inner"></iframe>`,
@@ -216,6 +222,16 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     assert.ok(tree.lastIndexOf('"Outer"') < tree.indexOf('frame='))
   })
 
+  await t.test('frames keep their order whichever answers first', async () => {
+    await open('/order')
+    await see(/One[^]*Two/)
+    for (const i of [0, 1]) {
+      await on('click', `button "Slow ${i}"`)
+      const { tree } = await a.inspect()
+      assert.match(tree!, /StaticText "One"[^]*StaticText "Two"/)
+    }
+  })
+
   await t.test('a click in a frame that changes only the page is an effect', async () => {
     await open('/tells')
     assert.equal((await on('click', 'button "Tell"')).effect, undefined)
@@ -224,12 +240,27 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
 
   await t.test('text never reaches a field that was not named', async () => {
     for (const ms of [0, 4, 8, 12, 16]) {
-      await open('/thief')
+      await open('/thief?ms=' + ms)
       await see(/textbox "Note"/)
       // Whether or not the fill succeeds, the page's own field stays empty.
       await on('fill', 'textbox "Note"', { text: 'Secret' + ms }).catch(() => {})
       const s = await a.inspect()
       assert.doesNotMatch(s.tree!, /"Mine" "Secret/)
+    }
+  })
+
+  await t.test('nor one that takes focus on a paste', async () => {
+    for (const path of ['/moves', '/moves?editor']) {
+      await open(path)
+      await assert.rejects(
+        on('fill', 'textbox "Note"', { text: 'Secret\nlines' }),
+        /Fill failed/,
+      )
+      const { tree } = await a.inspect()
+      assert.doesNotMatch(tree!, /Secret/)
+      // An editor that leaves the paste alone still gets every line.
+      await on('fill', 'textbox "Plain"', { text: 'First\nsecond' })
+      await see(/"Plain" "First\s*(\\n)*\s*second"/)
     }
   })
 
@@ -305,6 +336,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       const start = Date.now()
       s = await a.inspect()
       assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`)
+      assert.match(s.tree!, /button "Healthy"/)
     }
     assert.ok(s)
     await a.act(s, 'click', { selector: ref(s.tree!, 'button "Page"') })

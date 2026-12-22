@@ -225,6 +225,13 @@ export function connect(transport: Transport, onLost: () => void) {
     if (packet.error) reply.reject(Error('CDP command failed'))
     else reply.resolve(packet.result)
   })
+  // Counted per session, so frames that hang cannot use up the page's share.
+  function full(sessionId?: string) {
+    let own = 0
+    for (const entry of pending.values())
+      if (entry.sessionId === sessionId) own++
+    return own >= 64
+  }
   function session(sessionId?: string) {
     return function send<M extends keyof Commands>(
       method: M,
@@ -232,7 +239,7 @@ export function connect(transport: Transport, onLost: () => void) {
     ): Promise<Commands[M]['returnType']> {
       const id = ++serial
       return new Promise((resolve, reject) => {
-        if (closing || pending.size >= 64) return reject(Error('Unavailable'))
+        if (closing || full(sessionId)) return reject(Error('Unavailable'))
         if (broken) return reject(Error('Chromium disconnected'))
         const timer = setTimeout(() => {
           pending.delete(id)

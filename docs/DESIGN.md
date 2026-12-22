@@ -4,7 +4,7 @@ One Rust actor owns each browser's control state. Clients can disappear independ
 
 ## Reach the browser
 
-The driver talks CDP through two layers. `transport.ts` moves whole messages and reports when the channel is gone. `pipeTransport` frames them with NUL bytes on the inherited pipes of a launched Chromium, and `webSocketTransport` carries text frames to a browser-level `ws:` or `wss:` URL, never naming that URL in an error because it can hold a bearer token. After the channel is lost, every further request fails at once. `connect()` turns either into a CDP client with numbered requests, per-request timeouts, at most 64 in flight and events by method name. Neither layer exits the process or stops a browser. `pipe.ts` owns a launched Chromium's lifetime: its flags, its exit, and ending Relay when the pipe is lost unexpectedly. A borrowed or cloud browser gets its own lifecycle over the same client.
+The driver talks CDP through two layers. `transport.ts` moves whole messages and reports when the channel is gone. `pipeTransport` frames them with NUL bytes on the inherited pipes of a launched Chromium, and `webSocketTransport` carries text frames to a browser-level `ws:` or `wss:` URL, never naming that URL in an error because it can hold a bearer token. After the channel is lost, every further request fails at once. `connect()` turns either into a CDP client with numbered requests, per-request timeouts, at most 64 in flight per session and events by method name. Neither layer exits the process or stops a browser. `pipe.ts` owns a launched Chromium's lifetime: its flags, its exit, and ending Relay when the pipe is lost unexpectedly. A borrowed or cloud browser gets its own lifecycle over the same client.
 
 ## What transfers from other projects
 

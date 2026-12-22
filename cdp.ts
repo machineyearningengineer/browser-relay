@@ -296,52 +296,68 @@ type Frame = {
   send: Send
   owner?: { frame: Frame; node: number }
 }
-// Frame processes that have yet to answer. They are not asked again until they
-// do, and never fill the requests in flight that the page itself needs.
+// Frame processes that have yet to answer. They are not asked again until they do.
 const silent = new Set<string>()
 async function frames(top: Send, session: string) {
   const found = new Map<string, Frame>()
-  async function hold(send: Send, id: string, holder?: string) {
-    const frame = found.get(holder ?? '')
-    if (!frame) throw Error('Frame is gone')
-    const { backendNodeId } = await send('DOM.getFrameOwner', { frameId: id })
+  async function hold(frame: Frame, id: string) {
+    const { backendNodeId } = await frame.send('DOM.getFrameOwner', {
+      frameId: id,
+    })
     return { frame, node: backendNodeId }
   }
+  // The frames one process holds, its own root first.
   async function local(
     send: Send,
     tree: Protocol.Page.FrameTree,
     owner?: Frame['owner'],
-  ) {
+  ): Promise<Frame[]> {
     const { id, loaderId, url } = tree.frame
     const host = URL.parse(url)?.hostname || 'inline'
-    found.set(id, { id, loader: loaderId, host, send, owner })
+    const frame = { id, loader: loaderId, host, send, owner }
+    const all: Frame[] = [frame]
     // A frame may go away at any step. Leave out only that one.
     for (const child of tree.childFrames ?? [])
-      await hold(send, child.frame.id, id)
+      await hold(frame, child.frame.id)
         .then((o) => local(send, child, o))
+        .then((inner) => all.push(...inner))
         .catch(() => {})
+    return all
   }
-  async function visit(send: Send, session: string, owner?: Frame['owner']) {
-    await local(send, (await send('Page.getFrameTree')).frameTree, owner)
+  const read = (send: Send) =>
+    send('Page.getFrameTree').then((r) => local(send, r.frameTree))
+  // Everything asked of a frame's process shares one short wait. An answer
+  // that comes later is dropped whole, so no frame is left half read.
+  async function ask(r: { session: string; ready: Promise<unknown> }) {
+    if (silent.has(r.session)) return []
+    silent.add(r.session)
+    const answer = r.ready
+      .then(() => read(browser.session(r.session)))
+      .finally(() => silent.delete(r.session))
+    return within(1500, answer).catch(() => [])
+  }
+  async function visit(session: string, own: Frame[]) {
+    for (const frame of own) found.set(frame.id, frame)
     const held = [...remote].filter(([, r]) => r.parent === session)
-    // Side by side, so many hung frames cost one short wait.
-    while (held.length)
-      await Promise.all(
-        held.splice(0, 32).map(async ([id, r]) => {
-          if (silent.has(r.session) || silent.size >= 32) return
-          silent.add(r.session)
-          const inner = browser.session(r.session)
-          const answer = r.ready
-            .then(() => inner('Page.getFrameTree'))
-            .finally(() => silent.delete(r.session))
-          try {
-            await within(1500, answer)
-            await visit(inner, r.session, await hold(send, id, r.holder))
-          } catch {}
-        }),
-      )
+    // All at once, so many hung frames cost one short wait.
+    const answers = await Promise.all(held.map(([, r]) => ask(r)))
+    const next: Promise<void>[] = []
+    const late = Date.now() + 1500
+    for (const [i, [id, r]] of held.entries()) {
+      const holder = found.get(r.holder ?? '')
+      const inner = answers[i]
+      if (!holder || !inner.length) continue
+      try {
+        inner[0].owner = await within(late - Date.now(), hold(holder, id))
+        next.push(visit(r.session, inner))
+      } catch {
+        // The holder stopped answering, so it cannot place the rest either.
+        if (Date.now() >= late) break
+      }
+    }
+    await Promise.all(next)
   }
-  await visit(top, session)
+  await visit(session, await read(top))
   return [...found.values()]
 }
 // The accessibility nodes of the page, then of each frame it shows.
@@ -355,11 +371,15 @@ async function* trees(send: Send) {
     const { nodes } = await (frame.owner
       ? within(3000, read).catch(() => ({ nodes: [] }))
       : read)
-    const shown = new Set(
-      nodes.filter((n) => !n.ignored).map((n) => n.backendDOMNodeId),
+    const held = new Map(
+      all.filter((f) => f.owner?.frame === frame).map((f) => [f.owner!.node, f]),
     )
-    for (const f of all)
-      if (f.owner?.frame === frame && shown.has(f.owner.node)) queue.push(f)
+    // In the order the page holds them, not the order they answered, so a
+    // later offset continues where the last read stopped.
+    for (const n of nodes) {
+      const f = !n.ignored && held.get(n.backendDOMNodeId ?? 0)
+      if (f && !queue.includes(f)) queue.push(f)
+    }
     yield { frame, nodes }
   }
 }
@@ -742,9 +762,9 @@ async function enter(
       [text],
     ))
   if (pasted === null) throw Error('Fill failed')
-  // Typed input goes to whichever frame has focus when it arrives. In a frame,
-  // check and insert in one step, so another frame cannot take it in between.
-  if (!pasted && framed) {
+  // Typed input goes to whatever has focus when it arrives. In a frame, or after
+  // a paste handler that may have moved focus, check and insert in one step.
+  if (!pasted && (framed || text.includes('\n'))) {
     const done = await onNode<boolean>(
       send,
       backendNodeId,
