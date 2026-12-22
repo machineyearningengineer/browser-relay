@@ -229,6 +229,12 @@ pub fn granted(account: &Path, agent: &str) -> Result<Bound> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
+    use latch_seam::{
+        decode::b64url_decode,
+        sign::{Transcript, sign_transcript},
+    };
+    use sha2::{Digest, Sha256};
     use std::fs;
 
     #[test]
@@ -263,6 +269,102 @@ mod tests {
         assert!(!bound.holds(&dir));
         assert!(granted(&account, "a")?.holds(&dir));
         assert!(!bound.holds(&dir));
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    /// Signs `auth` for `lease` as a client does.
+    fn auth_frame(hello: &Hello, lease: &V, key: &SigningKey, generation: &str) -> Vec<u8> {
+        let payload = b64url_decode(lease["payload"].as_str().unwrap()).unwrap();
+        let proof = sign_transcript(
+            key,
+            &Transcript {
+                generation,
+                nonce: &hello.nonce,
+                lease_sha256: Sha256::digest(&payload).into(),
+                binding: ChannelBinding::Unix,
+                binding_value: &[],
+                scope: Scope::Act,
+                hello_capabilities: &hello.capabilities,
+                auth_capabilities: &hello.capabilities,
+            },
+        );
+        serde_json::to_vec(&json!({
+            "type": "auth", "generation": generation,
+            "tool": {"name": "browser-relay", "version": "0.0.0"},
+            "capabilities": OFFERED, "scope": "act", "lease": lease, "proof": proof,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn auth_admits_only_a_current_lease_from_the_current_grant() -> Result<()> {
+        let account = std::env::temp_dir().join(format!("hs-{}", uuid::Uuid::new_v4()));
+        let (dir, other) = (account.join("work"), account.join("other"));
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&other)?;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let grant =
+            |op: &str| grants::handle(&account, &json!({"op": op, "agent": "a"}), grants::now_ms());
+        let lease = |dir: &Path| {
+            let request = json!({
+                "type": "lease_request", "generation": GENERATION,
+                "tool": {"name": "browser-relay", "version": "0.0.0"},
+                "capabilities": ["seam.core", "seam.lease"], "request_id": "lr-1",
+                "session_key": b64url_encode(key.verifying_key().as_bytes()),
+                "scopes": ["act"], "agent": "a",
+            });
+            let reply = grants::lease(dir, &serde_json::to_vec(&request).unwrap());
+            assert!(reply["lease"].is_object(), "{reply}");
+            reply["lease"].clone()
+        };
+        let hello = Hello::new()?;
+        let tag = |dir: &Path, frame: &[u8], now: u64| match auth(dir, &hello, frame, now) {
+            Ok((bound, welcome)) => {
+                assert_eq!((bound.agent.as_str(), bound.act), ("a", true));
+                assert_eq!(welcome["agent"], "a");
+                "welcome".to_owned()
+            }
+            Err(e) => e.expect("an answer")["tag"].as_str().unwrap().to_owned(),
+        };
+        grant("grant")?;
+        let first = lease(&dir);
+        let good = auth_frame(&hello, &first, &key, GENERATION);
+        let now = grants::now_ms();
+        let hour = 3_600_000;
+        assert_eq!(tag(&dir, &good, now), "welcome");
+        // The lease expired, or the clock went back to before it was made.
+        assert_eq!(tag(&dir, &good, now + hour), "auth.expired");
+        assert_eq!(tag(&dir, &good, now - hour), "auth.not_yet_valid");
+        // Another browser's lease, signed by that browser's own key.
+        let elsewhere = auth_frame(&hello, &lease(&other), &key, GENERATION);
+        assert_eq!(tag(&dir, &elsewhere, now + 1000), "auth.unknown_key");
+        // A proof by another key, and one replayed to another connection.
+        let thief = SigningKey::from_bytes(&[8; 32]);
+        let stolen = auth_frame(&hello, &first, &thief, GENERATION);
+        assert_eq!(tag(&dir, &stolen, now), "auth.bad_signature");
+        let replayed = auth_frame(&Hello::new()?, &first, &key, GENERATION);
+        assert_eq!(tag(&dir, &replayed, now), "auth.bad_signature");
+        // A client on another generation hears which one this host speaks.
+        let newer = auth_frame(&hello, &first, &key, "seam/v2");
+        let answer = auth(&dir, &hello, &newer, now).err().flatten().unwrap();
+        assert_eq!(answer["tag"], "meaning.version_mismatch");
+        assert_eq!(answer["supported"], json!([GENERATION]));
+        // Grants that cannot be read admit nobody.
+        let file = account.join("grants.json");
+        let bytes = fs::read(&file)?;
+        fs::write(&file, &bytes[..bytes.len() / 2])?;
+        assert_eq!(tag(&dir, &good, now), "auth.expired");
+        fs::write(&file, &bytes)?;
+        assert_eq!(tag(&dir, &good, now), "welcome");
+        // Revoked, then granted again: the old lease stays dead.
+        grant("revoke")?;
+        assert_eq!(tag(&dir, &good, now), "auth.expired");
+        grant("grant")?;
+        let now = grants::now_ms();
+        assert_eq!(tag(&dir, &good, now), "auth.expired");
+        let renewed = auth_frame(&hello, &lease(&dir), &key, GENERATION);
+        assert_eq!(tag(&dir, &renewed, grants::now_ms()), "welcome");
         fs::remove_dir_all(account)?;
         Ok(())
     }
