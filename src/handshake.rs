@@ -15,7 +15,10 @@ use latch_seam::{
 };
 use serde::Deserialize;
 use serde_json::{Value as V, json};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 /// Set on the upgrade response of a host that runs the handshake; its value
 /// is the generation.
@@ -73,13 +76,30 @@ pub struct Bound {
     pub act: bool,
     grant_id: String,
     lease_expires_at_ms: u64,
+    /// The same moment on a clock nobody can set back.
+    ends: Instant,
 }
 impl Bound {
-    /// Whether the connection may stay open: its lease has not expired and
-    /// the grant it was issued under is still live (not revoked, replaced or
-    /// expired). A store that cannot be read closes it.
-    pub fn holds(&self, dir: &Path, now: u64) -> bool {
+    fn new(agent: String, act: bool, grant_id: String, expires: u64, now: u64) -> Self {
+        Self {
+            agent,
+            act,
+            grant_id,
+            lease_expires_at_ms: expires,
+            ends: Instant::now() + Duration::from_millis(expires.saturating_sub(now)),
+        }
+    }
+    /// Whether the agent may still act: its lease has not expired, by the
+    /// host's clock or by the time passed since it connected, and the grant
+    /// it was issued under is still live (not revoked, replaced or expired).
+    /// Reads the grants each time, so a revoke counts at once; a store that
+    /// cannot be read refuses.
+    pub fn holds(&self, dir: &Path) -> bool {
+        self.holds_at(dir, grants::now_ms(), Instant::now())
+    }
+    fn holds_at(&self, dir: &Path, now: u64, instant: Instant) -> bool {
         now < self.lease_expires_at_ms
+            && instant < self.ends
             && dir
                 .parent()
                 .and_then(|account| grants::load(account).ok())
@@ -180,12 +200,70 @@ pub fn auth(dir: &Path, hello: &Hello, frame: &[u8], now: u64) -> Result<(Bound,
         "capabilities": capabilities,
     });
     Ok((
-        Bound {
+        Bound::new(
             agent,
-            act: auth.scope == Scope::Act,
-            grant_id: grant.grant_id,
-            lease_expires_at_ms: *lease.expires_at_ms,
-        },
+            auth.scope == Scope::Act,
+            grant.grant_id,
+            *lease.expires_at_ms,
+            now,
+        ),
         welcome,
     ))
+}
+
+/// Grants `agent` in `account` and binds it, as a welcomed connection is.
+#[cfg(test)]
+pub fn granted(account: &Path, agent: &str) -> Result<Bound> {
+    let now = grants::now_ms();
+    grants::handle(account, &json!({"op":"grant","agent":agent}), now)?;
+    let grant = grants::load(account)?.of(agent).cloned().expect("granted");
+    Ok(Bound::new(
+        agent.into(),
+        true,
+        grant.grant_id,
+        now + 3_600_000,
+        now,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_connection_holds_only_while_its_lease_and_grant_do() -> Result<()> {
+        let account = std::env::temp_dir().join(format!("hs-{}", uuid::Uuid::new_v4()));
+        let dir = account.join("work");
+        fs::create_dir_all(&dir)?;
+        let bound = granted(&account, "a")?;
+        let (now, start) = (grants::now_ms(), Instant::now());
+        let hour = 3_600_000;
+        assert!(bound.holds(&dir));
+        // The lease expires by the host's clock.
+        assert!(!bound.holds_at(&dir, now + hour, start));
+        // A clock set back does not extend it: the time passed counts too.
+        assert!(!bound.holds_at(&dir, now, start + Duration::from_millis(hour)));
+        // Set back to before the grant was made, nothing is granted.
+        assert!(!bound.holds_at(&dir, now - hour, start));
+        // A damaged, unreadable or missing store grants nothing.
+        let file = account.join("grants.json");
+        let good = fs::read(&file)?;
+        fs::write(&file, &good[..good.len() / 2])?;
+        assert!(!bound.holds(&dir));
+        fs::remove_file(&file)?;
+        assert!(!bound.holds(&dir));
+        fs::create_dir(&file)?;
+        assert!(!bound.holds(&dir));
+        fs::remove_dir(&file)?;
+        fs::write(&file, &good)?;
+        assert!(bound.holds(&dir));
+        // A revoke ends it, and a new grant does not revive it.
+        grants::handle(&account, &json!({"op":"revoke","agent":"a"}), now)?;
+        assert!(!bound.holds(&dir));
+        assert!(granted(&account, "a")?.holds(&dir));
+        assert!(!bound.holds(&dir));
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
 }

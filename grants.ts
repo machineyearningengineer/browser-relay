@@ -190,34 +190,39 @@ export const READY_RECORD_MS = 7 * 24 * 60 * 60 * 1000
  * client named no agent, a session used lately has a name no grant can
  * cover, a route from another machine names no agent (`routes`, from
  * layout.ts openRoutes), or the record is incomplete or younger than
- * READY_RECORD_MS. `lines` says what to run, ready or not.
+ * READY_RECORD_MS. An account with no `sessions` and no record is new:
+ * nobody can be cut off. `lines` says what to run, ready or not.
  */
 export function readiness(
   listing: Listing,
   routes: string[],
+  sessions: boolean,
   now = Date.now(),
 ): { ready: boolean; lines: string[] } {
   const u = listing.ungranted
   const lines = [...notices(listing), ...routes]
-  for (const name of u.ineligible_used ?? [])
+  for (const name of u.ineligible_used)
     lines.push(
       `Session ${name} was used lately, and no agent gets in there once grants are enforced. Move that work to a session named with lower-case letters, digits and -.`,
     )
-  const since = u.acted_since_ms ?? u.since_ms
-  const young = since === null || now - since < READY_RECORD_MS
+  // The record must cover who acts too, which began later on some hosts.
+  const since = u.since_ms === null ? null : (u.acted_since_ms ?? now)
+  const fresh = since === null && !sessions && !u.error
+  const young = !fresh && (since === null || now - since < READY_RECORD_MS)
   if (young)
     lines.push(
       since === null
-        ? 'Nothing has recorded which agents connect here yet, so whom enforcing grants would cut off is unknown. Use this version for a week, then install again.'
-        : `The record of which agents connect here began on ${day(since)}; install again after ${day(since + READY_RECORD_MS)}, once it covers a week.`,
+        ? `Nothing has recorded which agents connect here yet, so whom enforcing grants would cut off is unknown. The record starts with the next agent to connect and must cover seven days: ${day(now + READY_RECORD_MS)} at the earliest.`
+        : `The record of which agents connect here must cover seven days, which it does on ${day(since + READY_RECORD_MS)}. Install again then.`,
     )
   const ready =
-    !young &&
-    !u.agents.length &&
-    !u.unnamed.length &&
-    !(u.ineligible_used ?? []).length &&
-    !routes.length &&
-    u.complete &&
-    !u.error
-  return { ready, lines }
+    fresh ||
+    (!young &&
+      !u.agents.length &&
+      !u.unnamed.length &&
+      !u.ineligible_used.length &&
+      !routes.length &&
+      u.complete &&
+      !u.error)
+  return { ready: ready && !routes.length, lines }
 }

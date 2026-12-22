@@ -210,11 +210,16 @@ and covers this session and the scope. `welcome` carries the agent, the lease
 id, the scope, a connection id and an epoch, a Uint53 counting the
 session's tab changes (operations still use the epoch `status` returns). An
 `observe` lease gets `status` and events; any other operation is refused
-with the reason and recorded as acting. Every 6 seconds the core checks that
-the lease has not expired and its grant is still valid, and closes the
-connection otherwise, so a revoke takes effect within 6 seconds and a
-connection lasts no longer than its lease (an hour); the client asks for a
-new lease when it reconnects. A client from before the handshake, which
+with the reason and recorded as acting. The core reads the grants again for
+every other operation, and once more when the driver asks to dispatch an
+action's first input: if the lease expired, by the host's clock or by the
+time passed since connecting, or its grant was revoked, replaced or cannot be
+read, the operation is refused (`Not granted now`). So a revoke stops the
+very next action, and one admitted but not yet dispatched; an action already
+`dispatching` finishes and is reported (SEAM C5), as does a read already
+under way. A heartbeat every 6 seconds closes such a connection when it is
+idle. A connection lasts no longer than its lease (an hour); the client asks
+for a new lease when it reconnects. A client from before the handshake, which
 sends an operation instead of `auth`, gets an error asking to update
 Browser Relay on its machine, and the connection closes. The installer
 switches to the first version that enforces grants only when nothing it

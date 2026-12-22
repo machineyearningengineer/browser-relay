@@ -10,6 +10,7 @@ import {
   existsSync,
   writeFileSync,
   readFileSync,
+  readdirSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -266,7 +267,13 @@ async function main() {
     const listing = store.list()
     // The installer asks before switching to a build that enforces grants.
     if (v.ready) {
-      const { ready, lines } = readiness(listing, openRoutes(base))
+      const { ready, lines } = readiness(
+        listing,
+        openRoutes(base),
+        readdirSync(base, { withFileTypes: true }).some(
+          (e) => e.isDirectory() && !e.name.startsWith('.'),
+        ),
+      )
       for (const line of lines) console.log(line)
       if (!ready) process.exitCode = 3
       else console.log('Every agent seen lately has a grant that covers it.')

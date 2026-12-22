@@ -29,6 +29,9 @@ enum Act {
     Disconnect {
         who: String,
     },
+    Revoke {
+        who: String,
+    },
     AgentRequest {
         who: String,
         op: String,
@@ -81,6 +84,7 @@ enum Receipt {
 #[serde(tag = "tag", content = "value")]
 enum Fault {
     EApprovalOnly,
+    ENotGranted,
     EEpoch,
     ENeedsWaitingHandoff,
     EControllerOnly,
@@ -206,6 +210,7 @@ fn error_kind(text: &str) -> Result<Fault> {
     use Fault::*;
     let table = [
         ("Approval endpoint only", EApprovalOnly),
+        ("Not granted now", ENotGranted),
         ("Control changed", EEpoch),
         ("A waiting handoff is required", ENeedsWaitingHandoff),
         ("Only the controlling viewer", EControllerOnly),
@@ -281,13 +286,19 @@ struct P4 {
 
 impl Drop for P4 {
     fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            let _ = fs::remove_dir_all(dir);
+        if let Some(account) = self.dir.take().as_deref().and_then(Path::parent) {
+            let _ = fs::remove_dir_all(account);
         }
     }
 }
 
 impl P4 {
+    fn account(&self) -> Result<&Path> {
+        self.dir
+            .as_deref()
+            .and_then(Path::parent)
+            .context("No directory")
+    }
     fn session(&mut self) -> Result<&mut Session> {
         self.session.as_mut().context("No session")
     }
@@ -304,11 +315,14 @@ impl P4 {
         Ok(())
     }
     fn init(&mut self) -> Result<()> {
-        if let Some(dir) = self.dir.take() {
-            fs::remove_dir_all(dir)?;
+        if let Some(account) = self.dir.take().as_deref().and_then(Path::parent) {
+            fs::remove_dir_all(account)?;
         }
-        let dir = std::env::temp_dir().join(format!("p4-{}", fresh()));
-        fs::create_dir(&dir)?;
+        // The session's directory in its own account, which holds the grants.
+        let dir = std::env::temp_dir()
+            .join(format!("p4-{}", fresh()))
+            .join("work");
+        fs::create_dir_all(&dir)?;
         self.dir = Some(dir);
         self.conns = 0;
         self.epochs = Numbering::default();
@@ -318,6 +332,11 @@ impl P4 {
     fn connect(&mut self, who: &str) -> Result<()> {
         self.conns += 1;
         let id = self.conns;
+        // An agent joins with a lease under a current grant, as after `welcome`.
+        let bound = match role(who) {
+            Role::Agent => Some(crate::handshake::granted(self.account()?, who)?),
+            _ => None,
+        };
         let (tx, rx) = mpsc::channel(4096);
         self.peers.insert(id, rx);
         self.slots.insert(who.into(), id);
@@ -327,8 +346,15 @@ impl P4 {
             sent: 0,
             waiting: false,
             watch: false,
+            bound,
         };
         self.session()?.event(Event::Join(id, peer))
+    }
+    /// The person revokes the agent's grant while it stays connected.
+    fn revoke(&mut self, who: &str) -> Result<()> {
+        let request = json!({"op":"revoke","agent":who});
+        crate::grants::handle(self.account()?, &request, crate::grants::now_ms())?;
+        Ok(())
     }
     fn disconnect(&mut self, who: &str) -> Result<()> {
         let id = self.slots.remove(who).context("Not connected")?;
@@ -410,6 +436,7 @@ impl P4 {
             Init => self.run(Act::Init)?,
             Connect(who: String) => self.run(Act::Connect { who })?,
             Disconnect(who: String) => self.run(Act::Disconnect { who })?,
+            Revoke(who: String) => self.run(Act::Revoke { who })?,
             AgentRequest(who: String, op: String, current: bool, fresh: bool, wait: bool, purpose: String) =>
                 self.run(Act::AgentRequest { who, op, current, fresh, wait, purpose })?,
             ViewerRequest(who: String, op: String, current: bool) =>
@@ -428,6 +455,7 @@ impl P4 {
             Act::Init => self.init(),
             Act::Connect { who } => self.connect(&who),
             Act::Disconnect { who } => self.disconnect(&who),
+            Act::Revoke { who } => self.revoke(&who),
             Act::AgentRequest {
                 who,
                 op,
@@ -616,6 +644,9 @@ fn model_scenarios_replay_against_the_actor() -> Result<()> {
         "tabChangeBeforeDispatchTest",
         "refusedAfterDispatchTest",
         "okWithoutDispatchTest",
+        "revokeRefusesNextActionTest",
+        "revokeBeforeDispatchTest",
+        "revokeAfterDispatchTest",
     ] {
         runner::run_test(
             P4::default(),
@@ -753,6 +784,7 @@ mod props {
                 sent: 0,
                 waiting: false,
                 watch: false,
+                bound: None,
             };
             s.event(Event::Join(1, peer)).unwrap();
             Self { dir, s, pipe, rx }

@@ -59,14 +59,18 @@ struct Peer {
     sent: u64,
     waiting: bool,
     watch: bool,
+    // The lease and grant an agent proved; none outside an account directory.
+    bound: Option<Bound>,
 }
 enum Event {
     Join(Id, Peer),
     Request(Id, V),
     Gone(Id),
 }
-/// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`. A
-/// label until the handshake enforces grants: it is only recorded.
+/// What an agent hears when its grant or lease ended on an open connection.
+const NOT_GRANTED: &str = "Not granted now: this agent's grant or lease ended. Connect again; if that is refused, run browser-relay grants on the browser host.";
+/// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`: a
+/// label, only recorded. The lease names the agent (src/handshake.rs).
 const AGENT_HEADER: &str = "x-browser-relay-agent";
 async fn connection(
     stream: UnixStream,
@@ -137,6 +141,7 @@ async fn connection(
                 sent: 0,
                 waiting: false,
                 watch: false,
+                bound: bound.clone(),
             },
         ))
         .await?;
@@ -468,6 +473,13 @@ impl Session {
         self.last = json!({"ticket":ticket,"state":state,"operation_id":operation});
         Ok(())
     }
+    /// Whether this connection's agent is still granted, read from the
+    /// grants now: at admission and again before dispatching (SEAM C5).
+    fn granted(&self, id: Id) -> bool {
+        self.peers
+            .get(&id)
+            .is_some_and(|p| p.bound.as_ref().is_none_or(|b| b.holds(&self.dir)))
+    }
     fn request(&mut self, id: Id, a: V) -> Result<()> {
         let Some(p) = self.peers.get_mut(&id) else {
             return Ok(());
@@ -498,6 +510,10 @@ impl Session {
                 }
             }
             self.reply(id, key, status);
+            return Ok(());
+        }
+        if !human && !self.granted(id) {
+            self.reject(id, key, NOT_GRANTED);
             return Ok(());
         }
         if a["epoch"] != self.epoch {
@@ -664,11 +680,12 @@ impl Session {
         } else if let Some(op) = v.get("dispatch") {
             // Any `dispatch` line is a request, never an action's reply.
             // Moving to `dispatching` needs the freshness admission had: the
-            // agent still in control under the action's epoch (SEAM, P6).
+            // agent still granted and in control under the action's epoch
+            // (SEAM, P6).
             let ok = self
                 .pending
                 .as_ref()
-                .is_some_and(|p| !p.human && p.epoch == self.epoch)
+                .is_some_and(|p| !p.human && p.epoch == self.epoch && self.granted(p.peer))
                 && self.control == Control::Agent
                 && self.last["state"] == "admitted"
                 && op.is_string()
@@ -1052,7 +1069,7 @@ async fn handshake(socket: &mut Socket, dir: &Path, id: Id, epoch: u64) -> Resul
 async fn holds(bound: &Bound, dir: &Path) -> bool {
     // The grant store is a small file, read off the runtime.
     let (bound, dir) = (bound.clone(), dir.to_owned());
-    tokio::task::spawn_blocking(move || bound.holds(&dir, grants::now_ms()))
+    tokio::task::spawn_blocking(move || bound.holds(&dir))
         .await
         .unwrap_or(false)
 }
@@ -1061,9 +1078,16 @@ const SEAM_HEADER: &str = "x-browser-relay-seam";
 #[cfg(fuzzing)]
 const SEAM_GENERATION: &str = "seam/v1";
 #[cfg(fuzzing)]
+#[derive(Clone)]
 struct Bound {
     agent: String,
     act: bool,
+}
+#[cfg(fuzzing)]
+impl Bound {
+    fn holds(&self, _: &Path) -> bool {
+        true
+    }
 }
 #[cfg(fuzzing)]
 async fn handshake(_: &mut Socket, _: &Path, _: Id, _: u64) -> Result<Option<Bound>> {
@@ -1167,6 +1191,7 @@ mod tests {
             sent: 0,
             waiting: false,
             watch,
+            bound: None,
         };
         assert!(s.idle());
         s.event(Event::Join(1, peer(Role::Viewer, true)))?;
@@ -1213,6 +1238,7 @@ mod tests {
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    bound: None,
                 },
             ))?;
         }
@@ -1247,6 +1273,7 @@ mod tests {
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    bound: None,
                 },
             ))?;
         }
@@ -1286,6 +1313,7 @@ mod tests {
                 sent: 0,
                 waiting: false,
                 watch: false,
+                bound: None,
             },
         ))?;
         let epoch = s.epoch.clone();
@@ -1339,6 +1367,7 @@ mod tests {
             sent: 0,
             waiting: false,
             watch: false,
+            bound: None,
         };
         s.event(Event::Join(1, peer(Role::Agent)))?;
         s.event(Event::Join(2, peer(Role::Viewer)))?;

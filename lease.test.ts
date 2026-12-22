@@ -328,7 +328,7 @@ test('grants --ready says whether every agent seen lately has a grant, and what 
   assert.match(r.stdout, /stranger connected to work .* without a grant/)
   assert.match(
     r.stdout,
-    /install again after \d{4}-\d\d-\d\d, once it covers a week/,
+    /must cover seven days, which it does on \d{4}-\d\d-\d\d/,
   )
   // A week of record, and a grant for the one agent seen: ready.
   const seen = JSON.parse(readFileSync(seenFile, 'utf8'))
@@ -336,7 +336,7 @@ test('grants --ready says whether every agent seen lately has a grant, and what 
   writeFileSync(seenFile, JSON.stringify(seen), { mode: 0o600 })
   r = ready()
   assert.equal(r.status, 3)
-  assert.doesNotMatch(r.stdout, /install again after/)
+  assert.doesNotMatch(r.stdout, /must cover seven days/)
   grantStore(base).grant('stranger', ['act', 'observe'])
   r = ready()
   assert.equal(r.status, 0, r.stdout)
@@ -359,30 +359,46 @@ test('readiness waits for routes that name no agent and sessions no lease can ca
     ineligible: ['Batch_1'],
   })
   // An unused session with such a name is noted but does not block.
-  const fine = readiness(listing(), [])
+  const fine = readiness(listing(), [], true)
   assert.equal(fine.ready, true)
   assert.ok(fine.lines.some((l) => l.includes('Session Batch_1')))
   const route = 'browser-relay duplex host (pid 7) names no agent'
-  assert.deepEqual(readiness(listing(), [route]), {
+  assert.deepEqual(readiness(listing(), [route], true), {
     ready: false,
     lines: [...fine.lines, route],
   })
-  const used = readiness(listing({ ineligible_used: ['Batch_1'] }), [])
+  const used = readiness(listing({ ineligible_used: ['Batch_1'] }), [], true)
   assert.equal(used.ready, false)
   assert.ok(used.lines.some((l) => /Batch_1 was used lately/.test(l)))
-  assert.equal(readiness(listing({ complete: false }), []).ready, false)
-  assert.equal(readiness(listing({ error: 'damaged' }), []).ready, false)
+  assert.equal(readiness(listing({ complete: false }), [], true).ready, false)
+  assert.equal(readiness(listing({ error: 'damaged' }), [], true).ready, false)
   assert.equal(
     readiness(
       listing({ unnamed: [{ session: 'work', last_seen_ms: old }] }),
       [],
+      true,
     ).ready,
     false,
   )
   // The record of who acts must cover the week too.
   assert.equal(
-    readiness(listing({ acted_since_ms: Date.now() }), []).ready,
+    readiness(listing({ acted_since_ms: Date.now() }), [], true).ready,
     false,
+  )
+  // No record on a new account, with no sessions: nobody can be cut off.
+  const none = { since_ms: null, acted_since_ms: null }
+  assert.equal(readiness(listing(none), [], false).ready, true)
+  assert.equal(readiness(listing(none), [route], false).ready, false)
+  assert.equal(
+    readiness(listing({ ...none, error: 'damaged' }), [], false).ready,
+    false,
+  )
+  // On one already in use, whom it would cut off is unknown.
+  const unknown = readiness(listing(none), [], true)
+  assert.equal(unknown.ready, false)
+  assert.match(
+    unknown.lines.join('\n'),
+    /must cover seven days: \d{4}-\d\d-\d\d at the earliest/,
   )
 })
 
@@ -875,7 +891,7 @@ test('browser-relay luau fails a stalled start, bad source and an interrupted ru
     home,
     'work',
     Buffer.from('browser("inspect") return "done"'),
-    1500,
+    4000,
   )
   assert.equal(stopped.code, 1, stopped.stderr)
   assert.equal(stopped.stdout, '')
@@ -1034,9 +1050,25 @@ test('the core lets in only an agent whose lease its grant still allows', async 
   })
   assert.notEqual(runner.status, 0)
 
-  // A revoke closes the agent's connection at the next heartbeat.
+  // Grants that cannot be read refuse the next action.
+  as('claude-code')
+  const grants = join(base, 'grants.json')
+  const good = readFileSync(grants)
+  const d = await client(path)
+  // Answered after the first heartbeat, so the next is 6 seconds away.
+  await d.call({ op: 'status' })
+  writeFileSync(grants, good.subarray(0, good.length / 2))
+  await assert.rejects(d.call({ op: 'inspect' } as never), /Not granted now/)
+  writeFileSync(grants, good)
+  d.close()
+  // The very next action after a revoke is refused, on the open connection.
+  const e = await client(path)
+  await e.call({ op: 'status' })
   const started = Date.now()
   assert.equal(store.revoke('claude-code'), true)
+  await assert.rejects(e.call({ op: 'inspect' } as never), /Not granted now/)
+  assert.equal(e.open(), true)
+  // The next heartbeat closes the connections.
   for (let i = 0; i < 150 && c.open(); i++) await sleep(100)
   assert.equal(c.open(), false, 'still open after revoke')
   assert.ok(Date.now() - started < 15000)
