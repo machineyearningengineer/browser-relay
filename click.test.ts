@@ -40,11 +40,6 @@ const page =
   '<x-l role=button aria-label=Bare style="display:block;width:60px;height:30px">Remove</x-l><script>document.querySelector("x-l").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\"><slot></slot></button>"</script>' +
   '<div role=button aria-label=Fallback style="width:60px"><span role="switch checkbox" style="display:block;width:60px">On</span></div>' +
   // More than one answer from the browser can carry.
-  // The bulk is hidden, so that only the check of its size meets it: many short
-  // texts, the same shown through a slot, and shapes with blank text between.
-  '<div role=button aria-label=Log style="width:60px">Log<pre hidden></pre></div><script>{const p=document.querySelector("[aria-label=Log] pre");for(let i=0;i<11e4;i++)p.append("x")}</script>' +
-  '<x-q></x-q><script>{const q=document.querySelector("x-q");for(let i=0;i<21e4;i++)q.append("x");q.attachShadow({mode:"open"}).innerHTML="<div role=button aria-label=Shown style=width:60px>Shown<span hidden><slot></slot></span></div>"}</script>' +
-  '<div role=button aria-label=Plot style="width:60px" onclick="document.title=\'plot\'">Plot<svg style="display:none"></svg></div><script>document.querySelector("[aria-label=Plot] svg").innerHTML="<circle r=1 />\\n".repeat(26e3)</script>' +
   '<div role=button aria-label=Heavy style="width:60px">Heavy<i></i></div><script>document.querySelector("[aria-label=Heavy] i").setAttribute("data-p","A".repeat(17e6))</script>' +
   // Reading a component's own properties runs the page's code.
   '<x-g role=button aria-label=Lazy style="display:block;width:60px;height:30px" onclick="document.title=window.ran||\'lazy\'">Lazy</x-g><script>for(const p of ["value","checked","open","control"])Object.defineProperty(document.querySelector("x-g"),p,{get(){window.ran="ran "+p}})</script>' +
@@ -66,13 +61,24 @@ const page =
   // In the viewport, but scrolled out of the list that holds it.
   '<div style="height:60px;overflow:auto"><div style="height:400px"></div><button onclick="document.title=\'listed\'">Listed</button></div>'
 
-test('clicks after scrolling land; a covered button is refused', { timeout: 30000 }, async (t) => {
+// Pages that grow large on a key press, after they were listed.
+const large: Record<string, string> = {
+  // Many short texts, the same shown through a slot, and shapes with blank text between.
+  Log: '<div role=button aria-label=Log style="width:60px">Log<pre hidden id=p></pre></div><script>onkeydown=()=>{for(let i=0;i<11e4;i++)p.append("x")}</script>',
+  Shown:
+    '<div id=q></div><script>q.attachShadow({mode:"open"}).innerHTML="<div role=button aria-label=Shown style=width:60px>Shown<span hidden><slot></slot></span></div>";onkeydown=()=>{for(let i=0;i<21e4;i++)q.append("x")}</script>',
+  Plot: '<div role=button aria-label=Plot style="width:60px" onclick="document.title=\'plot\';v.remove()">Plot<svg id=v style="display:none"></svg></div><script>onkeydown=()=>{v.innerHTML="<circle r=1 />\\n".repeat(26e3)}</script>',
+}
+
+test('clicks after scrolling land; a covered button is refused', { timeout: 60000 }, async (t) => {
   const home = mkdtempSync('/tmp/br-click-'),
     dir = join(home, '.browser-relay', 'click')
   mkdirSync(dir, { recursive: true })
   const old = process.env.HOME
-  const site = createServer((_, res) =>
-    res.writeHead(200, { 'Content-Type': 'text/html' }).end(page),
+  const site = createServer((req, res) =>
+    res
+      .writeHead(200, { 'Content-Type': 'text/html' })
+      .end(large[req.url!.slice(1)] ?? page),
   ).listen(0, '127.0.0.1')
   await once(site, 'listening')
   const stop = await serve(dir, { executablePath: chrome })
@@ -121,9 +127,9 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   for (const name of ['Tagged', 'Sealed', 'Slots', 'Bare', 'Fallback', 'Drawing'])
     await assert.rejects(click(name), /\(?Covered/)
   assert.equal(await title(), 'tile')
-  for (const name of ['Log', 'Shown', 'Heavy', 'Strip'])
+  for (const name of ['Heavy', 'Strip'])
     await assert.rejects(click(name), /Too much inside it/)
-  for (const name of ['Price', 'Parts', 'Plot']) {
+  for (const name of ['Price', 'Parts']) {
     await click(name)
     assert.equal(await title(), name.toLowerCase())
   }
@@ -147,4 +153,15 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
     /Outcome uncertain or page changed \(Covered by another element/,
   )
   assert.equal(await title(), 'up')
+  for (const name of ['Log', 'Shown', 'Plot'])
+    await t.test(name, async () => {
+      await a.act(await a.inspect(), 'goto', { url: url + '/' + name })
+      const s = await a.inspect()
+      const selector = s.tree!.match(new RegExp(`(@e\\d+) button "${name}"`))![1]
+      const { last } = await a.act(s, 'key', { key: 'F2' })
+      const done = a.act({ ...s, last }, 'click', { selector })
+      if (name !== 'Plot') return assert.rejects(done, /Too much inside it/)
+      await done
+      assert.equal(await title(), 'plot')
+    })
 })
