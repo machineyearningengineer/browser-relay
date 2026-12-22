@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline'
 import { chrome } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
+import type { Result } from './protocol.js'
 
 // Content inside frames is read and acted on like the page's own. 127.0.0.1 and
 // localhost are different sites, so Chromium runs a localhost frame in its own
@@ -91,7 +92,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/locks': `<title>Top</title><iframe ${style} src="${other}/lock"></iframe>`,
       '/lock': `<input aria-label=Date value=Before onfocus="this.readOnly=true">`,
       '/redraws': `<title>Top</title><iframe ${style} src="${other}/redraw"></iframe>`,
-      '/redraw': `<input id=passed aria-label=Code value=Before oninput="const i=cloneNode();i.oninput=null;i.value='Before';replaceWith(i)">`,
+      '/redraw': `<input id=passed aria-label=Code value=Before oninput="const i=cloneNode();i.oninput=null;i.value='Before';this.replaceWith(i)">`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -244,12 +245,19 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     for (const path of ['/hoists', '/lowers'])
       for (const [op, what] of [['click', 'button "Go"'], ['fill', 'textbox "Extra"']]) {
         await open(path)
-        const s = await see(/button "Go"[^]*textbox "Name"/)
-        const selector = ref(s.tree!, what)
-        const after = await a.act(s, 'fill', {
-          selector: ref(s.tree!, 'textbox "Name"'),
-          text: 'x',
-        })
+        // As in on(): a frame can finish loading while it is read.
+        const first = async (tries = 3): Promise<[Result, string]> => {
+          const s = await see(/button "Go"[^]*textbox "Name"/)
+          const selector = ref(s.tree!, 'textbox "Name"')
+          return a.act(s, 'fill', { selector, text: 'x' }).then(
+            (after) => [after, ref(s.tree!, what)],
+            (e: Error) => {
+              if (!/: Inspect again\. Nothing/.test(e.message) || !tries) throw e
+              return first(tries - 1)
+            },
+          )
+        }
+        const [after, selector] = await first()
         await assert.rejects(
           a.act(after, op, { selector, ...(op === 'fill' && { text: 'Secret' }) }),
           /Inspect again. Nothing reached/,
