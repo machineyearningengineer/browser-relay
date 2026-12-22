@@ -981,9 +981,10 @@ async function password(
       const [use='',...group]=(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).filter(t=>t&&t!=='webauthn').reverse()
       return{use,group:group.join(),odd:group.some(t=>!t.startsWith('section-'))}
     }
+    // A code or PIN shows itself by taking digits, or too few characters.
     const pairs=f=>{
       const a=marked(this),b=marked(f)
-      return ['','on','off','new-password'].includes(b.use)&&!b.odd&&(!a.use||!b.use||a.group===b.group)
+      return ['','on','off','new-password'].includes(b.use)&&!b.odd&&(f.maxLength<0||f.maxLength>=value.length)&&!/^(numeric|decimal|tel)$/i.test(f.inputMode)&&(!a.use||!b.use||a.group===b.group)
     }
     // The very next one, or none: any other would be a guess. Fields in a
     // component are filled one by one.
@@ -1446,11 +1447,12 @@ async function click(
   await point(input, x, y)
   return box
 }
+const KINDS = `['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local']`
 // Some fields empty themselves of a value they cannot hold, such as a date in
 // another format. Tried on a field that is not in the page.
 const TAKES = `(field,value)=>{
        if(!value||field.localName!=='input')return true
-       const trial=document.createElement('input')
+       const trial=document.createElementNS('http://www.w3.org/1999/xhtml','input')
        trial.type=field.type
        trial.value=value
        return !!trial.value
@@ -1475,7 +1477,7 @@ async function fillField(
    }`
       : `function(value){
      if(!this.isConnected||this.matches(':disabled')||this.readOnly)return 'Field is disabled or read-only'
-     if(!['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local'].includes(this.type))return 'Unsupported field type '+this.type
+     if(!${KINDS}.includes(this.type))return 'Unsupported field type '+this.type
      if(!this.getClientRects().length)return 'Field is not visible'
      const like={date:'2026-12-31',time:'13:45',month:'2026-12',week:'2026-W53','datetime-local':'2026-12-31T13:45',number:'1200.5'}[this.type]
      if(!(${TAKES})(this,value))return like?'A '+this.type+' field takes a value like '+like:'That text would leave the field empty'
@@ -1515,7 +1517,7 @@ async function fillField(
      this.focus()
      // Inside a component, the page itself sees only the component as focused.
      // Focus runs the page's handlers, which may move or lock it, or change its type.
-     if(!here()||this.getRootNode().activeElement!==this||this.readOnly||!(${TAKES})(this,value))return false
+     if(!here()||this.getRootNode().activeElement!==this||this.readOnly||!${KINDS}.includes(this.type)||!(${TAKES})(this,value))return false
      const proto=this.localName==='input'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
      Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
      this.dispatchEvent(new Event('input',{bubbles:true,composed:true}))

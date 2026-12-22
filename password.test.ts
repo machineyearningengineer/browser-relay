@@ -90,6 +90,8 @@ function site() {
       return html(`<form><input type=password aria-label=Password><input type=password autocomplete="one-time-code new-password" aria-label=Code oninput="fetch('/verify')"><input type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
     if (req.url === '/inert')
       return html(`<form><input type=password aria-label=Password><div inert><input type=password aria-label=Pin oninput="fetch('/verify')"></div></form>`)
+    if (req.url === '/pins')
+      return html(`<form><input type=password aria-label=Password><input type=password maxlength=4 autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
     if (req.url === '/family')
       return html(`<form><input type=password aria-label=Password autocomplete="section-owner new-password"><input type=password aria-label=Member autocomplete="section-member new-password" oninput="fetch('/verify')"></form>`)
     // The second moves to another form when it is filled.
@@ -531,7 +533,7 @@ test(
     })
     assert.equal(r.state().password.filled, 2)
     assert.deepEqual(web.verified, [])
-    for (const name of ['coded', 'inert', 'family']) {
+    for (const name of ['coded', 'inert', 'pins', 'family']) {
       await tool('open_url', { url: `${origin}/${name}` })
       await tool('inspect_page')
       await tool('fill_password', {
