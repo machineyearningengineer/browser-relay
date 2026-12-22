@@ -26,6 +26,9 @@ use uuid::Uuid;
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
 #[cfg(not(fuzzing))]
+// Wired into admission and the provider channel by the next lane G change.
+#[cfg_attr(not(test), allow(dead_code))]
+mod policy;
 mod secret;
 type Id = u64;
 #[derive(Clone, Copy, PartialEq)]
