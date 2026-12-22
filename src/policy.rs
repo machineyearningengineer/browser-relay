@@ -28,7 +28,7 @@ impl Level {
 }
 
 /// What the host knows about one operation (the matrix's `given`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Facts {
     /// A standing grant covers the agent, Identity and origin.
     pub site_granted: bool,
@@ -50,6 +50,24 @@ pub struct Facts {
     pub caps_lifted: bool,
     /// The adapter reports a currency other than the cap's.
     pub cap_currency_differs: bool,
+}
+
+impl Default for Facts {
+    /// Nothing granted or relaxed, and the type-passwords switch on.
+    fn default() -> Self {
+        Self {
+            site_granted: false,
+            standing_grant: false,
+            adapter: false,
+            password_field: false,
+            type_switch: true,
+            restore: false,
+            relaxed: false,
+            over_cap: false,
+            caps_lifted: false,
+            cap_currency_differs: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,7 +112,7 @@ fn rule(name: &str) -> Option<Rule> {
 
 // Both files are compiled in and checked by the tests, so a bad edit fails
 // the build's tests rather than a running host.
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::panic)]
 static POLICY: LazyLock<Policy> = LazyLock::new(|| {
     let defaults: V = serde_json::from_str(DEFAULTS).expect("policy.json");
     let matrix: V = serde_json::from_str(MATRIX).expect("policy-matrix.json");
@@ -111,6 +129,23 @@ static POLICY: LazyLock<Policy> = LazyLock::new(|| {
         .map(|r| rule(r).expect("a known rule"))
         .collect();
     precedence.reverse();
+    // Incomplete data must never fail open: every rule ranked once, and every
+    // class the fixed rules or the matrix name has defaults.
+    let mut ranked = precedence.clone();
+    ranked.sort();
+    ranked.dedup();
+    assert!(
+        ranked.len() == 4 && precedence.len() == 4,
+        "precedence must rank each rule once"
+    );
+    let cases = matrix["cases"].as_array().expect("cases");
+    let named = cases.iter().map(|c| c["class"].as_str().expect("a class"));
+    for class in named.chain(["input", "pay", "send", "delete", "unknown"]) {
+        assert!(
+            defaults["classes"].get(class).is_some(),
+            "no defaults for {class}"
+        );
+    }
     Policy {
         classes: defaults["classes"].clone(),
         never_standing: strings(&matrix["never_standing"]),
@@ -123,7 +158,8 @@ impl Policy {
         self.precedence
             .iter()
             .position(|&p| p == r)
-            .unwrap_or(usize::MAX)
+            // Every rule is ranked (checked on load); none outranks deny.
+            .unwrap_or(0)
     }
     /// The base rule from `policy.json`, with whether approving it stands.
     fn base(&self, class: &str, level: Level, f: &Facts) -> (Rule, bool) {
@@ -143,13 +179,10 @@ impl Policy {
             r = &r[if holds { "then" } else { "else" }];
         }
         match r.as_str() {
-            Some("once") => {
-                if f.standing_grant && !self.never_standing.iter().any(|c| c == class) {
-                    (Rule::Allow, false)
-                } else {
-                    (Rule::Ask, true)
-                }
-            }
+            // A class no standing grant covers asks every time.
+            Some("once") if self.never_standing.iter().any(|c| c == class) => (Rule::Ask, false),
+            Some("once") if f.standing_grant => (Rule::Allow, false),
+            Some("once") => (Rule::Ask, true),
             // Anything the data does not name is a human step.
             Some(name) => (rule(name).unwrap_or(Rule::HumanStep), false),
             None => (Rule::HumanStep, false),
@@ -243,6 +276,27 @@ mod tests {
     }
 
     #[test]
+    fn once_never_stands_for_a_never_standing_class() {
+        let p = &*POLICY;
+        let f = Facts {
+            standing_grant: true,
+            ..Facts::default()
+        };
+        for class in &p.never_standing {
+            // Even if the data said `once`, no grant covers it.
+            let mut classes = p.classes.clone();
+            classes[class.as_str()]["default"] = V::from("once");
+            let edited = Policy {
+                classes,
+                never_standing: p.never_standing.clone(),
+                precedence: p.precedence.clone(),
+            };
+            let at = edited.base(class, Level::Default, &f);
+            assert_eq!(at, (Rule::Ask, false), "{class}");
+        }
+    }
+
+    #[test]
     fn precedence_follows_the_matrix() {
         let matrix: V = serde_json::from_str(MATRIX).unwrap();
         for c in matrix["precedence_cases"].as_array().unwrap() {
@@ -280,11 +334,17 @@ mod tests {
                 assert!(known(&levels[at]), "{class} at {at}");
             }
         }
+        // By default the type-passwords switch is on.
+        let password = Facts {
+            site_granted: true,
+            password_field: true,
+            ..Facts::default()
+        };
+        assert_eq!(decide(Level::Default, "input", &password).rule, Rule::Allow);
         // A class nobody classified is a human step, even with a grant.
         let granted = Facts {
             site_granted: true,
             standing_grant: true,
-            type_switch: true,
             ..Facts::default()
         };
         assert_eq!(
