@@ -148,10 +148,10 @@ test(
         a.act(grid, 'fill', { selector: cell, text: 'Remote OK' }),
         /Refused before acting: Expected a text field. If this is a cell/,
       )
-      const closed = (await a.resume(grid.last!.next)).snapshot!
-      assert.doesNotMatch(closed.tree!, /generic focused|Remote OK/)
-      await a.act(closed, 'click', {
-        selector: closed.tree!.match(/(@e\d+) textbox "Cell"/)![1],
+      const untouched = (await a.resume(grid.last!.next)).snapshot!
+      assert.doesNotMatch(untouched.tree!, /generic focused|Remote OK/)
+      await a.act(untouched, 'click', {
+        selector: untouched.tree!.match(/(@e\d+) textbox "Cell"/)![1],
       })
       const opened = await a.inspect()
       const editor = opened.tree!.match(/(@e\d+) generic focused/)
