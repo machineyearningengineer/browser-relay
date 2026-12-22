@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { connect } from 'node:net'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Duplex } from 'node:stream'
 import { executable } from './relay.js'
@@ -177,7 +177,7 @@ test('a person grants, lists and revokes with clear errors', async (t) => {
   )
   assert.deepEqual(store.list(), {
     grants: [],
-    ungranted: { agents: [], unnamed: [] },
+    ungranted: { agents: [], unnamed: [], since_ms: null, complete: true },
     ineligible: [],
   })
 })
@@ -281,34 +281,84 @@ test('the core records which agents connect, and grants lists who still needs on
   assert.ok(lines.some((l) => l.includes('BROWSER_RELAY_AGENT')))
 })
 
-test('notices name expiring and expired grants with the command that renews them', () => {
+test("notices keep a grant's limits, and say when the record is incomplete", () => {
   const g = (
     agent: string,
     state: string,
     expiring: boolean,
-    scopes = ['observe'],
+    renew: string,
   ) => ({
     agent,
-    scopes,
-    identities: null,
+    scopes: ['observe'],
+    identities: ['work'],
     expires_at_ms: Date.UTC(2027, 0, 2),
     expiring,
     state: state as 'live',
+    renew,
   })
   const lines = notices({
     grants: [
-      g('soon', 'live', true),
-      g('gone', 'expired', false, ['act', 'observe']),
-      g('fine', 'live', false),
+      g(
+        'soon',
+        'live',
+        true,
+        'browser-relay grant --agent soon --observe --session work',
+      ),
+      g('gone', 'expired', false, 'browser-relay grant --agent gone'),
+      g('fine', 'live', false, 'x'),
     ],
-    ungranted: { agents: [], unnamed: [] },
+    ungranted: {
+      agents: [
+        {
+          agent: 'soon',
+          sessions: ['jobs-a1'],
+          more_sessions: 3,
+          last_seen_ms: Date.UTC(2027, 0, 1),
+          grant: 'other_sessions',
+          scopes: ['observe'],
+          identities: ['work'],
+        },
+      ],
+      unnamed: [],
+      since_ms: 1,
+      complete: false,
+    },
     ineligible: ['Batch_1'],
   })
-  assert.equal(lines.pop()?.startsWith('Session Batch_1 has capitals'), true)
   assert.deepEqual(lines, [
-    "soon's grant expires on 2027-01-02. Renew it: browser-relay grant --agent soon --observe",
+    "soon's grant expires on 2027-01-02. Renew it: browser-relay grant --agent soon --observe --session work",
     "gone's grant expired on 2027-01-02. Renew it: browser-relay grant --agent gone",
+    'soon connected to jobs-a1 and 3 more (last 2027-01-01), outside its grant, which covers only work. To cover every session, run browser-relay grant --agent soon --observe; that replaces its grant.',
+    "Session Batch_1 has a name no grant can cover once grants are enforced. Use a session named with lower-case letters, digits and -, starting with a letter or digit; Batch_1's profile stays untouched.",
+    'More agents and sessions connected than the record keeps, so this list may miss some.',
   ])
+})
+
+test('browser-relay luau gives a standalone workflow its agent name', async (t) => {
+  const { base, dir } = await core(t)
+  const run = spawnSync(
+    process.execPath,
+    ['cli.js', 'luau', '--session', 'work'],
+    {
+      input: 'return 1',
+      encoding: 'utf8',
+      timeout: 20000,
+      env: {
+        ...process.env,
+        HOME: dirname(base),
+        BROWSER_RELAY_AGENT: 'standalone',
+      },
+    },
+  )
+  assert.equal(run.status, 0, run.stderr)
+  let seen
+  for (let i = 0; i < 100 && !seen?.agents?.standalone; i++) {
+    await sleep(25)
+    try {
+      seen = JSON.parse(readFileSync(join(base, 'agents-seen.json'), 'utf8'))
+    } catch {}
+  }
+  assert.deepEqual(Object.keys(seen.agents.standalone), [basename(dir)])
 })
 
 test('a new session must be one grants can cover; an existing one keeps working', () => {
@@ -321,6 +371,9 @@ test('a new session must be one grants can cover; an existing one keeps working'
     checkNewSession(join(base, 'batch-1'), 'batch-1')
     mkdirSync(join(base, 'Old_one'))
     checkNewSession(join(base, 'Old_one'), 'Old_one')
+    // The exact name: an existing work does not make Work an existing session.
+    mkdirSync(join(base, 'work'))
+    assert.throws(() => checkNewSession(join(base, 'Work'), 'Work'))
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

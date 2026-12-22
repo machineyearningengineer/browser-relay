@@ -71,6 +71,14 @@ function stop() {
   })()
 }
 let stopping = false
+/**
+ * The Luau runner's environment: empty, except the agent it speaks for, so a
+ * standalone workflow is attributed like its adapter's calls.
+ */
+function runnerEnv(): Record<string, string> {
+  const agent = agentName()
+  return agent ? { BROWSER_RELAY_AGENT: agent } : {}
+}
 async function main() {
   if (v.version && !cmd && process.argv.length === 3) {
     const pkg = new URL('../package.json', import.meta.url)
@@ -227,6 +235,7 @@ async function main() {
         'Use pair [--pair-origin HTTPS_ORIGIN], devices, revoke --device ID|all, or revoke --agent NAME',
       )
     const dir = join(homedir(), '.browser-relay', v.session)
+    checkNewSession(dir, v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const { deviceStore } = await import('./devices.js')
     const store = deviceStore(dir)
@@ -305,7 +314,10 @@ async function main() {
   const base = join(homedir(), '.browser-relay')
   const dir = join(base, v.session)
   if (!network && cmd !== 'luau' && !sharing) {
-    checkNewSession(dir, v.session)
+    // A client reaching a browser over SSH or a given socket only makes a
+    // folder for forwarded sockets; the session lives on the other host.
+    if ((!v.ssh || cmd === 'duplex') && !v['viewer-socket'])
+      checkNewSession(dir, v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(base, 0o700)
   }
@@ -427,7 +439,7 @@ async function main() {
   if (cmd === 'luau' && network) {
     const child = spawn(executable('browser-relay-luau'), [path], {
       stdio: 'inherit',
-      env: {},
+      env: runnerEnv(),
     })
     clean.push(() => {
       if (child.exitCode === null) child.kill()
@@ -440,7 +452,7 @@ async function main() {
   }
   if (cmd === 'luau' && !v.ssh) {
     const program = executable('browser-relay-luau')
-    const env = {}
+    const env = runnerEnv()
     if (process.execve) process.execve(program, [program, path], env)
     const result = spawnSync(program, [path], { stdio: 'inherit', env })
     process.exitCode = result.status ?? 1
@@ -604,13 +616,16 @@ async function main() {
     const c = await client(path)
     console.log(JSON.stringify(await c.call({ op: 'status' })))
     c.close()
-    // On the browser host, what needs a person's attention about grants.
-    if (!network && !v.ssh)
+    // On the browser host, what needs a person's attention about grants. A
+    // duplex session's socket leads to a browser on another host.
+    if (!network && !v.ssh && !existsSync(join(dir, 'duplex')))
       try {
         const { grantStore, notices } = await import('./grants.js')
         const base = join(homedir(), '.browser-relay')
         for (const line of notices(grantStore(base).list())) console.error(line)
-      } catch {}
+      } catch (e) {
+        console.error('Could not read grants: ' + (e as Error).message)
+      }
     await stop()
   }
 }

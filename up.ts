@@ -734,7 +734,6 @@ function takeBack(host: Host, dns: string, port: number): 'gone' | 'kept' {
 
 export function down(host: Host, session: string) {
   if (!validName(session)) throw Error('Invalid session name')
-  checkNewSession(join(host.home, '.browser-relay', session), session)
   const unit = service(host, session)
   const text = ours(unit.path)
   if (unit.kind === 'systemd') {

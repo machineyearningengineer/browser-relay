@@ -84,8 +84,11 @@ async fn connection(
         accept_hdr_async_with_config(stream, named, Some(cfg)),
     )
     .await??;
+    // Recorded at connect and hourly while connected, so a watcher that
+    // stays connected for weeks still counts as seen.
+    let mut recorded = std::time::Instant::now();
     if role == Role::Agent {
-        record_agent(dir, agent);
+        record_agent(dir.clone(), agent.clone());
     }
     let (tx, mut rx) = mpsc::channel(32);
     events
@@ -106,6 +109,10 @@ async fn connection(
         tokio::select! {
             _=heartbeat.tick()=>{
                 if !alive {break}
+                if role == Role::Agent && recorded.elapsed() >= Duration::from_secs(3600) {
+                    recorded = std::time::Instant::now();
+                    record_agent(dir.clone(), agent.clone());
+                }
                 alive=false;
                 timeout(Duration::from_secs(5),socket.send(Message::Ping(Default::default()))).await??;
             },

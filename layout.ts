@@ -2,11 +2,12 @@
 import {
   existsSync,
   lstatSync,
+  readdirSync,
   readFileSync,
   renameSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // An Identity is its session directory's name. Latch routes it as browser-<name>
@@ -23,7 +24,13 @@ export function grantable(name: string) {
  * working, and its profile is never renamed or deleted.
  */
 export function checkNewSession(dir: string, name: string) {
-  if (!grantable(name) && !existsSync(dir)) {
+  // The exact name, so Work is not taken for an existing work on a
+  // case-insensitive disk.
+  let exists = false
+  try {
+    exists = readdirSync(dirname(dir)).includes(basename(dir))
+  } catch {}
+  if (!grantable(name) && !exists) {
     const fit = name.toLowerCase().replaceAll('_', '-').replace(/^-+/, '')
     throw Error(
       'Name new sessions with lower-case letters, digits and -, starting with a letter or digit, so grants can cover them' +
