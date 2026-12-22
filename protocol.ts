@@ -25,6 +25,8 @@ export interface Status {
   last: {
     next?: string
     ticket?: string
+    // The operation log's ID for it (latch docs/SEAM.md, Action lifecycle).
+    operation_id?: string
     state?: 'unknown' | 'completed' | 'pending' | 'refused'
   } | null
 }

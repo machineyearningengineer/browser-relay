@@ -37,3 +37,5 @@
 "{\"error\":true,\"refused\":\"x\"}"
 "{\"changed\":true}"
 "{\"frame\":\"AA==\",\"epoch\":\"$E\",\"tabs\":[]}"
+"\"$O\""
+"\"dispatch\""
