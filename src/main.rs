@@ -87,8 +87,11 @@ async fn connection(
     // Recorded at connect and hourly while connected, so a watcher that
     // stays connected for weeks still counts as seen.
     let mut recorded = std::time::Instant::now();
+    // Whether this connection sent anything but `status` (which also
+    // subscribes to events): such an agent needs `act`, not only `observe`.
+    let mut acted = false;
     if role == Role::Agent {
-        record_agent(dir.clone(), agent.clone());
+        record_agent(dir.clone(), agent.clone(), false);
     }
     let (tx, mut rx) = mpsc::channel(32);
     events
@@ -111,13 +114,20 @@ async fn connection(
                 if !alive {break}
                 if role == Role::Agent && recorded.elapsed() >= Duration::from_secs(3600) {
                     recorded = std::time::Instant::now();
-                    record_agent(dir.clone(), agent.clone());
+                    record_agent(dir.clone(), agent.clone(), acted);
                 }
                 alive=false;
                 timeout(Duration::from_secs(5),socket.send(Message::Ping(Default::default()))).await??;
             },
             msg=socket.next()=>match msg{
-                Some(Ok(Message::Text(s)))=>events.send(Event::Request(id,serde_json::from_str(&s)?)).await?,
+                Some(Ok(Message::Text(s)))=>{
+                    let request: V = serde_json::from_str(&s)?;
+                    if role == Role::Agent && !acted && request["op"] != "status" {
+                        acted = true;
+                        record_agent(dir.clone(), agent.clone(), true);
+                    }
+                    events.send(Event::Request(id,request)).await?
+                },
                 Some(Ok(Message::Pong(_)))=>alive=true,
                 Some(Ok(Message::Ping(_)))=>continue,
                 _=>break,
@@ -898,7 +908,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
 
 /// Records which agent connected, off the connection's path (src/grants.rs).
 #[cfg(not(fuzzing))]
-fn record_agent(dir: PathBuf, agent: Option<String>) {
+fn record_agent(dir: PathBuf, agent: Option<String>, acted: bool) {
     tokio::task::spawn_blocking(move || {
         // Only sessions in an account directory; a session elsewhere has no
         // account to record in.
@@ -907,13 +917,13 @@ fn record_agent(dir: PathBuf, agent: Option<String>) {
             return;
         };
         let session = session.to_string_lossy();
-        if let Err(e) = grants::saw(account, &session, agent.as_deref(), grants::now_ms()) {
+        if let Err(e) = grants::saw(account, &session, agent.as_deref(), acted, grants::now_ms()) {
             eprintln!("Browser Relay: could not record a connecting agent: {e}");
         }
     });
 }
 #[cfg(fuzzing)]
-fn record_agent(_: PathBuf, _: Option<String>) {}
+fn record_agent(_: PathBuf, _: Option<String>, _: bool) {}
 
 /// The built-in lease channel (src/grants.rs). Not in the fuzz build, which
 /// drives the actor alone.

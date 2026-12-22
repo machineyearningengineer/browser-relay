@@ -13,12 +13,13 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { connect } from 'node:net'
+import { once } from 'node:events'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Duplex } from 'node:stream'
 import { executable } from './relay.js'
 import { grantStore, notices } from './grants.js'
-import { client } from './client.js'
+import { client, socket } from './client.js'
 import { checkNewSession } from './layout.js'
 import {
   LeaseRefused,
@@ -377,4 +378,38 @@ test('a new session must be one grants can cover; an existing one keeps working'
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('the core records which agents act, so an observe-only grant is flagged for them', async (t) => {
+  const { base, dir } = await core(t)
+  const store = grantStore(base)
+  store.grant('actor', ['observe'], { days: 1 })
+  store.grant('watcher', ['observe'], { days: 1 })
+  const agent = join(dir, 'agent.sock')
+  // A watcher: status, which also subscribes to events.
+  const watch = socket(agent, 'watcher')
+  await once(watch, 'open')
+  watch.send(JSON.stringify({ id: 1, op: 'status', watch: true }))
+  // An agent that acts: anything but status.
+  const act = socket(agent, 'actor')
+  await once(act, 'open')
+  act.send(JSON.stringify({ id: 1, op: 'inspect', epoch: 'e' }))
+  let listing = store.list()
+  for (let i = 0; i < 100 && !listing.ungranted.agents.length; i++) {
+    await sleep(25)
+    listing = store.list()
+  }
+  watch.close()
+  act.close()
+  assert.deepEqual(
+    listing.ungranted.agents.map((a) => [a.agent, a.grant, a.sessions]),
+    [['actor', 'observe_only', ['work']]],
+  )
+  assert.ok(
+    notices(listing).some(
+      (l) =>
+        l.startsWith('actor acted on work') &&
+        l.endsWith('browser-relay grant --agent actor'),
+    ),
+  )
 })

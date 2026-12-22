@@ -24,7 +24,14 @@ export type Ungranted = {
     sessions: string[]
     more_sessions: number
     last_seen_ms: number
-    grant: 'none' | 'revoked' | 'expired' | 'not_yet_valid' | 'other_sessions'
+    grant:
+      | 'none'
+      | 'revoked'
+      | 'expired'
+      | 'not_yet_valid'
+      | 'other_sessions'
+      /** It acted on these sessions, but its grant only observes. */
+      | 'observe_only'
     scopes: string[] | null
     identities: string[] | null
   }[]
@@ -69,7 +76,11 @@ export function notices({ grants, ungranted, ineligible }: Listing): string[] {
     const seen = `${a.agent} connected to ${where} (last ${day(a.last_seen_ms)})`
     // An expired grant is named above, with its renew command.
     if (a.grant === 'expired') continue
-    if (a.grant === 'other_sessions')
+    if (a.grant === 'observe_only')
+      out.push(
+        `${a.agent} acted on ${where} (last ${day(a.last_seen_ms)}), but its grant only observes, so it would lose that once grants are enforced. Let it act: browser-relay grant --agent ${a.agent}${a.identities?.length === 1 ? ' --session ' + a.identities[0] : ''}`,
+      )
+    else if (a.grant === 'other_sessions')
       out.push(
         `${seen}, outside its grant, which covers only ${a.identities!.join(', ')}. To cover every session, run browser-relay grant --agent ${a.agent}${a.scopes!.includes('act') ? '' : ' --observe'}; that replaces its grant.`,
       )
