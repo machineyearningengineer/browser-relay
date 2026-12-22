@@ -396,7 +396,7 @@ export function refuseDowngrade(home, release) {
     }
     const [a, b] = [installed, release].map(v => v.split(/[-+]/)[0].split('.').map(Number))
     const order = a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
-    if (order > 0) throw new Error(`Refusing to downgrade Browser Relay from ${installed} to ${release}. Remove ${home} first to install an older version`)
+    if (order > 0) throw new Error(`Refusing to downgrade Browser Relay from ${installed} to ${release}. To install an older version, move ${home} aside first, or set BROWSER_RELAY_HOME and BIN_DIR to new directories`)
   }
 }
 
