@@ -207,6 +207,23 @@ test('a home that is not a Browser Relay install is refused and nothing in it is
   } finally { env.cleanup() }
 })
 
+test('an install in use updates beside other files, which stay', () => {
+  const env = sandbox()
+  try {
+    install(env, 'a')
+    mkdirSync(join(env.home, 'uploads'))
+    writeFileSync(join(env.home, 'uploads', 'cv.pdf'), 'cv')
+    writeFileSync(join(env.home, '.DS_Store'), '')
+    install(env, 'b')
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'b'))
+    assert.equal(readFileSync(join(env.home, 'uploads', 'cv.pdf'), 'utf8'), 'cv')
+    assert.deepEqual(readdirSync(env.home).sort(), ['.DS_Store', 'current', 'previous', 'uploads', 'versions'])
+    // A current link to a version that is gone proves nothing.
+    rmSync(join(env.home, 'versions', 'b'), { recursive: true })
+    assert.throws(() => install(env, 'c'), /not a Browser Relay install/)
+  } finally { env.cleanup() }
+})
+
 test('nothing in versions/ is removed, nor a sibling staging directory', () => {
   const env = sandbox()
   try {

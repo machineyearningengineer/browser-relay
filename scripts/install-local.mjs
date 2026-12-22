@@ -82,14 +82,16 @@ function linkVersion(home, path, suffixes) {
 }
 
 // Installs only into an empty directory or a versions/ layout that already holds a package,
-// with current and previous pointing into it. Anything else is someone else's.
+// with current and previous pointing into it. Without that, other files make it someone else's.
 function layout(home) {
   const st = lstat(home)
   if (!st) return {}
   if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`${home} is not a real directory. Point BROWSER_RELAY_HOME at a real directory`)
   const names = readdirSync(home)
   const extra = names.filter(name => !MANAGED.includes(name))
-  if (extra.length) {
+  // Files beside an install in use, such as an uploads folder or .DS_Store, are not ours and
+  // stay. Only a current link to a real version proves that install.
+  if (extra.length && !linkVersion(home, join(home, 'current'), ['']).dir) {
     if (!names.includes('versions') && isPackage(home))
       throw new Error(`${home} holds an install from before versions/. Move it away, then install again (docs/INSTALL.md); sessions in ~/.browser-relay stay`)
     throw new Error(`${home} holds ${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ', …' : ''}, so it is not a Browser Relay install. Move those away, or set BROWSER_RELAY_HOME to a new or empty directory`)
@@ -394,7 +396,7 @@ export function refuseDowngrade(home, release) {
     }
     const [a, b] = [installed, release].map(v => v.split(/[-+]/)[0].split('.').map(Number))
     const order = a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
-    if (order > 0) throw new Error(`Refusing to downgrade Browser Relay from ${installed} to ${release}. Remove ${home} first to install an older version`)
+    if (order > 0) throw new Error(`Refusing to downgrade Browser Relay from ${installed} to ${release}. To install an older version, move ${home} aside first, or set BROWSER_RELAY_HOME and BIN_DIR to new directories`)
   }
 }
 
