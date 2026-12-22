@@ -830,7 +830,10 @@ test('a direct agent route asks for leases only for the agents it names', async 
     ask(named.lease, 'host-only'),
     (e) => e instanceof LeaseRefused && e.reason === 'not_granted',
   )
-  await assert.rejects(ask(unnamed.lease, 'claude-code'), /closed|answer/)
+  await assert.rejects(
+    ask(unnamed.lease, 'claude-code'),
+    (e) => e instanceof LeaseRefused && e.reason === 'not_granted',
+  )
   // Both still reach the agent socket.
   for (const { near } of routes) {
     const c = await client(near)

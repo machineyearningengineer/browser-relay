@@ -193,7 +193,8 @@ are not this host's user. It forwards each allowed request to the session's
 `lease.sock`. The agent end of a direct route listens on `lease.sock` beside
 its agent socket, and the share end tells a lease request (starting with
 `{`) from an agent connection (its HTTP upgrade). A route started without
-`--agent` carries no lease socket; while it runs, `grants`, `status` and the
+`--agent` passes no lease: `duplex` carries no lease socket and a direct
+route refuses every request. While it runs, `grants`, `status` and the
 upgrade guard name it with the command to restart it, because its agents
 get no lease once grants are enforced. The host side comes next (PLAN R4).
 

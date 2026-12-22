@@ -217,9 +217,9 @@ function attachAgent(path: string, agents: string[]) {
     s.once('data', (chunk: Buffer) => {
       s.pause()
       s.unshift(chunk)
+      // A route that names no agent refuses every one.
       if (chunk[0] !== 0x7b) attach(path, s, false)
-      else if (agents.length) routeLease(s, leaseSocket(path), agents)
-      else s.destroy()
+      else routeLease(s, leaseSocket(path), agents)
     })
     s.resume()
   }
