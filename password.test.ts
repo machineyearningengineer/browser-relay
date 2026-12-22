@@ -78,6 +78,9 @@ function site() {
     if (req.url === '/component')
       return html(`<div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<form><input type=password aria-label=Password><input type=password aria-label=Confirm></form>'</script>`)
     if (req.url === '/verify') verified.push(req.url)
+    // The second moves to another form when it is filled.
+    if (req.url === '/wizard')
+      return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm oninput="other.append(this)"></form><form id=other onchange="fetch('/verify')"></form>`)
     // The first field's handler takes the form away and gives the second another use.
     if (req.url === '/loose')
       return html(`<form id=f></form><input type=password form=f aria-label=Password oninput="f.remove()"><input type=password form=f aria-label=Verify onfocus="fetch('/verify')">`)
@@ -514,6 +517,15 @@ test(
       new: true,
     })
     assert.equal(r.state().password.filled, 1)
+    assert.deepEqual(web.verified, [])
+    await tool('open_url', { url: origin + '/wizard' })
+    await tool('inspect_page')
+    const moved = await tool(
+      'fill_password',
+      { selector: ref('Password'), account: 'wizard@example.test', new: true },
+      true,
+    )
+    assert.match(moved.content[0].text, /Outcome uncertain/)
     assert.deepEqual(web.verified, [])
     await tool('inspect_page')
     // A closed shadow root would hide the password from the screenshot check.

@@ -979,19 +979,21 @@ async function password(
     if(confirm&&form)for(const f of this.getRootNode().querySelectorAll('input'))
       if(f!==this&&f.form===form&&!f.value&&usable(f))fields.push(f)
     const done=[]
-    const ready=f=>usable(f)&&(f===this||!f.value&&this.form===form&&f.form===form)
+    const fits=f=>usable(f)&&(f===this||this.form===form&&f.form===form)
+    const ready=f=>fits(f)&&(f===this||!f.value)
+    const holds=f=>fits(f)&&f.value===value
     for(const f of fields){
       // Focus may run the page's handlers, so before it and before the write.
       if(ready(f))f.focus()
       if(!ready(f)){if(f===this)break;continue}
       set.call(f,value)
       f.dispatchEvent(new Event('input',{bubbles:true}))
-      if(f.ownerDocument===document)f.dispatchEvent(new Event('change',{bubbles:true}))
+      if(holds(f))f.dispatchEvent(new Event('change',{bubbles:true}))
       done.push(f)
     }
     document.activeElement?.blur()
-    // Counted only if every written field still holds it and is still usable.
-    return done.length&&done.every(f=>f.value===value&&usable(f))?done.length:0
+    // Counted only if every written field still holds it, where it belongs.
+    return done.length&&done.every(holds)?done.length:0
   }`,
     [secret, a.new === true],
   )
@@ -1469,12 +1471,12 @@ async function fillField(
      const match=matches[0]
      if(matches.length!==1||match!==globalThis[Symbol.for('picked')])return false
      this.selectedIndex=match.index
-     const here=()=>this.isConnected&&this.ownerDocument===document
-     this.dispatchEvent(new Event('input',{bubbles:true}))
      // The page may move or replace the field, or change the choices, in answer.
-     if(!here())return false
+     const holds=()=>this.isConnected&&this.ownerDocument===document&&this.options.item(this.selectedIndex)===match&&match.label===label
+     this.dispatchEvent(new Event('input',{bubbles:true}))
+     if(!holds())return false
      this.dispatchEvent(new Event('change',{bubbles:true}))
-     return here()&&this.options.item(this.selectedIndex)===match&&match.label===label
+     return holds()
    }`
       : `function(value){
      this.focus()

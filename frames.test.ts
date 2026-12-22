@@ -88,7 +88,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/carriers': `${report}<div style="height:2000px"></div><select aria-label=Carrier onchange="say('chose '+selectedIndex)"><option>Standard<option disabled id=first>Express<option>Express</select><script>onscroll=()=>first.disabled=false</script>`,
       // One is replaced as it is reached, one drops the choice once made.
       '/swaps': `<title>Top</title><iframe ${style} src="${other}/swap"></iframe>`,
-      '/swap': `<select aria-label=Drops onchange="options[1].remove()"><option>Standard<option>Express</select><select aria-label=Clears onchange="selectedIndex=-1"><option>Standard<option id="-1">Express</select><select aria-label=Turns onchange="options[1].disabled=false;options[2].disabled=true;selectedIndex=1"><option>Standard<option disabled>Express<option>Express</select><div style="height:2000px"></div><select id=s aria-label=Swaps><option>Standard<option>Express</select><script>onscroll=()=>{onscroll=null;s.replaceWith(s.cloneNode(true))}</script>`,
+      '/swap': `<select aria-label=Drops onchange="options[1].remove()"><option>Standard<option>Express</select><select aria-label=Sold oninput="options[1].remove()" onchange="document.title='sent'"><option>Standard<option>Express</select><select aria-label=Clears onchange="selectedIndex=-1"><option>Standard<option id="-1">Express</select><select aria-label=Turns onchange="options[1].disabled=false;options[2].disabled=true;selectedIndex=1"><option>Standard<option disabled>Express<option>Express</select><div style="height:2000px"></div><select id=s aria-label=Swaps><option>Standard<option>Express</select><script>onscroll=()=>{onscroll=null;s.replaceWith(s.cloneNode(true))}</script>`,
       '/locks': `<title>Top</title><iframe ${style} src="${other}/lock"></iframe>`,
       '/lock': `<input aria-label=Date value=Before onfocus="this.readOnly=true">`,
       '/redraws': `<title>Top</title><iframe ${style} src="${other}/redraw"></iframe>`,
@@ -391,13 +391,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     )
     await wait(200)
     assert.ok(!said.includes('chose 1'), said.join())
-    for (const name of ['Drops', 'Clears', 'Turns', 'Swaps']) {
+    for (const name of ['Drops', 'Sold', 'Clears', 'Turns', 'Swaps']) {
       await open('/swaps')
       await on('select', `combobox "${name}"`, { text: 'Express' }).then(
         // Scroll events can come after the choice; then it must have held.
         () => name === 'Swaps' || assert.fail('reported a choice that was dropped'),
         (e: Error) => assert.match(e.message, /Outcome uncertain/),
       )
+      assert.doesNotMatch((await a.inspect()).tree!, /RootWebArea "sent"/)
     }
     await open('/locks')
     await assert.rejects(
