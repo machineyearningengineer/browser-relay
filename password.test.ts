@@ -80,6 +80,9 @@ function site() {
     if (req.url === '/verify') verified.push(req.url)
     if (req.url === '/reset')
       return html(`<form><input type=password aria-label=Old autocomplete=off oninput="fetch('/verify')"><input type=password aria-label=Password oninput="c.disabled=false"><input id=c disabled type=password aria-label=Confirm autocomplete="section-a\n new-password"><input type=password aria-label=Code autocomplete=one-time-code oninput="fetch('/verify')"><input type=password aria-label=Pin oninput="fetch('/verify')"></form>`)
+    // The first is turned down, and a field for something else takes its place.
+    if (req.url === '/step')
+      return html(`<form><input type=password aria-label=Password oninput="value=String();disabled=true;pin.disabled=false"><input id=pin disabled type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
     // The second moves to another form when it is filled.
     if (req.url === '/wizard')
       return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm oninput="other.append(this)"></form><form id=other onchange="fetch('/verify')"></form>`)
@@ -529,16 +532,18 @@ test(
     })
     assert.equal(r.state().password.filled, 2)
     assert.deepEqual(web.verified, [])
-    await tool('open_url', { url: origin + '/wizard' })
-    await tool('inspect_page')
-    const moved = await tool(
-      'fill_password',
-      { selector: ref('Password'), account: 'wizard@example.test', new: true },
-      true,
-    )
-    assert.match(moved.content[0].text, /Outcome uncertain/)
-    assert.deepEqual(web.verified, [])
-    await tool('inspect_page')
+    for (const name of ['step', 'wizard']) {
+      await tool('open_url', { url: `${origin}/${name}` })
+      await tool('inspect_page')
+      const moved = await tool(
+        'fill_password',
+        { selector: ref('Password'), account: name + '@example.test', new: true },
+        true,
+      )
+      assert.match(moved.content[0].text, /Outcome uncertain/)
+      assert.deepEqual(web.verified, [])
+      await tool('inspect_page')
+    }
     // A closed shadow root would hide the password from the screenshot check.
     await tool('open_url', { url: origin + '/closed' })
     await tool('inspect_page')

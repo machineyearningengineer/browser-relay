@@ -922,6 +922,7 @@ async function password(
     if(window!==window.top||this.ownerDocument!==document)return 'Expected a password field in the page itself, not a frame'
     if(this.localName!=='input'||this.type!=='password')return 'Expected a password field'
     if(!this.isConnected||this.matches(':disabled')||this.readOnly||!this.checkVisibility({visibilityProperty:true}))return 'Field is disabled, read-only or hidden'
+    globalThis[Symbol.for('form')]=this.form
     return ''
   }`,
     [a.new === true],
@@ -972,9 +973,9 @@ async function password(
     const current=f=>(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
     const closed=${CLOSED}
     const usable=f=>!(confirm&&current(f))&&!closed(f)&&window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
-    // Only a field of the same form. Without a form nothing says which fields
-    // belong together.
-    const form=this.form
+    // Only a field of the same form, the one it was checked in. Without a form
+    // nothing says which fields belong together.
+    const form=globalThis[Symbol.for('form')]
     // A field marked for anything else, such as a one-time code, confirms nothing.
     const plain=f=>{
       const [last='',...rest]=(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).filter(t=>t&&t!=='webauthn').reverse()
@@ -997,6 +998,8 @@ async function password(
       f.dispatchEvent(new Event('input',{bubbles:true}))
       if(holds(f))f.dispatchEvent(new Event('change',{bubbles:true}))
       done.push(f)
+      // Not kept, so there is nothing to confirm.
+      if(!holds(f))break
     }
     document.activeElement?.blur()
     // Counted only if every written field still holds it, where it belongs.
@@ -1452,12 +1455,14 @@ async function fillField(
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      if(matches.length!==1)return 'No single option labelled '+JSON.stringify(label)+'. Options: '+JSON.stringify(Array.from(this.options,o=>o.label).slice(0,50))
      globalThis[Symbol.for('picked')]=matches[0]
+     globalThis[Symbol.for('form')]=this.form
      return ''
    }`
       : `function(){
      if(!this.isConnected||this.matches(':disabled')||this.readOnly)return 'Field is disabled or read-only'
      if(!['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local'].includes(this.type))return 'Unsupported field type '+this.type
      if(!this.getClientRects().length)return 'Field is not visible'
+     globalThis[Symbol.for('form')]=this.form
      return ''
    }`,
     [a.text],
@@ -1472,14 +1477,14 @@ async function fillField(
     backendNodeId,
     a.op === 'select'
       ? `function(label){
-     if(!this.isConnected||this.ownerDocument!==document||this.matches(':disabled'))return false
+     const form=globalThis[Symbol.for('form')]
+     if(!this.isConnected||this.ownerDocument!==document||this.matches(':disabled')||this.form&&this.form!==form)return false
      // Scrolling to it may have changed the choices.
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      const match=matches[0]
      if(matches.length!==1||match!==globalThis[Symbol.for('picked')])return false
      this.selectedIndex=match.index
      // The page may move or replace the field, or change the choices, in answer.
-     const form=this.form
      const holds=()=>this.isConnected&&this.ownerDocument===document&&(!this.form||this.form===form)&&this.options.item(this.selectedIndex)===match&&match.label===label&&!match.matches(':disabled')&&!this.matches(':disabled')
      this.dispatchEvent(new Event('input',{bubbles:true}))
      if(!holds())return false
@@ -1487,8 +1492,9 @@ async function fillField(
      return holds()
    }`
       : `function(value){
-     const form=this.form
+     const form=globalThis[Symbol.for('form')]
      const here=()=>this.isConnected&&this.ownerDocument===document&&(!this.form||this.form===form)&&!this.matches(':disabled')
+     if(!here())return false
      this.focus()
      // Inside a component, the page itself sees only the component as focused.
      // Focus runs the page's handlers, which may move or lock it.
