@@ -1,0 +1,10 @@
+{
+  "description": "A frame message without its envelope.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

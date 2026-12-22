@@ -2,8 +2,7 @@
 // provider must pass over the provider channel, whichever provider it is.
 // Policy cases come from the vendored seam/v1/suite/policy-matrix.json;
 // cases that need a capability the provider lacks are skipped, not failed.
-// Adapter evidence travels only under seam.money (seam.schema.json,
-// Capability), so cases with an adapter need it too.
+// The matrix's `requires` names that capability.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { describe, it, type TestContext } from 'node:test'
@@ -235,8 +234,7 @@ export function sharedSuite(make: () => ProviderUnderTest) {
 
     describe('policy matrix (SEAM C3)', () => {
       for (const c of matrix.cases) {
-        const needs = c.requires ?? (c.given.adapter ? 'seam.money' : undefined)
-        const skip = needs && !offers(needs) ? `needs ${needs}` : false
+        const skip = c.requires && !offers(c.requires) ? `needs ${c.requires}` : false
         it(c.name, { skip }, async (t) => {
           const { w, descriptor } = fromCase(c)
           const { provider, channel } = await connect(t, make, w)

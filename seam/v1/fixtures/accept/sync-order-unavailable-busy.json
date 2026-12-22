@@ -1,0 +1,30 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "unavailable",
+    "sync_host": {
+      "checking": true,
+      "current": false,
+      "epoch": 3,
+      "last_seq": 4,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": true,
+      "valid_session": false
+    }
+  },
+  "description": "Not current and an import being checked: unavailable comes first.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJlcG9jaCI6MywiZXhwb3J0ZWRfYXRfbXMiOjE3OTk5OTk5NDAwMDAsImxvZ291dHMiOjEsInJlY2lwZV92ZXJzaW9uIjoyLCJyZXBsYWNlIjpmYWxzZSwic2VhbGVkIjp7ImN0IjoieEtIMXZIZ0dFU3dxZWs4Uzk1TlpjclFWX1hLSENacUV3YXFzU0RtUXdpSzVyY3R3RFZxU2JuQzNkNFBUQU1TcyIsImVuYyI6Ik91Q1Nhc0RjcS13NFNER2J5dThxWVRKQU5jc3lIcDdMRnlUTl9QZXRZTHcifSwic2VhbGluZ19rZXkiOiJ3RTd5Q2RiQ0dLd1lQSmNQUC1XTlZHQWpGM2VWelBsVTJpby13bno2dUNRIiwic2VxIjo1LCJzaXRlIjoiZXhhbXBsZS5jb20iLCJ0eXBlIjoiamFyIn0\",\"payload_type\":\"sync\",\"sig\":\"0ydIYI29wxMJzwIuW8yiLV4mWtlhULKblxfnsHOCFiyqVfcJ1WxD-sBpXsfAl0YC9IB6drNx_ta9G2qii3p7Dg\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

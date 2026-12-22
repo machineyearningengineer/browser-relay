@@ -1,0 +1,32 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "import",
+    "sync_host": {
+      "checking": false,
+      "current": true,
+      "epoch": 3,
+      "last_seq": 4,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": true,
+      "valid_session": false
+    }
+  },
+  "description": "A jar carries its values only sealed; any other field is refused.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJjb29raWVzIjpbeyJuYW1lIjoic2lkIiwidmFsdWUiOiJzeW50aGV0aWMifV0sImVwb2NoIjozLCJleHBvcnRlZF9hdF9tcyI6MTc5OTk5OTk0MDAwMCwibG9nb3V0cyI6MSwicmVjaXBlX3ZlcnNpb24iOjIsInJlcGxhY2UiOmZhbHNlLCJzZWFsZWQiOnsiY3QiOiJ4S0gxdkhnR0VTd3FlazhTOTVOWmNyUVZfWEtIQ1pxRXdhcXNTRG1Rd2lLNXJjdHdEVnFTYm5DM2Q0UFRBTVNzIiwiZW5jIjoiT3VDU2FzRGNxLXc0U0RHYnl1OHFZVEpBTmNzeUhwN0xGeVROX1BldFlMdyJ9LCJzZWFsaW5nX2tleSI6IndFN3lDZGJDR0t3WVBKY1BQLVdOVkdBakYzZVZ6UGxVMmlvLXduejZ1Q1EiLCJzZXEiOjUsInNpdGUiOiJleGFtcGxlLmNvbSIsInR5cGUiOiJqYXIifQ\",\"payload_type\":\"sync\",\"sig\":\"dKyGMuS6Xw_0vk9yfYYlzpTKqU2lUf0kWXifpZOn-aV6_GFMKtavONNga0juBPt7BtJSaadtG1t3jTMTy3IdBQ\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

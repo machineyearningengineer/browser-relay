@@ -198,6 +198,7 @@ export const MESSAGES = Object.keys(validators)
 export function decodeBytes(message, bytes) {
   const check = validators[message]
   if (!check) throw new Error(`unknown message ${message}`)
+  if (message === 'JarContents' && bytes.length > JAR_PLAINTEXT_LIMIT) fail('parse.too_large')
   const value = parse(bytes)
   if (!check(value)) fail('schema.invalid')
   // A describe message carries a descriptor, checked as one.
@@ -205,10 +206,35 @@ export function decodeBytes(message, bytes) {
   if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked))) {
     fail('schema.invalid')
   }
+  if (message === 'SyncReply' && !syncStateConsistent(value.state)) fail('schema.invalid')
+  if ((message === 'SiteRecipe' || message === 'JarContents') && !(recipeOriginsCanonical(value) && recipeWellFormed(message, value))) {
+    fail('schema.invalid')
+  }
   return value
 }
 
+/** A sync state a relay host can hold: a locked switch is off, and each site appears once. */
+function syncStateConsistent(state) {
+  if (state.locked && state.sync !== 'off') return false
+  const sites = state.sites.map((s) => s.site)
+  return new Set(sites).size === sites.length
+}
+
 const ORIGIN_MESSAGES = new Set(['Decision', 'Approval', 'Descriptor'])
+
+/**
+ * Every origin in a site recipe or jar (`origins`, and each `origin` and
+ * partition `top_level_site` at any depth) is canonical.
+ */
+function recipeOriginsCanonical(value) {
+  if (Array.isArray(value)) return value.every(recipeOriginsCanonical)
+  if (value === null || typeof value !== 'object') return true
+  return Object.entries(value).every(([key, v]) => {
+    if ((key === 'origin' || key === 'top_level_site') && typeof v === 'string') return canonicalOrigin(v)
+    if (key === 'origins' && Array.isArray(v)) return v.every((o) => typeof o === 'string' && canonicalOrigin(o))
+    return recipeOriginsCanonical(v)
+  })
+}
 
 /**
  * Whether a schema-valid origin is exactly how the WHATWG URL standard
@@ -658,4 +684,198 @@ export function checkLeaseReply(reply, openRequestId, offered) {
   if (reply.type === 'lease' && (!reply.capabilities.includes('seam.lease') || !reply.capabilities.every((c) => offered.includes(c)))) {
     fail('meaning.no_common_capability')
   }
+}
+
+/** The offline queue limit for a login jar: 24 hours (SEAM C2, P5's QMAX). */
+export const SYNC_QUEUE_LIMIT_MS = 24 * 60 * 60 * 1000
+
+/**
+ * The relay host's decision on a sync frame from a paired key, in the order
+ * SyncOutcome lists (P5's receive); null for a state read. A logout needs
+ * only a paired key; a delete applies by its epoch, whatever its sequence
+ * number, the switch and whether the host still has a recipe for the site. `host` mirrors the Rust SyncHost: member,
+ * last_seq, logouts, sync_on, current, checking, sealing_key, recipe_versions,
+ * epoch, selected, valid_session, now_ms.
+ */
+export function decideSync(frame, host) {
+  if (frame.type === 'state') return null
+  if (frame.type === 'logout') return 'logout'
+  const del = frame.type === 'delete'
+  const select = frame.type === 'select'
+  const jar = frame.type === 'jar'
+  const recipeKnown = jar
+    ? host.recipe_versions.includes(frame.recipe_version)
+    : !select || host.recipe_versions.length > 0
+  if (!host.member) return 'not_member'
+  if ((!del && frame.seq <= host.last_seq) || (jar && frame.logouts < host.logouts)) return 'replay'
+  if (!del && !host.sync_on) return 'sync_off'
+  if (!host.current) return 'unavailable'
+  if (host.checking && !select) return 'busy'
+  if (jar && frame.sealing_key !== host.sealing_key) return 'stale_host_key'
+  if (!recipeKnown) return 'unknown_recipe'
+  if (frame.epoch !== host.epoch) return 'stale_epoch'
+  if (select) return 'select'
+  if (del) return 'delete'
+  if (!host.selected) return 'not_selected'
+  if (host.now_ms - frame.exported_at_ms > SYNC_QUEUE_LIMIT_MS) return 'expired'
+  if (host.valid_session && !frame.replace) return 'kept'
+  return 'import'
+}
+
+/**
+ * The extension's check of a host's sync reply: it must answer one of this
+ * key's open frames or reads (meaning.unknown_operation), and its state must
+ * not be older than the newest applied (meaning.stale_sequence). `open` is
+ * { key_id, seqs, nonces, state_seq }.
+ */
+export function checkSyncReply(reply, open) {
+  const answers = reply.type === 'outcome' ? open.seqs.includes(reply.seq) : open.nonces.includes(reply.nonce)
+  if (reply.key_id !== open.key_id || !answers) fail('meaning.unknown_operation')
+  if (reply.state.state_seq < open.state_seq) fail('meaning.stale_sequence')
+}
+
+/** The relay host's check of a member grant: it names a key it asked about. */
+export function checkMember(member, requested) {
+  if (!requested.includes(member.key_id)) fail('meaning.unknown_operation')
+}
+
+/** The largest JarContents plaintext, in bytes: the 512 KiB ciphertext limit less the 16-byte tag. */
+export const JAR_PLAINTEXT_LIMIT = 512 * 1024 - 16
+/** The largest cookie name and value together, in bytes. */
+export const COOKIE_SIZE_LIMIT = 4096
+
+const utf8Encode = new TextEncoder()
+
+/**
+ * The schema-stage rules for a site recipe or jar that the schema cannot
+ * state (../rust/src/recipe.rs, well_formed): each item once, canonical
+ * IndexedDB keys, JSON IndexedDB values, no . or .. path segments (OPFS,
+ * cookie and signed-out paths), cookie prefix rules (__Secure-, __Host-,
+ * __Http-, __Host-Http-), and in a jar secure partitioned and SameSite=None cookies
+ * and a 4096-byte name and value.
+ */
+function recipeWellFormed(message, value) {
+  const jar = message === 'JarContents'
+  const items = (field) => value[field] ?? []
+  const unique = (list, fields) => {
+    const ids = list.map((item) => JSON.stringify(fields.map((f) => identity(item[f]))))
+    return new Set(ids).size === ids.length
+  }
+  const jsonOk = (text) => {
+    try {
+      parse(utf8Encode.encode(text))
+      return true
+    } catch {
+      return false
+    }
+  }
+  const empty = ['cookies', 'local_storage', 'indexed_db', 'opfs'].every((f) => items(f).length === 0)
+  return (
+    !(jar && empty) &&
+    unique(items('cookies'), ['name', 'domain', 'host_only', 'path', 'partition_key']) &&
+    unique(items('local_storage'), ['origin', 'key']) &&
+    unique(items('indexed_db'), ['origin', 'database', 'store', 'key']) &&
+    unique(items('opfs'), ['origin', 'path']) &&
+    items('cookies').every((c) => cookieOk(c, jar)) &&
+    items('indexed_db').every((i) => idbKeyCanonical(i.key) && (!jar || jsonOk(i.value))) &&
+    items('opfs').every((f) => noDotSegments(f.path)) &&
+    (value.logged_in?.signed_out_path === undefined || noDotSegments(value.logged_in.signed_out_path))
+  )
+}
+
+/** A field's value as part of an identity; a partition by its two fields. */
+function identity(v) {
+  if (v === undefined) return ''
+  if (v !== null && typeof v === 'object') return `${JSON.stringify(v.top_level_site)}\u0000${JSON.stringify(v.has_cross_site_ancestor)}`
+  return typeof v === 'string' ? v : JSON.stringify(v)
+}
+
+function cookieOk(c, jar) {
+  const name = c.name.toLowerCase()
+  const hostPrefix = name.startsWith('__host-')
+  const httpPrefix = name.startsWith('__http-') || name.startsWith('__host-http-')
+  const prefixed = hostPrefix || httpPrefix || name.startsWith('__secure-')
+  if (hostPrefix && !(c.host_only === true && c.path === '/')) return false
+  if (!noDotSegments(c.path)) return false
+  if (!jar) return true
+  if (httpPrefix && c.http_only !== true) return false
+  const needsSecure = prefixed || c.partition_key !== undefined || c.same_site === 'none'
+  return (c.secure || !needsSecure) && c.name.length + c.value.length <= COOKIE_SIZE_LIMIT
+}
+
+/** An IndexedDB key as canonical JSON: a string, an integer or an array of those. */
+function idbKeyCanonical(text) {
+  let v
+  try {
+    v = parse(utf8Encode.encode(text))
+  } catch {
+    return false
+  }
+  const key = (x) => typeof x === 'string' || typeof x === 'number' || (Array.isArray(x) && x.every(key))
+  return key(v) && JSON.stringify(v) === text
+}
+
+/** A path with no . or .. segment. */
+function noDotSegments(path) {
+  return path.split('/').slice(1).every((s) => s !== '.' && s !== '..')
+}
+
+/** A domain at or below the recipe's site. */
+function within(domain, site) {
+  return domain === site || domain.endsWith(`.${site}`)
+}
+
+/** The host of a canonical origin: no scheme, no port. */
+function originHost(origin) {
+  const authority = origin.slice(origin.indexOf('://') + 3)
+  const i = authority.lastIndexOf(':')
+  return i !== -1 && !authority.slice(i).includes(']') ? authority.slice(0, i) : authority
+}
+
+/**
+ * A site recipe's own rules (SEAM C2; ../rust/src/recipe.rs, check_recipe):
+ * every origin https at or below the site; every storage item at one of
+ * them; a host-only cookie's domain an origin's host, any other cookie's
+ * that host or a parent domain of it, at or below the site and not an IPv4
+ * address; a partitioned cookie partitioned under the site; the logged-in
+ * check's URL at one of the origins (meaning.not_in_recipe).
+ */
+export function checkRecipe(recipe) {
+  const site = recipe.site
+  const origins = recipe.origins
+  const listed = (o) => origins.includes(o)
+  const originsOk = origins.every((o) => o.startsWith('https://') && within(originHost(o), site))
+  const cookies = recipe.cookies.every(
+    (c) =>
+      (c.partition_key === undefined || c.partition_key.top_level_site === `https://${site}`) &&
+      (c.host_only || (!/^[0-9.]+$/.test(c.domain) && within(c.domain, site))) &&
+      origins.some((o) => {
+        const host = originHost(o)
+        return host === c.domain || (!c.host_only && within(host, c.domain))
+      }),
+  )
+  const storage = [...recipe.local_storage, ...recipe.indexed_db, ...recipe.opfs].every((i) => listed(i.origin))
+  const url = recipe.logged_in.url
+  const checkAt = origins.some((o) => url.startsWith(o) && (url.length === o.length || url[o.length] === '/'))
+  if (!(originsOk && cookies && storage && checkAt)) fail('meaning.not_in_recipe')
+}
+
+/**
+ * The relay host's check of an opened jar against the recipe it holds for
+ * the jar's site: same site and version, and every item one the recipe
+ * names (meaning.not_in_recipe).
+ */
+export function checkJarContents(jar, recipe) {
+  const same = (a, b, keys) => keys.every((k) => a[k] === b[k])
+  const named = (items, specs, keys) => items.every((i) => specs.some((s) => same(i, s, keys)))
+  const ok =
+    jar.site === recipe.site &&
+    jar.recipe_version === recipe.version &&
+    jar.cookies.every((c) =>
+      recipe.cookies.some((s) => same(c, s, ['name', 'domain', 'host_only', 'path']) && identity(c.partition_key) === identity(s.partition_key)),
+    ) &&
+    named(jar.local_storage, recipe.local_storage, ['origin', 'key']) &&
+    named(jar.indexed_db, recipe.indexed_db, ['origin', 'database', 'store', 'key']) &&
+    named(jar.opfs, recipe.opfs, ['origin', 'path'])
+  if (!ok) fail('meaning.not_in_recipe')
 }

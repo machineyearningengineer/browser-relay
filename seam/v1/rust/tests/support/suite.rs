@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use latch_seam::decode::decode_value;
+use latch_seam::types::Capability;
 use latch_seam::validate::Target;
 use serde_json::{Value, json};
 
@@ -99,6 +100,34 @@ fn policy_matrix(matrix: &Value, schema: &Value) {
         let given = case["given"].as_object().expect("given");
         for key in given.keys() {
             assert!(known.contains(key), "{name}: given {key} is undocumented");
+        }
+        // Adapter evidence travels only under seam.money (Capability), so a
+        // case whose descriptor carries it holds only for a provider
+        // offering it; suites read `requires` instead of inferring it.
+        if let Some(adapter) = given.get("adapter") {
+            assert!(adapter.is_boolean(), "{name}: adapter must be a boolean");
+        }
+        if given.get("adapter") == Some(&json!(true)) {
+            assert_eq!(
+                case["requires"], "seam.money",
+                "{name}: adapter evidence needs requires seam.money"
+            );
+        }
+        if let Some(requires) = case.get("requires") {
+            // Capability is an open pattern; seam/v1's names are listed in
+            // its description.
+            let requires = requires.as_str().expect("requires");
+            assert!(
+                Capability::try_from(requires).is_ok(),
+                "{name}: requires {requires:?} is not a capability name"
+            );
+            let defined = schema["$defs"]["Capability"]["description"]
+                .as_str()
+                .expect("Capability description");
+            assert!(
+                defined.contains(&format!(" {requires} (")),
+                "{name}: requires {requires}, which seam/v1 does not define"
+            );
         }
         let descriptor = matrix_descriptor(class, given, &facts);
         assert!(

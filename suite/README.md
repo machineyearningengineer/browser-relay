@@ -31,13 +31,13 @@ pins the host key, as pairing would. `World` names each lease's agent,
 parent lease and paired device (by key ID), so revoke scenarios can check
 that a revoke of a lease, agent, Identity or device covers exactly what it
 should. Cases that need a capability the provider does not offer are
-skipped: spend scenarios and matrix cases with adapter evidence need
-`seam.money`, because evidence travels only under it.
+skipped: spend scenarios need `seam.money`, and each matrix case names what
+it needs in `requires` (adapter evidence travels only under `seam.money`).
 
-**Assumptions pending Owen.** Where the C3 table is silent, the matrix uses
-the stricter reading recorded in latch `docs/SEAM.md` C3. The reference
-provider follows it. If Owen decides otherwise, the matrix changes in latch
-first and the pin bump brings it here.
+**C3 defaults.** Where the C3 table is silent, the matrix uses the stricter
+reading Owen decided on 2026-12-22, recorded in latch `docs/SEAM.md` C3.
+The reference provider follows it. Any later change lands in latch's matrix
+first, and the pin bump brings it here.
 
 **Not covered yet:** decisions a page starts (the descriptor arrives from
 the extension, not from a `describe`), receipt queries from the provider,

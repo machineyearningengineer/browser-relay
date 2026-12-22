@@ -39,11 +39,25 @@ pub enum Target {
     LeaseRequest,
     /// Latch's answer on a lease channel.
     LeaseReply,
+    /// A browser extension's frame to its relay host.
+    SyncToHost,
+    /// A relay host's frame to a paired browser extension.
+    SyncToExtension,
+    /// The payload of an envelope whose `payload_type` is `sync`.
+    SyncFrame,
+    /// The payload of an envelope whose `payload_type` is `sync_reply`.
+    SyncReply,
+    /// The payload of an envelope whose `payload_type` is `member`.
+    Member,
+    /// A checked-in site recipe (SEAM C2).
+    SiteRecipe,
+    /// The plaintext of a sealed jar.
+    JarContents,
 }
 
 impl Target {
     /// Every target, in schema order.
-    pub const ALL: [Target; 16] = [
+    pub const ALL: [Target; 23] = [
         Target::Handshake,
         Target::Envelope,
         Target::SessionLease,
@@ -60,6 +74,13 @@ impl Target {
         Target::Pairing,
         Target::LeaseRequest,
         Target::LeaseReply,
+        Target::SyncToHost,
+        Target::SyncToExtension,
+        Target::SyncFrame,
+        Target::SyncReply,
+        Target::Member,
+        Target::SiteRecipe,
+        Target::JarContents,
     ];
 
     /// The schema definition name, as fixtures spell it.
@@ -81,6 +102,13 @@ impl Target {
             Target::Pairing => "Pairing",
             Target::LeaseRequest => "LeaseRequest",
             Target::LeaseReply => "LeaseReply",
+            Target::SyncToHost => "SyncToHost",
+            Target::SyncToExtension => "SyncToExtension",
+            Target::SyncFrame => "SyncFrame",
+            Target::SyncReply => "SyncReply",
+            Target::Member => "Member",
+            Target::SiteRecipe => "SiteRecipe",
+            Target::JarContents => "JarContents",
         }
     }
 
@@ -108,6 +136,13 @@ impl Target {
             Target::Pairing => Pairing::is_valid(value),
             Target::LeaseRequest => LeaseRequest::is_valid(value),
             Target::LeaseReply => LeaseReply::is_valid(value),
+            Target::SyncToHost => SyncToHost::is_valid(value),
+            Target::SyncToExtension => SyncToExtension::is_valid(value),
+            Target::SyncFrame => SyncFrame::is_valid(value),
+            Target::SyncReply => SyncReply::is_valid(value),
+            Target::Member => Member::is_valid(value),
+            Target::SiteRecipe => SiteRecipe::is_valid(value),
+            Target::JarContents => JarContents::is_valid(value),
         }
     }
 }
@@ -142,4 +177,11 @@ validators! {
     Pairing => "/$defs/Pairing",
     LeaseRequest => "/$defs/LeaseRequest",
     LeaseReply => "/$defs/LeaseReply",
+    SyncToHost => "/$defs/SyncToHost",
+    SyncToExtension => "/$defs/SyncToExtension",
+    SyncFrame => "/$defs/SyncFrame",
+    SyncReply => "/$defs/SyncReply",
+    Member => "/$defs/Member",
+    SiteRecipe => "/$defs/SiteRecipe",
+    JarContents => "/$defs/JarContents",
 }

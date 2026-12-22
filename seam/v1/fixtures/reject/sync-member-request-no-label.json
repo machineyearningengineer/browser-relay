@@ -1,0 +1,10 @@
+{
+  "description": "A member request must say what the person called the device.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"key\":\"QjKpWOFvUp2v4HPlhY6EfsKndlIkTPu8iCliYfI4RTg\",\"label\":\"\",\"request_id\":\"mr-1\",\"type\":\"member_request\"}",
+  "message": "HostToProvider"
+}

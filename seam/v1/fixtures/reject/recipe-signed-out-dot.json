@@ -1,0 +1,13 @@
+{
+  "context": {
+    "recipe_check": true
+  },
+  "description": "The signed-out path has no . segment.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"cookies\":[{\"domain\":\"app.example.com\",\"host_only\":true,\"name\":\"sid\",\"path\":\"/\"},{\"domain\":\"example.com\",\"host_only\":false,\"name\":\"__Secure-auth\",\"path\":\"/\"},{\"domain\":\"app.example.com\",\"host_only\":true,\"name\":\"__Host-embed\",\"partition_key\":{\"has_cross_site_ancestor\":false,\"top_level_site\":\"https://example.com\"},\"path\":\"/\"}],\"indexed_db\":[{\"database\":\"session\",\"key\":\"\\\"current\\\"\",\"origin\":\"https://app.example.com\",\"store\":\"keys\"}],\"local_storage\":[{\"key\":\"auth.token\",\"origin\":\"https://app.example.com\"}],\"logged_in\":{\"signed_out_path\":\"/./login\",\"status\":[200],\"type\":\"fetch\",\"url\":\"https://app.example.com/api/me\"},\"opfs\":[{\"origin\":\"https://app.example.com\",\"path\":\"/auth/state.bin\"}],\"origins\":[\"https://example.com\",\"https://app.example.com\"],\"site\":\"example.com\",\"type\":\"site_recipe\",\"version\":2}",
+  "message": "SiteRecipe"
+}

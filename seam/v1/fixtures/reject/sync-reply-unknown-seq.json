@@ -1,0 +1,25 @@
+{
+  "context": {
+    "keys": [
+      "host"
+    ],
+    "open": {
+      "key_id": "qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y",
+      "nonces": [
+        "VtOR7hLhvqG6OzOSJBw0OsE6R0wO-twYCfqc-9nCwMs"
+      ],
+      "seqs": [
+        5
+      ],
+      "state_seq": 6
+    }
+  },
+  "description": "A decision on frame 6, which the extension never sent.",
+  "expect": {
+    "error": "meaning.unknown_operation",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"reply\":{\"kid\":\"FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE\",\"payload\":\"eyJrZXlfaWQiOiJxc1NTU1UtZ0hZcGJ0RGIwN25YeWdGVVVJVmU2MmlSenRORXd4LWdMMDhZIiwib3V0Y29tZSI6ImltcG9ydCIsInNlcSI6Niwic3RhdGUiOnsibGFzdF9zZXEiOjUsImxvY2tlZCI6ZmFsc2UsImxvZ291dHMiOjEsIm1lbWJlcnNoaXAiOiJtZW1iZXIiLCJzZWFsaW5nX2tleSI6IndFN3lDZGJDR0t3WVBKY1BQLVdOVkdBakYzZVZ6UGxVMmlvLXduejZ1Q1EiLCJzaXRlcyI6W3siZXBvY2giOjMsInJlY2lwZV92ZXJzaW9uIjoyLCJzZWxlY3RlZCI6dHJ1ZSwic2l0ZSI6ImV4YW1wbGUuY29tIn1dLCJzdGF0ZV9zZXEiOjcsInN5bmMiOiJvbiJ9LCJ0eXBlIjoib3V0Y29tZSJ9\",\"payload_type\":\"sync_reply\",\"sig\":\"h5Rke-rsCq7CObGN4Ajn0rVjb38ulAT0_c2l-c6RSQ0fSv5vSZgDLm_dEsxOhgsaWV2F4viwjXdVJU1yV_CGBw\"},\"type\":\"reply\"}",
+  "message": "SyncToExtension"
+}

@@ -46,7 +46,11 @@ fn generated() -> BTreeMap<String, String> {
         .chain(support::pairing::accept_cases())
         .chain(support::pairing::reject_cases())
         .chain(support::lease::accept_cases())
-        .chain(support::lease::reject_cases());
+        .chain(support::lease::reject_cases())
+        .chain(support::sync::accept_cases())
+        .chain(support::sync_reject::reject_cases())
+        .chain(support::recipe::accept_cases())
+        .chain(support::recipe_reject::reject_cases());
     for case in cases {
         let previous = files.insert(case.file_name(), pretty(&case.to_json()));
         assert!(previous.is_none(), "duplicate fixture {}", case.name);

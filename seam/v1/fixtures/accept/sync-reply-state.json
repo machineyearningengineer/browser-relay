@@ -1,0 +1,23 @@
+{
+  "context": {
+    "keys": [
+      "host"
+    ],
+    "open": {
+      "key_id": "qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y",
+      "nonces": [
+        "VtOR7hLhvqG6OzOSJBw0OsE6R0wO-twYCfqc-9nCwMs"
+      ],
+      "seqs": [
+        5
+      ],
+      "state_seq": 6
+    }
+  },
+  "description": "The host's signed answer to an open state read.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"reply\":{\"kid\":\"FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE\",\"payload\":\"eyJrZXlfaWQiOiJxc1NTU1UtZ0hZcGJ0RGIwN25YeWdGVVVJVmU2MmlSenRORXd4LWdMMDhZIiwibm9uY2UiOiJWdE9SN2hMaHZxRzZPek9TSkJ3ME9zRTZSMHdPLXR3WUNmcWMtOW5Dd01zIiwic3RhdGUiOnsibGFzdF9zZXEiOjUsImxvY2tlZCI6ZmFsc2UsImxvZ291dHMiOjEsIm1lbWJlcnNoaXAiOiJtZW1iZXIiLCJzZWFsaW5nX2tleSI6IndFN3lDZGJDR0t3WVBKY1BQLVdOVkdBakYzZVZ6UGxVMmlvLXduejZ1Q1EiLCJzaXRlcyI6W3siZXBvY2giOjMsInJlY2lwZV92ZXJzaW9uIjoyLCJzZWxlY3RlZCI6dHJ1ZSwic2l0ZSI6ImV4YW1wbGUuY29tIn1dLCJzdGF0ZV9zZXEiOjcsInN5bmMiOiJvbiJ9LCJ0eXBlIjoic3RhdGUifQ\",\"payload_type\":\"sync_reply\",\"sig\":\"g0pwprkNi8jFS2JGq5pR4sPTvWTRGxtNeIDMoz3JCv2PotKv-RHpAJgQLx0psnoU6abl5vghACNwQWZCq3d-CQ\"},\"type\":\"reply\"}",
+  "message": "SyncToExtension"
+}
