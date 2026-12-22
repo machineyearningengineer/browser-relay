@@ -36,7 +36,7 @@ browser-relay view --session demo --listen 192.168.1.20 --port 45172 --peer demo
 
 If the browser host is reachable instead, use its IP during identity generation, put `--listen` on share and `--direct` on the device. Each side requires the other's exact leaf certificate. The TLS 1.3 connection carries the existing WebSocket protocol through HTTPS CONNECT. The viewer page still opens on device loopback. No SSH tunnel, public listener, hosted service or browser debugging port is needed. The listener accepts at most 16 connections. A reverse route keeps an idle request ready for the next connection. A lost controller stays paused through reconnect.
 
-Stop share to revoke live access. Rotate by creating a new pair in fresh directories and restarting both commands. An orchestration process can use `share --exit-on-close` and close stdin to tear down the route. For agent access, create a separate pair and port, share with `--role agent` and use `status`, `mcp` or `luau` on the other end. Direct Luau runs on the invoking host. Run it on the browser host to avoid round trips.
+Stop share to revoke live access. Rotate by creating a new pair in fresh directories and restarting both commands. An orchestration process can use `share --exit-on-close` and close stdin to tear down the route. For agent access, create a separate pair and port, share with `--role agent --agent NAME` for each agent the other end runs as (its `BROWSER_RELAY_AGENT`), and use `status`, `mcp` or `luau` there. Only those agents can get a lease through the route. Direct Luau runs on the invoking host. Run it on the browser host to avoid round trips.
 
 ## Dedicated approval client
 

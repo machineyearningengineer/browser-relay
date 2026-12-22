@@ -139,15 +139,15 @@ Run `browser-relay list` on the host to find running sessions. In Kitty, Ghostty
 | Run beside the agent | `browser-relay serve --session demo` |
 | Watch the remote browser | `browser-relay view --session demo --ssh user@host` |
 | Run beside the human with native prompts | `browser-relay serve --session demo --headed` |
-| Let the remote agent reach this local browser | `browser-relay duplex --session demo --ssh user@host` |
+| Let the remote agent reach this local browser | `browser-relay duplex --session demo --ssh user@host --agent NAME` |
 | Check state without claiming control | `browser-relay status --session demo` |
 
 [Direct HTTPS](HANDOFF.md#direct-https) pairs two private hosts for viewer, agent or approval traffic. Either host can initiate the connection. [Device approval](HANDOFF.md#dedicated-approval-client) lets a participating site finish sign-in in the original remote tab.
 
-Duplex prints MCP and Luau commands for the agent machine. Keep the tunnel running. Only the agent socket crosses the reverse route. Browser state stays on the original host. SSH uses the system SSH configuration, known hosts, and optionally `--identity PATH`. The CLI fails closed if a tunnel dies. Restart the command and inspect before resuming.
+Duplex prints MCP and Luau commands for the agent machine. Keep the tunnel running. Only the agent socket, and a lease endpoint for the agents named with `--agent NAME`, cross the reverse route; name each agent the remote host runs as (its `BROWSER_RELAY_AGENT`). Browser state stays on the original host. SSH uses the system SSH configuration, known hosts, and optionally `--identity PATH`. The CLI fails closed if a tunnel dies. Restart the command and inspect before resuming.
 
 ### Browser identities
 
-A duplex session keeps its name on the agent host, so the name is the browser identity: `duplex --session mac-chrome --ssh user@host` appears there as `mac-chrome` in `browser-relay list`, and an agent pins it with `mcp --session mac-chrome`. `get_status` reports it as `identity`. Cookies, passkeys and the profile stay in the browser's own storage on its host; only the agent socket and the name cross. Duplex refuses a name the agent host already uses for its own browser, and reclaims the socket a dropped tunnel left behind. Run the browser (`serve`) and the tunnel (`duplex` without `--passkeys`) as two services so a dropped connection never closes the browser, and let the service manager restart the tunnel. Status carries a protocol number; the MCP adapter refuses a browser host on another protocol, so update both hosts together.
+A duplex session keeps its name on the agent host, so the name is the browser identity: `duplex --session mac-chrome --ssh user@host` appears there as `mac-chrome` in `browser-relay list`, and an agent pins it with `mcp --session mac-chrome`. `get_status` reports it as `identity`. Cookies, passkeys and the profile stay in the browser's own storage on its host; only the agent socket, the lease endpoint for the named agents and the name cross. Duplex refuses a name the agent host already uses for its own browser, and reclaims the socket a dropped tunnel left behind. Run the browser (`serve`) and the tunnel (`duplex` without `--passkeys`) as two services so a dropped connection never closes the browser, and let the service manager restart the tunnel. Status carries a protocol number; the MCP adapter refuses a browser host on another protocol, so update both hosts together.
 
 [Pair another device and handle passkeys](HANDOFF.md) · [Design and prior art](DESIGN.md) · [Contribute](../CONTRIBUTING.md)

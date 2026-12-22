@@ -5,6 +5,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -171,3 +172,56 @@ export function browsers(env: NodeJS.ProcessEnv = process.env) {
  */
 export const leaseSocket = (agentSocket: string) =>
   join(dirname(agentSocket), 'lease.sock')
+
+/** SEAM's AgentName. */
+export const validAgent = (name: string) =>
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)
+
+const quote = (arg: string) =>
+  /^[\w@%+=:,./-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'"
+
+/**
+ * Marks a running duplex or agent share that names no agent, so it gives
+ * the far machine no lease socket: `grants`, `status` and the upgrade guard
+ * name it with the command that fixes it. Returns the cleanup.
+ */
+export function openRoute(dir: string) {
+  const file = join(dir, 'route-' + process.pid + '.json')
+  const command = ['browser-relay', ...process.argv.slice(2)]
+    .map(quote)
+    .join(' ')
+  writeFileSync(file, JSON.stringify({ pid: process.pid, command }) + '\n', {
+    mode: 0o600,
+  })
+  return () => rmSync(file, { force: true })
+}
+
+/** What `openRoute` marked, for routes still running under `base`. */
+export function openRoutes(base: string) {
+  const lines: string[] = []
+  let sessions: string[] = []
+  try {
+    sessions = readdirSync(base)
+  } catch {}
+  for (const session of sessions.sort()) {
+    let files: string[] = []
+    try {
+      files = readdirSync(join(base, session))
+    } catch {}
+    for (const file of files.filter((f) => /^route-\d+\.json$/.test(f))) {
+      let route: { pid: number; command: string }
+      try {
+        route = JSON.parse(readFileSync(join(base, session, file), 'utf8'))
+        process.kill(route.pid, 0)
+      } catch (e) {
+        // Gone with its process; one this user may not signal still runs.
+        if ((e as NodeJS.ErrnoException).code !== 'EPERM') continue
+        route = route!
+      }
+      lines.push(
+        `${route.command} (pid ${route.pid}) names no agent, so agents on the far machine get no lease once grants are enforced. Restart it naming each: ${route.command} --agent NAME`,
+      )
+    }
+  }
+  return lines
+}
