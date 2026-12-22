@@ -1,0 +1,35 @@
+{
+  "description": "Built-in mode's consequence defaults (latch docs/SEAM.md C3, D7): the base rule for each consequence class at strict and default. trusted with a relaxation that names the operation allows it; without one it is decided as at default. A rule is allow, ask (every time), once (ask, and approving leaves a standing grant; allow once one exists), human_step, or {if, then, else} on a fact: site_granted, adapter, or restore (login restores a known session rather than entering credentials). Precedence and the classes no standing grant covers come from seam/v1/suite/policy-matrix.json. src/policy.rs adds the fixed rules: a password field with the type switch off is denied, and spend caps. Its tests run every case in the matrix.",
+  "classes": {
+    "read": {
+      "strict": { "if": "site_granted", "then": "allow", "else": "ask" },
+      "default": "allow"
+    },
+    "navigate": {
+      "strict": { "if": "site_granted", "then": "allow", "else": "ask" },
+      "default": { "if": "site_granted", "then": "allow", "else": "once" }
+    },
+    "input": {
+      "strict": { "if": "site_granted", "then": "allow", "else": "ask" },
+      "default": { "if": "site_granted", "then": "allow", "else": "once" }
+    },
+    "submit": { "strict": "ask", "default": "once" },
+    "login": {
+      "strict": { "if": "restore", "then": "ask", "else": "human_step" },
+      "default": { "if": "restore", "then": "allow", "else": "once" }
+    },
+    "pay": {
+      "strict": { "if": "adapter", "then": "ask", "else": "human_step" },
+      "default": { "if": "adapter", "then": "ask", "else": "human_step" }
+    },
+    "send": {
+      "strict": { "if": "adapter", "then": "ask", "else": "human_step" },
+      "default": { "if": "adapter", "then": "ask", "else": "human_step" }
+    },
+    "delete": {
+      "strict": { "if": "adapter", "then": "ask", "else": "human_step" },
+      "default": { "if": "adapter", "then": "ask", "else": "human_step" }
+    },
+    "unknown": { "strict": "human_step", "default": "human_step" }
+  }
+}
