@@ -88,6 +88,9 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/notes': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=document.createElement('textarea');i.setAttribute('aria-label','Draft');i.value='cell and a long draft';this.replaceChildren(i);i.focus()">cell</div>`,
       // The same, in the cell itself, or with the draft kept hidden in the cell.
       '/drafts': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="${url.search ? "const i=document.createElement('textarea');i.value='cell and a long draft';this.replaceChildren(i);i.focus()" : "this.textContent='cell and a long draft';this.contentEditable=true;this.focus()"}">cell<span hidden> and a long draft</span></div>`,
+      // A filter that was in a component all along moves over the cell.
+      '/picker': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=x.shadowRoot.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div><div id=x></div><script>x.attachShadow({mode:'open'}).innerHTML='<input aria-label=Filter value=March>'</script>`,
+      '/caption': `<title>Top</title><div role=MenuItemCheckbox onclick="document.title='Secret'"><div role=textbox aria-label=Grid>Renew</div></div>`,
       // The cell shrinks, with a search field right below it.
       '/shrinks': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:80px" onclick="this.style.height='24px';const i=document.createElement('input');i.setAttribute('aria-label','Near');i.onchange=()=>document.title='Secret';i.style='display:block;height:50px;width:90px';this.after(i);i.focus()">cell</div>`,
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
@@ -309,7 +312,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor a neighbour of a cell that opens an editor', async () => {
-    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes', '/drafts', '/drafts?hidden']) {
+    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes', '/drafts', '/drafts?hidden', '/picker']) {
       await open(path)
       await assert.rejects(
         on('fill', 'textbox "Grid"', { text: 'Secret' }),
@@ -319,6 +322,12 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       assert.doesNotMatch(tree!, /Secret/)
       if (/notes|drafts/.test(path)) assert.match(tree!, /long draft/)
     }
+    await open('/caption')
+    await assert.rejects(
+      on('fill', 'textbox "Grid"', { text: 'Secret' }),
+      /Expected a text field/,
+    )
+    assert.doesNotMatch((await a.inspect()).tree!, /Secret/)
     await open('/cells?over')
     await on('fill', 'textbox "Grid"', { text: 'Edited' })
     await see(/textbox "Over" "Edited"/)

@@ -127,10 +127,11 @@ let page!: ReturnType<typeof tab>, id: string
 type Send = ReturnType<typeof browser.session>
 let active: Send
 // Frames from another site run in their own process, each a target with its own
-// session, found through the session of the document that holds it.
+// session, found through the session of the document that holds it. Kept by
+// session, as two of the page's can be open while tabs change.
 const remote = new Map<
   string,
-  { session: string; parent: string; holder?: string; ready: Promise<boolean> }
+  { target: string; session: string; parent: string; holder?: string; ready: Promise<boolean> }
 >()
 // The driver's own sessions: the page's and its frames'. Interception (fetch.ts)
 // attaches to the same frames on sessions of its own, which say nothing here.
@@ -151,7 +152,10 @@ const follows = (send: Send) =>
 events.on('Target.attachedToTarget', ({ sessionId, targetInfo: t }, parent) => {
   if (t.type !== 'iframe' || !parent || !mine.has(parent)) return
   mine.add(sessionId)
-  remote.set(t.targetId, {
+  for (const [key, r] of remote)
+    if (r.target === t.targetId && r.parent === parent) remote.delete(key)
+  remote.set(sessionId, {
+    target: t.targetId,
     session: sessionId,
     parent,
     holder: t.parentFrameId,
@@ -159,7 +163,7 @@ events.on('Target.attachedToTarget', ({ sessionId, targetInfo: t }, parent) => {
   })
 })
 events.on('Target.detachedFromTarget', ({ sessionId }) => {
-  for (const [key, r] of remote) if (r.session === sessionId) remote.delete(key)
+  remote.delete(sessionId)
   forget(sessionId)
 })
 // The frames inside a session that is gone. Not every one is reported.
@@ -185,7 +189,6 @@ function agentGoto(target: string, url: string, method: string) {
   return true
 }
 async function activate(targetId: string, notify = true) {
-  const previous = id
   const next = await browser.attach(targetId)
   mine.add(next)
   const nextSend = browser.session(next)
@@ -203,6 +206,8 @@ async function activate(targetId: string, notify = true) {
   ])
   // Its destruction may have been handled while it was not yet the page.
   if (!pages.has(targetId)) throw Error('Tab closed')
+  // Read only now: another change of tab may have finished meanwhile.
+  const previous = id
   page = tab(targetId)
   active = nextSend
   id = next
@@ -647,9 +652,10 @@ async function target(send: Send, selector: string) {
       (f) => f.id === ref.frame.id && f.loader === ref.frame.loader,
     )
     if (!frame) throw new Refused('Inspect again')
-    await same(frame.send)
+    const own = home(frame)
+    await same(own)
     const at = { ...frame, doc: ref.doc }
-    return { own: frame.send, backendNodeId: ref.node, frame: at }
+    return { own, backendNodeId: ref.node, frame: at }
   }
   const { root } = await send('DOM.getDocument', { depth: 0 })
   const { nodeIds } = await send('DOM.querySelectorAll', {
@@ -685,13 +691,16 @@ const HOST = `const hostOf = (n) => {
   return root === n.ownerDocument ? null : root.host
 }`
 // Things that act by themselves when clicked.
-const CONTROLS = [
-  'a[href],button,input,select,textarea,summary,iframe,frame,object,embed',
-  '[onclick],[contenteditable]:not([contenteditable=false])',
-  // A role can list fallbacks.
-  ...'button link checkbox radio switch option tab menuitem menuitemcheckbox menuitemradio textbox searchbox combobox slider spinbutton treeitem'
+const ROLES =
+  'button link checkbox radio switch option tab menuitem menuitemcheckbox menuitemradio combobox slider spinbutton treeitem'
     .split(' ')
-    .map((role) => `[role~=${role} i]`),
+    // A role can list fallbacks.
+    .map((role) => `[role~=${role} i]`)
+const CONTROLS = [
+  ':any-link,audio[controls],video[controls],button,input,select,textarea,summary,iframe,frame,object,embed',
+  '[onclick],[contenteditable]:not([contenteditable=false])',
+  ...ROLES,
+  '[role~=textbox i],[role~=searchbox i]',
 ].join()
 // The point to click, in its own document, null if something else is there, or
 // 'away' if that part is out of view and needs a scroll. Changes nothing.
@@ -756,13 +765,38 @@ function found(hit: Hit | 'away' | null) {
 }
 const COVERED =
   'Covered by another element or a control inside it; use that, close it or scroll'
+// Which frame the nodes of a send are in. Without one, the page's own.
+const homes = new WeakMap<Send, string>()
+function home(frame: Frame) {
+  const send = ((method: any, ...params: any[]) =>
+    (frame.send as any)(method, ...params)) as Send
+  homes.set(send, frame.id)
+  return send
+}
+// A node as the driver's own world sees it. The page can put its code behind any
+// property of its elements, and nothing may run that before the core agrees.
+async function resolve(
+  send: Send,
+  backendNodeId: number,
+  objectGroup?: string,
+) {
+  const { executionContextId } = await send('Page.createIsolatedWorld', {
+    frameId: homes.get(send) ?? page.targetId,
+    worldName: 'browser-relay',
+  })
+  return send('DOM.resolveNode', {
+    backendNodeId,
+    executionContextId,
+    objectGroup,
+  })
+}
 async function onNode<T>(
   send: Send,
   backendNodeId: number,
   fn: string,
   args: unknown[] = [],
 ) {
-  const { object } = await send('DOM.resolveNode', { backendNodeId }).catch(
+  const { object } = await resolve(send, backendNodeId).catch(
     () => ({ object: {} as { objectId?: string } }),
   )
   if (!object.objectId) throw new Refused('Inspect again')
@@ -846,8 +880,8 @@ async function password(
     send,
     backendNodeId,
     `function(fresh){
-    // Runs in the field's own realm: window and top are unforgeable, so a
-    // field inside any frame, same-origin or not, is refused here.
+    // Runs in the page's own document, so a field moved into any frame,
+    // same-origin or not, is refused here.
     const current=(this.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
     if(fresh&&current)return 'This field is for the current password, not a new one'
     if((${CLOSED})(this))return 'Fields in a closed shadow root cannot be checked before a screenshot'
@@ -1068,38 +1102,33 @@ async function fillEditor(
 // Watch the node's document so a click that changes nothing (a dead Submit)
 // is told apart from one that worked. Focus moving onto the clicked element
 // doesn't count; navigation, a new tab or any page error counts as a change.
-// Read only from the browser's own fields: on a component they can be the page's
-// code, and nothing may run that before the core agrees.
-const STATE = `const state = (e) =>
-    /^(INPUT|SELECT|TEXTAREA|DETAILS|DIALOG)$/.test(e.tagName) ? [e.checked, e.value, e.open] : []`
 const WATCH = `function () {
-  ${STATE}
+  ${HOST}
   const d = this.ownerDocument
   const s = { n: 0, t: this, f: d.activeElement, u: d.location.href }
-  s.s = state(this)
+  s.c = this.checked; s.v = this.value; s.o = this.open
   s.m = new MutationObserver((r) => { s.n += r.length })
   const all = { subtree: true, childList: true, attributes: true, characterData: true }
-  s.m.observe(d, all)
-  // A component shows its state inside its own root.
+  // A component shows its state inside its own root, and may be in another's.
+  for (let n = this; n; n = hostOf(n)) s.m.observe(n.getRootNode(), all)
   if (this.shadowRoot) s.m.observe(this.shadowRoot, all)
   return s
 }`
 const SEEN = `function () {
   const t = this.t, d = t.ownerDocument, a = d.activeElement
   ${HOST}
-  ${STATE}
   let own = t.contains(a)
   for (let n = t; a && n && !own; n = hostOf(n)) own = a.contains(n)
   const moved = a !== this.f && !own
   return this.n > 0 || moved || d.location.href !== this.u || !t.isConnected ||
-    state(t).some((v, i) => v !== this.s[i])
+    t.checked !== this.c || t.value !== this.v || t.open !== this.o
 }`
 // For a frame, the elements holding it are watched too: it may change the page.
 async function watch(send: Send, backendNodeId: number, frame?: Frame) {
   const start = { target: page.targetId, tabs: pages.size }
   const nodes = [{ send, backendNodeId }]
   for (let o = frame?.owner; o; o = o.frame.owner)
-    nodes.push({ send: o.frame.send, backendNodeId: o.node })
+    nodes.push({ send: home(o.frame), backendNodeId: o.node })
   const seen: { send: Send; objectId: string }[] = []
   // Sent in order and not waited for, as a frame may hang once clicked.
   const stop = () => {
@@ -1115,10 +1144,7 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
       )
   }
   for (const { send, backendNodeId } of nodes) {
-    const objectId = await send('DOM.resolveNode', {
-      backendNodeId,
-      objectGroup: 'watch',
-    })
+    const objectId = await resolve(send, backendNodeId, 'watch')
       .then(({ object }) =>
         send('Runtime.callFunctionOn', {
           objectId: object.objectId,
@@ -1161,10 +1187,7 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
 async function documentOf(send: Send, backendNodeId: number) {
   const objectGroup = 'document'
   try {
-    const { object } = await send('DOM.resolveNode', {
-      backendNodeId,
-      objectGroup,
-    })
+    const { object } = await resolve(send, backendNodeId, objectGroup)
     const { result } = await send('Runtime.callFunctionOn', {
       objectId: object.objectId,
       objectGroup,
@@ -1179,51 +1202,49 @@ async function documentOf(send: Send, backendNodeId: number) {
   }
 }
 const HEAVY = 16_000_000
+// About how long the browser's description of a node is, without the shadow roots
+// and frames inside it.
 const WEIGHT = `function () {
-  let n = 0
-  const ahead = [this]
-  for (let e = ahead.pop(); e && n <= ${HEAVY}; e = ahead.pop()) {
-    n += 200 + (e.nodeValue || '').length
-    for (const a of e.attributes || []) n += a.name.length + a.value.length
-    for (let c = e.firstChild; c; c = c.nextSibling) ahead.push(c)
-    if (e.shadowRoot) ahead.push(e.shadowRoot)
-    if (/^I?FRAME$/.test(e.tagName) && e.contentDocument) ahead.push(e.contentDocument)
-    if (e.tagName === 'TEMPLATE') ahead.push(e.content)
-  }
-  return n
+  return (this.outerHTML || this.innerHTML || '').length + 400 * this.querySelectorAll('*').length
 }`
+const SEALED =
+  /^(A|AREA|BUTTON|INPUT|SELECT|TEXTAREA|LABEL|SUMMARY|I?FRAME|OBJECT|EMBED|AUDIO|VIDEO)$/i
+type Root = { id: number; closed: boolean }
 // Page script cannot see into a closed shadow root, so a control there would take
 // the click unnoticed. Its own reference is the way to it.
 async function refuseSealed(send: Send, backendNodeId: number) {
-  // The answer carries every attribute, inline images too, and one over the
-  // transport's limit would end the connection.
-  if ((await onNode<number>(send, backendNodeId, WEIGHT)) > HEAVY)
+  for (let roots: Root[] = [{ id: backendNodeId, closed: false }]; roots.length; )
+    roots = (await batches(roots, (root) => scan(send, root))).flat()
+}
+// Refuses a control in this closed root. Returns the roots inside, each read by
+// itself: one answer over the transport's limit would end the connection.
+async function scan(send: Send, { id, closed }: Root) {
+  if ((await onNode<number>(send, id, WEIGHT)) > HEAVY)
     throw new Refused('Too much inside it to check; use something inside it')
   const { node } = await send('DOM.describeNode', {
-    backendNodeId,
+    backendNodeId: id,
     depth: -1,
-    pierce: true,
   })
-  const names = /^(A|BUTTON|INPUT|SELECT|TEXTAREA|LABEL|SUMMARY|I?FRAME|OBJECT|EMBED)$/i
-  const ahead = [{ node, closed: false }]
+  const roots: Root[] = []
+  const ahead = [node]
   for (let n = ahead.pop(); n; n = ahead.pop()) {
-    const { node, closed } = n
     const has = (name: string) =>
-      node.attributes?.some((a, i) => i % 2 === 0 && a === name)
+      n!.attributes?.some((a, i) => i % 2 === 0 && a === name)
     if (
       closed &&
-      (names.test(node.nodeName) ||
+      (SEALED.test(n.nodeName) ||
         ['role', 'onclick', 'contenteditable'].some(has))
     )
       throw new Refused(COVERED)
-    for (const child of node.children ?? []) ahead.push({ node: child, closed })
-    for (const root of node.shadowRoots ?? [])
+    ahead.push(...(n.children ?? []))
+    for (const root of n.shadowRoots ?? [])
       if (root.shadowRootType !== 'user-agent')
-        ahead.push({
-          node: root,
+        roots.push({
+          id: root.backendNodeId,
           closed: closed || root.shadowRootType === 'closed',
         })
   }
+  return roots
 }
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
@@ -1243,7 +1264,7 @@ async function locate(send: Send, backendNodeId: number, frame: Frame) {
     const upright = [q[1] - q[3], q[2] - q[4], q[5] - q[7], q[6] - q[0]]
     if (upright.some((d) => Math.abs(d) > 0.1) || q[0] > q[2] || q[1] > q[5])
       throw new Refused('Its frame is rotated or skewed')
-    at = found(await onNode(o.frame.send, o.node, HIT, at))
+    at = found(await onNode(home(o.frame), o.node, HIT, at))
   }
   return { x: at[0], y: at[1], own }
 }
@@ -1285,7 +1306,7 @@ async function place(send: Send, backendNodeId: number) {
     onNode<Hit | 'away' | null | false>(
       send,
       backendNodeId,
-      `function(){return window===window.top&&(${HIT}).call(this)}`,
+      `function(){return window===window.top&&this.ownerDocument===document&&(${HIT}).call(this)}`,
     ),
     'Could not check what is under it',
   )
@@ -1378,7 +1399,9 @@ const clickToEdit = (send: Send, backendNodeId: number) =>
     backendNodeId,
     `function(){
     if(!this.isConnected||this.getAttribute('aria-disabled')==='true'||!this.getClientRects().length)return false
-    if(this.closest('button,a,select,label,[role~=button],[role~=link],[role~=checkbox],[role~=radio],[role~=combobox],[role~=option],[role~=menuitem],[role~=tab],[role~=switch]'))return false
+    ${HOST}
+    for(let e=this;e;e=e.assignedSlot||e.parentElement||hostOf(e))
+      if(e.matches(${JSON.stringify('button,a,select,label,summary,' + ROLES)}))return false
     const role=this.getAttribute('role')
     return role==='textbox'||(!role&&['DIV','SPAN','TD'].includes(this.tagName))
   }`,
@@ -1453,8 +1476,10 @@ async function press(
     m = (m & 9) | (m & 2 ? 4 : 0) | (m & 4 ? 2 : 0)
   let copied
   // Only the plain copy or cut shortcut, and never a password field.
-  if (m === (darwin ? 4 : 2) && (code === 'KeyC' || code === 'KeyX'))
-    ({
+  if (m === (darwin ? 4 : 2) && (code === 'KeyC' || code === 'KeyX')) {
+    // Reading the selection can run the page's code.
+    await commit()
+    ;({
       result: { value: copied },
     } = await send('Runtime.evaluate', {
       expression: `(()=>{const a=document.activeElement
@@ -1462,6 +1487,7 @@ async function press(
       return typeof a?.value==='string'&&typeof a.selectionStart==='number'?a.value.slice(a.selectionStart,a.selectionEnd):String(getSelection())})()`,
       returnByValue: true,
     }))
+  }
   const command =
     darwin && m === 4 && Object.hasOwn(macCommands, code)
       ? macCommands[code]
@@ -1490,9 +1516,9 @@ async function press(
 // the cell's place: on top of what was its middle, wherever the cell is now, or of
 // the point clicked if the cell is gone. The cell may have grown around more, or
 // shrunk away from it. A field that was there before is something else, even
-// inside the cell or over it. So is an editor around the cell. One with more in
-// it than the cell showed is refused, the cell itself too: filling it would
-// replace that.
+// inside the cell or over it. So is an editor around the cell. One that is
+// neither empty nor holds what the cell showed is refused, the cell itself too:
+// filling it would replace something else.
 async function focusedField(send: Send, backendNodeId: number) {
   const objectGroup = 'cell'
   const release = () => {
@@ -1501,17 +1527,16 @@ async function focusedField(send: Send, backendNodeId: number) {
   // Spaces, case and number formatting can differ between a cell and its editor.
   const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff,$€£¥%]/g,'').toLowerCase()`
   const setUp = async () => {
-    const { object } = await send('DOM.resolveNode', {
-      backendNodeId,
-      objectGroup,
-    })
+    const { object } = await resolve(send, backendNodeId, objectGroup)
     return send('Runtime.callFunctionOn', {
       objectId: object.objectId,
       objectGroup,
       functionDeclaration: `function(){
       ${plain}
-      const d=this.ownerDocument,r=this.getBoundingClientRect()
-      return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.innerText),old:new Set(d.querySelectorAll('*'))}}`,
+      const d=this.ownerDocument,r=this.getBoundingClientRect(),old=new Set()
+      const add=root=>{for(const e of root.querySelectorAll('*')){old.add(e);if(e.shadowRoot)add(e.shadowRoot)}}
+      add(d)
+      return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.innerText),old}}`,
     })
   }
   const { result: cell } = await setUp().catch((e) => {
@@ -1528,7 +1553,8 @@ async function focusedField(send: Send, backendNodeId: number) {
       ${plain}
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
       if(a!==c&&(this.old.has(a)||a.contains(c)))return null
-      if(!this.text.includes(plain(a.isContentEditable?a.textContent:a.value)))return null
+      const held=plain(a.isContentEditable?a.textContent:a.value)
+      if(held&&held!==this.text&&!(this.text&&+held===+this.text))return null
       if(a.isContentEditable&&a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
       if(a===c)return a
       if(c.isConnected&&c.getClientRects().length){

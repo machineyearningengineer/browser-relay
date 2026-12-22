@@ -42,6 +42,14 @@ const page =
   '<div role=button aria-label=Heavy style="width:60px">Heavy<i></i></div><script>document.querySelector("[aria-label=Heavy] i").setAttribute("data-p","A".repeat(17e6))</script>' +
   // Reading a component's own properties runs the page's code.
   '<x-g role=button aria-label=Lazy style="display:block;width:60px;height:30px" onclick="document.title=window.ran||\'lazy\'">Lazy</x-g><script>for(const p of ["value","checked","open","control"])Object.defineProperty(document.querySelector("x-g"),p,{get(){window.ran="ran "+p}})</script>' +
+  // A linked drawing, and a component with more in its closed root than one answer can carry.
+  '<div role=button aria-label=Drawing style="width:60px"><svg width=60 height=30><a xlink:href="#gone"><rect width=60 height=30 /></a></svg></div>' +
+  '<x-h role=button aria-label=Strip style="display:block;width:60px;height:30px"></x-h><script>{const i=document.createElement("i");i.setAttribute("data-p","A".repeat(17e6));document.querySelector("x-h").attachShadow({mode:"closed"}).append(i)}</script>' +
+  // The page's own code behind a field's value and an icon's root.
+  '<input readonly aria-label=Price onclick="document.title=window.ran||\'price\'"><script>Object.defineProperty(document.querySelector("[aria-label=Price]"),"value",{get(){window.ran="ran value"}})</script>' +
+  '<div role=button aria-label=Parts style="width:200px" onclick="document.title=window.ran||\'parts\'">Parts<x-k></x-k></div><script>Object.defineProperty(document.querySelector("x-k"),"shadowRoot",{get(){window.ran="ran root";return null}})</script>' +
+  // What changes is beside the button, inside the same component.
+  '<x-o></x-o><script>document.querySelector("x-o").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"this.nextSibling.textContent=\'Accepted\'\\">Send</button><b></b>"</script>' +
   // An icon that is a component of its own is part of its button.
   '<button onclick="document.title=\'icon\'"><x-i aria-label=Icon style="display:block;width:40px;height:20px"></x-i></button><script>document.querySelector("x-i").attachShadow({mode:"open"}).innerHTML="<svg width=40 height=20></svg>"</script>' +
   // In the viewport, but scrolled out of the list that holds it.
@@ -99,10 +107,16 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   await assert.rejects(click('Named'), /Refused before acting: Covered/)
   await click('Tile')
   assert.equal(await title(), 'tile')
-  for (const name of ['Tagged', 'Sealed', 'Slots', 'Fallback'])
+  for (const name of ['Tagged', 'Sealed', 'Slots', 'Fallback', 'Drawing'])
     await assert.rejects(click(name), /\(?Covered/)
   assert.equal(await title(), 'tile')
-  await assert.rejects(click('Heavy'), /Too much inside it/)
+  for (const name of ['Heavy', 'Strip'])
+    await assert.rejects(click(name), /Too much inside it/)
+  for (const name of ['Price', 'Parts']) {
+    await click(name)
+    assert.equal(await title(), name.toLowerCase())
+  }
+  assert.equal((await click('Send')).effect, undefined)
   await click('Lazy')
   assert.equal(await title(), 'lazy')
   await click('Icon')
