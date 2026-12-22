@@ -178,7 +178,13 @@ test('a person grants, lists and revokes with clear errors', async (t) => {
   )
   assert.deepEqual(store.list(), {
     grants: [],
-    ungranted: { agents: [], unnamed: [], since_ms: null, complete: true },
+    ungranted: {
+      agents: [],
+      unnamed: [],
+      since_ms: null,
+      acted_since_ms: null,
+      complete: true,
+    },
     ineligible: [],
   })
 })
@@ -322,6 +328,7 @@ test("notices keep a grant's limits, and say when the record is incomplete", () 
       ],
       unnamed: [],
       since_ms: 1,
+      acted_since_ms: 1,
       complete: false,
     },
     ineligible: ['Batch_1'],
@@ -408,8 +415,34 @@ test('the core records which agents act, so an observe-only grant is flagged for
   assert.ok(
     notices(listing).some(
       (l) =>
-        l.startsWith('actor acted on work') &&
-        l.endsWith('browser-relay grant --agent actor'),
+        l.startsWith('actor asked work for operations that need act') &&
+        l.includes('run browser-relay grant --agent actor;'),
     ),
   )
+})
+
+test('an agent with both kinds of gap gets one command that closes both', () => {
+  const gap = (grant: 'observe_only' | 'other_sessions', session: string) => ({
+    agent: 'jh',
+    sessions: [session],
+    more_sessions: 0,
+    last_seen_ms: Date.UTC(2027, 0, 1),
+    grant,
+    scopes: ['observe'],
+    identities: ['work'],
+  })
+  const lines = notices({
+    grants: [],
+    ungranted: {
+      agents: [gap('other_sessions', 'jobs-a1'), gap('observe_only', 'work')],
+      unnamed: [],
+      since_ms: 1,
+      acted_since_ms: 1,
+      complete: true,
+    },
+    ineligible: [],
+  })
+  assert.equal(lines.length, 2)
+  for (const line of lines)
+    assert.ok(line.includes('run browser-relay grant --agent jh;'), line)
 })

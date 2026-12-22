@@ -279,6 +279,10 @@ pub struct Seen {
     /// also subscribes to events): it needs `act`, not only `observe`.
     #[serde(default)]
     pub acted: BTreeMap<String, BTreeMap<String, u64>>,
+    /// When `acted` began to be kept. A core from before it rewrites the
+    /// file without either, so `acted` is only known complete from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted_since_ms: Option<u64>,
     #[serde(default)]
     pub unnamed: BTreeMap<String, u64>,
 }
@@ -332,10 +336,13 @@ pub fn saw(
         Some(a) => seen.agents.get(a).and_then(|s| s.get(session)).copied(),
         None => seen.unnamed.get(session).copied(),
     };
+    // A record without `acted_since_ms` is written now, so it starts.
     let fresh = |seen: &Option<Seen>| {
-        seen.as_ref()
-            .and_then(last)
-            .is_some_and(|t| now.saturating_sub(t) < SEEN_REFRESH_MS)
+        seen.as_ref().is_some_and(|s| s.acted_since_ms.is_some())
+            && seen
+                .as_ref()
+                .and_then(last)
+                .is_some_and(|t| now.saturating_sub(t) < SEEN_REFRESH_MS)
     };
     if fresh(&load_seen(account)?) {
         return Ok(());
@@ -349,6 +356,7 @@ pub fn saw(
         since_ms: now,
         ..Seen::default()
     });
+    seen.acted_since_ms.get_or_insert(now);
     let dropped = match agent {
         Some(a) => {
             let mut d = None;
@@ -396,7 +404,7 @@ pub fn grant_command(agent: &str, scopes: &[Scope], identities: Option<&[String]
 pub fn ungranted(grants: &Grants, seen: Option<&Seen>, now: u64) -> V {
     let recent = |t: u64| now.saturating_sub(t) < RECENT_MS;
     let Some(seen) = seen else {
-        return json!({"agents": [], "unnamed": [], "since_ms": null, "complete": true});
+        return json!({"agents": [], "unnamed": [], "since_ms": null, "acted_since_ms": null, "complete": true});
     };
     let entry =
         |agent: &str, mut sessions: Vec<(&String, u64)>, state: &str, grant: Option<&Grant>| {
@@ -456,7 +464,9 @@ pub fn ungranted(grants: &Grants, seen: Option<&Seen>, now: u64) -> V {
         "agents": agents,
         "unnamed": unnamed,
         "since_ms": seen.since_ms,
-        "complete": !seen.dropped_ms.is_some_and(recent),
+        // Which agents act is known only since `acted_since_ms`.
+        "acted_since_ms": seen.acted_since_ms,
+        "complete": !seen.dropped_ms.is_some_and(recent) && seen.acted_since_ms.is_some(),
     })
 }
 
@@ -1231,7 +1241,7 @@ mod tests {
         );
         assert_eq!(
             gaps,
-            json!({"agents": [], "unnamed": [], "since_ms": now, "complete": true})
+            json!({"agents": [], "unnamed": [], "since_ms": now, "acted_since_ms": now, "complete": true})
         );
         // Expiring grants are flagged in the listing.
         let listed = handle(account, &json!({"op":"list"}), later - DAY_MS).unwrap();
@@ -1378,5 +1388,29 @@ mod tests {
                 .unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn a_record_rewritten_by_an_older_core_restarts_what_it_knows_about_acting() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        let now = 1_800_000_000_000;
+        saw(account, "work", Some("jh"), true, now).unwrap();
+        assert_eq!(
+            load_seen(account).unwrap().unwrap().acted_since_ms,
+            Some(now)
+        );
+        // An older core rewrites the record, keeping only what it knows.
+        let older = json!({"since_ms": now, "agents": {"jh": {"work": now}}, "unnamed": {}});
+        fs::write(account.join(SEEN), older.to_string()).unwrap();
+        let listed = handle(account, &json!({"op":"list"}), now).unwrap();
+        assert_eq!(listed["ungranted"]["complete"], false);
+        assert_eq!(listed["ungranted"]["acted_since_ms"], V::Null);
+        // The next sighting, even within the hour, starts it again.
+        saw(account, "work", Some("jh"), false, now + 1000).unwrap();
+        let seen = load_seen(account).unwrap().unwrap();
+        assert_eq!(seen.acted_since_ms, Some(now + 1000));
+        let listed = handle(account, &json!({"op":"list"}), now + 1000).unwrap();
+        assert_eq!(listed["ungranted"]["complete"], true);
     }
 }
