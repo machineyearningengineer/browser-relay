@@ -1242,15 +1242,20 @@ async function documentOf(send: Send, backendNodeId: number) {
 }
 const HEAVY = 16_000_000
 // About how long the browser's description of a node is, without the shadow roots
-// and frames inside it. Text has entries of its own there, and a character that
-// JSON escapes takes up to six.
+// and frames inside it. It may be up to twice this, still within the transport's
+// limit. Text has entries of its own unless blank, a slot lists all it shows, and
+// a character outside ASCII takes six.
 const WEIGHT = `function () {
   const html = this.outerHTML || this.innerHTML || ''
   if (html.length > ${HEAVY}) return html.length
-  let nodes = 0
-  for (const walk = document.createTreeWalker(this); walk.nextNode(); ) nodes++
-  const elements = this.querySelectorAll('*').length
-  return html.length + 5 * html.replace(/[ !#-\\[\\]-~]+/g, '').length + 400 * elements + 150 * (nodes - elements)
+  let texts = 0, shown = 0
+  for (const walk = document.createTreeWalker(this, NodeFilter.SHOW_TEXT); walk.nextNode(); )
+    if (/[^ \\t\\n\\f\\r]/.test(walk.currentNode.data)) texts++
+  const slots = [...this.querySelectorAll('slot')]
+  if (this.localName === 'slot') slots.push(this)
+  for (const slot of slots) shown += slot.assignedNodes({ flatten: true }).length
+  return html.length + 5 * html.replace(/[\\n\\r\\t -~]+/g, '').length +
+    400 * this.querySelectorAll('*').length + 150 * texts + 80 * shown
 }`
 const SEALED =
   /^(A|AREA|BUTTON|INPUT|SELECT|TEXTAREA|LABEL|SUMMARY|I?FRAME|OBJECT|EMBED|AUDIO|VIDEO)$/i
@@ -1433,7 +1438,7 @@ async function fillField(
      this.dispatchEvent(new Event('input',{bubbles:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
      // The page may have changed the choices in answer.
-     return this.isConnected&&this.options[this.selectedIndex]?.label===label
+     return this.isConnected&&this.options[this.selectedIndex]?.label===label&&this.value===picked.value
    }`
       : `function(value){
      this.focus()
