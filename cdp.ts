@@ -1046,25 +1046,31 @@ const editable = (send: Send, backendNodeId: number, framed: boolean) =>
   )
 // The editor itself has focus, not a sibling or another field nested inside it.
 const FOCUSED = `if(document.activeElement!==this)return false`
-// Whether an editor can be seen. Some pages keep the old one around, hidden.
+// Whether an editor can be seen. Some pages keep the old one around, hidden, or in
+// something that is closed to no size.
 const SEEABLE = `(e=>{
-  const {width,height}=e.getBoundingClientRect()
-  return width>0&&height>0&&e.checkVisibility({opacityProperty:true,visibilityProperty:true})
+  for(let n=e;n;n=n.parentElement){
+    const {width,height}=n.getBoundingClientRect()
+    if((!width||!height)&&(n===e||getComputedStyle(n).overflow!=='visible'))return false
+  }
+  return e.checkVisibility({opacityProperty:true,visibilityProperty:true})
 })(this)`
 // Typed text goes to whatever has focus when it arrives: the browser sends
 // beforeinput, then textInput, and only then looks up the focus. So this holds the
-// editor's focus through both, and stops text bound for anything else. It lasts for
-// one insertion, or a while if none comes, so that nobody else's typing is stopped.
-const GUARD = `function(){
+// editor's focus through both, and stops this text if bound for anything else. A
+// person's typing has other text, so it neither ends the guard nor is stopped.
+const GUARD = `function(text){
   ${FOCUSED}
   const guard={landed:false,stray:false}
   let event
   const stop=e=>{
     guard.stray=true
     e.preventDefault()
-    guard.stop()
+    // A passive listener cannot stop it, so then the focus goes back.
+    if(!e.defaultPrevented)this.focus()
   }
   const check=e=>{
+    if(e.data!==text)return
     // A handler before this one may already have moved the focus.
     if(document.activeElement===this&&this.contains(e.target)){
       guard.landed=true
@@ -1077,8 +1083,7 @@ const GUARD = `function(){
   // No check comes after textInput, so there any move of the focus is one too many.
   // Heard as focus, since the browser holds focusin back until the text is in.
   const taken=e=>{if(e.target!==this&&event?.eventPhase)stop(event)}
-  const done=e=>{if(guard.landed&&e.target===this)guard.stop()}
-  const all={beforeinput:check,textInput:check,focus:taken,input:done}
+  const all={beforeinput:check,textInput:check,focus:taken}
   guard.stop=()=>{for(const name in all)removeEventListener(name,all[name],true)}
   for(const name in all)addEventListener(name,all[name],true)
   setTimeout(guard.stop,10000)
@@ -1155,7 +1160,7 @@ async function enter(
     )
     if (!done) throw Error('Fill failed')
   } else if (!pasted) {
-    if (!(await onNode<boolean>(send, backendNodeId, GUARD))) throw Error('Fill failed')
+    if (!(await onNode<boolean>(send, backendNodeId, GUARD, [text]))) throw Error('Fill failed')
     let landed = false
     try {
       await send('Input.insertText', { text })
@@ -1168,7 +1173,9 @@ async function enter(
     send,
     backendNodeId,
     // One the page has replaced or hidden may still hold the text, but nobody sees it.
-    `function(){return this.isConnected&&this.ownerDocument===document&&this.getClientRects().length&&(${SEEABLE}||!globalThis[Symbol.for('seeable')])?[this.innerText,this.textContent]:null}`,
+    // Once cleared, one can shrink to nothing by itself.
+    `function(empty){return this.isConnected&&this.ownerDocument===document&&(empty?this.checkVisibility():this.getClientRects().length&&(${SEEABLE}||!globalThis[Symbol.for('seeable')]))?[this.innerText,this.textContent]:null}`,
+    [!text],
   )
 }
 async function fillEditor(
