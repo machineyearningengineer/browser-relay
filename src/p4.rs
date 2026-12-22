@@ -609,6 +609,13 @@ fn model_scenarios_replay_against_the_actor() -> Result<()> {
         "departedViewerReceiptTest",
         "successfulMutationTest",
         "queuedInputDrainTest",
+        "crashBeforeDispatchTest",
+        "takeoverBeforeDispatchTest",
+        "admittedWindowTest",
+        "cutWindowTest",
+        "tabChangeBeforeDispatchTest",
+        "refusedAfterDispatchTest",
+        "okWithoutDispatchTest",
     ] {
         runner::run_test(
             P4::default(),
