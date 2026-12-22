@@ -222,9 +222,10 @@ export async function guard(
     },
     source?: string,
   ) => {
-    // A target paused at start by auto-attach, or a child of one of ours.
-    // Other sessions (the driver's own) are never adopted.
-    if (!(source && sessions.has(source)) && !event.waitingForDebugger) return
+    // From the root, a new target paused at start by auto-attach; under a
+    // session, only a child of one of ours. Sessions the driver opens, and
+    // children of them, are never adopted, even when they wait.
+    if (source ? !sessions.has(source) : !event.waitingForDebugger) return
     void adopt(event.sessionId, event.targetInfo, event.waitingForDebugger)
   }
   const detached = (event: { sessionId: string; targetId?: string }) => {

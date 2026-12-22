@@ -194,6 +194,9 @@ test('new targets run only after interception, children too; the driver’s sess
   f.attach('sw', 'w1', 'service_worker', true, 'popup')
   // A dedicated worker runs at once; its frame's interception sees it.
   f.attach('dw', 'd1', 'worker', true, 'popup')
+  // A frame the driver's own session auto-attached, paused at start: the
+  // driver's, not ours.
+  f.attach('driver-frame', 'f2', 'iframe', true, 'driver')
   await f.settle()
   const on = (s: string) => f.calls.filter(([x]) => x === s).map(([, m]) => m)
   assert.deepEqual(on('popup'), [
@@ -208,6 +211,7 @@ test('new targets run only after interception, children too; the driver’s sess
   ])
   assert.deepEqual(on('dw'), ['Runtime.runIfWaitingForDebugger'])
   assert.deepEqual(on('driver'), [])
+  assert.deepEqual(on('driver-frame'), [])
   // Requests on the driver's session are not ours to answer.
   f.pause('driver', 'r0')
   f.pause('popup', 'r1')
