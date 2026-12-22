@@ -18,7 +18,7 @@ import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
 import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
-import { intercept } from './fetch.js'
+import { guard } from './fetch.js'
 import './fetch-handlers.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
@@ -124,11 +124,15 @@ let page!: ReturnType<typeof tab>, id: string
 
 type Send = ReturnType<typeof browser.session>
 let active: Send
-// The URL of the agent's goto in flight: its first document request is the
-// agent's; any other navigation, or a redirect, is the page's.
+// The agent's goto in flight, by URL without its fragment (which never
+// reaches the network). Its first GET document request in the active tab's
+// main frame is the agent's; anything else, a POST, another tab, a redirect
+// or a viewer's goto, is the page's.
 let goto: string | undefined
-function agentGoto(url: string) {
-  if (goto === undefined || url !== goto) return false
+const bare = (url: string) => url.split('#')[0]
+function agentGoto(target: string, url: string, method: string) {
+  if (goto === undefined || target !== page?.targetId) return false
+  if (method !== 'GET' || bare(url) !== goto) return false
   goto = undefined
   return true
 }
@@ -147,10 +151,6 @@ async function activate(targetId: string, notify = true) {
     }),
     nextSend('Page.bringToFront'),
   ])
-  // Requests the page makes pause for the Fetch handlers (fetch.ts).
-  await intercept(events, nextSend, next, targetId, agentGoto, (line) =>
-    process.stderr.write(line),
-  )
   // Its destruction may have been handled while it was not yet the page.
   if (!pages.has(targetId)) throw Error('Tab closed')
   page = tab(targetId)
@@ -204,6 +204,9 @@ async function fallback(tried: Set<string>) {
   tried.add(next)
   await activate(next).catch(() => fallback(tried))
 }
+// Every target's requests pause for the Fetch handlers (fetch.ts), from
+// before any page runs.
+await guard(browser, agentGoto, (line) => process.stderr.write(line))
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
   filter: [{ type: 'page' }],
@@ -966,7 +969,7 @@ async function operate(a: DriverAction, human: boolean) {
     throw new Refused('Invalid URL')
   if (a.op === 'goto') {
     await commit()
-    goto = new URL(a.url).href
+    if (!human) goto = bare(new URL(a.url).href)
     try {
       return await navigate(events, send, id, a.url)
     } finally {

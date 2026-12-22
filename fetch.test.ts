@@ -1,5 +1,5 @@
-// Fetch interception (fetch.ts): handlers decide every request a page makes,
-// fail closed, and see whether a navigation is the agent's own goto.
+// Fetch interception (fetch.ts): handlers decide every request any target
+// makes, fail closed, never log URLs, and tell the agent's goto apart.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
@@ -7,32 +7,77 @@ import { createServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { intercept, register, reset, type PausedRequest } from './fetch.js'
+import {
+  DEADLINE,
+  decide,
+  guard,
+  register,
+  reset,
+  type PausedRequest,
+} from './fetch.js'
 import { launch, navigate } from './pipe.js'
 import { chrome } from './probes.js'
 
-function fake() {
+const SECRET = 'https://example.test/reset/TOKEN-secret'
+const request = (url = SECRET): PausedRequest => ({
+  url,
+  method: 'GET',
+  resourceType: 'Document',
+  frameId: 'main',
+  navigation: true,
+  redirect: false,
+  initiator: 'page',
+})
+
+// A browser that records commands. `busy` makes that many commands fail as a
+// full transport does before they succeed.
+function fake(busy = 0) {
   const events = new EventEmitter()
-  const calls: [string, any][] = []
-  const send = async (method: string, params?: any) => {
-    calls.push([method, params])
-    return {}
-  }
-  const pause = (requestId: string, url: string, extra = {}) =>
+  const calls: [string | undefined, string, any][] = []
+  let failing = busy
+  const session =
+    (sessionId?: string) => async (method: string, params?: any) => {
+      if (/^Fetch\.(continue|fail)Request$/.test(method) && failing > 0) {
+        failing--
+        throw Error('Unavailable')
+      }
+      calls.push([sessionId, method, params])
+      if (method === 'Target.getTargets') return { targetInfos: [] }
+      if (sessionId === 'broken' && method === 'Fetch.enable') throw Error('no')
+      return {}
+    }
+  const browser = { root: session(), session, events }
+  const attach = (
+    sessionId: string,
+    targetId: string,
+    type = 'page',
+    waiting = true,
+    source?: string,
+  ) =>
+    events.emit(
+      'Target.attachedToTarget',
+      {
+        sessionId,
+        targetInfo: { targetId, type },
+        waitingForDebugger: waiting,
+      },
+      source,
+    )
+  const pause = (sessionId: string, requestId: string, extra = {}) =>
     events.emit(
       'Fetch.requestPaused',
       {
         requestId,
-        request: { url, method: 'GET' },
+        request: { url: SECRET, method: 'GET' },
         frameId: 'main',
         resourceType: 'Document',
         ...extra,
       },
-      's1',
+      sessionId,
     )
-  const settled = async (n: number) => {
-    for (let i = 0; i < 100; i++) {
-      const done = calls.filter(([m]) =>
+  const answered = async (n: number) => {
+    for (let i = 0; i < 400; i++) {
+      const done = calls.filter(([, m]) =>
         /^Fetch\.(continue|fail)Request$/.test(m),
       )
       if (done.length >= n) return done
@@ -40,77 +85,230 @@ function fake() {
     }
     throw Error('Requests left paused')
   }
-  return { events, send, calls, pause, settled }
+  const settle = () => new Promise((r) => setTimeout(r, 20))
+  return { browser, events, calls, attach, pause, answered, settle }
 }
 
-test('with no handler nothing is paused', async () => {
+test('with no handler nothing is enabled or paused', async () => {
   reset()
   const f = fake()
-  await intercept(f.events, f.send, 's1', 'main')
+  await guard(f.browser)
+  f.attach('s1', 'main')
+  await f.settle()
   assert.deepEqual(f.calls, [])
 })
 
-test('the first verdict wins and a failing handler blocks', async () => {
+test('the first verdict wins, undecided continues, and every failure blocks', async (t) => {
+  t.after(reset)
+  reset()
+  register({ name: 'quiet', decide: () => undefined })
+  register({
+    name: 'policy',
+    decide: (r) =>
+      r.url.endsWith('/allow')
+        ? { continue: true }
+        : r.url.endsWith('/block')
+          ? { block: SECRET }
+          : undefined,
+  })
+  register({ name: 'late', decide: () => ({ block: 'reached' }) })
+  assert.deepEqual(await decide(request('https://a.test/allow')), {
+    continue: true,
+  })
+  assert.deepEqual(await decide(request('https://a.test/block')), {
+    block: SECRET,
+  })
+  assert.deepEqual(await decide(request('https://a.test/other')), {
+    block: 'reached',
+  })
+  reset()
+  register({ name: 'none', decide: () => undefined })
+  assert.deepEqual(await decide(request()), { continue: true })
+  for (const [name, broken] of [
+    [
+      'throws',
+      () => {
+        throw Error(SECRET)
+      },
+    ],
+    [
+      'throws null',
+      () => {
+        throw null
+      },
+    ],
+    ['rejects', () => Promise.reject(Error(SECRET))],
+    ['nonsense', () => ({ maybe: true }) as any],
+  ] as const) {
+    reset()
+    register({ name, decide: broken as any })
+    register({ name: 'never', decide: () => ({ continue: true }) })
+    const v = await decide(request())
+    assert.ok('block' in v && !v.block.includes('secret'), name)
+  }
+})
+
+test(
+  'a slow handler blocks, synchronous or not',
+  { timeout: 3 * DEADLINE },
+  async (t) => {
+    t.after(reset)
+    reset()
+    register({
+      name: 'busy',
+      decide: () => {
+        const end = Date.now() + DEADLINE + 100
+        while (Date.now() < end);
+        return { continue: true }
+      },
+    })
+    assert.ok('block' in (await decide(request())))
+    reset()
+    register({ name: 'idle', decide: () => new Promise(() => {}) })
+    assert.ok('block' in (await decide(request())))
+  },
+)
+
+test('new targets run only after interception, children too; the driver’s sessions are never adopted', async (t) => {
+  t.after(reset)
+  reset()
+  register({ name: 'pass', decide: () => undefined })
+  const f = fake()
+  const stop = await guard(f.browser)
+  t.after(stop)
+  assert.ok(
+    f.calls.some(
+      ([s, m, p]) =>
+        s === undefined &&
+        m === 'Target.setAutoAttach' &&
+        p.waitForDebuggerOnStart,
+    ),
+  )
+  // A popup paused at start: Fetch, then its own children, then it runs.
+  f.attach('popup', 'p1')
+  // The driver's own session on a page: not waiting, from the root.
+  f.attach('driver', 'p2', 'page', false)
+  await f.settle()
+  // A cross-site frame and a service worker under the popup's session.
+  f.attach('frame', 'f1', 'iframe', false, 'popup')
+  f.attach('sw', 'w1', 'service_worker', true, 'popup')
+  // A dedicated worker runs at once; its frame's interception sees it.
+  f.attach('dw', 'd1', 'worker', true, 'popup')
+  await f.settle()
+  const on = (s: string) => f.calls.filter(([x]) => x === s).map(([, m]) => m)
+  assert.deepEqual(on('popup'), [
+    'Fetch.enable',
+    'Target.setAutoAttach',
+    'Runtime.runIfWaitingForDebugger',
+  ])
+  assert.deepEqual(on('frame'), ['Fetch.enable', 'Target.setAutoAttach'])
+  assert.deepEqual(on('sw'), [
+    'Fetch.enable',
+    'Runtime.runIfWaitingForDebugger',
+  ])
+  assert.deepEqual(on('dw'), ['Runtime.runIfWaitingForDebugger'])
+  assert.deepEqual(on('driver'), [])
+  // Requests on the driver's session are not ours to answer.
+  f.pause('driver', 'r0')
+  f.pause('popup', 'r1')
+  const [[s]] = await f.answered(1)
+  assert.equal(s, 'popup')
+})
+
+test('a target that cannot be intercepted is closed, then let go', async (t) => {
+  t.after(reset)
+  reset()
+  register({ name: 'pass', decide: () => undefined })
+  const f = fake()
+  const lines: string[] = []
+  t.after(await guard(f.browser, undefined, (l) => lines.push(l)))
+  f.attach('broken', 'b1')
+  await f.settle()
+  assert.ok(
+    f.calls.some(
+      ([s, m, p]) =>
+        s === undefined && m === 'Target.closeTarget' && p.targetId === 'b1',
+    ),
+  )
+  assert.ok(
+    f.calls.some(
+      ([s, m]) => s === 'broken' && m === 'Runtime.runIfWaitingForDebugger',
+    ),
+  )
+})
+
+test('a full transport delays an answer but never drops one', async (t) => {
+  t.after(reset)
+  reset()
+  register({
+    name: 'half',
+    decide: (r) => (r.url.endsWith('1') ? { block: 'x' } : undefined),
+  })
+  const f = fake(70)
+  t.after(await guard(f.browser))
+  f.attach('s1', 'main')
+  await f.settle()
+  for (let i = 0; i < 65; i++)
+    f.pause('s1', 'r' + i, {
+      request: { url: 'https://a.test/' + i, method: 'GET' },
+    })
+  const done = await f.answered(65)
+  assert.deepEqual(new Set(done.map(([, , p]) => p.requestId)).size, 65)
+  // After its target goes, nothing more is answered on that session.
+  f.events.emit('Target.detachedFromTarget', { sessionId: 's1' })
+  f.pause('s1', 'gone')
+  await f.settle()
+  assert.ok(!f.calls.some(([, , p]) => p?.requestId === 'gone'))
+})
+
+test('logs carry no URL; attribution needs the agent’s say for a main-frame document', async (t) => {
+  t.after(reset)
   reset()
   const seen: PausedRequest[] = []
   register({
     name: 'record',
     decide: (r) => {
       seen.push(r)
-      return undefined
+      return { block: 'reason with ' + SECRET }
     },
   })
-  register({
-    name: 'policy',
-    decide: (r) => {
-      if (r.url.endsWith('/boom')) throw Error('broken')
-      return r.url.endsWith('/blocked') ? { block: 'not allowed' } : undefined
-    },
-  })
-  register({ name: 'later', decide: () => ({ block: 'never reached first' }) })
-  assert.throws(
-    () => register({ name: 'later', decide: () => undefined }),
-    /already/,
-  )
   const f = fake()
   const lines: string[] = []
-  await intercept(
-    f.events,
-    f.send,
-    's1',
-    'main',
-    (u) => u === 'https://a.test/',
-    (l) => lines.push(l),
+  const asked: string[][] = []
+  t.after(
+    await guard(
+      f.browser,
+      (target, url, method) => (asked.push([target, url, method]), true),
+      (l) => lines.push(l),
+    ),
   )
-  assert.deepEqual(f.calls[0], [
-    'Fetch.enable',
-    { patterns: [{ urlPattern: '*', requestStage: 'Request' }] },
-  ])
-  f.pause('1', 'https://a.test/blocked?secret=1')
-  f.pause('2', 'https://a.test/boom')
-  f.pause('3', 'https://a.test/', { redirectedRequestId: '0' })
-  f.events.emit('Fetch.requestPaused', { requestId: 'x' }, 'other-session')
-  const done = await f.settled(3)
-  const by = Object.fromEntries(done.map(([m, p]) => [p.requestId, m]))
-  assert.deepEqual(by, {
-    '1': 'Fetch.failRequest',
-    '2': 'Fetch.failRequest',
-    '3': 'Fetch.failRequest',
-  })
-  assert.equal(seen.length, 3)
-  // A redirect to the agent's URL is still the page's.
-  assert.equal(seen[2].redirect, true)
-  assert.equal(seen[2].initiator, 'page')
+  f.attach('s1', 'main')
+  await f.settle()
+  f.pause('s1', 'r1')
+  f.pause('s1', 'r2', { redirectedRequestId: 'r1' })
+  f.pause('s1', 'r3', { frameId: 'child' })
+  f.pause('s1', 'r4', { resourceType: 'XHR' })
+  await f.answered(4)
+  assert.deepEqual(
+    seen.map((r) => [r.initiator, r.navigation, r.redirect]),
+    [
+      ['agent', true, false],
+      ['page', true, true],
+      ['page', false, false],
+      ['page', false, false],
+    ],
+  )
+  // Only the plain main-frame document was put to the agent's check.
+  assert.deepEqual(asked, [['main', SECRET, 'GET']])
   assert.ok(
-    lines.every((l) => !l.includes('secret')),
-    'logs carry no URL',
+    lines.length &&
+      lines.every((l) => !l.includes('TOKEN') && !l.includes('example')),
   )
-  reset()
 })
 
 test(
-  'a real page: blocked requests never leave, and navigations are told apart',
-  { skip: !chrome, timeout: 60000 },
+  'a real page: popups, cross-site frames and service workers are intercepted; navigations are told apart',
+  { skip: !chrome, timeout: 90000 },
   async (t) => {
     reset()
     const hits: string[] = []
@@ -118,19 +316,35 @@ test(
       hits.push(req.url!)
       if (req.url === '/r')
         return res.writeHead(302, { Location: '/final' }).end()
+      const js = { 'Content-Type': 'text/javascript' }
+      if (req.url === '/sw.js')
+        return res.writeHead(200, js).end(
+          `self.addEventListener('install', () => self.skipWaiting())
+           self.addEventListener('activate', (e) => e.waitUntil(clients.claim()))
+           self.addEventListener('message', (e) => fetch('/sw-blocked').then(() => e.source.postMessage('leaked'), () => e.source.postMessage('blocked')))`,
+        )
       const body: Record<string, string> = {
         '/': `<title>start</title><script>
           fetch('/blocked').then(() => document.title = 'leaked', () => document.title = 'blocked')
         </script>`,
         '/go': `<title>go</title><script>location.href = '/r'</script>`,
         '/final': '<title>final</title>',
+        '/popup': `<title>popup</title><script>fetch('/popup-blocked').catch(() => {})</script>`,
+        '/frame': `<script>fetch('/frame-blocked').catch(() => {})</script>`,
+        '/sw': `<title>sw</title><script>
+          navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then((r) => {
+            navigator.serviceWorker.onmessage = (e) => document.title = e.data
+            r.active.postMessage('go')
+          })
+        </script>`,
       }
       res
         .writeHead(200, { 'Content-Type': 'text/html' })
         .end(body[req.url!] ?? '')
     }).listen(0, '127.0.0.1')
     await once(server, 'listening')
-    const origin = `http://127.0.0.1:${(server.address() as any).port}`
+    const port = (server.address() as any).port
+    const origin = `http://127.0.0.1:${port}`
     const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
     const browser = await launch(chrome!, profile, false)
     t.after(async () => {
@@ -144,29 +358,28 @@ test(
       name: 'test',
       decide: (r) => {
         seen.push(r)
-        return r.url.endsWith('/blocked') ? { block: 'test' } : undefined
+        return /blocked$/.test(r.url) ? { block: 'test' } : undefined
       },
     })
+    // The driver's rule (cdp.ts): the next GET of the agent's URL in its tab.
+    let goto: string | undefined
+    let tab = ''
+    t.after(
+      await guard(browser, (target, url, method) => {
+        const mine =
+          target === tab && method === 'GET' && url.split('#')[0] === goto
+        if (mine) goto = undefined
+        return mine
+      }),
+    )
     const { targetInfos } = await browser.root('Target.getTargets')
-    const target = targetInfos.find((t: any) => t.type === 'page')
-    const sessionId = await browser.attach(target!.targetId)
+    tab = targetInfos.find((x: any) => x.type === 'page')!.targetId
+    const sessionId = await browser.attach(tab)
     const send = browser.session(sessionId)
     await send('Page.enable')
     await send('Page.setLifecycleEventsEnabled', { enabled: true })
-    let goto: string | undefined
-    await intercept(
-      browser.events,
-      send,
-      sessionId,
-      target!.targetId,
-      (url) => {
-        const mine = url === goto
-        goto = undefined
-        return mine
-      },
-    )
     const title = async (want: string) => {
-      for (let i = 0; i < 100; i++) {
+      for (let i = 0; i < 200; i++) {
         const { result } = await send('Runtime.evaluate', {
           expression: 'document.title',
         })
@@ -176,12 +389,8 @@ test(
       assert.fail('title never became ' + want)
     }
     goto = origin + '/'
-    await navigate(browser.events, send, sessionId, origin + '/')
+    await navigate(browser.events, send, sessionId, origin + '/#top')
     await title('blocked')
-    assert.ok(
-      !hits.includes('/blocked'),
-      'the blocked request reached the server',
-    )
     // /go moves on by script before it finishes loading, so it is started
     // directly rather than awaited as a finished navigation.
     goto = origin + '/go'
@@ -196,8 +405,39 @@ test(
       ['/r', 'page', false],
       ['/final', 'page', true],
     ])
-    // The page's own request was decided too, and is no navigation. (Chromium
-    // reports fetch() as XHR or Fetch depending on version.)
-    assert.ok(seen.some((r) => r.url.endsWith('/blocked') && !r.navigation))
+    // A popup, and a frame on another site (its own process), are seen from
+    // their first request.
+    await send('Runtime.evaluate', {
+      userGesture: true,
+      expression: `window.open('/popup'); const f = document.createElement('iframe'); f.src = 'http://localhost:${port}/frame'; document.body.append(f)`,
+    })
+    // Both are seen before the tab moves on.
+    for (
+      let i = 0;
+      i < 200 &&
+      !['/frame-blocked', '/popup-blocked'].every((p) =>
+        seen.some((r) => r.url.endsWith(p)),
+      );
+      i++
+    )
+      await new Promise((r) => setTimeout(r, 50))
+    // A service worker's own fetch is seen too.
+    await navigate(browser.events, send, sessionId, origin + '/sw')
+    await title('blocked')
+    for (const path of [
+      '/blocked',
+      '/popup-blocked',
+      '/frame-blocked',
+      '/sw-blocked',
+    ]) {
+      assert.ok(
+        seen.some((r) => r.url.endsWith(path)),
+        path + ' was not intercepted',
+      )
+      assert.ok(!hits.includes(path), path + ' reached the server')
+    }
+    assert.ok(
+      seen.some((r) => r.url.endsWith('/popup') && r.initiator === 'page'),
+    )
   },
 )
