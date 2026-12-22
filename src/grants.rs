@@ -275,6 +275,14 @@ pub struct Seen {
     pub dropped_ms: Option<u64>,
     #[serde(default)]
     pub agents: BTreeMap<String, BTreeMap<String, u64>>,
+    /// When each agent last sent a session anything but `status` (which
+    /// also subscribes to events): it needs `act`, not only `observe`.
+    #[serde(default)]
+    pub acted: BTreeMap<String, BTreeMap<String, u64>>,
+    /// When `acted` began to be kept. A core from before it rewrites the
+    /// file without either, so `acted` is only known complete from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted_since_ms: Option<u64>,
     #[serde(default)]
     pub unnamed: BTreeMap<String, u64>,
 }
@@ -312,18 +320,29 @@ fn trim<V>(map: &mut BTreeMap<String, V>, max: usize, last: impl Fn(&V) -> u64) 
     dropped
 }
 
-/// Records a connection to `session`'s agent socket. A name that is not a
-/// valid agent name counts as none.
-pub fn saw(account: &Path, session: &str, agent: Option<&str>, now: u64) -> Result<()> {
+/// Records a connection to `session`'s agent socket, and whether it sent
+/// anything but `status`. A name that is not a valid agent name counts as
+/// none.
+pub fn saw(
+    account: &Path,
+    session: &str,
+    agent: Option<&str>,
+    acted: bool,
+    now: u64,
+) -> Result<()> {
     let agent = agent.filter(|a| valid_agent(a));
     let last = |seen: &Seen| match agent {
+        Some(a) if acted => seen.acted.get(a).and_then(|s| s.get(session)).copied(),
         Some(a) => seen.agents.get(a).and_then(|s| s.get(session)).copied(),
         None => seen.unnamed.get(session).copied(),
     };
+    // A record without `acted_since_ms` is written now, so it starts.
     let fresh = |seen: &Option<Seen>| {
-        seen.as_ref()
-            .and_then(last)
-            .is_some_and(|t| now.saturating_sub(t) < SEEN_REFRESH_MS)
+        seen.as_ref().is_some_and(|s| s.acted_since_ms.is_some())
+            && seen
+                .as_ref()
+                .and_then(last)
+                .is_some_and(|t| now.saturating_sub(t) < SEEN_REFRESH_MS)
     };
     if fresh(&load_seen(account)?) {
         return Ok(());
@@ -337,14 +356,22 @@ pub fn saw(account: &Path, session: &str, agent: Option<&str>, now: u64) -> Resu
         since_ms: now,
         ..Seen::default()
     });
+    seen.acted_since_ms.get_or_insert(now);
     let dropped = match agent {
         Some(a) => {
-            let sessions = seen.agents.entry(a.into()).or_default();
-            sessions.insert(session.into(), now);
-            let d = trim(sessions, SEEN_SESSIONS, |t| *t);
-            d.max(trim(&mut seen.agents, SEEN_MAX, |s| {
-                s.values().copied().max().unwrap_or(0)
-            }))
+            let mut d = None;
+            for (map, record) in [(&mut seen.agents, true), (&mut seen.acted, acted)] {
+                if !record {
+                    continue;
+                }
+                let sessions = map.entry(a.into()).or_default();
+                sessions.insert(session.into(), now);
+                d = d.max(trim(sessions, SEEN_SESSIONS, |t| *t));
+                d = d.max(trim(map, SEEN_MAX, |s| {
+                    s.values().copied().max().unwrap_or(0)
+                }));
+            }
+            d
         }
         None => {
             seen.unnamed.insert(session.into(), now);
@@ -372,27 +399,37 @@ pub fn grant_command(agent: &str, scopes: &[Scope], identities: Option<&[String]
 /// would cut off. `complete` is false when recent sightings were dropped
 /// to stay within the caps.
 ///
-/// It cannot tell which scope a client needs, so an observe-only grant
-/// counts as covering; the handshake asks for its scope.
+/// A session the agent sent anything but `status` needs `act`: an
+/// observe-only grant there is listed as `observe_only`.
 pub fn ungranted(grants: &Grants, seen: Option<&Seen>, now: u64) -> V {
     let recent = |t: u64| now.saturating_sub(t) < RECENT_MS;
     let Some(seen) = seen else {
-        return json!({"agents": [], "unnamed": [], "since_ms": null, "complete": true});
+        return json!({"agents": [], "unnamed": [], "since_ms": null, "acted_since_ms": null, "complete": true});
     };
-    let agents: Vec<V> = seen
-        .agents
-        .iter()
-        .filter_map(|(agent, sessions)| {
-            let grant = grants.of(agent);
-            let mut missing: Vec<(&String, u64)> = sessions
-                .iter()
-                .filter(|(s, t)| recent(**t) && !grant.is_some_and(|g| g.valid(now) && g.covers(s)))
-                .map(|(s, t)| (s, *t))
-                .collect();
-            if missing.is_empty() {
-                return None;
-            }
-            missing.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+    let entry =
+        |agent: &str, mut sessions: Vec<(&String, u64)>, state: &str, grant: Option<&Grant>| {
+            sessions.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+            json!({
+                "agent": agent,
+                // The newest few: Job Harness makes a session per application.
+                "sessions": sessions.iter().take(SHOWN).map(|(s, _)| s).collect::<Vec<_>>(),
+                "more_sessions": sessions.len().saturating_sub(SHOWN),
+                "last_seen_ms": sessions[0].1,
+                "grant": state,
+                "scopes": grant.map(|g| &g.scopes),
+                "identities": grant.and_then(|g| g.identities.as_ref()),
+            })
+        };
+    let mut agents: Vec<V> = Vec::new();
+    for (agent, sessions) in &seen.agents {
+        let grant = grants.of(agent);
+        let covered = |s: &str| grant.is_some_and(|g| g.valid(now) && g.covers(s));
+        let missing: Vec<(&String, u64)> = sessions
+            .iter()
+            .filter(|(s, t)| recent(**t) && !covered(s))
+            .map(|(s, t)| (s, *t))
+            .collect();
+        if !missing.is_empty() {
             let state = match grant {
                 None => "none",
                 Some(g) if g.revoked_at_ms.is_some() => "revoked",
@@ -400,18 +437,23 @@ pub fn ungranted(grants: &Grants, seen: Option<&Seen>, now: u64) -> V {
                 Some(g) if now < g.issued_at_ms => "not_yet_valid",
                 Some(_) => "other_sessions",
             };
-            Some(json!({
-                "agent": agent,
-                // The newest few: Job Harness makes a session per application.
-                "sessions": missing.iter().take(SHOWN).map(|(s, _)| s).collect::<Vec<_>>(),
-                "more_sessions": missing.len().saturating_sub(SHOWN),
-                "last_seen_ms": missing[0].1,
-                "grant": state,
-                "scopes": grant.map(|g| &g.scopes),
-                "identities": grant.and_then(|g| g.identities.as_ref()),
-            }))
-        })
-        .collect();
+            agents.push(entry(agent, missing, state, grant));
+        }
+        // Sessions it acted on lately where its grant only observes.
+        let observe_only: Vec<(&String, u64)> = seen
+            .acted
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .filter(|(s, t)| {
+                recent(**t) && covered(s) && grant.is_some_and(|g| !g.scopes.contains(&Scope::Act))
+            })
+            .map(|(s, t)| (s, *t))
+            .collect();
+        if !observe_only.is_empty() {
+            agents.push(entry(agent, observe_only, "observe_only", grant));
+        }
+    }
     let unnamed: Vec<V> = seen
         .unnamed
         .iter()
@@ -422,7 +464,9 @@ pub fn ungranted(grants: &Grants, seen: Option<&Seen>, now: u64) -> V {
         "agents": agents,
         "unnamed": unnamed,
         "since_ms": seen.since_ms,
-        "complete": !seen.dropped_ms.is_some_and(recent),
+        // Which agents act is known only since `acted_since_ms`.
+        "acted_since_ms": seen.acted_since_ms,
+        "complete": !seen.dropped_ms.is_some_and(recent) && seen.acted_since_ms.is_some(),
     })
 }
 
@@ -1142,7 +1186,7 @@ mod tests {
             ("work", None),
             ("work", Some("bad name")),
         ] {
-            saw(account, session, agent, now).unwrap();
+            saw(account, session, agent, false, now).unwrap();
         }
         let seen = load_seen(account).unwrap().unwrap();
         assert_eq!(seen.since_ms, now);
@@ -1175,7 +1219,7 @@ mod tests {
             .modified()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        saw(account, "work", Some("new"), now + 1000).unwrap();
+        saw(account, "work", Some("new"), false, now + 1000).unwrap();
         assert_eq!(
             fs::metadata(account.join(SEEN))
                 .unwrap()
@@ -1197,7 +1241,7 @@ mod tests {
         );
         assert_eq!(
             gaps,
-            json!({"agents": [], "unnamed": [], "since_ms": now, "complete": true})
+            json!({"agents": [], "unnamed": [], "since_ms": now, "acted_since_ms": now, "complete": true})
         );
         // Expiring grants are flagged in the listing.
         let listed = handle(account, &json!({"op":"list"}), later - DAY_MS).unwrap();
@@ -1227,7 +1271,14 @@ mod tests {
         let now = 1_800_000_000_000;
         // One agent on more sessions than kept, the oldest dropped.
         for i in 0..SEEN_SESSIONS + 3 {
-            saw(account, &format!("jobs-{i}"), Some("jh"), now + i as u64).unwrap();
+            saw(
+                account,
+                &format!("jobs-{i}"),
+                Some("jh"),
+                false,
+                now + i as u64,
+            )
+            .unwrap();
         }
         let seen = load_seen(account).unwrap().unwrap();
         assert_eq!(seen.agents["jh"].len(), SEEN_SESSIONS);
@@ -1257,7 +1308,7 @@ mod tests {
                     .unwrap()
                     .contains("damaged")
             );
-            assert!(saw(account, "work", Some("jh"), now).is_err());
+            assert!(saw(account, "work", Some("jh"), false, now).is_err());
         }
     }
 
@@ -1284,5 +1335,82 @@ mod tests {
             listed["grants"][0]["renew"],
             "browser-relay grant --agent w --observe --session work"
         );
+    }
+
+    #[test]
+    fn an_agent_that_acts_needs_more_than_an_observe_only_grant() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        let now = 1_800_000_000_000;
+        // Granted observe only by mistake, though it acts; a watcher that
+        // only reads status is fine with observe.
+        for (agent, scopes) in [
+            ("job-harness", ["observe"]),
+            ("job-harness-watch", ["observe"]),
+        ] {
+            handle(
+                account,
+                &json!({"op":"grant","agent":agent,"scopes":scopes,"days":1}),
+                now,
+            )
+            .unwrap();
+        }
+        saw(account, "work", Some("job-harness"), false, now).unwrap();
+        saw(account, "work", Some("job-harness"), true, now).unwrap();
+        saw(account, "work", Some("job-harness-watch"), false, now).unwrap();
+        let seen = load_seen(account).unwrap().unwrap();
+        assert_eq!(seen.acted.keys().collect::<Vec<_>>(), ["job-harness"]);
+        let gaps = ungranted(&load(account).unwrap(), Some(&seen), now);
+        assert_eq!(gaps["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(gaps["agents"][0]["agent"], "job-harness");
+        assert_eq!(gaps["agents"][0]["grant"], "observe_only");
+        assert_eq!(gaps["agents"][0]["sessions"], json!(["work"]));
+        // A full grant closes it.
+        handle(
+            account,
+            &json!({"op":"grant","agent":"job-harness","days":1}),
+            now,
+        )
+        .unwrap();
+        let gaps = ungranted(&load(account).unwrap(), Some(&seen), now);
+        assert_eq!(gaps["agents"], json!([]));
+        // Acting is recorded at most hourly, like any sighting.
+        let before = fs::metadata(account.join(SEEN))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        saw(account, "work", Some("job-harness"), true, now + 1000).unwrap();
+        assert_eq!(
+            fs::metadata(account.join(SEEN))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn a_record_rewritten_by_an_older_core_restarts_what_it_knows_about_acting() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        let now = 1_800_000_000_000;
+        saw(account, "work", Some("jh"), true, now).unwrap();
+        assert_eq!(
+            load_seen(account).unwrap().unwrap().acted_since_ms,
+            Some(now)
+        );
+        // An older core rewrites the record, keeping only what it knows.
+        let older = json!({"since_ms": now, "agents": {"jh": {"work": now}}, "unnamed": {}});
+        fs::write(account.join(SEEN), older.to_string()).unwrap();
+        let listed = handle(account, &json!({"op":"list"}), now).unwrap();
+        assert_eq!(listed["ungranted"]["complete"], false);
+        assert_eq!(listed["ungranted"]["acted_since_ms"], V::Null);
+        // The next sighting, even within the hour, starts it again.
+        saw(account, "work", Some("jh"), false, now + 1000).unwrap();
+        let seen = load_seen(account).unwrap().unwrap();
+        assert_eq!(seen.acted_since_ms, Some(now + 1000));
+        let listed = handle(account, &json!({"op":"list"}), now + 1000).unwrap();
+        assert_eq!(listed["ungranted"]["complete"], true);
     }
 }

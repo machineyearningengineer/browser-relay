@@ -134,9 +134,15 @@ it marks the record incomplete. It is a label, never authority.
 `browser-relay grants`, and `status` on the browser host (on stderr, not for
 a duplex session's agent host), list what enforcing grants would cut off: each
 agent seen in the last 30 days on a session no valid grant of its own covers,
-and each session with a connection that named no agent. The record cannot
-tell which scope a client needs, so an observe-only grant counts as covering
-until the handshake asks. They also list grants that expire within 14 days,
+and each session with a connection that named no agent. It also records, per
+agent and session, whether the agent asked for any operation but `status`
+(which also subscribes to events), whether or not it succeeded, before the
+operation reaches the browser. Such an agent needs `act`: an observe-only
+grant there is listed, with the command that lets it act. When an agent has
+gaps of both kinds, every notice gives the one command that closes both. A
+core from before this rewrites the record without it, so the listing says
+which agents act is known only since `acted_since_ms` and is not complete
+until then. They also list grants that expire within 14 days,
 or have expired, and existing sessions no grant can cover. Every command
 shown keeps a grant's `--observe` and `--session`; one that would widen a
 grant says so. They say when the record is incomplete or damaged; a damaged

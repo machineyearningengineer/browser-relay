@@ -24,13 +24,22 @@ export type Ungranted = {
     sessions: string[]
     more_sessions: number
     last_seen_ms: number
-    grant: 'none' | 'revoked' | 'expired' | 'not_yet_valid' | 'other_sessions'
+    grant:
+      | 'none'
+      | 'revoked'
+      | 'expired'
+      | 'not_yet_valid'
+      | 'other_sessions'
+      /** It acted on these sessions, but its grant only observes. */
+      | 'observe_only'
     scopes: string[] | null
     identities: string[] | null
   }[]
   unnamed: { session: string; last_seen_ms: number }[]
   /** When recording began; null before anything was recorded. */
   since_ms: number | null
+  /** When recording which agents act began; null if an older core dropped it. */
+  acted_since_ms: number | null
   /** False when sightings were dropped or the history is damaged. */
   complete: boolean
   error?: string
@@ -62,6 +71,22 @@ export function notices({ grants, ungranted, ineligible }: Listing): string[] {
         `${g.agent}'s grant expires on ${day(g.expires_at_ms)}. Renew it: ${g.renew}`,
       )
   }
+  // One command per agent, so two notices never undo each other: it covers
+  // every session if any was outside the grant, and lets the agent act if
+  // it acted anywhere under an observe-only grant.
+  const fix = (agent: string) => {
+    const own = ungranted.agents.filter((a) => a.agent === agent)
+    const act =
+      own.some((a) => a.grant === 'observe_only') ||
+      own.some((a) => a.scopes?.includes('act'))
+    const every = own.some((a) => a.grant === 'other_sessions')
+    const limit = own.find((a) => a.identities?.length === 1)?.identities
+    return (
+      `browser-relay grant --agent ${agent}` +
+      (act ? '' : ' --observe') +
+      (every || !limit ? '' : ' --session ' + limit[0])
+    )
+  }
   for (const a of ungranted.agents) {
     const where =
       a.sessions.join(', ') +
@@ -69,9 +94,13 @@ export function notices({ grants, ungranted, ineligible }: Listing): string[] {
     const seen = `${a.agent} connected to ${where} (last ${day(a.last_seen_ms)})`
     // An expired grant is named above, with its renew command.
     if (a.grant === 'expired') continue
-    if (a.grant === 'other_sessions')
+    if (a.grant === 'observe_only')
       out.push(
-        `${seen}, outside its grant, which covers only ${a.identities!.join(', ')}. To cover every session, run browser-relay grant --agent ${a.agent}${a.scopes!.includes('act') ? '' : ' --observe'}; that replaces its grant.`,
+        `${a.agent} asked ${where} for operations that need act (last ${day(a.last_seen_ms)}), but its grant only observes, so it would lose them once grants are enforced. To let it act, run ${fix(a.agent)}; that replaces its grant, dropping --observe.`,
+      )
+    else if (a.grant === 'other_sessions')
+      out.push(
+        `${seen}, outside its grant, which covers only ${a.identities!.join(', ')}. To cover every session, run ${fix(a.agent)}; that replaces its grant.`,
       )
     else if (a.grant === 'not_yet_valid')
       out.push(
@@ -93,6 +122,10 @@ export function notices({ grants, ungranted, ineligible }: Listing): string[] {
   if (ungranted.error)
     out.push(
       `The record of connecting agents can't be read (${ungranted.error}), so this list may miss some.`,
+    )
+  else if (ungranted.since_ms && !ungranted.acted_since_ms)
+    out.push(
+      "The record doesn't yet say which agents act; it starts with the next connection.",
     )
   else if (!ungranted.complete)
     out.push(
