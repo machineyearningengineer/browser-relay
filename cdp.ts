@@ -959,58 +959,33 @@ async function password(
   secrets.add(secret)
   await commit()
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
-  // A new password also goes into the form's empty confirm field. Focus leaves
-  // the fields afterwards, so no caret differs between two screenshots.
+  // Only the named field: a confirm field looks like a PIN or a code, so the
+  // agent names it itself. Focus leaves the field afterwards, so no caret
+  // differs between two screenshots.
   const filled = await onNode<number>(
     send,
     backendNodeId,
-    `function(value,confirm){
-    const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set
-    // Checked again right before each write: the page's own handlers may
-    // hide or disable a field after the one before it is filled.
-    // They may also move it into a frame, before or after this code starts.
+    `function(value,fresh){
+    // Checked again right before the write: the page's own handlers may hide,
+    // disable or change the field, or move it into a frame or another form,
+    // before or after this code starts.
     // A new password never goes where the current one belongs.
-    const current=f=>(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
+    const current=()=>(this.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
     const closed=${CLOSED}
-    const usable=f=>!(confirm&&current(f))&&!closed(f)&&window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
-    // Only a field of the same form, the one it was checked in. Without a form
-    // nothing says which fields belong together.
     const form=globalThis[Symbol.for('form')]
-    // What a field is marked for, and the group it is marked as part of.
-    const marked=f=>{
-      const [use='',...group]=(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).filter(t=>t&&t!=='webauthn').reverse()
-      return{use,group:group.join(),odd:group.some(t=>!t.startsWith('section-'))}
-    }
-    // A code or PIN shows itself by taking digits, or too few characters.
-    const pairs=f=>{
-      const a=marked(this),b=marked(f)
-      return ['','on','off','new-password'].includes(b.use)&&!b.odd&&(f.maxLength<0||f.maxLength>=value.length)&&!/^(numeric|decimal|tel)$/i.test(f.inputMode)&&(!a.use||!b.use||a.group===b.group)
-    }
-    // The very next one, or none: any other would be a guess. Fields in a
-    // component are filled one by one.
-    const next=()=>confirm&&form?[...document.querySelectorAll('input')].find(f=>f.type==='password'&&f.form===form&&this.compareDocumentPosition(f)&4):undefined
-    const fits=f=>usable(f)&&f.form===form&&(f===this||holds(this)&&f===next()&&pairs(f))
-    const ready=f=>fits(f)&&(f===this||!f.value)
-    const holds=f=>fits(f)&&f.value===value
-    const done=[]
-    // One that the page opens up only in answer to the first may be another step.
-    const second=next()
-    for(const f of second&&usable(second)&&!second.value?[this,second]:[this]){
-      // Focus may run the page's handlers, so before it and before the write.
-      if(ready(f))f.focus()
-      if(!ready(f)||f.getRootNode().activeElement!==f)break
-      set.call(f,value)
-      f.dispatchEvent(new Event('input',{bubbles:true}))
-      if(holds(f))f.dispatchEvent(new Event('change',{bubbles:true}))
-      done.push(f)
-      // Not kept, so there is nothing to confirm.
-      if(!holds(f))break
-    }
-    // Not one that was passed over or the page moved on to, whose own checks that would set off.
-    const at=this.getRootNode().activeElement
-    if(done.includes(at))at.blur()
-    // Counted only if every written field still holds it, where it belongs.
-    return done.length&&done.every(holds)?done.length:0
+    const fits=()=>!(fresh&&current())&&!closed(this)&&window===window.top&&this.ownerDocument===document&&this.isConnected&&this.type==='password'&&this.form===form&&!this.matches(':disabled')&&!this.readOnly&&this.checkVisibility({visibilityProperty:true})
+    const holds=()=>fits()&&this.value===value
+    // Focus may run the page's handlers, so before it and before the write.
+    if(!fits())return 0
+    this.focus()
+    if(!fits()||this.getRootNode().activeElement!==this)return 0
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(this,value)
+    this.dispatchEvent(new Event('input',{bubbles:true}))
+    if(holds())this.dispatchEvent(new Event('change',{bubbles:true}))
+    // Not a field the page moved on to, whose own checks that would set off.
+    if(this.getRootNode().activeElement===this)this.blur()
+    // Counted only if it still holds the password, where it belongs.
+    return holds()?1:0
   }`,
     [secret, a.new === true],
   )
@@ -1449,9 +1424,11 @@ async function click(
 }
 const KINDS = `['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local']`
 // Some fields empty themselves of a value they cannot hold, such as a date in
-// another format. Tried on a field that is not in the page.
+// another format, and a field of one line joins the lines it is given. Tried on
+// a field that is not in the page.
 const TAKES = `(field,value)=>{
        if(!value||field.localName!=='input')return true
+       if(/[\\r\\n]/.test(value))return false
        const trial=document.createElementNS('http://www.w3.org/1999/xhtml','input')
        trial.type=field.type
        trial.value=value
@@ -1480,7 +1457,7 @@ async function fillField(
      if(!${KINDS}.includes(this.type))return 'Unsupported field type '+this.type
      if(!this.getClientRects().length)return 'Field is not visible'
      const like={date:'2026-12-31',time:'13:45',month:'2026-12',week:'2026-W53','datetime-local':'2026-12-31T13:45',number:'1200.5'}[this.type]
-     if(!(${TAKES})(this,value))return like?'A '+this.type+' field takes a value like '+like:'That text would leave the field empty'
+     if(!(${TAKES})(this,value))return like?'A '+this.type+' field takes a value like '+like:/[\\r\\n]/.test(value)?'This field holds a single line. Fill it with text that has no line breaks':'That text would leave the field empty'
      globalThis[Symbol.for('form')]=this.form
      return ''
    }`,

@@ -266,7 +266,7 @@ export function catalog(
       'interact',
       'password',
       'fill_password',
-      'Fill a password field with the saved password for this site and account. With new true, generate a strong one, fill the empty confirm field and save it first. You never see the value.',
+      'Fill a password field with the saved password for this site and account. With new true, generate a strong one and save it first. Fill a confirm field the same way with new false, then inspect both. You never see the value.',
       {
         selector,
         account: { ...string, minLength: 1, maxLength: 200 },

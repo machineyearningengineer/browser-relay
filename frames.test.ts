@@ -198,8 +198,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       assert.deepEqual(said, [])
       await on('click', 'textbox "Grid"')
       await heard(title + ':cell')
-      await on('fill', 'textbox "Cell"', { text: 'Edited' })
-      await see(/textbox "Cell" "Edited"/)
+      await on('fill', 'textbox "Cell"', { text: 'Edited\ntwice' })
+      await see(/textbox "Cell" "Edited\\ntwice"/)
       await on('upload', 'button "File', { file: 'sample.txt' })
       await see(/sample\.txt/)
       said.length = 0
@@ -440,6 +440,12 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       on('fill', 'textbox "Mail"', { text: ' ' }),
       /Refused before acting: That text would leave the field empty/,
     )
+    // One line would join these, and the page may save the result.
+    for (const text of ['Flat 2\n12 High Street', 'Flat 2\r12 High Street'])
+      await assert.rejects(
+        on('fill', 'textbox "Mail"', { text }),
+        /Refused before acting: This field holds a single line/,
+      )
     // One that becomes a number field as it takes focus keeps what it had.
     await assert.rejects(on('fill', 'textbox "Late"', { text: '1,200' }), /Outcome uncertain/)
     await see(/spinbutton "Late" "5"/)
