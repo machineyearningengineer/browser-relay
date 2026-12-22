@@ -171,3 +171,42 @@ export async function leaseFromSocket(
     socket.destroy()
   }
 }
+
+/**
+ * A route's own lease endpoint (`duplex` or `share --role agent` with
+ * `--agent`): its peer check would only see the tunnel's user, so it answers
+ * one request itself. A request naming one of `agents` goes on to the browser
+ * host's lease socket at `path`; any other is `not_granted`, as the host
+ * would answer an agent it does not know.
+ */
+export function routeLease(stream: Duplex, path: string, agents: string[]) {
+  stream.on('error', () => stream.destroy())
+  const answer = (reply: object) => stream.end(JSON.stringify(reply) + '\n')
+  line(stream, seam.MAX_MESSAGE_BYTES, 10000).then(
+    (bytes) => {
+      let request: { request_id: string; agent?: string }
+      try {
+        request = seam.decodeBytes('LeaseRequest', bytes) as typeof request
+      } catch (e) {
+        return answer({
+          type: 'error',
+          tag: (e as { tag?: string }).tag ?? 'parse.malformed',
+        })
+      }
+      if (!request.agent || !agents.includes(request.agent))
+        return answer({
+          type: 'refused',
+          request_id: request.request_id,
+          reason: 'not_granted',
+        })
+      const host = connect(path)
+      host.on('error', () => stream.destroy())
+      stream.once('close', () => host.destroy())
+      host.write(Buffer.concat([bytes, Buffer.from('\n')]))
+      host.pipe(stream)
+    },
+    () => stream.destroy(),
+  )
+  // A stream paused to look at its first bytes stays paused for a listener.
+  stream.resume()
+}

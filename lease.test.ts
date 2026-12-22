@@ -4,6 +4,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process'
 import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -25,6 +26,7 @@ import { grantStore, notices } from './grants.js'
 import { client, socket } from './client.js'
 import { checkNewSession } from './layout.js'
 import { SEAM_HEADER } from './handshake.js'
+import { direct, identity as createIdentity, share } from './direct.js'
 import {
   LeaseRefused,
   leaseFromSocket,
@@ -784,4 +786,70 @@ test('browser-relay luau fails a stalled start, bad source and an interrupted ru
   assert.equal(slow.code, 1)
   assert.match(slow.stderr, /timed out/)
   assert.ok(Date.now() - started > 12000, slow.stderr)
+})
+
+test('a direct agent route asks for leases only for the agents it names', async (t) => {
+  const { base, dir } = await core(t)
+  const store = grantStore(base)
+  store.grant('claude-code', ['act', 'observe'], { days: 1 })
+  store.grant('host-only', ['act', 'observe'], { days: 1 })
+  const ids = mkdtempSync('/tmp/br-ids-')
+  t.after(() => rmSync(ids, { recursive: true, force: true }))
+  const [server, device] = ['server', 'device'].map((n) => {
+    createIdentity(join(ids, n), '127.0.0.1')
+    return join(ids, n)
+  })
+  copyFileSync(join(device, 'cert.pem'), join(server, 'peer.pem'))
+  copyFileSync(join(server, 'cert.pem'), join(device, 'peer.pem'))
+  // One route naming claude-code, and one naming no agent.
+  const routes: { near: string; lease: string }[] = []
+  for (const agents of [['claude-code'], []]) {
+    const probe = createNetServer().listen(0, '127.0.0.1')
+    await once(probe, 'listening')
+    const port = (probe.address() as import('node:net').AddressInfo).port
+    await new Promise((r) => probe.close(r))
+    const route = { host: '127.0.0.1', port, role: 'agent', session: 'work' }
+    t.after(
+      await share({
+        ...route,
+        dir: server,
+        path: join(dir, 'agent.sock'),
+        agents,
+      }),
+    )
+    const near = join(ids, 'p' + port + '.sock')
+    const lease = join(ids, 'l' + port + '.sock')
+    t.after(await direct({ ...route, dir: device, path: near, lease }))
+    routes.push({ near, lease })
+  }
+  const ask = (path: string, agent: string) =>
+    leaseFromSocket(path, sessionKey(), { agent, scopes: ['act'] }, '0.0.0')
+  const [named, unnamed] = routes
+  assert.match((await ask(named.lease, 'claude-code')).leaseId, /^lease-/)
+  await assert.rejects(
+    ask(named.lease, 'host-only'),
+    (e) => e instanceof LeaseRefused && e.reason === 'not_granted',
+  )
+  await assert.rejects(
+    ask(unnamed.lease, 'claude-code'),
+    (e) => e instanceof LeaseRefused && e.reason === 'not_granted',
+  )
+  // Both still reach the agent socket.
+  for (const { near } of routes) {
+    const c = await client(near)
+    assert.equal((await c.call({ op: 'status' })).protocol, 1)
+    c.close()
+  }
+  await assert.rejects(
+    share({
+      host: '127.0.0.1',
+      port: 1,
+      role: 'viewer',
+      session: 'work',
+      dir: server,
+      path: join(dir, 'viewer.sock'),
+      agents: ['a'],
+    }),
+    /Only an agent route/,
+  )
 })

@@ -12,10 +12,18 @@ import {
   readFileSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { agentName, client, mcp, run } from './client.js'
 import { viewer } from './view.js'
 import { serve, executable } from './relay.js'
-import { checkName, checkNewSession, leaseSocket } from './layout.js'
+import {
+  checkName,
+  checkNewSession,
+  leaseSocket,
+  openRoute,
+  openRoutes,
+  validAgent,
+} from './layout.js'
 import { doctor, down, localHost, up } from './up.js'
 
 process.umask(0o077)
@@ -33,7 +41,7 @@ const { positionals, values: v } = parseArgs({
     identity: { type: 'string' },
     'pair-origin': { type: 'string' },
     device: { type: 'string' },
-    agent: { type: 'string' },
+    agent: { type: 'string', multiple: true },
     observe: { type: 'boolean' },
     days: { type: 'string' },
     port: { type: 'string' },
@@ -113,7 +121,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [--agent NAME [--observe] [--days N]]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -187,7 +195,23 @@ async function main() {
   }
   // Built-in grants (SEAM C0): which agents may ask a lease socket on this
   // host for a lease, with which scopes, on which Identities, until when.
-  if (cmd === 'grant' || cmd === 'grants' || (cmd === 'revoke' && v.agent)) {
+  // --agent names the one agent to grant or revoke, or each agent a duplex
+  // or agent share lets ask for a lease.
+  const agents = v.agent ?? []
+  if (
+    agents.some((a) => !validAgent(a)) ||
+    (agents.length &&
+      !['grant', 'revoke', 'duplex'].includes(cmd) &&
+      !(cmd === 'share' && v.role === 'agent'))
+  )
+    throw Error(
+      'Use --agent NAME with grant, revoke, duplex or share --role agent: letters, digits, ., _ and -',
+    )
+  if (
+    cmd === 'grant' ||
+    cmd === 'grants' ||
+    (cmd === 'revoke' && agents.length)
+  ) {
     const allowed: string[] = {
       grant: ['session', 'agent', 'observe', 'days'],
       grants: [],
@@ -197,7 +221,7 @@ async function main() {
       Object.keys(v).some((k) => k !== 'session' && !allowed.includes(k)) ||
       (!allowed.includes('session') &&
         process.argv.some((a) => a.startsWith('--session'))) ||
-      (cmd !== 'grants' && !v.agent) ||
+      (cmd !== 'grants' && agents.length !== 1) ||
       (v.days !== undefined && !/^[1-9][0-9]{0,2}$/.test(v.days))
     )
       throw Error(
@@ -216,7 +240,7 @@ async function main() {
     )
     if (cmd === 'grant') {
       const g = store.grant(
-        v.agent!,
+        agents[0],
         v.observe ? ['observe'] : ['act', 'observe'],
         {
           days: v.days ? Number(v.days) : undefined,
@@ -234,16 +258,17 @@ async function main() {
     }
     if (cmd === 'revoke')
       return console.log(
-        store.revoke(v.agent!)
-          ? `Revoked ${v.agent}. It gets no new lease; grant it again to let it back.`
-          : `${v.agent} has no grant.`,
+        store.revoke(agents[0])
+          ? `Revoked ${agents[0]}. It gets no new lease; grant it again to let it back.`
+          : `${agents[0]} has no grant.`,
       )
     const listing = store.list()
     for (const g of listing.grants)
       console.log(
         `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.expiring ? 'expiring' : g.state}  until ${until(g.expires_at_ms)}`,
       )
-    for (const line of notices(listing)) console.log(line)
+    for (const line of [...notices(listing), ...openRoutes(base)])
+      console.log(line)
     return
   }
   if (cmd === 'pair' || cmd === 'devices' || cmd === 'revoke') {
@@ -385,8 +410,15 @@ async function main() {
           host: (v.listen || v.direct)!,
           outbound: !!v.direct,
           path,
+          agents,
         }),
       )
+      if (role === 'agent' && !agents.length) {
+        clean.push(openRoute(dir))
+        console.error(
+          'No --agent named: the other end gets no lease, so its agents cannot connect once grants are enforced. Name each with --agent NAME.',
+        )
+      }
       if (v['exit-on-close']) {
         process.stdin.once('end', stop)
         process.stdin.resume()
@@ -403,6 +435,7 @@ async function main() {
         host: (v.listen || v.direct)!,
         inbound: !!v.listen,
         path,
+        ...(role === 'agent' ? { lease: leaseSocket(path) } : {}),
       }),
     )
   }
@@ -561,7 +594,7 @@ async function main() {
         remoteDir +
         '" && cd "$HOME/' +
         remoteDir +
-        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock && pwd'
+        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock lease.sock && pwd'
       : ' && printf %s "$HOME/' + remoteDir + '"'
 
     const setup = spawnSync(
@@ -585,13 +618,31 @@ async function main() {
       : ['-L', path + ':' + remote]
     // An agent asks the browser host for its lease beside the agent socket
     // (handshake.ts). Over -L the caller already logs in as the browser
-    // host's user; a reverse route would let the far machine name any agent,
-    // so duplex carries no lease socket yet.
+    // host's user. Over duplex's reverse route the far machine could name
+    // any agent granted here, so it reaches an endpoint limited to --agent.
     if (role === 'agent' && !reverse)
       forward.push(
         '-L',
         leaseSocket(path) + ':' + join(setup.stdout, 'lease.sock'),
       )
+    else if (reverse && agents.length) {
+      const { routeLease } = await import('./lease.js')
+      const { createServer } = await import('node:net')
+      const routed = join(tmp, 'lease.sock')
+      const server = createServer((s) =>
+        routeLease(s, leaseSocket(path), agents),
+      ).listen(routed)
+      await once(server, 'listening')
+      clean.push(() => server.close())
+      forward.push('-R', join(setup.stdout, 'lease.sock') + ':' + routed)
+    } else if (reverse) {
+      clean.push(openRoute(dir))
+      console.error(
+        'No --agent named: agents on ' +
+          v.ssh +
+          ' get no lease, so none can connect once grants are enforced. Name each with --agent NAME.',
+      )
+    }
     const tunnel = spawn('ssh', [...opts, '-M', '-NT', ...forward, v.ssh], {
       stdio: ['ignore', 'ignore', 'inherit'],
     })
@@ -618,7 +669,7 @@ async function main() {
             v.ssh!,
             'cd "$HOME/' +
               remoteDir +
-              '" && rm -f agent.sock duplex && cd .. && rmdir ' +
+              '" && rm -f agent.sock lease.sock duplex && cd .. && rmdir ' +
               name,
           ],
           { timeout: 5000 },
@@ -683,7 +734,11 @@ async function main() {
       try {
         const { grantStore, notices } = await import('./grants.js')
         const base = join(homedir(), '.browser-relay')
-        for (const line of notices(grantStore(base).list())) console.error(line)
+        for (const line of [
+          ...notices(grantStore(base).list()),
+          ...openRoutes(base),
+        ])
+          console.error(line)
       } catch (e) {
         console.error('Could not read grants: ' + (e as Error).message)
       }

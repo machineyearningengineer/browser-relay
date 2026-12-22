@@ -17,27 +17,36 @@ import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { serve } from './relay.js'
 import { client, mcp } from './client.js'
+import { grantStore } from './grants.js'
+import { LeaseRefused, leaseFromSocket, sessionKey } from './lease.js'
+import { openRoutes } from './layout.js'
 import { createInterface } from 'node:readline'
 
-// Stands in for ssh: commands run against REMOTE_HOME, -R forwards a Unix socket.
+// Stands in for ssh: commands run against REMOTE_HOME, -R and -L forward Unix sockets.
 const fakeSsh = `#!${process.execPath}
 import { spawnSync } from 'node:child_process'
 import { connect, createServer } from 'node:net'
 import { existsSync, writeFileSync } from 'node:fs'
-const args = process.argv.slice(2), rest = []
-let forward, control
+const args = process.argv.slice(2), rest = [], forwards = []
+let control
 for (let i = 0; i < args.length; i++) {
   if (['-o', '-i'].includes(args[i])) i++
   else if (args[i] === '-S') control = args[++i]
-  else if (args[i] === '-R') forward = args[++i]
+  // Each forward listens on its first path and connects to its second.
+  else if (args[i] === '-R') forwards.push(args[++i].split(':'))
+  else if (args[i] === '-L') forwards.push(args[++i].split(':'))
   else if (!args[i].startsWith('-')) rest.push(args[i])
 }
-if (forward) {
+if (forwards.length) {
   if (process.env.TUNNEL_PID) writeFileSync(process.env.TUNNEL_PID, String(process.pid))
-  const [remote, local] = forward.split(':')
-  createServer((s) => s.pipe(connect(local)).pipe(s)).listen(remote, () =>
-    writeFileSync(control, ''),
-  )
+  let left = forwards.length
+  for (const [listen, to] of forwards)
+    createServer((s) => {
+      const out = connect(to)
+      out.on('error', () => s.destroy())
+      s.on('error', () => out.destroy())
+      s.pipe(out).pipe(s)
+    }).listen(listen, () => --left || writeFileSync(control, ''))
   process.on('SIGTERM', () => process.exit())
 } else if (process.env.OFFLINE && existsSync(process.env.OFFLINE)) {
   process.exit(255)
@@ -50,11 +59,11 @@ if (forward) {
 }
 `
 
-function duplex(env: NodeJS.ProcessEnv, session: string) {
+function duplex(env: NodeJS.ProcessEnv, session: string, ...more: string[]) {
   const cli = fileURLToPath(new URL('./cli.js', import.meta.url))
   const child = spawn(
     process.execPath,
-    [cli, 'duplex', '--session', session, '--ssh', 'desk'],
+    [cli, 'duplex', '--session', session, '--ssh', 'desk', ...more],
     { env, stdio: ['ignore', 'ignore', 'pipe'] },
   )
   let err = ''
@@ -109,13 +118,31 @@ test(
     mkdirSync(named, { recursive: true })
     writeFileSync(join(named, 'duplex'), '')
     writeFileSync(join(named, 'agent.sock'), '')
-    run = duplex(env, 'mac')
+    writeFileSync(join(named, 'lease.sock'), '')
+    run = duplex(env, 'mac', '--agent', 'remote-agent')
     assert.match(await run.ready(), /browser-relay mcp --session mac\n/)
     const c = await client(join(named, 'agent.sock'))
     const status = await c.call({ op: 'status' })
     assert.equal(status.identity, 'mac')
     assert.equal(status.protocol, 1)
     c.close()
+    // The agent host asks the browser host for its lease beside the socket,
+    // only for the agents the route names.
+    const store = grantStore(join(local, '.browser-relay'))
+    store.grant('remote-agent', ['act'], { days: 1 })
+    store.grant('host-only', ['act', 'observe'], { days: 1 })
+    const ask = (agent: string) =>
+      leaseFromSocket(
+        join(named, 'lease.sock'),
+        sessionKey(),
+        { agent, scopes: ['act'] },
+        '0.0.0',
+      )
+    assert.match((await ask('remote-agent')).leaseId, /^lease-/)
+    await assert.rejects(
+      ask('host-only'),
+      (e) => e instanceof LeaseRefused && e.reason === 'not_granted',
+    )
     run.child.kill('SIGTERM')
     await run.exit()
     assert.ok(!existsSync(named), 'the remote session is removed on exit')
@@ -128,6 +155,21 @@ test(
     const refused = duplex(env, 'jobs')
     assert.match(await refused.exit(), /Could not reserve jobs/)
     assert.ok(existsSync(join(own, 'profile')))
+
+    // Naming no agent, the route carries no lease socket, and grants says so
+    // until it stops.
+    run = duplex(env, 'mac')
+    await run.ready()
+    assert.ok(existsSync(join(named, 'agent.sock')))
+    assert.ok(!existsSync(join(named, 'lease.sock')))
+    const [notice] = openRoutes(join(local, '.browser-relay'))
+    assert.match(
+      notice,
+      /^browser-relay duplex --session mac --ssh desk \(pid \d+\) names no agent.*Restart it naming each: browser-relay duplex --session mac --ssh desk --agent NAME$/,
+    )
+    run.child.kill('SIGTERM')
+    await run.exit()
+    assert.deepEqual(openRoutes(join(local, '.browser-relay')), [])
   },
 )
 
@@ -238,7 +280,9 @@ test(
     ]()
     let id = 0
     const call = async (method: string, params: object = {}) => {
-      agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n')
+      agent.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n',
+      )
       for (;;) {
         const { value, done } = await replies.next()
         if (done) throw Error('MCP server exited')
@@ -247,7 +291,8 @@ test(
       }
     }
     await call('initialize')
-    const status = () => call('tools/call', { name: 'get_status', arguments: {} })
+    const status = () =>
+      call('tools/call', { name: 'get_status', arguments: {} })
     assert.match((await status()).content[0].text, /"identity":"mac"/)
 
     // The network drops: the tunnel dies, and the duplex cannot reach the host to clean up.
