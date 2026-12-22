@@ -145,7 +145,10 @@ async fn connection(
             },
         ))
         .await?;
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(6));
+    // The handshake has just checked the lease, so the first beat is one
+    // period away.
+    let period = Duration::from_secs(6);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     let mut alive = true;
     loop {
         tokio::select! {

@@ -1055,7 +1055,7 @@ test('the core lets in only an agent whose lease its grant still allows', async 
   const grants = join(base, 'grants.json')
   const good = readFileSync(grants)
   const d = await client(path)
-  // Answered after the first heartbeat, so the next is 6 seconds away.
+  // The first heartbeat is 6 seconds after connecting, well after this.
   await d.call({ op: 'status' })
   writeFileSync(grants, good.subarray(0, good.length / 2))
   await assert.rejects(d.call({ op: 'inspect' } as never), /Not granted now/)

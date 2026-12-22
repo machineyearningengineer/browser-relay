@@ -25,7 +25,7 @@ import {
   openRoutes,
   validAgent,
 } from './layout.js'
-import { doctor, down, localHost, up } from './up.js'
+import { admit, doctor, down, localHost, up } from './up.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -61,6 +61,21 @@ const [command] = positionals
 const cmd = command?.startsWith('mcp?') ? 'mcp' : command
 const clean: Array<() => unknown> = []
 // A one-use pairing link for the session in dir, as a terminal QR and as text.
+// One answer from the terminal; closing it (Ctrl-C or Ctrl-D) is no answer.
+async function prompt(question: string) {
+  const { createInterface } = await import('node:readline/promises')
+  const terminal = createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  })
+  const closed = new Promise<undefined>((resolve) =>
+    terminal.once('close', () => resolve(undefined)),
+  )
+  const answer = await Promise.race([terminal.question(question), closed])
+  if (answer === undefined) console.log()
+  terminal.close()
+  return answer ?? ''
+}
 async function showPair(dir: string, given?: string) {
   const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
   const origin = pairOrigin(dir, given)
@@ -182,9 +197,20 @@ async function main() {
     const host = localHost()
     if (cmd === 'down') return down(host, v.session)
     if (cmd === 'up') {
+      const { origin, added } = up(host, v.session)
+      const { grantStore } = await import('./grants.js')
+      const base = join(homedir(), '.browser-relay')
+      mkdirSync(base, { recursive: true, mode: 0o700 })
+      await admit(
+        host.log,
+        v.session,
+        added,
+        grantStore(base),
+        process.stdin.isTTY && process.stdout.isTTY ? prompt : undefined,
+      )
       // The QR holds a pairing secret: show it only to a person at a terminal,
       // and only for an origin this run of up checked.
-      if ((await up(host, v.session)) && process.stdout.isTTY)
+      if (origin && process.stdout.isTTY)
         await showPair(join(homedir(), '.browser-relay', v.session))
       return
     }

@@ -79,6 +79,9 @@ cat "$unit"
 grep -q "^ExecStart=\"$home/.local/bin/browser-relay\" \"serve\"" "$unit" || fail "The unit does not run the stable command"
 ! grep -q 'versions/' "$unit" || fail "The unit names a versioned path"
 grep -q '"browser"' "$home/.cursor/mcp.json" || fail "Cursor was not set up"
+# Without a terminal up lets no agent in; it prints the command.
+case $started in *'browser-relay grant --agent cursor'*) ;; *) fail "up did not say how to let Cursor in" ;; esac
+! as browser-relay grants | grep '^cursor ' || fail "up granted an agent without asking"
 # #33: with no keyring, the service gets the key that seals generated passwords
 # from the service manager, and the key stays private to the user.
 grep -Eq '^LoadCredential(Encrypted)?=browser-relay-passwords:' "$unit" || fail "The unit loads no password key"
@@ -189,6 +192,11 @@ site=
 again=$(as browser-relay up)
 echo "$again"
 case $again in *'unchanged, running'*) ;; *) fail "A second up changed the running service" ;; esac
+
+# At a terminal it asks once about the agents it sets up, and yes lets them in.
+as rm "$home/.cursor/mcp.json"
+printf 'y\n' | as script -qec 'browser-relay up' /dev/null | grep -v '#' || fail "up failed at a terminal"
+as browser-relay grants | grep -q '^cursor  act,observe  .*  live  ' || fail "A yes at the terminal did not let Cursor in"
 
 as browser-relay doctor || fail "doctor found a problem on a fresh install"
 as browser-relay doctor | grep -q 'browser-relay-default.service is running' || fail "doctor did not see the service"
