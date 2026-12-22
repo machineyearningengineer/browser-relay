@@ -198,8 +198,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       assert.deepEqual(said, [])
       await on('click', 'textbox "Grid"')
       await heard(title + ':cell')
-      await on('fill', 'textbox "Cell"', { text: 'Edited' })
-      await see(/textbox "Cell" "Edited"/)
+      await on('fill', 'textbox "Cell"', { text: 'Edited\ntwice' })
+      await see(/textbox "Cell" "Edited\\ntwice"/)
       await on('upload', 'button "File', { file: 'sample.txt' })
       await see(/sample\.txt/)
       said.length = 0
