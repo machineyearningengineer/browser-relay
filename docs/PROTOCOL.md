@@ -73,7 +73,7 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 | scroll | dy |
 | key, text | key or text respectively |
 
-A click on something that is not a control, such as a spreadsheet cell, can return `focused`, a line that names the text field that took focus: `@e12 textbox "Name" value="text"`. Text over 200 characters is cut there and its length given. Its reference works in the next action, and the references of the last inspect keep working too, as they do after a fill. Relay does not know if the field belongs to the cell, so check its name and text before filling it. If no text field took focus, or focus is in another document, `focused` starts with `none:`, names no reference, and a fresh inspect is needed. Relay waits up to half a second for an editor to open.
+A click on something that is not a control, such as a spreadsheet cell, can return `focused`, a line that names the text field that took focus: `@e12 textbox "Name" value="text"`. Text over 200 characters is cut there and its length given. The text of a password field is not shown: it reads `value=(hidden)`. Relay does not know if the field belongs to the cell, so check its name and text before filling it. A fill with this reference is refused if the name or text has changed since. References from before the click can still be used to click the next cell, but nothing else. If no text field took focus, or focus is in another document, `focused` starts with `none:`, names no reference, and a fresh inspect is needed. Relay looks for an editor for about half a second.
 
 The MCP adapter adds `fill_form` when the driver supports fill or select. Its `fields` is a list of up to 50 `{selector, text, op}` entries, where op is fill (the default when supported) or select. Each entry runs as its own fill or select action on the previous result's ticket, so every edit keeps its receipt and only the model round trips between them go away. It stops at the first failure and says which field failed; earlier fields stay filled.
 
@@ -216,12 +216,13 @@ To fill many cells that open an editor, click and fill each one in a script, and
 
 ```lua
 local tree = browser("inspect")
-for name, new in {B1 = "12", B2 = "15"} do
+for name, text in {B1 = {"10", "12"}, B2 = {"", "15"}} do
   local cell = assert(string.match(tree, '(@e%d+) textbox "' .. name .. '"'))
   local got = browser("click", cell)
-  -- Stop unless the name, or the text, is this cell's.
-  local field = assert(string.match(got, '^(@e%d+) textbox "' .. name .. '" '), got)
-  browser("fill", field, new)
+  -- Stop unless this is the cell's editor and holds just what the cell showed.
+  local field = string.match(got, "^@e%d+")
+  assert(got == tostring(field) .. ' textbox "' .. name .. '" value="' .. text[1] .. '"', got)
+  browser("fill", field, text[2])
 end
 return browser("inspect")
 ```
