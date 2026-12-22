@@ -89,6 +89,8 @@ module p4 {
     observedAt: int,
     // An action cut off by a crash: a person must review before the agent acts.
     review: bool,
+    // An action recorded as dispatching without the freshness admission had.
+    staleDispatch: bool,
   }
 
   type Act =
@@ -308,7 +310,9 @@ module p4 {
     | Busy(p) =>
       val ok = p.epoch == st.epoch and st.control == Agent
       val st1 = if (ok) record(st, Pending) else st
-      { ...st1, toDriver: st1.toDriver.append(Dispatch({ ok: ok })) }
+      // Written apart from `ok`, so a weaker guard shows here.
+      val stale = st1.lastState == Pending and not(p.epoch == st.epoch and st.control == Agent)
+      { ...st1, toDriver: st1.toDriver.append(Dispatch({ ok: ok })), staleDispatch: st1.staleDispatch or stale }
   }
 
   pure def join(st: Sess, who: str): Sess =
@@ -372,7 +376,7 @@ module p4 {
     marker: false, diskTicket: 0, diskState: NoReceipt, purpose: "", preview: false,
     frame: false, replies: List(), toDriver: List(), conns: 0, epochs: 1, tickets: 0,
     inflight: 0, maxUsed: 0, replayed: false, blindAct: false, misattributed: false,
-    observedAt: 0, review: false,
+    observedAt: 0, review: false, staleDispatch: false,
   }
 
   // Actions. Each sets `act`, which the adapter reads to replay the step.
@@ -509,6 +513,10 @@ module p4 {
   val unfinishedInFlight = s.lastState.in(Set(Admitted, Pending)) implies s.pending != Idle
   // The paused marker is never left behind under agent control.
   val markerOnlyWhenNotAgent = s.control == Agent implies not(s.marker)
+
+  // Dispatching is recorded only for the agent in control under the action's
+  // epoch (SEAM, P6).
+  val dispatchFresh = not(s.staleDispatch)
   // Memory and disk agree on the receipt.
   val receiptDurable = s.lastState == s.diskState and s.lastTicket == s.diskTicket
   // A receipt is written only from the outcome of an agent's own action, even when
@@ -517,11 +525,90 @@ module p4 {
 
   val SAFETY = and {
     oneInFlight, noReplay, inspectBeforeAct, observedThisEpoch, takeoverWaits,
-    parkedNotUnderAgent, approverHoldsOnlyForWaiter, crashPauses, unfinishedInFlight, markerOnlyWhenNotAgent,
+    parkedNotUnderAgent, approverHoldsOnlyForWaiter, crashPauses, unfinishedInFlight, markerOnlyWhenNotAgent, dispatchFresh,
     receiptDurable, receiptAttributed,
   }
 
+  // Bounded windows (README, Bounded checks): `quint verify` checks SAFETY over
+  // every trace of a few steps from states next to the races, under a step
+  // relation of the actions that matter there.
+  //
+  // The two window states, written out so that Apalache need not inline
+  // the actions that reach them. admittedWindowTest and cutWindowTest reach
+  // each exactly.
+  //
+  // ADMITTED: a1 and v1 joined; a1 inspected, then clicked, and the click
+  // is with the driver, which has not yet asked to dispatch.
+  pure val ADMITTED: Sess = {
+    slots: { a1: 1, a2: 0, v1: 2, p1: 0 }, control: Agent, epoch: 1, driver: 1, parked: 0,
+    observed: true, pending: Busy({ peer: 1, epoch: 1, op: "click", human: false, ticket: 1 }),
+    keys: List(), lastTicket: 1, lastState: Admitted, lastNext: 0, marker: false,
+    diskTicket: 1, diskState: Admitted, purpose: "", preview: false, frame: false,
+    replies: List(), toDriver: List(Action({ op: "click", human: false })),
+    conns: 2, epochs: 1, tickets: 1,
+    inflight: 1, maxUsed: 1, replayed: false, blindAct: false, misattributed: false,
+    observedAt: 1, review: false, staleDispatch: false,
+  }
+
+  // CUT: from ADMITTED the driver dispatched the click, then Relay restarted.
+  pure val CUT: Sess = {
+    slots: NOBODY, control: Paused, epoch: 2, driver: 0, parked: 0,
+    observed: false, pending: Idle,
+    keys: List(), lastTicket: 1, lastState: Unknown, lastNext: 0, marker: true,
+    diskTicket: 1, diskState: Unknown, purpose: "", preview: false, frame: false,
+    replies: List(), toDriver: List(),
+    conns: 2, epochs: 2, tickets: 1,
+    inflight: 0, maxUsed: 1, replayed: false, blindAct: false, misattributed: false,
+    observedAt: 1, review: true, staleDispatch: false,
+  }
+
+  action initAdmitted = all { s' = ADMITTED, act' = Init }
+  action initCut = all { s' = CUT, act' = Init }
+
+  action windowStep = any {
+    nondet who = Set("a1", "v1").oneOf()
+    any { doConnect(who), doDisconnect(who) },
+    nondet op = Set("inspect", "click").oneOf()
+    nondet current = Bool.oneOf()
+    doAgent("a1", op, current, true, false, ""),
+    nondet op = Set("take", "release").oneOf()
+    doViewer(op, true),
+    driverReplyAny,
+    doDispatch,
+    driverChanged,
+    restart,
+  }
+
   // Scenarios. Each is replayed against Rust by src/p4.rs.
+
+  run admittedWindowTest =
+    init
+      .then(doConnect("a1")).then(doConnect("v1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .then(doReply("ok"))
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .expect(s == ADMITTED)
+
+  run cutWindowTest =
+    admittedWindowTest.then(doDispatch).then(restart)
+      .expect(s == CUT and s.review and s.lastState == Unknown)
+
+  // A tab change before the driver asks: the epoch moved, so no dispatch.
+  run tabChangeBeforeDispatchTest =
+    admittedWindowTest.then(driverChanged).then(doDispatch)
+      .expect(s.toDriver == List(Dispatch({ ok: false })) and s.lastState == Admitted)
+      .then(doReply("refused"))
+      .expect(s.lastState == Refused)
+
+  // After dispatching, a refusal is uncertain, in the receipt and the reply.
+  run refusedAfterDispatchTest =
+    admittedWindowTest.then(doDispatch).then(doReply("refused"))
+      .expect(s.lastState == Unknown and s.replies == List({ to: 1, reply: Rejected(EUncertain) }))
+
+  // A driver that never asked to dispatch cannot report success.
+  run okWithoutDispatchTest =
+    admittedWindowTest.then(doReply("ok"))
+      .expect(s.lastState == Unknown and s.replies == List({ to: 1, reply: Rejected(EUncertain) }))
 
   run takeoverTest =
     init

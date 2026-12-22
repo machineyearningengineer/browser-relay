@@ -45,3 +45,45 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
           if-no-files-found: ignore
+  # Exhaustive checks next to the dispatch races (spec/p4/README.md, Bounded checks).
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Steps per window: 3 from initAdmitted takes over two hours.
+        include:
+          - { init: initAdmitted, steps: 2 }
+          - { init: initCut, steps: 3 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: Every trace of ${{ matrix.steps }} steps from ${{ matrix.init }}
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          quint verify spec/p4/p4.qnt --init ${{ matrix.init }} --step windowStep --invariant SAFETY --max-steps ${{ matrix.steps }}
+  # Each guard removed must be caught (spec/p4/README.md, Bounded checks).
+  mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          node spec/p4/mutants.mjs
