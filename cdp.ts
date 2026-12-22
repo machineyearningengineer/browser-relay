@@ -603,6 +603,12 @@ async function point(send: Send, x: number, y: number) {
       clickCount: 1,
     })
 }
+// The element whose shadow tree holds a node. Not asked of a document, where a
+// form named host would answer.
+const HOST = `const hostOf = (n) => {
+  const root = n.getRootNode()
+  return root === n.ownerDocument ? null : root.host
+}`
 // The point to click, in its own document, or null if something else is there.
 // Given a point in a w by h frame, does the same for the element holding it.
 const HIT = `function (px, py, w, h0) {
@@ -616,11 +622,10 @@ const HIT = `function (px, py, w, h0) {
     y = r.top + ky * (this.clientTop + t + py / h0 * (this.clientHeight - t - n(s.paddingBottom)))
   }
   // On top in its own tree, then each shadow host on top in the tree around it.
-  for (let t = this; t; t = t.getRootNode().host) {
-    let h = t.getRootNode().elementFromPoint(x, y)
-    while (h && h !== t) h = h.assignedSlot || h.parentNode || h.host
-    if (!h) return null
-  }
+  // Slotted content is not the target's own: it may be a control of its own.
+  ${HOST}
+  for (let t = this; t; t = hostOf(t))
+    if (!t.contains(t.getRootNode().elementFromPoint(x, y))) return null
   return [x, y, innerWidth, innerHeight]
 }`
 async function onNode<T>(
@@ -642,9 +647,8 @@ async function onNode<T>(
     })
     return result.value as T
   } finally {
-    await send('Runtime.releaseObject', { objectId: object.objectId }).catch(
-      () => {},
-    )
+    // Not waited for: a page that hangs would take as long again.
+    send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {})
   }
 }
 // Generated and saved passwords (#33). The value is made here, saved through
@@ -922,8 +926,9 @@ const WATCH = `function () {
 }`
 const SEEN = `function () {
   const t = this.t, d = t.ownerDocument, a = d.activeElement
+  ${HOST}
   let own = t.contains(a)
-  for (let n = t; a && n && !own; n = n.getRootNode().host) own = a.contains(n)
+  for (let n = t; a && n && !own; n = hostOf(n)) own = a.contains(n)
   const moved = a !== this.f && !own
   return this.n > 0 || moved || d.location.href !== this.u || !t.isConnected ||
     t.checked !== this.c || t.value !== this.v || t.open !== this.o
@@ -935,15 +940,16 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
   for (let o = frame?.owner; o; o = o.frame.owner)
     nodes.push({ send: o.frame.send, backendNodeId: o.node })
   const seen: { send: Send; objectId: string }[] = []
-  const stop = async () => {
+  // Sent in order and not waited for, as a frame may hang once clicked.
+  const stop = () => {
     for (const { send, objectId } of seen)
-      await send('Runtime.callFunctionOn', {
+      send('Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: 'function(){this.m.disconnect()}',
       })
         .catch(() => {})
     for (const { send } of nodes)
-      await send('Runtime.releaseObjectGroup', { objectGroup: 'watch' }).catch(
+      send('Runtime.releaseObjectGroup', { objectGroup: 'watch' }).catch(
         () => {},
       )
   }
@@ -961,7 +967,7 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
       )
       .then(({ result }) => result.objectId as string | undefined)
       .catch(() => undefined)
-    if (!objectId) return void (await stop())
+    if (!objectId) return void stop()
     seen.push({ send, objectId })
   }
   // Poll for up to 2 s; a change ends the wait at once.
@@ -971,11 +977,12 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
         if (page.targetId !== start.target || pages.size !== start.tabs)
           return true
         for (const { send, objectId } of seen) {
-          const { result } = await send('Runtime.callFunctionOn', {
+          const answer = send('Runtime.callFunctionOn', {
             objectId,
             functionDeclaration: SEEN,
             returnByValue: true,
           })
+          const { result } = await (frame ? within(1500, answer) : answer)
           if (result.value !== false) return true
         }
         await new Promise((resolve) => setTimeout(resolve, 100))
@@ -984,7 +991,7 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
     } catch {
       return true
     } finally {
-      await stop()
+      stop()
     }
   }
 }
@@ -1006,13 +1013,14 @@ async function documentOf(send: Send, backendNodeId: number) {
     })
     return node.backendNodeId
   } finally {
-    await send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+    send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
 }
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
 async function locate(send: Send, backendNodeId: number, frame: Frame) {
   let at = await onNode<number[] | null>(send, backendNodeId, HIT)
+  const own = at && { x: at[0], y: at[1] }
   // Its place counts only from the frame it was listed in.
   if ((await documentOf(send, backendNodeId)) !== frame.doc)
     throw new Refused('Inspect again')
@@ -1028,11 +1036,11 @@ async function locate(send: Send, backendNodeId: number, frame: Frame) {
     at = await onNode<number[] | null>(o.frame.send, o.node, HIT, at)
   }
   if (!at) throw new Refused('Covered by another element; close it or scroll')
-  return { x: at[0], y: at[1] }
+  return { x: at[0], y: at[1], own }
 }
 // Scrolling crosses processes, so wait until the same place is found twice.
 async function settle(send: Send, backendNodeId: number, frame: Frame) {
-  let last: { x: number; y: number } | undefined
+  let last: Awaited<ReturnType<typeof locate>> | undefined
   let problem = new Refused('Its frame is still moving')
   const end = Date.now() + 2000
   for (let i = 0; i < 12 && Date.now() < end; i++) {
@@ -1053,6 +1061,7 @@ async function settle(send: Send, backendNodeId: number, frame: Frame) {
 }
 // Click the centre of a node, refusing before input if something else covers it.
 // Nothing reaches the page until point(), so every failure before it is Refused.
+// Returns the point in the node's own document.
 async function click(
   send: Send,
   backendNodeId: number,
@@ -1060,8 +1069,9 @@ async function click(
   frame?: Frame,
 ) {
   if (frame) {
-    const { x, y } = await settle(send, backendNodeId, frame)
-    return point(input, x, y)
+    const { x, y, own } = await settle(send, backendNodeId, frame)
+    await point(input, x, y)
+    return own!
   }
   await before(send('DOM.getBoxModel', { backendNodeId }), 'Not visible')
   // Hit-test in the page's own viewport, the space input lands in, and click the
@@ -1079,6 +1089,7 @@ async function click(
   if (hit === false) throw new Refused('Inspect again')
   if (!hit) throw new Refused('Covered by another element; close it or scroll')
   await point(input, hit[0], hit[1])
+  return { x: hit[0], y: hit[1] }
 }
 async function fillField(
   send: Send,
@@ -1244,15 +1255,18 @@ async function press(
   await send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
   if (copied) return { copied }
 }
-// Set up before the click, which may replace the cell: the document and the
-// cell's middle are kept, both in the cell's own frame. The field that takes
-// focus is the cell's own editor only if it is inside the cell, or is now on top
-// at the middle where the cell itself was on top before. An editor the cell sits
-// in is never it: filling that would replace everything around the cell.
+// Set up before the click, which may replace the cell. The field that takes focus
+// is the cell's own editor only if it is inside the cell, or is on top of the
+// cell's middle, where the click proved that nothing else was. If the cell is
+// gone, that is the point clicked, and the field must be new. An editor around
+// the cell, or one that holds more than the cell's text, is never it: filling
+// that would replace everything else in it.
 async function focusedField(send: Send, backendNodeId: number) {
   const objectGroup = 'cell'
-  const release = () =>
+  const release = () => {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+  }
+  const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff]/g,'')`
   const setUp = async () => {
     const { object } = await send('DOM.resolveNode', {
       backendNodeId,
@@ -1262,26 +1276,35 @@ async function focusedField(send: Send, backendNodeId: number) {
       objectId: object.objectId,
       objectGroup,
       functionDeclaration: `function(){
-        const d=this.ownerDocument,r=this.getBoundingClientRect()
-        const x=(r.left+r.right)/2,y=(r.top+r.bottom)/2
-        const around=[];for(let n=this.parentNode;n;n=n.parentNode)around.push(n)
-        return{d,x,y,around,cell:this,clear:this.contains(d.elementFromPoint(x,y))}}`,
+      ${plain}
+      const d=this.ownerDocument,around=[]
+      for(let n=this.parentNode;n;n=n.parentNode)around.push(n)
+      return{d,around,cell:this,text:plain(this.textContent),old:[...d.querySelectorAll('input,textarea,[contenteditable]')]}}`,
     })
   }
-  const { result: cell } = await setUp().catch(async (e) => {
-    await release()
+  const { result: cell } = await setUp().catch((e) => {
+    release()
     throw e
   })
-  async function find() {
+  async function find(at: { x: number; y: number }) {
     for (let i = 0; i < 20; i++) {
-      const { result } = await send('Runtime.callFunctionOn', {
+      const answer = send('Runtime.callFunctionOn', {
         objectId: cell.objectId,
         objectGroup,
-        functionDeclaration: `function(){const a=this.d.activeElement
+        arguments: [{ value: at.x }, { value: at.y }],
+        functionDeclaration: `function(x,y){const a=this.d.activeElement,c=this.cell
+      ${plain}
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
-      if(this.around.includes(a))return null
-      return this.cell.contains(a)||this.clear&&a.contains(this.d.elementFromPoint(this.x,this.y))?a:null}`,
+      if(c.isConnected&&c.contains(a))return a
+      if(this.around.includes(a)||a.isContentEditable&&!this.text.includes(plain(a.textContent)))return null
+      if(!c.isConnected&&this.old.includes(a))return null
+      if(c.isConnected&&c.getClientRects().length){
+        const r=c.getBoundingClientRect()
+        x=(r.left+r.right)/2;y=(r.top+r.bottom)/2
+      }
+      return a.contains(this.d.elementFromPoint(x,y))?a:null}`,
       })
+      const { result } = await within(3000, answer)
       if (result.objectId) {
         const { node } = await send('DOM.describeNode', {
           objectId: result.objectId,
@@ -1420,14 +1443,15 @@ async function operate(a: DriverAction, human: boolean) {
       // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
       // After the click, input has reached the page: any failure is uncertain.
       const editor = await before(focusedField(own, backendNodeId))
+      let at
       try {
-        await click(own, backendNodeId, send, frame)
+        at = await click(own, backendNodeId, send, frame)
       } catch (e) {
-        await editor.release()
+        editor.release()
         throw e
       }
       try {
-        const field = await editor.find()
+        const field = await editor.find(at)
         if (!field) throw Error('No editor took focus')
         const { node: f } = await own('DOM.describeNode', {
           backendNodeId: field,
@@ -1438,7 +1462,7 @@ async function operate(a: DriverAction, human: boolean) {
       } catch {
         throw Error('Fill failed')
       } finally {
-        await editor.release()
+        editor.release()
       }
     }
     return fillField(own, backendNodeId, a)

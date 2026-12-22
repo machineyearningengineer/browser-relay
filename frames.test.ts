@@ -70,6 +70,12 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/lowers': `<title>Top</title>${report}<button id=go>Go</button><input aria-label=Name onchange="frames[0].document.body.prepend(go)"><iframe ${style} src=/fine></iframe>`,
       // A placeholder that gives focus back to the letter around it.
       '/letter': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter><p>Keep one</p><p><span contenteditable=false role=textbox aria-label=Slot onclick="e.focus()">name</span></p><p>Keep two</p></div>`,
+      // The same, but the letter is rebuilt around the placeholder.
+      '/rebuilds': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter><p>Keep one</p><p><span contenteditable=false role=textbox aria-label=Slot onclick="const n=document.createElement('div');n.contentEditable=true;n.append(...e.childNodes);e.replaceWith(n);n.focus()">name</span></p><p>Keep two</p></div>`,
+      // A filter opens where the cell was and pushes the cell down.
+      '/shifts': `<title>Top</title><input id=near aria-label=Near style="display:none;width:200px;height:40px"><div role=textbox aria-label=Grid style="width:90px;height:20px" onclick="near.style.display='block';near.focus()">cell</div>`,
+      '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
+      '/stall': `<button onclick="setTimeout(()=>{for(;;);},50)">Go</button>`,
       // Clicking the cell focuses a neighbour that touches its border, or opens
       // an editor over it.
       '/cells': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:20px;border:1px solid" onclick="${url.search ? "over.style.display='block';over" : 'near'}.focus()">cell</div><input id=near aria-label=Near style="display:block;margin-top:-1px"><input id=over aria-label=Over style="display:none;position:absolute;left:0;top:0;width:200px;height:40px">`,
@@ -279,26 +285,30 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor a neighbour of a cell that opens an editor', async () => {
-    await open('/cells')
-    await assert.rejects(
-      on('fill', 'textbox "Grid"', { text: 'Secret' }),
-      /Outcome uncertain/,
-    )
-    assert.doesNotMatch((await a.inspect()).tree!, /Secret/)
+    for (const path of ['/cells', '/shifts']) {
+      await open(path)
+      await assert.rejects(
+        on('fill', 'textbox "Grid"', { text: 'Secret' }),
+        /Outcome uncertain/,
+      )
+      assert.doesNotMatch((await a.inspect()).tree!, /Secret/)
+    }
     await open('/cells?over')
     await on('fill', 'textbox "Grid"', { text: 'Edited' })
     await see(/textbox "Over" "Edited"/)
   })
 
   await t.test('nor the letter around a placeholder', async () => {
-    await open('/letter')
-    await assert.rejects(
-      on('fill', 'textbox "Slot"', { text: 'Ada' }),
-      /Outcome uncertain/,
-    )
-    const { tree } = await a.inspect()
-    assert.match(tree!, /Keep one[^]*Keep two/)
-    assert.doesNotMatch(tree!, /Ada/)
+    for (const path of ['/letter', '/rebuilds']) {
+      await open(path)
+      await assert.rejects(
+        on('fill', 'textbox "Slot"', { text: 'Ada' }),
+        /Outcome uncertain/,
+      )
+      const { tree } = await a.inspect()
+      assert.match(tree!, /Keep one[^]*Keep two/)
+      assert.doesNotMatch(tree!, /Ada/)
+    }
   })
 
   await t.test('nor one that takes focus on a paste', async () => {
@@ -379,7 +389,16 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     await heard('Inner:dead')
   })
 
-  // Last, because the hung process never recovers.
+  // Last, because a hung process never recovers.
+  await t.test('a frame that hangs once clicked does not hold up the page', async () => {
+    await open('/stalls')
+    await see(/button "Go"/)
+    const start = Date.now()
+    await on('click', 'button "Go"')
+    await a.inspect()
+    assert.ok(Date.now() - start < 6000, `took ${Date.now() - start} ms`)
+  })
+
   await t.test('hung frames do not hold up the page', async () => {
     await open('/hung')
     await wait(1500)

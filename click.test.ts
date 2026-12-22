@@ -21,8 +21,8 @@ const page =
   '<div style="height:1500px"></div>' +
   '<div style="position:relative"><button onclick="document.title=\'covered\'">Hidden</button><div style="position:absolute;inset:0;background:white"></div></div>' +
   '<div style="height:1500px"></div>' +
-  // A web component: its button holds text that belongs to the page around it.
-  '<x-b><span>Slotted</span></x-b><script>document.querySelector("x-b").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"document.title=\'slotted\'\\"><slot></slot></button>"</script>' +
+  // A web component: what its button holds belongs to the page around it.
+  '<form name=host></form><x-b><button onclick="document.title=\'inner\'">Slotted</button></x-b><script>document.querySelector("x-b").attachShadow({mode:"open"}).innerHTML="<button aria-label=Open onclick=\\"document.title=\'slotted\'\\"><slot></slot></button>"</script>' +
   // Its middle is clear, but the middle of its content is under something else.
   '<div style="position:relative;width:600px"><button style="width:600px;padding-left:400px" onclick="document.title=\'padded\'">Padded</button><div onclick="document.title=\'wrong\'" style="position:absolute;left:400px;right:0;top:0;bottom:0"></div></div>'
 
@@ -65,8 +65,8 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   assert.equal((await click('Slow')).effect, undefined)
   await click('Up')
   assert.equal(await title(), 'up')
-  await click('Slotted')
-  assert.equal(await title(), 'slotted')
+  await assert.rejects(click('Open'), /Refused before acting: Covered/)
+  assert.equal(await title(), 'up')
   await click('Padded')
   assert.equal(await title(), 'padded')
   await click('Up')
