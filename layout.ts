@@ -8,6 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -180,25 +181,35 @@ export const validAgent = (name: string) =>
 const quote = (arg: string) =>
   /^[\w@%+=:,./-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'"
 
+/** A running duplex or agent share, and the agents it may ask leases for. */
+export type Route = {
+  session: string
+  pid: number
+  command: string
+  agents: string[]
+}
+
 /**
- * Marks a running duplex or agent share that names no agent, so it gives
- * the far machine no lease socket: `grants`, `status` and the upgrade guard
- * name it with the command that fixes it. Returns the cleanup.
+ * Marks a running duplex or agent share with the agents it names, so
+ * `grants`, `status` and the upgrade guard can say which agents on the far
+ * machine it would leave without a lease. Returns the cleanup.
  */
-export function openRoute(dir: string) {
+export function openRoute(dir: string, agents: string[]) {
   const file = join(dir, 'route-' + process.pid + '.json')
   const command = ['browser-relay', ...process.argv.slice(2)]
     .map(quote)
     .join(' ')
-  writeFileSync(file, JSON.stringify({ pid: process.pid, command }) + '\n', {
-    mode: 0o600,
-  })
+  writeFileSync(
+    file,
+    JSON.stringify({ pid: process.pid, command, agents }) + '\n',
+    { mode: 0o600 },
+  )
   return () => rmSync(file, { force: true })
 }
 
 /** What `openRoute` marked, for routes still running under `base`. */
-export function openRoutes(base: string) {
-  const lines: string[] = []
+export function openRoutes(base: string): Route[] {
+  const routes: Route[] = []
   let sessions: string[] = []
   try {
     sessions = readdirSync(base)
@@ -209,7 +220,7 @@ export function openRoutes(base: string) {
       files = readdirSync(join(base, session))
     } catch {}
     for (const file of files.filter((f) => /^route-\d+\.json$/.test(f))) {
-      let route: { pid: number; command: string }
+      let route: { pid: number; command: string; agents?: string[] }
       try {
         route = JSON.parse(readFileSync(join(base, session, file), 'utf8'))
         process.kill(route.pid, 0)
@@ -218,10 +229,79 @@ export function openRoutes(base: string) {
         if ((e as NodeJS.ErrnoException).code !== 'EPERM') continue
         route = route!
       }
-      lines.push(
-        `${route.command} (pid ${route.pid}) names no agent, so agents on the far machine get no lease once grants are enforced. Restart it naming each: ${route.command} --agent NAME`,
-      )
+      // Before routes kept their agents, only one naming none was marked.
+      routes.push({ session, agents: [], ...route })
     }
   }
-  return lines
+  return routes
+}
+
+const RUNTIMES = /^(node|bun|sh|bash|zsh|dash|env)$/
+/**
+ * Routes among running processes (`ps` lines of pid and command), for those
+ * a version that marked fewer or none started. Only commands Browser Relay
+ * itself runs count, not one an ssh or editor command line mentions.
+ */
+export function routeProcesses(lines: string[]): Route[] {
+  return lines.flatMap((line) => {
+    const m =
+      /^\s*(\d+)\s+(.*?)(?:browser-relay|cli\.js) (duplex|share)( .*)?$/.exec(
+        line,
+      )
+    if (!m) return []
+    const [, pid, before, cmd, rest = ''] = m
+    // The name starts the command, or a path that does or follows a runtime.
+    const first = before.split(' ')[0]
+    if (
+      !/(^|[/\s])$/.test(before) ||
+      (before.includes(' ') && !RUNTIMES.test(basename(first)))
+    )
+      return []
+    const values = (name: string) =>
+      [...rest.matchAll(new RegExp(` --${name}[= ](\\S+)`, 'g'))].map(
+        (v) => v[1],
+      )
+    if (cmd === 'share' && values('role').at(-1) !== 'agent') return []
+    return [
+      {
+        session: values('session').at(-1) ?? 'default',
+        pid: Number(pid),
+        command: 'browser-relay ' + cmd + rest,
+        agents: values('agent'),
+      },
+    ]
+  })
+}
+
+/** Every route running on this account, marked or found by its process. */
+export function runningRoutes(base: string): Route[] {
+  const marked = openRoutes(base)
+  const ps = spawnSync('ps', ['-xww', '-o', 'pid=,command='], {
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  if (ps.status !== 0)
+    throw Error('Could not list running processes to check their routes')
+  const same = (a: Route, b: Route) =>
+    a.pid === b.pid ||
+    (a.session === b.session && a.agents.join() === b.agents.join())
+  // A shell that started a route shows the same command: listed once.
+  // A route's session is always here; one elsewhere is another home's.
+  const here = routeProcesses(ps.stdout.split('\n')).filter((r) =>
+    existsSync(join(base, r.session)),
+  )
+  return here.reduce(
+    (all, r) => (all.some((o) => same(o, r)) ? all : [...all, r]),
+    marked,
+  )
+}
+
+/** What to tell a person about routes that name no agent. */
+export function routeNotices(routes: Route[]) {
+  return routes
+    .filter((r) => !r.agents.length)
+    .map(
+      (r) =>
+        `${r.command} (pid ${r.pid}) names no agent, so agents on the far machine get no lease once grants are enforced. Restart it naming each: ${r.command} --agent NAME`,
+    )
 }

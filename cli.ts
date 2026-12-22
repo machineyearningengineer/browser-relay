@@ -23,6 +23,8 @@ import {
   leaseSocket,
   openRoute,
   openRoutes,
+  routeNotices,
+  runningRoutes,
   validAgent,
 } from './layout.js'
 import { admit, doctor, down, localHost, up } from './up.js'
@@ -295,7 +297,7 @@ async function main() {
     if (v.ready) {
       const { ready, lines } = readiness(
         listing,
-        openRoutes(base),
+        runningRoutes(base),
         readdirSync(base, { withFileTypes: true }).some(
           (e) => e.isDirectory() && !e.name.startsWith('.'),
         ),
@@ -309,7 +311,7 @@ async function main() {
       console.log(
         `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.expiring ? 'expiring' : g.state}  until ${until(g.expires_at_ms)}`,
       )
-    for (const line of [...notices(listing), ...openRoutes(base)])
+    for (const line of [...notices(listing), ...routeNotices(openRoutes(base))])
       console.log(line)
     return
   }
@@ -460,8 +462,8 @@ async function main() {
           agents,
         }),
       )
+      if (role === 'agent') clean.push(openRoute(dir, agents))
       if (role === 'agent' && !agents.length) {
-        clean.push(openRoute(dir))
         console.error(
           'No --agent named: the other end gets no lease, so its agents cannot connect once grants are enforced. Name each with --agent NAME.',
         )
@@ -669,6 +671,7 @@ async function main() {
     // (handshake.ts). Over -L the caller already logs in as the browser
     // host's user. Over duplex's reverse route the far machine could name
     // any agent granted here, so it reaches an endpoint limited to --agent.
+    if (reverse) clean.push(openRoute(dir, agents))
     if (role === 'agent' && !reverse)
       forward.push(
         '-L',
@@ -685,7 +688,6 @@ async function main() {
       clean.push(() => server.close())
       forward.push('-R', join(setup.stdout, 'lease.sock') + ':' + routed)
     } else if (reverse) {
-      clean.push(openRoute(dir))
       console.error(
         'No --agent named: agents on ' +
           v.ssh +
@@ -785,7 +787,7 @@ async function main() {
         const base = join(homedir(), '.browser-relay')
         for (const line of [
           ...notices(grantStore(base).list()),
-          ...openRoutes(base),
+          ...routeNotices(openRoutes(base)),
         ])
           console.error(line)
       } catch (e) {

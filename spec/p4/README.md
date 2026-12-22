@@ -50,10 +50,10 @@ and does not check it.
 
 | Check | Where | Bound |
 |---|---|---|
-| Scenarios | `quint test` | 18 named runs, including a revoke before the next action, before dispatch and after it, each bounded window's start, a tab change before dispatch, a refusal after dispatch, a success never dispatched, a crash and a takeover before dispatch, including two successful mutations with a spent ticket resubmitted before and after a restart, and queued inputs draining |
+| Scenarios | `quint test` | 19 named runs, including a revoke before the next action, before dispatch, after it and during a waiting handoff, with the heartbeat that closes the connection, each bounded window's start, a tab change before dispatch, a refusal after dispatch, a success never dispatched, a crash and a takeover before dispatch, including two successful mutations with a spent ticket resubmitted before and after a restart, and queued inputs draining |
 | Safety by simulation | `quint run --invariant SAFETY` | 10000 random traces of 30 steps, new seed each run |
 | Bounded windows | `quint verify` (Apalache) | Every trace of 2 steps from `initAdmitted` and 3 from `initCut`, two windows next to the dispatch races (below) |
-| Mutants | `node spec/p4/mutants.mjs` | 8 guards removed one at a time; each must be caught |
+| Mutants | `node spec/p4/mutants.mjs` | 9 guards removed one at a time; each must be caught |
 | Trace replay against Rust | `cargo test --features p4` (Quint Connect) | 100 random traces of 20 steps, every scenario, every saved trace |
 | Actor properties | `cargo test --features p4` (proptest) | 1000 random scripts of up to 60 lines, plus caps, tickets, purposes and backpressure |
 | Fuzzing | `sh scripts/formal-tools.sh fuzz-run 60` | 60 seconds from [fuzz/seeds](../../fuzz/seeds) |
@@ -84,7 +84,7 @@ exhaustive checks next to the races of the dispatch handshake and the operation
 log. `quint verify` checks `SAFETY` on every trace of a few steps from two
 window states, under `windowStep`: the actions that matter there (a1 or v1
 connecting or leaving, the agent inspecting or clicking with a current or stale
-epoch, a1's grant revoked, the viewer taking or releasing control, any driver reply, a dispatch
+epoch, a1's grant revoked, a heartbeat after it, the viewer taking or releasing control, any driver reply, a dispatch
 request, a tab change and a restart).
 
 | Window | Starts at | Reached by | What it covers |
@@ -122,7 +122,7 @@ Liveness ("the agent eventually regains control") is not checked; see Properties
 
 Each model action is one call in [src/p4.rs](../../src/p4.rs): `connect` and
 `disconnect` are `Event::Join` and `Event::Gone`, an agent joining under a grant made for
-it; `revoke` revokes that grant in the account's `grants.json`; the three request actions are
+it; `revoke` revokes that grant in the account's `grants.json`; `beat` is what that connection's heartbeat sends; the three request actions are
 `Session::request` from that socket; `driverReply`, `driverChanged` and `driverFrame`
 are `Session::driver_event`; `restart` drops the session and calls `Session::new` on
 the same directory. After every step the adapter drains the driver pipe and each

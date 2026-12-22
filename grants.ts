@@ -4,6 +4,7 @@
 // and syncs the account's grants.json. A grant covers every Identity on this
 // host unless it names one.
 import { spawnSync } from 'node:child_process'
+import { routeNotices, type Route } from './layout.js'
 import { executable } from './relay.js'
 
 export type GrantSummary = {
@@ -38,6 +39,8 @@ export type Ungranted = {
   unnamed: { session: string; last_seen_ms: number }[]
   /** Sessions used lately whose names no lease can carry. */
   ineligible_used: string[]
+  /** Every agent seen lately on each session, granted or not. */
+  seen: Record<string, string[]>
   /** When recording began; null before anything was recorded. */
   since_ms: number | null
   /** When recording which agents act began; null if an older core dropped it. */
@@ -54,6 +57,8 @@ export type Listing = {
   ineligible: string[]
 }
 
+/** How long a connection counts as lately, as src/grants.rs RECENT_MS. */
+const RECENT_MS = 30 * 24 * 60 * 60 * 1000
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10)
 
 /**
@@ -119,7 +124,7 @@ export function notices({ grants, ungranted, ineligible }: Listing): string[] {
     )
   for (const u of ungranted.unnamed)
     out.push(
-      `A client on ${u.session} named no agent (last ${day(u.last_seen_ms)}). Set BROWSER_RELAY_AGENT in its launch config, then grant that name.`,
+      `A client on ${u.session} named no agent (last ${day(u.last_seen_ms)}). Set BROWSER_RELAY_AGENT in its launch config, then grant that name. This entry clears on ${day(u.last_seen_ms + RECENT_MS)} if no client connects there without a name again.`,
     )
   if (ungranted.error)
     out.push(
@@ -188,19 +193,37 @@ export const READY_RECORD_MS = 7 * 24 * 60 * 60 * 1000
  * cutting off an agent that connected lately. Not ready while any agent
  * seen lately lacks a grant covering where it went and what it did, a
  * client named no agent, a session used lately has a name no grant can
- * cover, a route from another machine names no agent (`routes`, from
- * layout.ts openRoutes), or the record is incomplete or younger than
+ * cover, a route from another machine leaves out an agent seen on its
+ * session (`routes`, from layout.ts runningRoutes), or the record is incomplete or younger than
  * READY_RECORD_MS. An account with no `sessions` and no record is new:
  * nobody can be cut off. `lines` says what to run, ready or not.
  */
 export function readiness(
   listing: Listing,
-  routes: string[],
+  routes: Route[],
   sessions: boolean,
   now = Date.now(),
 ): { ready: boolean; lines: string[] } {
   const u = listing.ungranted
-  const lines = [...notices(listing), ...routes]
+  const left = routes.flatMap((r) => {
+    const agents = (u.seen[r.session] ?? []).filter(
+      (a) => !r.agents.includes(a),
+    )
+    return r.agents.length && agents.length ? [{ ...r, left: agents }] : []
+  })
+  const lines = [
+    ...notices(listing),
+    ...routeNotices(routes),
+    ...left.map(
+      (r) =>
+        `${r.command} (pid ${r.pid}) names ${r.agents.join(', ')}, but ${r.left.join(', ')} also used ${r.session} lately. From the far machine, an agent it does not name gets no lease once grants are enforced. Restart it adding ${r.left.map((a) => '--agent ' + a).join(' ')}. If that agent only runs on this machine, naming it changes nothing here.`,
+    ),
+  ]
+  // The record cannot tell which clients know the handshake.
+  if (routes.length)
+    lines.push(
+      'Not checked: whether Browser Relay on the far machine of each route can prove a grant. Update it there first.',
+    )
   for (const name of u.ineligible_used)
     lines.push(
       `Session ${name} was used lately, and no agent gets in there once grants are enforced. Move that work to a session named with lower-case letters, digits and -.`,
@@ -221,8 +244,8 @@ export function readiness(
       !u.agents.length &&
       !u.unnamed.length &&
       !u.ineligible_used.length &&
-      !routes.length &&
       u.complete &&
       !u.error)
-  return { ready: ready && !routes.length, lines }
+  const routed = routes.every((r) => r.agents.length) && !left.length
+  return { ready: ready && routed, lines }
 }

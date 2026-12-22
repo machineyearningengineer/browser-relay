@@ -220,7 +220,8 @@ function publishLocked({ home, bin, name, build, restore, listProcesses, check, 
     check(fresh ? pkg : dest)
     // The version in use: current, or the one the bin link runs if current is gone.
     const active = cur.dir ?? binNow.dir
-    if (active && enforcesGrants(fresh ? pkg : dest) && !enforcesGrants(active) && process.env.BROWSER_RELAY_ENFORCE_NOW !== '1')
+    // With none in use, the account may still hold sessions from an install since moved away.
+    if (enforcesGrants(fresh ? pkg : dest) && !(active && enforcesGrants(active)) && process.env.BROWSER_RELAY_ENFORCE_NOW !== '1')
       ready(fresh ? pkg : dest)
     // A package has a launcher that finds its bundled Node; older ones need Node on PATH.
     const command = lstat(join(fresh ? pkg : dest, 'bin', 'browser-relay')) ? join(dest, 'bin', 'browser-relay') : join(dest, 'dist', 'cli.js')

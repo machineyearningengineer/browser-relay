@@ -16,6 +16,7 @@ import {
 } from 'node:fs'
 import { connect, createServer as createNetServer } from 'node:net'
 import { createServer } from 'node:http'
+import { createInterface } from 'node:readline'
 import { WebSocketServer } from 'ws'
 import { once } from 'node:events'
 import { basename, dirname, join } from 'node:path'
@@ -30,7 +31,12 @@ import {
   type Listing,
 } from './grants.js'
 import { client, socket } from './client.js'
-import { checkNewSession, leaseSocket } from './layout.js'
+import {
+  checkNewSession,
+  leaseSocket,
+  routeProcesses,
+  type Route,
+} from './layout.js'
 import { SEAM_HEADER } from './handshake.js'
 import { direct, identity as createIdentity, share } from './direct.js'
 import {
@@ -45,7 +51,12 @@ const seam: typeof import('./seam/v1/ts/decode.mjs') = await import(
 )
 
 // A core with a driver that only says hello, in a session directory "work".
-async function core(t: import('node:test').TestContext) {
+const hello = `#!/usr/bin/env node
+console.log(JSON.stringify({ protocol: 1, engine: 'fake', operations: ['inspect'], keys: [] }))
+// Gone with the core: its stdin closes when the core does.
+process.stdin.on('end', () => process.exit(0)).resume()
+`
+async function core(t: import('node:test').TestContext, source = hello) {
   const root = mkdtempSync('/tmp/br-lease-')
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const base = join(root, '.browser-relay')
@@ -53,14 +64,7 @@ async function core(t: import('node:test').TestContext) {
   const dir = join(base, 'work')
   mkdirSync(dir, { mode: 0o700 })
   const driver = join(base, 'driver.mjs')
-  writeFileSync(
-    driver,
-    `#!/usr/bin/env node
-console.log(JSON.stringify({ protocol: 1, engine: 'fake', operations: ['inspect'], keys: [] }))
-// Gone with the core: its stdin closes when the core does.
-process.stdin.on('end', () => process.exit(0)).resume()
-`,
-  )
+  writeFileSync(driver, source)
   chmodSync(driver, 0o755)
   const child = spawn(executable('browser-relay-core'), [dir, driver, '', ''], {
     stdio: ['pipe', 'ignore', 'inherit'],
@@ -194,6 +198,7 @@ test('a person grants, lists and revokes with clear errors', async (t) => {
       agents: [],
       unnamed: [],
       ineligible_used: [],
+      seen: {},
       since_ms: null,
       acted_since_ms: null,
       complete: true,
@@ -351,6 +356,7 @@ test('readiness waits for routes that name no agent and sessions no lease can ca
       agents: [],
       unnamed: [],
       ineligible_used: [],
+      seen: {},
       since_ms: old,
       acted_since_ms: old,
       complete: true,
@@ -362,24 +368,49 @@ test('readiness waits for routes that name no agent and sessions no lease can ca
   const fine = readiness(listing(), [], true)
   assert.equal(fine.ready, true)
   assert.ok(fine.lines.some((l) => l.includes('Session Batch_1')))
-  const route = 'browser-relay duplex host (pid 7) names no agent'
-  assert.deepEqual(readiness(listing(), [route], true), {
-    ready: false,
-    lines: [...fine.lines, route],
-  })
+  const route: Route = {
+    session: 'work',
+    pid: 7,
+    command: 'browser-relay duplex --session work --ssh desk',
+    agents: [],
+  }
+  const unnamed = readiness(listing(), [route], true)
+  assert.equal(unnamed.ready, false)
+  assert.ok(unnamed.lines.some((l) => /\(pid 7\) names no agent/.test(l)))
+  // One that names agents, but not one that used its session lately.
+  const named = { ...route, agents: ['a'] }
+  const seen = { work: ['a', 'b'], other: ['c'] }
+  const left = readiness(listing({ seen }), [named], true)
+  assert.equal(left.ready, false)
+  assert.ok(
+    left.lines.some((l) =>
+      /names a, but b also used work lately.*Restart it adding --agent b\./.test(l),
+    ),
+    left.lines.join('\n'),
+  )
+  // Naming everyone it carries, it is ready, and says what it cannot check.
+  const all = readiness(
+    listing({ seen }),
+    [{ ...route, agents: ['b', 'a'] }],
+    true,
+  )
+  assert.equal(all.ready, true)
+  assert.ok(all.lines.some((l) => /far machine .* can prove a grant/.test(l)))
   const used = readiness(listing({ ineligible_used: ['Batch_1'] }), [], true)
   assert.equal(used.ready, false)
   assert.ok(used.lines.some((l) => /Batch_1 was used lately/.test(l)))
   assert.equal(readiness(listing({ complete: false }), [], true).ready, false)
   assert.equal(readiness(listing({ error: 'damaged' }), [], true).ready, false)
-  assert.equal(
-    readiness(
-      listing({ unnamed: [{ session: 'work', last_seen_ms: old }] }),
-      [],
-      true,
-    ).ready,
-    false,
+  const nameless = readiness(
+    listing({
+      unnamed: [{ session: 'work', last_seen_ms: Date.UTC(2026, 11, 22, 16) }],
+    }),
+    [],
+    true,
   )
+  assert.equal(nameless.ready, false)
+  // It says when the entry clears, since naming the client does not clear it.
+  assert.ok(nameless.lines.some((l) => /clears on 2027-01-21/.test(l)))
   // The record of who acts must cover the week too.
   assert.equal(
     readiness(listing({ acted_since_ms: Date.now() }), [], true).ready,
@@ -399,6 +430,28 @@ test('readiness waits for routes that name no agent and sessions no lease can ca
   assert.match(
     unknown.lines.join('\n'),
     /must cover seven days: \d{4}-\d\d-\d\d at the earliest/,
+  )
+})
+
+test('running routes are found by their process, whatever version started them', () => {
+  assert.deepEqual(
+    routeProcesses([
+      '  11 /opt/node/bin/node /h/browser-relay/dist/cli.js duplex --session mac --ssh desk',
+      '12 /h/.local/bin/browser-relay duplex --ssh desk --agent a --agent=b --session=work',
+      '13 sh /h/bin/browser-relay share --role agent --listen 1.2.3.4',
+      // Not routes for agents, or not Browser Relay's own processes.
+      '14 browser-relay share --listen 1.2.3.4',
+      '15 browser-relay serve --session work',
+      '16 ssh desk browser-relay duplex --ssh mac',
+      '17 vim browser-relay duplex notes',
+      '18 node /h/my-browser-relay duplex',
+      '',
+    ]).map((r) => [r.pid, r.session, r.agents]),
+    [
+      [11, 'mac', []],
+      [12, 'work', ['a', 'b']],
+      [13, 'default', []],
+    ],
   )
 })
 
@@ -442,6 +495,7 @@ test("notices keep a grant's limits, and say when the record is incomplete", () 
       ],
       unnamed: [],
       ineligible_used: [],
+      seen: {},
       since_ms: 1,
       acted_since_ms: 1,
       complete: false,
@@ -554,6 +608,7 @@ test('an agent with both kinds of gap gets one command that closes both', () => 
       agents: [gap('other_sessions', 'jobs-a1'), gap('observe_only', 'work')],
       unnamed: [],
       ineligible_used: [],
+      seen: {},
       since_ms: 1,
       acted_since_ms: 1,
       complete: true,
@@ -1067,7 +1122,8 @@ test('the core lets in only an agent whose lease its grant still allows', async 
   const started = Date.now()
   assert.equal(store.revoke('claude-code'), true)
   await assert.rejects(e.call({ op: 'inspect' } as never), /Not granted now/)
-  assert.equal(e.open(), true)
+  // The client lets go at once, so its next call would connect again.
+  assert.equal(e.open(), false)
   // The next heartbeat closes the connections.
   for (let i = 0; i < 150 && c.open(); i++) await sleep(100)
   assert.equal(c.open(), false, 'still open after revoke')
@@ -1075,6 +1131,110 @@ test('the core lets in only an agent whose lease its grant still allows', async 
   // Its lease, still unexpired, no longer opens one.
   as('claude-code')
   await assert.rejects(client(path), /claude-code/)
+})
+
+// Inspects at once, and clicks for 8 seconds, past the first heartbeat.
+const slow = `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+const say = (m) => console.log(JSON.stringify(m))
+say({ protocol: 1, engine: 'fake', operations: ['inspect', 'click'], keys: [], dispatch: true })
+for await (const line of createInterface({ input: process.stdin })) {
+  const m = JSON.parse(line)
+  if (m.operation) say({ dispatch: m.operation })
+  else if (m.dispatch) setTimeout(() => say(m.ok ? { result: { clicked: true } } : { error: true }), 8000)
+  else if (m.action) say({ result: { tree: 'page' } })
+}
+process.exit(0)
+`
+
+test('a click in flight when its grant is revoked is reported before the heartbeat closes', async (t) => {
+  const { base, dir } = await core(t, slow)
+  const store = grantStore(base)
+  store.grant('claude-code', ['act', 'observe'], { days: 1 })
+  asAgent(t)('claude-code')
+  const c = await client(join(dir, 'agent.sock'))
+  const { epoch } = await c.call({ op: 'status' })
+  const { last } = await c.call({ op: 'inspect', epoch } as never)
+  const click = c.call({
+    op: 'click',
+    selector: 'a',
+    epoch,
+    ticket: last!.next,
+  } as never)
+  await sleep(500)
+  assert.equal(store.revoke('claude-code'), true)
+  assert.equal(((await click) as { clicked?: boolean }).clicked, true)
+  for (let i = 0; i < 80 && c.open(); i++) await sleep(100)
+  assert.equal(c.open(), false, 'still open with nothing in flight')
+})
+
+test('a sign-in outlasts the lease of the agent that waits for it, and events go on after', async (t) => {
+  const { base, dir } = await core(t, slow)
+  const store = grantStore(base)
+  store.grant('claude-code', ['act', 'observe'], { days: 1 })
+  // A lease never outlasts its grant: end the grant soon, take the lease,
+  // then put the grant back, so that only the lease runs out.
+  const file = join(base, 'grants.json')
+  const good = readFileSync(file, 'utf8')
+  const short = JSON.parse(good)
+  const ends = Date.now() + 4000
+  short.grants[0].expires_at_ms = ends
+  writeFileSync(file, JSON.stringify(short), { mode: 0o600 })
+  const proc = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      'import {mcp} from "./client.js";await mcp(process.argv[1])',
+      join(dir, 'agent.sock'),
+    ],
+    { env: { ...process.env, BROWSER_RELAY_AGENT: 'claude-code' } },
+  )
+  t.after(() => proc.kill())
+  const replies = new Map<number, (r: any) => void>()
+  createInterface({ input: proc.stdout }).on('line', (line) => {
+    const msg = JSON.parse(line)
+    replies.get(msg.id)?.(msg)
+  })
+  let id = 0
+  const rpc = (method: string, params?: object) =>
+    new Promise<any>((resolve) => {
+      replies.set(++id, resolve)
+      proc.stdin.write(JSON.stringify({ id, method, params }) + '\n')
+    })
+  await rpc('initialize')
+  assert.ok(Date.now() < ends, 'the lease ran out before the test began')
+  writeFileSync(file, good, { mode: 0o600 })
+  const page = await rpc('tools/call', { name: 'inspect_page', arguments: {} })
+  assert.ok(!page.result.isError, JSON.stringify(page))
+  const viewer = socket(join(dir, 'viewer.sock'))
+  t.after(() => viewer.terminate())
+  let state: any
+  viewer.on('message', (raw, binary) => {
+    if (!binary) state = JSON.parse(raw.toString())
+  })
+  await once(viewer, 'open')
+  const until = async (mode: string) => {
+    for (let i = 0; i < 100 && state?.mode !== mode; i++) await sleep(50)
+    assert.equal(state?.mode, mode)
+  }
+  await until('agent')
+  const waiting = rpc('tools/call', {
+    name: 'hand_off',
+    arguments: { epoch: state.epoch, purpose: 'authentication', wait: true },
+  })
+  await until('paused')
+  viewer.send(JSON.stringify({ op: 'take', epoch: state.epoch }))
+  await until('human')
+  // Two heartbeats after the lease ran out, the person hands back.
+  await sleep(ends + 12500 - Date.now())
+  viewer.send(JSON.stringify({ op: 'release', epoch: state.epoch }))
+  const back = await waiting
+  assert.ok(!back.result?.isError, JSON.stringify(back))
+  // The next heartbeat closes the connection; events open another.
+  await sleep(7000)
+  const events = await rpc('events/list')
+  assert.ok(events.result?.events.length, JSON.stringify(events))
 })
 
 test('a person sees status and running sessions without a grant', async (t) => {

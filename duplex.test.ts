@@ -19,7 +19,7 @@ import { serve } from './relay.js'
 import { client, mcp } from './client.js'
 import { grantStore } from './grants.js'
 import { LeaseRefused, leaseFromSocket, sessionKey } from './lease.js'
-import { openRoutes } from './layout.js'
+import { openRoutes, routeNotices } from './layout.js'
 import { createInterface } from 'node:readline'
 import { TEST_AGENT, grantTestAgent } from './testing.js'
 
@@ -128,6 +128,10 @@ test(
     assert.equal(status.identity, 'mac')
     assert.equal(status.protocol, 1)
     c.close()
+    assert.deepEqual(
+      openRoutes(join(local, '.browser-relay')).map((r) => [r.session, r.agents]),
+      [['mac', ['remote-agent', TEST_AGENT]]],
+    )
     // The agent host asks the browser host for its lease beside the socket,
     // only for the agents the route names.
     const store = grantStore(join(local, '.browser-relay'))
@@ -175,7 +179,7 @@ test(
     } finally {
       process.env.BROWSER_RELAY_AGENT = TEST_AGENT
     }
-    const [notice] = openRoutes(join(local, '.browser-relay'))
+    const [notice] = routeNotices(openRoutes(join(local, '.browser-relay')))
     assert.match(
       notice,
       /^browser-relay duplex --session mac --ssh desk \(pid \d+\) names no agent.*Restart it naming each: browser-relay duplex --session mac --ssh desk --agent NAME$/,

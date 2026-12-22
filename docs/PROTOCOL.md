@@ -217,9 +217,15 @@ time passed since connecting, or its grant was revoked, replaced or cannot be
 read, the operation is refused (`Not granted now`). So a revoke stops the
 very next action, and one admitted but not yet dispatched; an action already
 `dispatching` finishes and is reported (SEAM C5), as does a read already
-under way. A heartbeat every 6 seconds closes such a connection when it is
-idle. A connection lasts no longer than its lease (an hour); the client asks
-for a new lease when it reconnects. `browser-relay status` without
+under way. The core holds the grants lock from each check until it has
+recorded what it started, so nothing starts after a revoke has reported
+success. A heartbeat every 6 seconds closes such a connection once nothing of
+its is in flight. While its grant is still live and only the lease ran out (a
+lease lasts at most an hour), two kinds stay open: one whose `handoff` with
+`wait: true` still waits for a person, and an observing agent's, which only
+ever gets status. Everything else they ask is refused. A lease's time runs on
+while the machine sleeps. The client asks for a new lease when it reconnects,
+which the MCP adapter does at the next tool or `events/*` request. `browser-relay status` without
 `BROWSER_RELAY_AGENT`, `list` and `doctor` are a person's: they ask
 `approval.sock`, which answers `status` and needs no grant. A duplex session
 shares only its agent socket, so on the agent host they see it only as an

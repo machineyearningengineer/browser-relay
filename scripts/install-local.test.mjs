@@ -583,8 +583,13 @@ test('the first switch to a version that enforces grants waits until every agent
   const asked = []
   const notReady = dir => { asked.push(dir); throw new Error('job-harness connected to work without a grant.') }
   try {
-    // A first install has no agents relying on the old version.
-    install(env, 'a', { build: enforcing(), ready: notReady })
+    // With no version in use, the account may still have sessions, from an
+    // install moved away: the new version is asked too.
+    assert.throws(() => install(env, 'a', { build: enforcing(), ready: notReady }), /job-harness connected/)
+    assert.ok(!existsSync(join(env.home, 'current')))
+    assert.equal(asked.length, 1)
+    asked.length = 0
+    install(env, 'a', { build: enforcing(), ready: () => {} })
     install(env, 'b', { ready: notReady })
     assert.deepEqual(asked, [])
     assert.throws(() => install(env, 'c', { build: enforcing(), ready: notReady }), /job-harness connected/)
