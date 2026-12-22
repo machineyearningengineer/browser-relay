@@ -1063,11 +1063,15 @@ const GUARD = `function(text){
   ${FOCUSED}
   const guard={landed:false,stray:false}
   let event
-  const stop=e=>{
+  const stop=(e,moved)=>{
     guard.stray=true
     e.preventDefault()
-    // A passive listener cannot stop it, so then the focus goes back.
-    if(!e.defaultPrevented)this.focus()
+    // A passive listener cannot stop it, so then the focus goes back, before the
+    // field that got it can take it again.
+    if(!e.defaultPrevented){
+      moved?.stopImmediatePropagation()
+      this.focus()
+    }
   }
   const check=e=>{
     if(e.data!==text)return
@@ -1082,7 +1086,7 @@ const GUARD = `function(text){
   }
   // No check comes after textInput, so there any move of the focus is one too many.
   // Heard as focus, since the browser holds focusin back until the text is in.
-  const taken=e=>{if(e.target!==this&&event?.eventPhase)stop(event)}
+  const taken=e=>{if(e.target!==this&&event?.eventPhase)stop(event,e)}
   const all={beforeinput:check,textInput:check,focus:taken}
   guard.stop=()=>{for(const name in all)removeEventListener(name,all[name],true)}
   for(const name in all)addEventListener(name,all[name],true)
