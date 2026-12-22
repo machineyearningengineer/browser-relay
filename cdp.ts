@@ -112,8 +112,9 @@ const pages = new Map<string, string>()
 let closing: string | undefined
 let ref = 0
 // doc is the document the node was in when it was listed.
-// is describes a field as a click reported it, for a fill to compare. One listed
-// before a click on a cell is old: good for a click on the next cell, no more.
+// is describes a field as a click reported it, for the very next action to compare.
+// One listed before a click on a cell is old: good for a click on the next cell, no
+// more. So is one a click reported, once anything else has been done.
 type Ref = { frame: Frame; node: number; doc?: number; is?: string; old?: boolean }
 const refs = new Map<string, Ref>()
 const list = () =>
@@ -1709,7 +1710,8 @@ const OPENED = `function(){
   // One in a component cannot be filled.
   return a.isContentEditable&&a.getRootNode()===this?a:null
 }`
-// A field as an agent is shown it: role, name and text.
+// A field as an agent is shown it: role, name and text. With where it is, as one
+// editor can move between cells that read the same.
 async function describe(own: Send, backendNodeId: number) {
   const { nodes } = await own('Accessibility.getPartialAXTree', {
     backendNodeId,
@@ -1717,12 +1719,15 @@ async function describe(own: Send, backendNodeId: number) {
   })
   const longest = Math.max(1, ...[...secrets].map((secret) => secret.length))
   // Cut in the page, as a document can be larger than one message.
-  const [head, size, hidden] = await onNode<[string, number, boolean]>(
+  const [head, size, hidden, ...at] = await onNode<
+    [string, number, boolean, number, number]
+  >(
     own,
     backendNodeId,
     `function(most){
     const s=String((['input','textarea'].includes(this.localName)?this.value:this.innerText)??'')
-    return this.type==='password'?['',s.length,true]:[s.slice(0,most),s.length,false]
+    const {left,top}=this.getBoundingClientRect()
+    return [...this.type==='password'?['',s.length,true]:[s.slice(0,most),s.length,false],Math.round(left),Math.round(top)]
   }`,
     [200 + longest],
   )
@@ -1735,7 +1740,8 @@ async function describe(own: Send, backendNodeId: number) {
   }
   const { role, name } = nodes[0] ?? {}
   const label = String(name?.value ?? '')
-  return `${role?.value ?? 'generic'} ${short(label, label.length)} value=${hidden ? (size ? '(hidden)' : '(empty password)') : short(head, size)}`
+  const line = `${role?.value ?? 'generic'} ${short(label, label.length)} value=${hidden ? (size ? '(hidden)' : '(empty password)') : short(head, size)}`
+  return { line, is: `${line} at ${at}` }
 }
 // What a click on a cell opened, for the agent to check and name. Nothing is
 // filled here, and nothing says that this field belongs to the cell.
@@ -1761,9 +1767,9 @@ async function opened(own: Send, doc: number, frame: Frame | undefined, patient:
         ))
       if (!away && result.objectId) {
         const { node } = await own('DOM.describeNode', { objectId: result.objectId })
-        const is = await describe(own, node.backendNodeId)
+        const shown = await describe(own, node.backendNodeId)
         if ((await documentOf(own, node.backendNodeId)) !== doc) return
-        return { node: node.backendNodeId, is }
+        return { node: node.backendNodeId, ...shown }
       }
       if (Date.now() >= end) return away ? 'away' : 'none'
       await new Promise((resolve) => setTimeout(resolve, 100))
@@ -1901,13 +1907,11 @@ async function operate(a: DriverAction, human: boolean) {
   }
   // Nothing scrolls before dispatch: each path below asks first.
   if (a.op === 'fill' || a.op === 'select') {
-    if (named?.is && (await before(describe(own, backendNodeId))) !== named.is)
+    if (named?.is && (await before(describe(own, backendNodeId))).is !== named.is)
       throw new Refused('The field has changed since the click. Inspect again')
     const { node } = await before(
       own('DOM.describeNode', { backendNodeId }),
     )
-    // Once filled it no longer reads as it did.
-    if (named) delete named.is
     if (a.op === 'select' && node.localName !== 'select')
       throw new Refused('Expected a select')
     if (a.op === 'fill' && !['input', 'textarea'].includes(node.localName)) {
@@ -1949,7 +1953,7 @@ async function operate(a: DriverAction, human: boolean) {
       is: found.is,
     })
     kept = true
-    return { focused: key + ' ' + found.is }
+    return { focused: key + ' ' + found.line }
   }
   if (none) return { effect: 'none' }
   if (found === 'away') return { focused: 'none: focus is in another document, inspect' }
@@ -2054,6 +2058,9 @@ async function act(msg: {
       ].includes(msg.action.op)
     )
       refs.clear()
+    // A key or a fill can move an editor on to the next cell.
+    else if (!kept && committed && msg.action.op !== 'screenshot')
+      for (const r of refs.values()) if (r.is) r.old = true
     kept = false
   }
 }
