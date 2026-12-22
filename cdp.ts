@@ -560,12 +560,17 @@ async function inspect(send: Send, offset = 0) {
               ].includes(p.name) && p.value.value !== false,
           )
           .map((p) => p.name + '=' + p.value.value) ?? []
+      // The editor a cell opened may have no role, name or text of its own.
+      const focused =
+        role !== 'RootWebArea' &&
+        n.properties?.some((p) => p.name === 'focused' && p.value.value)
+      if (focused) flags.push('focused')
       // Marks where a frame starts, and whose content it is.
       if (role === 'RootWebArea' && frame.owner)
         flags.push('frame=' + frame.host)
       if (
         ['InlineTextBox', 'none', 'LineBreak'].includes(role) ||
-        (!name && !value && ['generic', 'group', 'paragraph'].includes(role))
+        (!name && !value && !focused && ['generic', 'group', 'paragraph'].includes(role))
       ) {
         // Unprinted wrappers pass the name down to the text they hold.
         if (outer) names.set(n.nodeId, outer)
@@ -1341,7 +1346,7 @@ async function locate(send: Send, backendNodeId: number, frame: Frame) {
       throw new Refused('Its frame is rotated or skewed')
     at = found(await onNode(home(o.frame), o.node, HIT, at))
   }
-  return { x: at[0], y: at[1], box: undefined }
+  return { x: at[0], y: at[1] }
 }
 // Scrolling crosses processes, so wait until the same place is found twice.
 async function settle(
@@ -1375,10 +1380,7 @@ async function settle(
 // page's own viewport, the space input lands in. A label or icon inside a button
 // is a valid hit. An overlapping sibling isn't.
 async function place(send: Send, backendNodeId: number) {
-  const { model } = await before(
-    send('DOM.getBoxModel', { backendNodeId }),
-    'Not visible',
-  )
+  await before(send('DOM.getBoxModel', { backendNodeId }), 'Not visible')
   const key = ++asked
   const hit = await before(
     // Moved into a frame, its place would no longer be the page's.
@@ -1395,14 +1397,12 @@ async function place(send: Send, backendNodeId: number) {
   await before(
     refuseSealed(send, backendNodeId, key),
     'Could not check what is under it')
-  const q = model.content
-  return { x, y, box: { left: q[0], top: q[1], right: q[4], bottom: q[5] } }
+  return { x, y }
 }
 // Click the centre of a node, refusing before input if something else covers it.
 // A node in view is tested untouched, so a failure there is Refused. One out of
 // view is scrolled to only after dispatch, as scrolling runs the page's handlers.
 // Asking takes a moment, so the place is tested again before the click.
-// Returns the box of a node in the page itself.
 async function click(
   send: Send,
   backendNodeId: number,
@@ -1418,9 +1418,8 @@ async function click(
   })
   await commit()
   if (!seen) await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
-  const { x, y, box } = await find(true)
+  const { x, y } = await find(true)
   await point(input, x, y)
-  return box
 }
 const KINDS = `['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local']`
 // Some fields empty themselves of a value they cannot hold, such as a date in
@@ -1508,19 +1507,6 @@ async function fillField(
   )
   if (!done) throw Error('Fill failed')
 }
-// A plain cell that turns into an editor when clicked. Never a control.
-const clickToEdit = (send: Send, backendNodeId: number) =>
-  onNode<boolean>(
-    send,
-    backendNodeId,
-    `function(){
-    if(!this.isConnected||this.getAttribute('aria-disabled')==='true'||!this.getClientRects().length)return false
-    if(this.closest('button,a,select,label,[role=button],[role=link],[role=checkbox],[role=radio],[role=combobox],[role=option],[role=menuitem],[role=tab],[role=switch]'))return false
-    const role=this.getAttribute('role')
-    return role==='textbox'||(!role&&['DIV','SPAN','TD'].includes(this.tagName))
-  }`,
-  )
-// The text field that took focus over the clicked cell, if any.
 // Key codes for keys whose code is not a letter, digit or function key.
 const virtual: Record<string, number> = {
   Enter: 13,
@@ -1624,27 +1610,6 @@ async function press(
   })
   await send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
   if (copied) return { copied }
-}
-async function focusedField(
-  send: Send,
-  r: { left: number; top: number; right: number; bottom: number },
-) {
-  for (let i = 0; i < 20; i++) {
-    const { result } = await send('Runtime.evaluate', {
-      expression: `(()=>{const a=document.activeElement
-      if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
-      const b=a.getBoundingClientRect()
-      return b.left<${r.right}&&${r.left}<b.right&&b.top<${r.bottom}&&${r.top}<b.bottom?a:null})()`,
-    })
-    if (result.objectId) {
-      const { node } = await send('DOM.describeNode', {
-        objectId: result.objectId,
-      })
-      await send('Runtime.releaseObject', { objectId: result.objectId })
-      return node.backendNodeId
-    }
-    await new Promise((resolve) => setTimeout(resolve, 75))
-  }
 }
 async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
@@ -1773,36 +1738,16 @@ async function operate(a: DriverAction, human: boolean) {
     const { node } = await before(
       own('DOM.describeNode', { backendNodeId }),
     )
-    const rich =
-      a.op === 'fill' && !['input', 'textarea'].includes(node.localName)
     if (a.op === 'select' && node.localName !== 'select')
       throw new Refused('Expected a select')
-    if (rich) {
+    if (a.op === 'fill' && !['input', 'textarea'].includes(node.localName)) {
       if (await before(editable(own, backendNodeId, !!frame)))
         return fillEditor(own, backendNodeId, a.text, !!frame)
-      // Finding the editor a cell opens is a guess, and a frame can share fields
-      // with the documents around it. There the agent names the field itself.
-      if (frame)
-        throw new Refused(
-          'In a frame, fill works only on a field itself. Click the cell, inspect, then fill the field that opens',
-        )
-      if (!(await before(clickToEdit(own, backendNodeId))))
-        throw new Refused('Expected a text field')
-      // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
-      // After the click, input has reached the page: any failure is uncertain.
-      const rect = await click(own, backendNodeId, send)
-      try {
-        const field = await focusedField(send, rect!)
-        if (!field) throw Error('No editor took focus')
-        const { node: f } = await send('DOM.describeNode', {
-          backendNodeId: field,
-        })
-        return ['INPUT', 'TEXTAREA'].includes(f.nodeName)
-          ? await fillField(send, field, { op: 'fill', text: a.text })
-          : await fillEditor(send, field, a.text, false)
-      } catch {
-        throw Error('Fill failed')
-      }
+      // Finding the editor a cell opens would be a guess, and the text replaces
+      // all that is in it. So the agent looks first and names it itself.
+      throw new Refused(
+        'Expected a text field. If this is a cell that opens one, click it and inspect. Its editor should be marked focused. Check that it is the right one, then fill it. That replaces all its text',
+      )
     }
     return fillField(own, backendNodeId, a)
   }
