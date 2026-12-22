@@ -197,6 +197,11 @@ test('new targets run only after interception, children too; the driver’s sess
   // A frame the driver's own session auto-attached, paused at start: the
   // driver's, not ours.
   f.attach('driver-frame', 'f2', 'iframe', true, 'driver')
+  // One frame reported to both, in either order: ours is adopted.
+  f.attach('driver-f3', 'f3', 'iframe', true, 'driver')
+  f.attach('ours-f3', 'f3', 'iframe', true, 'popup')
+  f.attach('ours-f4', 'f4', 'iframe', true, 'popup')
+  f.attach('driver-f4', 'f4', 'iframe', true, 'driver')
   await f.settle()
   const on = (s: string) => f.calls.filter(([x]) => x === s).map(([, m]) => m)
   assert.deepEqual(on('popup'), [
@@ -212,11 +217,63 @@ test('new targets run only after interception, children too; the driver’s sess
   assert.deepEqual(on('dw'), ['Runtime.runIfWaitingForDebugger'])
   assert.deepEqual(on('driver'), [])
   assert.deepEqual(on('driver-frame'), [])
+  for (const ours of ['ours-f3', 'ours-f4'])
+    assert.deepEqual(on(ours), [
+      'Fetch.enable',
+      'Target.setAutoAttach',
+      'Runtime.runIfWaitingForDebugger',
+    ])
+  assert.deepEqual(on('driver-f3'), [])
+  assert.deepEqual(on('driver-f4'), [])
   // Requests on the driver's session are not ours to answer.
   f.pause('driver', 'r0')
   f.pause('popup', 'r1')
   const [[s]] = await f.answered(1)
   assert.equal(s, 'popup')
+})
+
+test('startup waits for every adoption it began', async (t) => {
+  t.after(reset)
+  reset()
+  register({ name: 'pass', decide: () => undefined })
+  const events = new EventEmitter()
+  let release!: () => void
+  const held = new Promise<void>((r) => (release = r))
+  const session =
+    (sessionId?: string) => async (method: string, _params?: any) => {
+      if (method === 'Target.getTargets')
+        return {
+          targetInfos: [
+            { targetId: 'p1', type: 'page' },
+            { targetId: 'f1', type: 'iframe' },
+          ],
+        }
+      if (method === 'Target.attachToTarget') return { sessionId: 'page' }
+      // The page's own auto-attach reports its running frame at once, and
+      // Fetch on that frame is slow to answer.
+      if (sessionId === 'page' && method === 'Target.setAutoAttach')
+        events.emit(
+          'Target.attachedToTarget',
+          {
+            sessionId: 'frame',
+            targetInfo: { targetId: 'f1', type: 'iframe' },
+            waitingForDebugger: false,
+          },
+          'page',
+        )
+      if (sessionId === 'frame' && method === 'Fetch.enable') await held
+      return {}
+    }
+  let ready = false
+  const started = guard({ root: session(), session, events }).then((stop) => {
+    ready = true
+    return stop
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(ready, false)
+  release()
+  t.after(await started)
+  assert.equal(ready, true)
 })
 
 test('a target that cannot be intercepted is closed, then let go', async (t) => {
