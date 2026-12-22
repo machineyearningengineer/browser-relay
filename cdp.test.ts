@@ -140,10 +140,23 @@ test(
         text: 'Go and\nPostgres',
       })
       await a.act(next, 'fill', { selector: name, text: 'Alex' })
-      // A click-to-edit cell (Coda, Airtable) mounts its editor on click.
+      // A click-to-edit cell (Coda, Airtable) mounts its editor on click. The
+      // agent opens it and names the editor, which has no role or name here.
       const grid = await a.inspect()
       const cell = grid.tree!.match(/(@e\d+) textbox "Cell"/)![1]
-      await a.act(grid, 'fill', { selector: cell, text: 'Remote OK' })
+      await assert.rejects(
+        a.act(grid, 'fill', { selector: cell, text: 'Remote OK' }),
+        /Refused before acting: Expected a text field. If this is a cell/,
+      )
+      const untouched = (await a.resume(grid.last!.next)).snapshot!
+      assert.doesNotMatch(untouched.tree!, /focused @e\d+ generic|Remote OK/)
+      await a.act(untouched, 'click', {
+        selector: untouched.tree!.match(/(@e\d+) textbox "Cell"/)![1],
+      })
+      const opened = await a.inspect()
+      const editor = opened.tree!.match(/focused (@e\d+) generic/)
+      assert.ok(editor, opened.tree)
+      await a.act(opened, 'fill', { selector: editor[1], text: 'Remote OK' })
       const typed = await a.inspect()
       assert.match(typed.tree!, /Remote OK/)
       assert.match(typed.tree!, /Go and/)
