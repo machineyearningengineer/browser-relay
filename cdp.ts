@@ -564,7 +564,6 @@ async function inspect(send: Send, offset = 0) {
       const focused =
         role !== 'RootWebArea' &&
         n.properties?.some((p) => p.name === 'focused' && p.value.value)
-      if (focused) flags.push('focused')
       // Marks where a frame starts, and whose content it is.
       if (role === 'RootWebArea' && frame.owner)
         flags.push('frame=' + frame.host)
@@ -597,6 +596,8 @@ async function inspect(send: Send, offset = 0) {
       }
       tree +=
         [
+          // First, as a long value is cut at its end.
+          focused && 'focused',
           key,
           role,
           name && JSON.stringify(name),
