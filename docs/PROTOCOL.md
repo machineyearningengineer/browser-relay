@@ -120,6 +120,41 @@ directory (mode 0600, made at its first lease, never replaced). It signs
 session leases. `BROWSER_RELAY_AGENT` names the agent a client process speaks
 for, as granted; it is a name, not a credential.
 
+Until the handshake enforces grants, a client sends that name, when it is a
+valid agent name, in the `x-browser-relay-agent` header when it opens
+`agent.sock`: everything built on `client()` (the MCP adapter, the SDK,
+`status`) and the Luau runner, run by `run_workflow` or by `browser-relay
+luau` locally, over `--direct` or over `--ssh`. The core records, in
+`~/.browser-relay/agents-seen.json` (mode 0600), which agents connected to
+which session and which connections named none: at connect, then hourly while
+connected, at most once an hour per agent and session. It keeps the newest 256
+agents, 64 sessions each and 64 nameless sessions; when it drops a recent one
+it marks the record incomplete. It is a label, never authority.
+
+`browser-relay grants`, and `status` on the browser host (on stderr, not for
+a duplex session's agent host), list what enforcing grants would cut off: each
+agent seen in the last 30 days on a session no valid grant of its own covers,
+and each session with a connection that named no agent. The record cannot
+tell which scope a client needs, so an observe-only grant counts as covering
+until the handshake asks. They also list grants that expire within 14 days,
+or have expired, and existing sessions no grant can cover. Every command
+shown keeps a grant's `--observe` and `--session`; one that would widen a
+grant says so. They say when the record is incomplete or damaged; a damaged
+record stops recording until it is removed. A lease refused for an expired
+grant is logged on the host with the renew command; the agent sees only
+`not_granted`. `browser-relay grant` without `--session` says the grant
+covers every current and future session.
+
+A new session on this host needs a name grants can cover: lower-case
+letters, digits and `-`, starting with a letter or digit. `serve`, `up`,
+`duplex`, `pair`, `devices` and the local clients refuse to make one
+otherwise; the name must match an existing session exactly, case included.
+A client reaching a browser over `--ssh` or `--viewer-socket` makes no
+session here and is not checked, and `down` always works. A session that
+already exists under another name keeps working, and `grants` and `status`
+list it, because no grant can cover it once grants are enforced. Relay never
+renames or deletes a profile.
+
 `lease.sock` in the session directory is the built-in lease channel, SEAM's
 Direct topology: JSON lines, one `lease_request` and one reply per connection,
 from the session directory's owner only (peer credentials). The request names
