@@ -14,7 +14,7 @@ const sheet = `<input id=search aria-label=Search value=keep><iframe id=f srcdoc
   ${Array.from({ length: 10 }, (_, i) => `<div role=textbox aria-label=B${i} onclick="edit(this,${i % 2 ? 150 : 0})">old ${i}</div>`).join('')}
   <div role=textbox aria-label=Trap onclick="search.focus()">old</div>
   <div role=textbox aria-label=Away onclick="f.contentDocument.querySelector('input').focus()">old</div>
-  <div role=textbox aria-label=Plain tabindex=0>old</div>
+  <div role=textbox aria-label=Plain tabindex=0 onclick="style.color='red'">old</div>
   <script>function edit(cell,ms){
     if(cell.firstElementChild)return
     const e=document.createElement('input')
