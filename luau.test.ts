@@ -14,8 +14,14 @@ const sheet = `<input id=search aria-label=Search value=keep><iframe id=f srcdoc
   ${Array.from({ length: 10 }, (_, i) => `<div role=textbox aria-label=B${i} onclick="edit(this,${i % 2 ? 150 : 0})">old ${i}</div>`).join('')}
   <div role=textbox aria-label=Trap onclick="search.focus()">old</div>
   <div role=textbox aria-label=Away onclick="f.contentDocument.querySelector('input').focus()">old</div>
+  <input id=shared aria-label="Shared S1" value="draft 1" style="display:block">
+  <div role=textbox aria-label=S1 onclick="share(this,1)">draft 1</div>
+  <div role=textbox aria-label=S2 onclick="share(this,2)">draft 2</div>
+  <ul><li role=textbox aria-label=List onclick="this.contentEditable=true;this.focus()">Full draft</li></ul>
+  <div role=textbox aria-label=Pin onclick="secret.focus()">old</div><input id=secret type=password aria-label=Secret value=1234>
   <div role=textbox aria-label=Plain tabindex=0 onclick="style.color='red'">old</div>
-  <script>function edit(cell,ms){
+  <script>function share(cell,n){shared.setAttribute('aria-label','Shared S'+n);shared.value='draft '+n;cell.style.color='red';shared.focus()}
+  function edit(cell,ms){
     if(cell.firstElementChild)return
     const e=document.createElement('input')
     e.value=cell.textContent;e.setAttribute('aria-label','Editor '+cell.getAttribute('aria-label'))
@@ -108,7 +114,7 @@ test(
     // Relay names what took focus and leaves it alone.
     const elsewhere = await run(`
       local out = ""
-      for _, name in {"Trap", "Away", "Plain"} do
+      for _, name in {"Trap", "Away", "List", "Pin", "Plain"} do
         local cell = string.match(browser("inspect"), '(@e%d+) textbox "' .. name .. '"')
         out = out .. browser("click", cell) .. "\\n"
       end
@@ -116,9 +122,28 @@ test(
     `)
     assert.match(
       elsewhere,
-      /^@e\d+ textbox "Search" value="keep"\nnone: focus is in another document, inspect\nnone: no text field took focus, inspect\n/,
+      /^@e\d+ textbox "Search" value="keep"\nnone: focus is in another document, inspect\n@e\d+ textbox "List" value="Full draft"\n@e\d+ textbox "Secret" value=\(hidden\)\nnone: no text field took focus, inspect\n/,
     )
     assert.match(elsewhere, /textbox "Search" "keep"/)
+    // One editor for two cells. Its reference is good until the next click.
+    const share = `
+      local tree = browser("inspect")
+      local function open(name)
+        local cell = string.match(tree, '(@e%d+) textbox "' .. name .. '"')
+        return browser("click", cell)
+      end
+      local one = open("S1")
+      local two = open("S2")`
+    assert.match(
+      await run(share + '\nreturn one .. "\\n" .. two'),
+      /^@e\d+ textbox "Shared S1" value="draft 1"\n@e\d+ textbox "Shared S2" value="draft 2"$/,
+    )
+    for (const field of ['one', `string.match(tree, '(@e%d+) textbox "Shared')`])
+      await assert.rejects(
+        run(`${share}\nreturn browser("fill", string.match(${field}, "@e%d+"), "wrong")`),
+        /Refused before acting: Inspect again/,
+      )
+    assert.match(await run('return browser("inspect")'), /textbox "Shared S2" "draft 2"/)
     const wait = (mode) =>
       new Promise<string>((resolve, reject) => {
         const timer = setTimeout(

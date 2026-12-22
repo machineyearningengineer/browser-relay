@@ -112,7 +112,10 @@ const pages = new Map<string, string>()
 let closing: string | undefined
 let ref = 0
 // doc is the document the node was in when it was listed.
-const refs = new Map<string, { frame: Frame; node: number; doc?: number }>()
+// is describes a field as a click reported it, for a fill to compare. One listed
+// before a click on a cell is old: good for a click on the next cell, no more.
+type Ref = { frame: Frame; node: number; doc?: number; is?: string; old?: boolean }
+const refs = new Map<string, Ref>()
 const list = () =>
   [...pages].map(([key, url]) => ({
     host: URL.parse(url)?.hostname || 'New tab',
@@ -648,7 +651,10 @@ async function commit() {
   if (!ok) throw new Refused('Control changed before acting')
   committed = true
 }
-async function target(send: Send, selector: string) {
+async function target(
+  send: Send,
+  selector: string,
+): Promise<{ own: Send; backendNodeId: number; frame?: Frame; ref?: Ref }> {
   if (selector.startsWith('@')) {
     const ref = refs.get(selector)
     if (!ref) throw new Refused('Inspect again')
@@ -659,7 +665,7 @@ async function target(send: Send, selector: string) {
     }
     if (!ref.frame.owner) {
       await same(send)
-      return { own: send, backendNodeId: ref.node }
+      return { own: send, backendNodeId: ref.node, ref }
     }
     // The page can navigate or replace a frame at any time since inspection.
     const frame = (await frames(send, id)).all.find(
@@ -669,7 +675,7 @@ async function target(send: Send, selector: string) {
     const own = home(frame)
     await same(own)
     const at = { ...frame, doc: ref.doc }
-    return { own, backendNodeId: ref.node, frame: at }
+    return { own, backendNodeId: ref.node, frame: at, ref }
   }
   const { root } = await send('DOM.getDocument', { depth: 0 })
   const { nodeIds } = await send('DOM.querySelectorAll', {
@@ -1618,34 +1624,66 @@ async function press(
   await send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
   if (copied) return { copied }
 }
-// Whether this is a plain cell, not part of something a click sets off. Keeps
-// what had focus, to tell what the click moves it to. Changes nothing.
+// Whether this is a plain cell, not part of something a click sets off. Notes
+// what has focus, to tell if the click moves it. Changes nothing.
 const CELL = `function(){
   ${HOST}
-  globalThis[Symbol.for('held')]=(${ACTIVE})(this.ownerDocument)
+  const key=Symbol.for('held')
+  if(globalThis[key])removeEventListener('focusin',globalThis[key].move,true)
+  const held=globalThis[key]={at:(${ACTIVE})(this.ownerDocument),moved:false}
+  // One editor can serve many cells, and lose and regain focus.
+  held.move=()=>{held.moved=true}
+  addEventListener('focusin',held.move,{capture:true,once:true})
   for(let e=this;e;e=up(e))
     if(e.matches(${JSON.stringify([':any-link,button,input,select,textarea,label,summary', ...ROLES].join())}))return false
   return true
 }`
 // The text field that took focus since, 'away' for a frame, or null.
 const OPENED = `function(){
-  const a=(${ACTIVE})(this)
-  if(!a||!a.isConnected||a===globalThis[Symbol.for('held')])return null
+  const a=(${ACTIVE})(this),held=globalThis[Symbol.for('held')]
+  if(!a||!a.isConnected||!held||a===held.at&&!held.moved)return null
   if(/^(i?frame|object|embed)$/.test(a.localName))return 'away'
   if(!a.getClientRects().length||a.getAttribute('aria-disabled')==='true')return null
   if(['input','textarea'].includes(a.localName))return ${KINDS}.includes(a.type)&&!a.matches(':disabled')&&!a.readOnly?a:null
   // One in a component cannot be filled.
   return a.isContentEditable&&a.getRootNode()===this?a:null
 }`
+// A field as an agent is shown it: role, name and text.
+async function describe(own: Send, backendNodeId: number) {
+  const { nodes } = await own('Accessibility.getPartialAXTree', {
+    backendNodeId,
+    fetchRelatives: false,
+  })
+  const longest = Math.max(1, ...[...secrets].map((secret) => secret.length))
+  // Cut in the page, as a document can be larger than one message.
+  const [head, size, hidden] = await onNode<[string, number, boolean]>(
+    own,
+    backendNodeId,
+    `function(most){
+    const s=String((['input','textarea'].includes(this.localName)?this.value:this.innerText)??'')
+    return this.type==='password'?['',s.length,true]:[s.slice(0,most),s.length,false]
+  }`,
+    [200 + longest],
+  )
+  const short = (text: string, size: number) => {
+    let s = mask(text)
+    if (size <= 200) return JSON.stringify(s)
+    // A password cut at the end is not masked, so that part goes.
+    if (size > text.length) s = s.slice(0, s.length - longest + 1)
+    return JSON.stringify(s.slice(0, 200)) + ` (cut, ${size} characters)`
+  }
+  const { role, name } = nodes[0] ?? {}
+  const label = String(name?.value ?? '')
+  return `${role?.value ?? 'generic'} ${short(label, label.length)} value=${hidden ? (size ? '(hidden)' : '(empty password)') : short(head, size)}`
+}
 // What a click on a cell opened, for the agent to check and name. Nothing is
 // filled here, and nothing says that this field belongs to the cell.
-async function opened(own: Send, doc: number, frame: Frame | undefined, tab: string) {
+async function opened(own: Send, doc: number, frame: Frame | undefined, patient: boolean) {
   const objectGroup = 'opened' + ++asked
   try {
     let away = false
     // An editor can take a moment to mount.
-    for (let i = 0; i < 6; i++) {
-      if (i) await new Promise((resolve) => setTimeout(resolve, 100))
+    for (const end = Date.now() + (patient ? 500 : 0); ; ) {
       const { object } = await resolve(own, doc, objectGroup)
       const { result } = await own('Runtime.callFunctionOn', {
         objectId: object.objectId,
@@ -1660,47 +1698,21 @@ async function opened(own: Send, doc: number, frame: Frame | undefined, tab: str
           o.node,
           `function(){return this.getRootNode().activeElement===this}`,
         ))
-      if (away || !result.objectId) continue
-      const { node } = await own('DOM.describeNode', { objectId: result.objectId })
-      const backendNodeId = node.backendNodeId
-      const { nodes } = await own('Accessibility.getPartialAXTree', {
-        backendNodeId,
-        fetchRelatives: false,
-      })
-      const text = await onNode<string>(
-        own,
-        backendNodeId,
-        `function(){return this.type==='password'?'':String(this.value??this.innerText)}`,
-      )
-      if ((await documentOf(own, backendNodeId)) !== doc) return
-      // A click can open or switch to another tab.
-      if (page.targetId !== tab) return
-      const short = (value: unknown) => {
-        const s = mask(String(value ?? ''))
-        return s.length > 200
-          ? JSON.stringify(s.slice(0, 200)) + ` (cut, ${s.length} characters)`
-          : JSON.stringify(s)
+      if (!away && result.objectId) {
+        const { node } = await own('DOM.describeNode', { objectId: result.objectId })
+        const is = await describe(own, node.backendNodeId)
+        if ((await documentOf(own, node.backendNodeId)) !== doc) return
+        return { node: node.backendNodeId, is }
       }
-      const key = '@e' + ++ref
-      refs.set(key, {
-        frame: frame ?? { id: tab, loader: '', host: '', send: own },
-        node: backendNodeId,
-        doc,
-      })
-      kept = true
-      return `${key} ${nodes[0]?.role?.value ?? 'generic'} ${short(nodes[0]?.name?.value)} value=${short(text)}`
+      if (Date.now() >= end) return away ? 'away' : 'none'
+      await new Promise((resolve) => setTimeout(resolve, 100))
     }
-    return away
-      ? 'none: focus is in another document, inspect'
-      : 'none: no text field took focus, inspect'
-  } catch {
-    // The page moved on, so there is nothing to name.
   } finally {
     own('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
 }
-// Set when a click on a cell opened a field in the same document. Then the
-// other references stay, as after a fill, so the next cell needs no inspect.
+// Set when a click on a cell opened a field in the same document. Then the other
+// references stay for a click on the next cell, which needs no inspect.
 let kept = false
 async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
@@ -1789,7 +1801,9 @@ async function operate(a: DriverAction, human: boolean) {
     return
   }
   if (!('selector' in a)) throw Error('Unsupported')
-  const { own, backendNodeId, frame } = await target(send, a.selector)
+  const { own, backendNodeId, frame, ref: named } = await target(send, a.selector)
+  // The page may have put the field to another use since that click.
+  if (named?.old && a.op !== 'click') throw new Refused('Inspect again')
   if (a.op === 'password') return password(own, backendNodeId, a, !!frame)
   if (a.op === 'upload') {
     const lexical = root && !isAbsolute(a.file) && join(root, a.file)
@@ -1826,9 +1840,13 @@ async function operate(a: DriverAction, human: boolean) {
   }
   // Nothing scrolls before dispatch: each path below asks first.
   if (a.op === 'fill' || a.op === 'select') {
+    if (named?.is && (await before(describe(own, backendNodeId))) !== named.is)
+      throw new Refused('The field has changed since the click. Inspect again')
     const { node } = await before(
       own('DOM.describeNode', { backendNodeId }),
     )
+    // Once filled it no longer reads as it did.
+    if (named) delete named.is
     if (a.op === 'select' && node.localName !== 'select')
       throw new Refused('Expected a select')
     if (a.op === 'fill' && !['input', 'textarea'].includes(node.localName)) {
@@ -1845,6 +1863,7 @@ async function operate(a: DriverAction, human: boolean) {
   const tab = page.targetId
   const doc = await before(documentOf(own, backendNodeId))
   const cell = await before(onNode<boolean>(own, backendNodeId, CELL))
+  if (named?.old && !cell) throw new Refused('Inspect again')
   const changed = await watch(own, backendNodeId, frame)
   try {
     await click(own, backendNodeId, send, frame)
@@ -1852,8 +1871,28 @@ async function operate(a: DriverAction, human: boolean) {
     await changed?.(0)
     throw e
   }
-  if (changed && !(await changed())) return { effect: 'none' }
-  if (cell && doc) return { focused: await opened(own, doc, frame, tab) }
+  const none = !!changed && !(await changed())
+  // Focus on a field inside the cell itself does not count as a change.
+  const found =
+    cell && doc
+      ? await within(2000, opened(own, doc, frame, !none)).catch(() => undefined)
+      : undefined
+  // A click can open or switch to another tab.
+  if (typeof found === 'object' && page.targetId === tab) {
+    for (const other of refs.values()) other.old = true
+    const key = '@e' + ++ref
+    refs.set(key, {
+      frame: frame ?? { id: tab, loader: '', host: '', send },
+      node: found.node,
+      doc,
+      is: found.is,
+    })
+    kept = true
+    return { focused: key + ' ' + found.is }
+  }
+  if (none) return { effect: 'none' }
+  if (found === 'away') return { focused: 'none: focus is in another document, inspect' }
+  if (found === 'none') return { focused: 'none: no text field took focus, inspect' }
 }
 emit({
   protocol: 1,
