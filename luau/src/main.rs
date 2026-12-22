@@ -79,13 +79,11 @@ impl Agent {
             _ => bail!("Unsupported browser operation"),
         };
         self.call(request)?;
-        // A tree for inspect; for a click, "none" if it changed nothing, or the
-        // field that a cell opened.
+        // A tree for inspect; "none" for a click that changed nothing.
         let out = &self.state;
         Ok(out["tree"]
             .as_str()
             .or(out["effect"].as_str())
-            .or(out["focused"].as_str())
             .unwrap_or("")
             .to_owned())
     }
