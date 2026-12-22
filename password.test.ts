@@ -522,16 +522,6 @@ test(
     })
     assert.equal(r.state().password.filled, 1)
     await tool('inspect_page')
-    // Fields count together only while both are in the form they started in.
-    await tool('open_url', { url: origin + '/loose' })
-    await tool('inspect_page')
-    await tool('fill_password', {
-      selector: ref('Password'),
-      account: 'loose@example.test',
-      new: true,
-    })
-    assert.equal(r.state().password.filled, 1)
-    assert.deepEqual(web.verified, [])
     await tool('open_url', { url: origin + '/reset' })
     await tool('inspect_page')
     await tool('fill_password', {
@@ -552,7 +542,7 @@ test(
       assert.equal(r.state().password.filled, 1)
       assert.deepEqual(web.verified, [])
     }
-    for (const name of ['step', 'blurs', 'wizard']) {
+    for (const name of ['loose', 'step', 'blurs', 'wizard']) {
       await tool('open_url', { url: `${origin}/${name}` })
       await tool('inspect_page')
       const moved = await tool(

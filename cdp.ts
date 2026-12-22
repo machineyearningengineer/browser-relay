@@ -988,7 +988,7 @@ async function password(
     // The very next one, or none: any other would be a guess. Fields in a
     // component are filled one by one.
     const next=()=>confirm&&form?[...document.querySelectorAll('input')].find(f=>f.type==='password'&&f.form===form&&this.compareDocumentPosition(f)&4):undefined
-    const fits=f=>usable(f)&&(f===this?!f.form||f.form===form:this.form===form&&holds(this)&&f===next()&&pairs(f))
+    const fits=f=>usable(f)&&f.form===form&&(f===this||holds(this)&&f===next()&&pairs(f))
     const ready=f=>fits(f)&&(f===this||!f.value)
     const holds=f=>fits(f)&&f.value===value
     const done=[]
@@ -1005,7 +1005,9 @@ async function password(
       // Not kept, so there is nothing to confirm.
       if(!holds(f))break
     }
-    document.activeElement?.blur()
+    // Not one the page moved on to, whose own checks that would set off.
+    const at=this.getRootNode().activeElement
+    if(at===this||at&&at===second)at.blur()
     // Counted only if every written field still holds it, where it belongs.
     return done.length&&done.every(holds)?done.length:0
   }`,
@@ -1462,10 +1464,18 @@ async function fillField(
      globalThis[Symbol.for('form')]=this.form
      return ''
    }`
-      : `function(){
+      : `function(value){
      if(!this.isConnected||this.matches(':disabled')||this.readOnly)return 'Field is disabled or read-only'
      if(!['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local'].includes(this.type))return 'Unsupported field type '+this.type
      if(!this.getClientRects().length)return 'Field is not visible'
+     // Such a field takes only its own format, and anything else would empty it.
+     const like={date:'2026-12-31',time:'13:45',month:'2026-12',week:'2026-W53','datetime-local':'2026-12-31T13:45',number:'1200.5'}[this.type]
+     if(like&&value){
+       const trial=document.createElement('input')
+       trial.type=this.type
+       trial.value=value
+       if(!trial.value)return 'A '+this.type+' field takes a value like '+like
+     }
      globalThis[Symbol.for('form')]=this.form
      return ''
    }`,
@@ -1482,14 +1492,14 @@ async function fillField(
     a.op === 'select'
       ? `function(label){
      const form=globalThis[Symbol.for('form')]
-     if(!this.isConnected||this.ownerDocument!==document||this.matches(':disabled')||this.form&&this.form!==form)return false
+     if(!this.isConnected||this.ownerDocument!==document||this.matches(':disabled')||this.form!==form)return false
      // Scrolling to it may have changed the choices.
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      const match=matches[0]
      if(matches.length!==1||match!==globalThis[Symbol.for('picked')])return false
      this.selectedIndex=match.index
      // The page may move or replace the field, or change the choices, in answer.
-     const holds=()=>this.isConnected&&this.ownerDocument===document&&(!this.form||this.form===form)&&this.options.item(this.selectedIndex)===match&&match.label===label&&!match.matches(':disabled')&&!this.matches(':disabled')
+     const holds=()=>this.isConnected&&this.ownerDocument===document&&this.form===form&&this.options.item(this.selectedIndex)===match&&match.label===label&&!match.matches(':disabled')&&!this.matches(':disabled')
      this.dispatchEvent(new Event('input',{bubbles:true}))
      if(!holds())return false
      this.dispatchEvent(new Event('change',{bubbles:true}))
@@ -1497,7 +1507,7 @@ async function fillField(
    }`
       : `function(value){
      const form=globalThis[Symbol.for('form')]
-     const here=()=>this.isConnected&&this.ownerDocument===document&&(!this.form||this.form===form)&&!this.matches(':disabled')
+     const here=()=>this.isConnected&&this.ownerDocument===document&&this.form===form&&!this.matches(':disabled')
      if(!here())return false
      this.focus()
      // Inside a component, the page itself sees only the component as focused.
