@@ -5,8 +5,8 @@
 //! A script is lines. Each starts with a command byte and a slot byte:
 //! `a`, `v`, `p` join an agent, viewer or approver; `g` disconnects the slot; `r` sends the
 //! rest of the line as one WebSocket text message; `d` sends it as one driver line; `x`
-//! restarts the service. In a payload `"$E"` becomes the current epoch and `"$T"` the
-//! current ticket, so short inputs reach deep states.
+//! restarts the service. In a payload `"$E"` becomes the current epoch, `"$T"` the
+//! current ticket and `"$O"` the operation on the last action the driver received, so short inputs reach deep states.
 use super::*;
 use std::collections::HashSet;
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
@@ -29,6 +29,8 @@ pub struct Harness {
     next: Id,
     /// Actions sent to the driver and not yet answered.
     inflight: usize,
+    /// The operation ID on the last action the driver received.
+    delivered: V,
     tickets: HashSet<String>,
 }
 
@@ -44,6 +46,7 @@ impl Default for Harness {
             slots: HashMap::new(),
             next: 0,
             inflight: 0,
+            delivered: V::Null,
             tickets: HashSet::new(),
         }
     }
@@ -53,12 +56,16 @@ impl Harness {
     fn open(dir: &Path) -> (Session, Receiver<V>) {
         let (tx, rx) = mpsc::channel(1024);
         let ops = OPS.iter().map(|s| s.to_string()).collect();
-        (Session::new(dir.into(), tx, ops).expect("session"), rx)
+        let mut session = Session::new(dir.into(), tx, ops).expect("session");
+        // As cdp.ts: the driver asks before an agent action's first input.
+        session.dispatch = true;
+        (session, rx)
     }
     fn fill(&self, payload: &[u8]) -> Vec<u8> {
         let text = String::from_utf8_lossy(payload)
             .replace("\"$E\"", &json!(self.session.epoch).to_string())
-            .replace("\"$T\"", &self.session.last["next"].to_string());
+            .replace("\"$T\"", &self.session.last["next"].to_string())
+            .replace("\"$O\"", &self.delivered.to_string());
         text.into_bytes()
     }
     fn gone(&mut self, slot: u8) {
@@ -123,7 +130,8 @@ impl Harness {
                 let Ok(v) = serde_json::from_slice::<V>(&self.fill(payload)) else {
                     return false;
                 };
-                let answers = !v["frame"].is_string() && v["changed"] != true;
+                let answers =
+                    !v["frame"].is_string() && v["changed"] != true && v.get("dispatch").is_none();
                 if answers && self.session.pending.is_none() {
                     // The driver answers only an action it was sent.
                     return true;
@@ -163,10 +171,11 @@ impl Harness {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => unreachable!("the session owns the pipe"),
             };
-            if v.get("stream").is_some() {
+            if v.get("stream").is_some() || v.get("dispatch").is_some() {
                 continue;
             }
             self.inflight += 1;
+            self.delivered = v["operation"].clone();
             let op = v["action"]["op"].as_str().unwrap_or("");
             if v["human"] == false && !matches!(op, "inspect" | "screenshot") {
                 assert!(observed_before, "an agent acted without inspecting: {v}");
@@ -199,19 +208,24 @@ impl Harness {
             s.purpose.as_deref(),
             None | Some("authentication" | "verification" | "question")
         ));
-        match fs::read(s.dir.join("last.json")) {
-            Ok(bytes) => {
-                let disk: V = serde_json::from_slice(&bytes).expect("receipt is JSON");
-                assert_eq!(
-                    disk,
-                    json!({"ticket": s.last["ticket"], "state": s.last["state"]})
-                );
-            }
-            // Only a session that has never recorded a receipt may lack the file.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                assert!(s.last["state"].is_null(), "receipt missing on disk")
-            }
-            Err(e) => panic!("receipt unreadable: {e}"),
+        // Memory and the operation log agree on the receipt.
+        let disk = super::oplog::receipt(&s.dir).expect("operation log readable");
+        // `last` may hold only `next` before any receipt is recorded.
+        if s.last["state"].is_null() {
+            assert!(disk.is_null(), "receipt only on disk");
+        } else {
+            assert_eq!(
+                disk,
+                json!({"ticket": s.last["ticket"], "state": s.last["state"],
+                    "operation_id": s.last["operation_id"]})
+            );
+        }
+        // An unfinished receipt exists only while its action is with the driver.
+        if matches!(s.last["state"].as_str(), Some("admitted" | "pending")) {
+            assert!(
+                s.pending.is_some(),
+                "unfinished receipt with nothing in flight"
+            );
         }
     }
 }

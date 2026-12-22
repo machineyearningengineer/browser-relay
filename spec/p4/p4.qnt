@@ -37,7 +37,9 @@
  */
 module p4 {
   type Control = Agent | Human(int) | Paused
-  type Receipt = NoReceipt | Pending | Completed | Refused | Unknown
+  // Admitted: the action is with the driver, which has not asked to dispatch it.
+  // Pending: `dispatching`, recorded when the driver asked, before any input.
+  type Receipt = NoReceipt | Admitted | Pending | Completed | Refused | Unknown
   type ErrKind =
     | EApprovalOnly | EEpoch | ENeedsWaitingHandoff | EControllerOnly | EUnsupported
     | ENoControl | EWaitActive | EPausedOrOccupied | EBusy | EInvalidPurpose
@@ -45,7 +47,7 @@ module p4 {
     | ERefused | EUncertain | EControllerGone
   type Reply = Answered | Rejected(ErrKind)
   type Out = { to: int, reply: Reply }
-  type DriverMsg = Action({ op: str, human: bool }) | Stream({ on: bool, epoch: int })
+  type DriverMsg = Action({ op: str, human: bool }) | Stream({ on: bool, epoch: int }) | Dispatch({ ok: bool })
   // `human` is the sender's role at admission, which the actor keeps (issue #46).
   // `ticket` is a ghost: the ticket spent.
   type Pend = { peer: int, epoch: int, op: str, human: bool, ticket: int }
@@ -85,6 +87,8 @@ module p4 {
     blindAct: bool,
     misattributed: bool,
     observedAt: int,
+    // An action cut off by a crash: a person must review before the agent acts.
+    review: bool,
   }
 
   type Act =
@@ -95,6 +99,7 @@ module p4 {
     | ViewerRequest({ who: str, op: str, current: bool })
     | ApproverRequest({ who: str, op: str, current: bool })
     | DriverReply({ outcome: str })
+    | DriverDispatch
     | DriverChanged
     | DriverFrame({ current: bool })
     | Restart
@@ -169,7 +174,7 @@ module p4 {
   pure def change(st: Sess, ctl: Control, reason: str): Sess =
     val st1 = if (ctl == Agent) {
         val r = if (st.lastState == Pending) record(st, Unknown) else st
-        { ...r, marker: false }
+        { ...r, marker: false, review: false }
       } else { ...st, marker: true }
     rotate({
       ...st1,
@@ -231,7 +236,7 @@ module p4 {
           replayed: st1.replayed or st1.lastNext <= st1.maxUsed,
           blindAct: st1.blindAct or not(st1.observed and st1.observedAt == st1.epoch),
         }
-        admit(record(spent, Pending), c, false, req.op)
+        admit(record(spent, Admitted), c, false, req.op)
 
   pure def afterApproval(st: Sess, c: int, role: str, req: Req): Sess =
     val human = role != "agent"
@@ -262,12 +267,19 @@ module p4 {
       val st0 = { ...st, pending: Idle, inflight: st.inflight - 1 }
       // The sender's role as admitted: a person who has since left is still a person.
       val human = p.human
-      val failed = outcome != "ok"
-      val refused = outcome == "refused" and st0.epoch == p.epoch
+      val mutation = st0.lastState.in(Set(Admitted, Pending)) and not(human) and not(p.op.in(Set("inspect", "screenshot")))
+      // Refused only before dispatching; after it, only Completed or Unknown.
+      // A driver that finishes without asking to dispatch broke protocol: Unknown.
+      val outcomeOf =
+        if (st0.lastState == Admitted) (if (outcome != "ok") Refused else Unknown)
+        else if (outcome != "ok") Unknown else Completed
+      // The caller hears what the receipt says: a refusal only if nothing was
+      // dispatched, and never success for Unknown.
+      val failed = outcome != "ok" or (mutation and outcomeOf == Unknown)
+      val refused = outcome == "refused" and st0.epoch == p.epoch and (not(mutation) or outcomeOf == Refused)
       val st1 =
-        if (st0.lastState == Pending and not(human) and not(p.op.in(Set("inspect", "screenshot"))))
-          { ...record(st0, if (refused) Refused else if (failed) Unknown else Completed),
-            misattributed: st0.misattributed or p.human }
+        if (mutation)
+          { ...record(st0, outcomeOf), misattributed: st0.misattributed or p.human }
         else st0
       val st2 =
         if (refused) send({ ...st1, observed: false }, p.peer, Rejected(ERefused))
@@ -287,6 +299,16 @@ module p4 {
         val k = st2.keys.head()
         request({ ...st2, keys: st2.keys.tail() }, k.peer,
           { op: k.op, epoch: k.epoch, fresh: false, wait: false, purpose: "" })
+  }
+
+  // The driver asks before an agent action's first input. Dispatching needs the
+  // freshness admission had: the agent in control under the action's epoch.
+  pure def driverDispatch(st: Sess): Sess = match st.pending {
+    | Idle => st
+    | Busy(p) =>
+      val ok = p.epoch == st.epoch and st.control == Agent
+      val st1 = if (ok) record(st, Pending) else st
+      { ...st1, toDriver: st1.toDriver.append(Dispatch({ ok: ok })) }
   }
 
   pure def join(st: Sess, who: str): Sess =
@@ -312,11 +334,19 @@ module p4 {
     else if (wasViewer and st2.slots.v1 == 0) stream(st2)
     else st2
 
-  // A new Session on the same directory. Only last.json and the marker survive.
+  // A new Session on the same directory. Only the operation log and the marker
+  // survive. An action cut off in dispatching (Pending) becomes Unknown at once,
+  // and the marker keeps the agent out until a person reviews.
   pure def restartF(st: Sess): Sess = {
+    val cut = st.diskState == Pending
+    val receipt = if (cut) Unknown else if (st.diskState == Admitted) Refused else st.diskState
+    {
     ...st,
     slots: NOBODY,
-    control: if (st.marker or st.diskState == Pending) Paused else Agent,
+    control: if (st.marker or cut) Paused else Agent,
+    marker: st.marker or cut,
+    review: st.review or cut,
+    diskState: receipt,
     epoch: st.epochs + 1,
     epochs: st.epochs + 1,
     driver: 0,
@@ -326,11 +356,12 @@ module p4 {
     keys: List(),
     frame: false,
     lastTicket: st.diskTicket,
-    lastState: st.diskState,
+    lastState: receipt,
     lastNext: 0,
     purpose: "",
     preview: false,
     inflight: 0,
+    }
   }
 
   pure def begin(st: Sess): Sess = { ...st, replies: List(), toDriver: List() }
@@ -341,7 +372,7 @@ module p4 {
     marker: false, diskTicket: 0, diskState: NoReceipt, purpose: "", preview: false,
     frame: false, replies: List(), toDriver: List(), conns: 0, epochs: 1, tickets: 0,
     inflight: 0, maxUsed: 0, replayed: false, blindAct: false, misattributed: false,
-    observedAt: 0,
+    observedAt: 0, review: false,
   }
 
   // Actions. Each sets `act`, which the adapter reads to replay the step.
@@ -386,6 +417,14 @@ module p4 {
     s.pending != Idle,
     s' = driverReply(begin(s), outcome),
     act' = DriverReply({ outcome: outcome }),
+  }
+
+  // Enabled while an agent mutation waits to dispatch, as the driver would ask.
+  action doDispatch = all {
+    s.lastState == Admitted,
+    s.pending != Idle,
+    s' = driverDispatch(begin(s)),
+    act' = DriverDispatch,
   }
 
   action driverChanged = all { s' = rotate(begin(s)), act' = DriverChanged }
@@ -433,6 +472,8 @@ module p4 {
     approverRequest,
     driverReplyAny,
     driverReplyAny,
+    doDispatch,
+    doDispatch,
     driverChanged,
     driverFrame,
     restart,
@@ -461,8 +502,11 @@ module p4 {
     | Human(c) => roleOf(s.slots, c) == "approver" implies s.parked != 0
     | _ => true
   }
-  // A mutation interrupted by a crash leaves the agent locked out until reviewed.
-  val crashPauses = (s.lastState == Pending and s.pending == Idle) implies s.control != Agent
+  // A mutation cut off by a crash keeps the agent out until a person reviews.
+  val crashPauses = s.review implies s.control != Agent
+  // A receipt is Admitted or Pending only while its action is with the driver:
+  // a restart leaves Refused or Unknown (SEAM Action lifecycle).
+  val unfinishedInFlight = s.lastState.in(Set(Admitted, Pending)) implies s.pending != Idle
   // The paused marker is never left behind under agent control.
   val markerOnlyWhenNotAgent = s.control == Agent implies not(s.marker)
   // Memory and disk agree on the receipt.
@@ -473,7 +517,7 @@ module p4 {
 
   val SAFETY = and {
     oneInFlight, noReplay, inspectBeforeAct, observedThisEpoch, takeoverWaits,
-    parkedNotUnderAgent, approverHoldsOnlyForWaiter, crashPauses, markerOnlyWhenNotAgent,
+    parkedNotUnderAgent, approverHoldsOnlyForWaiter, crashPauses, unfinishedInFlight, markerOnlyWhenNotAgent,
     receiptDurable, receiptAttributed,
   }
 
@@ -513,6 +557,7 @@ module p4 {
       .then(doAgent("a1", "inspect", true, false, false, ""))
       .then(doReply("ok"))
       .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doDispatch)
       .then(doReply("error"))
       .expect(s.lastState == Unknown and s.lastNext == 0)
       .then(doAgent("a1", "inspect", true, false, false, ""))
@@ -529,12 +574,40 @@ module p4 {
       .then(doAgent("a1", "inspect", true, false, false, ""))
       .then(doReply("ok"))
       .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doDispatch)
       .then(restart)
-      .expect(s.control == Paused and s.lastState == Pending)
+      .expect(s.control == Paused and s.marker and s.review and s.lastState == Unknown and s.lastTicket == 1)
+      .then(restart)
+      .expect(s.control == Paused and s.lastState == Unknown)
       .then(doConnect("v1"))
       .then(doViewer("take", true))
       .then(doViewer("release", true))
-      .expect(s.control == Agent and s.lastState == Unknown and s.lastTicket == 1)
+      .expect(s.control == Agent and not(s.review) and s.lastState == Unknown and s.lastTicket == 1)
+
+  // Cut off before the driver asked to dispatch: nothing reached the page, so a
+  // restart refuses it and the agent keeps control.
+  run crashBeforeDispatchTest =
+    init
+      .then(doConnect("a1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .then(doReply("ok"))
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .expect(s.lastState == Admitted)
+      .then(restart)
+      .expect(s.control == Agent and not(s.review) and s.lastState == Refused and s.lastTicket == 1)
+
+  // A takeover before the driver asks: dispatching is refused, so is the action.
+  run takeoverBeforeDispatchTest =
+    init
+      .then(doConnect("a1")).then(doConnect("v1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .then(doReply("ok"))
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doViewer("take", true))
+      .then(doDispatch)
+      .expect(s.toDriver == List(Dispatch({ ok: false })) and s.lastState == Admitted)
+      .then(doReply("refused"))
+      .expect(s.lastState == Refused and s.replies == List({ to: 1, reply: Rejected(EUncertain) }))
 
   run approverFlowTest =
     init
@@ -561,10 +634,13 @@ module p4 {
       .then(doAgent("a1", "inspect", true, false, false, ""))
       .then(doReply("ok"))
       .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doDispatch)
       .then(doReply("ok"))
       .expect(s.lastState == Completed and s.lastTicket == 1 and s.lastNext == 2 and s.observed)
       .then(doAgent("a1", "click", true, true, false, ""))
-      .expect(s.lastState == Pending and s.lastTicket == 2)
+      .expect(s.lastState == Admitted and s.lastTicket == 2)
+      .then(doDispatch)
+      .expect(s.lastState == Pending and s.toDriver == List(Dispatch({ ok: true })))
       .then(doReply("ok"))
       .expect(s.lastState == Completed and s.lastTicket == 2 and s.lastNext == 3)
       .then(doAgent("a1", "click", true, false, false, ""))
@@ -577,6 +653,7 @@ module p4 {
       .then(doAgent("a1", "click", true, false, false, ""))
       .expect(s.replies == List({ to: 2, reply: Rejected(EStaleTicket) }) and s.lastTicket == 2)
       .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doDispatch)
       .then(doReply("ok"))
       .expect(s.lastState == Completed and s.lastTicket == 4)
 
@@ -600,18 +677,19 @@ module p4 {
       .expect(s.keys.length() == 0 and s.pending == Idle and s.epoch == 3 and s.control == Human(1))
 
   // Regression for issue #46: a person's point whose sender left before the reply
-  // leaves the crashed agent click's receipt pending.
+  // leaves the crashed agent click's receipt as the restart left it.
   run departedViewerReceiptTest =
     init
       .then(doConnect("a1"))
       .then(doAgent("a1", "inspect", true, false, false, ""))
       .then(doReply("ok"))
       .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doDispatch)
       .then(restart)
       .then(doConnect("v1"))
       .then(doViewer("take", true))
       .then(doViewer("point", true))
       .then(doDisconnect("v1"))
       .then(doReply("ok"))
-      .expect(receiptAttributed and s.lastState == Pending and s.lastTicket == 1 and receiptDurable)
+      .expect(receiptAttributed and s.lastState == Unknown and s.lastTicket == 1 and receiptDurable)
 }
