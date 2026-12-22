@@ -1098,13 +1098,21 @@ input.on('line', (line) => {
   // A stream change waits for the action before it, so a takeover never
   // streams a tab the action is about to leave (and `page` is read then).
   if (msg.stream !== undefined) {
-    queue = queue.then(() => {
-      void stream(msg.stream ? page : null, msg.epoch)
-    })
+    queue = queue
+      .then(() => {
+        void stream(msg.stream ? page : null, msg.epoch)
+      })
+      .catch(fail)
     return
   }
-  queue = queue.then(() => act(msg))
+  queue = queue.then(() => act(msg)).catch(fail)
 })
+// An action that throws past its own handling would leave every later one
+// unrun; exit instead, as the old loop did, so the core sees the driver die.
+function fail(error: unknown) {
+  console.error('Driver failed:', error instanceof Error ? error.name : 'error')
+  process.exit(1)
+}
 async function act(msg: {
   action: DriverAction
   human: boolean
