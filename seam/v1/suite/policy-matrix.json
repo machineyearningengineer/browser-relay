@@ -1,5 +1,5 @@
 {
-  "description": "The C3 policy matrix as vectors. Each case is one operation of `class` at `level`; `given` is what the provider knows about it, and `expect` is the verdict it must return (`request_id` omitted). `approval_grants_standing` says whether a person approving that gate leaves a standing grant for the agent, Identity, origin and class. Cases with `requires` hold only for a provider offering that capability. Keys listed in `descriptor` are facts the action descriptor itself carries: `password_field` and `login` are its fields of the same name (no `login` means credentials), and `adapter` is the presence of its `evidence`. Every other `given` key is provider state.",
+  "description": "The C3 policy matrix as vectors. Each case is one operation of `class` at `level`; `given` is what the provider knows about it, and `expect` is the verdict it must return (`request_id` omitted). `approval_grants_standing` says whether a person approving that gate leaves a standing grant for the agent, Identity, origin and class. Cases with `requires` hold only for a provider offering that capability; every case whose descriptor carries adapter evidence requires `seam.money`, since evidence travels only under it. Keys listed in `descriptor` are facts the action descriptor itself carries: `password_field` and `login` are its fields of the same name (no `login` means credentials), and `adapter` is the presence of its `evidence`. Every other `given` key is provider state.",
   "given": {
     "site_granted": "A standing grant covers the agent, Identity and origin.",
     "standing_grant": "A standing grant also covers this class.",
@@ -521,7 +521,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "pay-adapter-default",
@@ -535,7 +536,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "pay-adapter-default-standing-grant",
@@ -550,7 +552,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "pay-adapter-trusted",
@@ -563,7 +566,8 @@
       },
       "expect": {
         "type": "allow"
-      }
+      },
+      "requires": "seam.money"
     },
     {
       "name": "pay-adapter-trusted-not-named",
@@ -578,7 +582,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "pay-no-adapter-strict",
@@ -645,7 +650,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "send-adapter-default",
@@ -659,7 +665,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "send-adapter-default-standing-grant",
@@ -674,7 +681,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "send-adapter-trusted",
@@ -687,7 +695,8 @@
       },
       "expect": {
         "type": "allow"
-      }
+      },
+      "requires": "seam.money"
     },
     {
       "name": "send-adapter-trusted-not-named",
@@ -702,7 +711,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "send-no-adapter-strict",
@@ -769,7 +779,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "delete-adapter-default",
@@ -783,7 +794,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "delete-adapter-default-standing-grant",
@@ -798,7 +810,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "delete-adapter-trusted",
@@ -811,7 +824,8 @@
       },
       "expect": {
         "type": "allow"
-      }
+      },
+      "requires": "seam.money"
     },
     {
       "name": "delete-adapter-trusted-not-named",
@@ -826,7 +840,8 @@
         "type": "gate",
         "kind": "ask"
       },
-      "approval_grants_standing": false
+      "approval_grants_standing": false,
+      "requires": "seam.money"
     },
     {
       "name": "delete-no-adapter-strict",

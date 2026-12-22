@@ -1,0 +1,16 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "requested": [
+      "qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y"
+    ]
+  },
+  "description": "The provider grants membership to a device key the host asked about.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"member\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJncmFudGVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJrZXlfaWQiOiJxc1NTU1UtZ0hZcGJ0RGIwN25YeWdGVVVJVmU2MmlSenRORXd4LWdMMDhZIiwidHlwZSI6Im1lbWJlciJ9\",\"payload_type\":\"member\",\"sig\":\"bv1QYNVS-Io4tdWP_Yor2hnKHSsfqVEwKZdf3Fa2pcJqBEUhKTMuJS1MVxUSxZzls6mpiZWp7Hi4144CXyKGBw\"},\"type\":\"member\"}",
+  "message": "ProviderToHost"
+}

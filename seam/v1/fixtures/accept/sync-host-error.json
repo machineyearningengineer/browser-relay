@@ -1,0 +1,8 @@
+{
+  "description": "The extension refused a reply from the host.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"tag\":\"auth.bad_signature\",\"type\":\"error\"}",
+  "message": "SyncToHost"
+}

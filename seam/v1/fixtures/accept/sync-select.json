@@ -1,0 +1,30 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "select",
+    "sync_host": {
+      "checking": false,
+      "current": true,
+      "epoch": 3,
+      "last_seq": 4,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": true,
+      "valid_session": false
+    }
+  },
+  "description": "The person selected the site for sync under the current epoch.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJlcG9jaCI6MywibG9nb3V0cyI6MSwic2VxIjo1LCJzaXRlIjoiZXhhbXBsZS5jb20iLCJ0eXBlIjoic2VsZWN0In0\",\"payload_type\":\"sync\",\"sig\":\"gCC0iWQp2GXrEXM7OVXDYfLYC89gQR2FwQdVBE2pMkeoV8WW_y-KqQoPRHmxs2LtAuoy0HWdupWk5sj0n3AYCQ\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

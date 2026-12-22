@@ -1,0 +1,13 @@
+{
+  "context": {
+    "recipe_check": true
+  },
+  "description": "A cookie for an IP address is host-only: there is no domain cookie for one.",
+  "expect": {
+    "error": "meaning.not_in_recipe",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"cookies\":[{\"domain\":\"192.0.2.1\",\"host_only\":false,\"name\":\"sid\",\"path\":\"/\"}],\"indexed_db\":[],\"local_storage\":[],\"logged_in\":{\"signed_out_path\":\"/login\",\"status\":[200],\"type\":\"fetch\",\"url\":\"https://192.0.2.1/api/me\"},\"opfs\":[],\"origins\":[\"https://192.0.2.1\"],\"site\":\"192.0.2.1\",\"type\":\"site_recipe\",\"version\":2}",
+  "message": "SiteRecipe"
+}

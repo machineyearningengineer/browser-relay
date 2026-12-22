@@ -158,7 +158,7 @@
       "type": "string",
       "maxLength": 64,
       "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
-      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field) and seam.lease (the lease request)."
+      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants)."
     },
     "ChannelBinding": {
       "description": "What the handshake proof binds besides the nonce: unix (a local or SSH-forwarded Unix socket; nothing else) or tls-exporter (the pinned TLS connection's exporter value).",
@@ -577,7 +577,7 @@
       "maxItems": 256
     },
     "ErrorTag": {
-      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed; seam.lease uses meaning.unknown_operation.",
+      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed; seam.lease uses meaning.unknown_operation; seam.sync uses meaning.unknown_operation and meaning.stale_sequence and adds meaning.not_in_recipe.",
       "enum": [
         "parse.too_large",
         "parse.malformed",
@@ -604,7 +604,8 @@
         "meaning.stale_sequence",
         "meaning.sequence_gap",
         "meaning.unknown_operation",
-        "meaning.approval_consumed"
+        "meaning.approval_consumed",
+        "meaning.not_in_recipe"
       ]
     },
     "ErrorText": {
@@ -1080,7 +1081,10 @@
         "approval",
         "dispatch_ack",
         "revoke",
-        "heartbeat"
+        "heartbeat",
+        "sync",
+        "sync_reply",
+        "member"
       ]
     },
     "PolicyLevel": {
@@ -1334,6 +1338,31 @@
           }
         },
         {
+          "description": "A device key paired with the relay host (seam.sync); the provider asks the person to grant it membership. Resent after every welcome until the provider sends its member envelope or revokes the key.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "request_id",
+            "key",
+            "label"
+          ],
+          "properties": {
+            "type": {
+              "const": "member_request"
+            },
+            "request_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "key": {
+              "$ref": "#/$defs/PublicKey"
+            },
+            "label": {
+              "$ref": "#/$defs/DeviceLabel"
+            }
+          }
+        },
+        {
           "description": "A message from the provider was refused. The connection stays open.",
           "type": "object",
           "additionalProperties": false,
@@ -1510,6 +1539,23 @@
           }
         },
         {
+          "description": "A signed member envelope (seam.sync), sent when the person grants a device key and again after every welcome for each granted key the relay host asked about that is not revoked.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "member"
+          ],
+          "properties": {
+            "type": {
+              "const": "member"
+            },
+            "member": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
           "description": "A message from the relay host was refused. The connection stays open.",
           "type": "object",
           "additionalProperties": false,
@@ -1667,6 +1713,961 @@
         "revoked",
         "not_granted"
       ]
+    },
+    "SyncToHost": {
+      "description": "A browser extension to its relay host, on the paired device connection (seam.sync).",
+      "oneOf": [
+        {
+          "description": "A signed sync envelope; its payload is a SyncFrame.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "frame"
+          ],
+          "properties": {
+            "type": {
+              "const": "frame"
+            },
+            "frame": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "A reply from the host was refused. The connection stays open.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tag"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "tag": {
+              "$ref": "#/$defs/ErrorTag"
+            },
+            "message": {
+              "$ref": "#/$defs/ErrorText"
+            }
+          }
+        }
+      ]
+    },
+    "SyncToExtension": {
+      "description": "A relay host to a paired browser extension (seam.sync).",
+      "oneOf": [
+        {
+          "description": "A signed sync_reply envelope; its payload is a SyncReply.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "reply"
+          ],
+          "properties": {
+            "type": {
+              "const": "reply"
+            },
+            "reply": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "A frame from the extension was refused before the host decided it. The connection stays open.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tag"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "tag": {
+              "$ref": "#/$defs/ErrorTag"
+            },
+            "message": {
+              "$ref": "#/$defs/ErrorText"
+            }
+          }
+        }
+      ]
+    },
+    "SyncFrame": {
+      "description": "A browser extension's sync frame for one site, the payload of a sync envelope signed by its device key (SEAM C2, P5). Every frame but state carries the device key's next sequence number and the device's logout count.",
+      "oneOf": [
+        {
+          "description": "The site's login jar. epoch is the site epoch, sealing_key the host sealing key it sealed to, and recipe_version the recipe version, the extension last read from the host; exported_at_ms is when the extension read the browser's storage. replace is true only when the person asked to replace a valid session on the host.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "seq",
+            "logouts",
+            "site",
+            "epoch",
+            "recipe_version",
+            "sealing_key",
+            "exported_at_ms",
+            "replace",
+            "sealed"
+          ],
+          "properties": {
+            "type": {
+              "const": "jar"
+            },
+            "seq": {
+              "$ref": "#/$defs/SyncSeq"
+            },
+            "logouts": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "site": {
+              "$ref": "#/$defs/SiteId"
+            },
+            "epoch": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "recipe_version": {
+              "$ref": "#/$defs/RecipeVersion"
+            },
+            "sealing_key": {
+              "$ref": "#/$defs/X25519Key"
+            },
+            "exported_at_ms": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "replace": {
+              "$ref": "#/$defs/Flag"
+            },
+            "sealed": {
+              "$ref": "#/$defs/SealedJar"
+            }
+          }
+        },
+        {
+          "description": "The person signed out of the site in this device's browser; logouts counts that sign-out. The host deletes the site's stored jar and browser session that came from this device with a lower count.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "seq",
+            "logouts",
+            "site"
+          ],
+          "properties": {
+            "type": {
+              "const": "logout"
+            },
+            "seq": {
+              "$ref": "#/$defs/SyncSeq"
+            },
+            "logouts": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "site": {
+              "$ref": "#/$defs/SiteId"
+            }
+          }
+        },
+        {
+          "description": "The person selected the site for sync on this device, under the site epoch the extension last read.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "seq",
+            "logouts",
+            "site",
+            "epoch"
+          ],
+          "properties": {
+            "type": {
+              "const": "select"
+            },
+            "seq": {
+              "$ref": "#/$defs/SyncSeq"
+            },
+            "logouts": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "site": {
+              "$ref": "#/$defs/SiteId"
+            },
+            "epoch": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "The person deleted the site from sync on this device, under the site epoch the extension last read.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "seq",
+            "logouts",
+            "site",
+            "epoch"
+          ],
+          "properties": {
+            "type": {
+              "const": "delete"
+            },
+            "seq": {
+              "$ref": "#/$defs/SyncSeq"
+            },
+            "logouts": {
+              "$ref": "#/$defs/Uint53"
+            },
+            "site": {
+              "$ref": "#/$defs/SiteId"
+            },
+            "epoch": {
+              "$ref": "#/$defs/Uint53"
+            }
+          }
+        },
+        {
+          "description": "A read of the host's sync state. It changes nothing and carries no sequence number; the reply echoes nonce.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "nonce"
+          ],
+          "properties": {
+            "type": {
+              "const": "state"
+            },
+            "nonce": {
+              "$ref": "#/$defs/Nonce"
+            }
+          }
+        }
+      ]
+    },
+    "SyncReply": {
+      "description": "The relay host's answer to one sync frame, the payload of a sync_reply envelope signed by the host's key.",
+      "oneOf": [
+        {
+          "description": "The decision on the frame with sequence number seq from the key the envelope names.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key_id",
+            "seq",
+            "outcome",
+            "state"
+          ],
+          "properties": {
+            "type": {
+              "const": "outcome"
+            },
+            "key_id": {
+              "$ref": "#/$defs/KeyId"
+            },
+            "seq": {
+              "$ref": "#/$defs/SyncSeq"
+            },
+            "outcome": {
+              "$ref": "#/$defs/SyncOutcome"
+            },
+            "state": {
+              "$ref": "#/$defs/SyncState"
+            }
+          }
+        },
+        {
+          "description": "The answer to a state read.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key_id",
+            "nonce",
+            "state"
+          ],
+          "properties": {
+            "type": {
+              "const": "state"
+            },
+            "key_id": {
+              "$ref": "#/$defs/KeyId"
+            },
+            "nonce": {
+              "$ref": "#/$defs/Nonce"
+            },
+            "state": {
+              "$ref": "#/$defs/SyncState"
+            }
+          }
+        }
+      ]
+    },
+    "SyncOutcome": {
+      "description": "The relay host's decision on a sync frame, in the order it checks (SEAM C2, P5): not_member (the key is paired but not granted, or removed; never for logout), logout, replay (the sequence number is not above the key's last, not for delete; or a jar's logout count is below the highest the key has sent in a logout), sync_off (not for delete), unavailable (the host could not admit an agent operation now), busy (an import of the site is being checked; not for select), stale_host_key, unknown_recipe (the host has no recipe for the site, or not the jar's version; not for delete), stale_epoch, select, delete, not_selected, expired (exported more than 24 hours ago), kept (a valid session stays; the person did not ask to replace it), import.",
+      "enum": [
+        "not_member",
+        "logout",
+        "replay",
+        "sync_off",
+        "unavailable",
+        "busy",
+        "stale_host_key",
+        "unknown_recipe",
+        "stale_epoch",
+        "select",
+        "delete",
+        "not_selected",
+        "expired",
+        "kept",
+        "import"
+      ]
+    },
+    "SyncState": {
+      "description": "The relay host's sync state, as one device key may read it. state_seq grows with every change; an extension ignores a state older than the last it applied. locked means a strict install keeps sync off, so a locked state's sync is off; each site appears once in sites (both checked at the schema stage). last_seq is the highest sequence number the host has seen from this key, and logouts the highest logout count it has seen in a logout from it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state_seq",
+        "sync",
+        "locked",
+        "sealing_key",
+        "membership",
+        "last_seq",
+        "logouts",
+        "sites"
+      ],
+      "properties": {
+        "state_seq": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "sync": {
+          "$ref": "#/$defs/SyncSwitch"
+        },
+        "locked": {
+          "$ref": "#/$defs/Flag"
+        },
+        "sealing_key": {
+          "$ref": "#/$defs/X25519Key"
+        },
+        "membership": {
+          "$ref": "#/$defs/Membership"
+        },
+        "last_seq": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "logouts": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "sites": {
+          "$ref": "#/$defs/SiteStates"
+        }
+      }
+    },
+    "SyncSwitch": {
+      "description": "The relay host's sync switch for the Identity.",
+      "enum": [
+        "on",
+        "off"
+      ]
+    },
+    "Membership": {
+      "description": "The device key as the relay host sees it: member (paired and granted), pending (paired, no grant yet) or removed (a device revoke applied).",
+      "enum": [
+        "member",
+        "pending",
+        "removed"
+      ]
+    },
+    "SiteState": {
+      "description": "One site as the relay host holds it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "site",
+        "epoch",
+        "selected",
+        "recipe_version"
+      ],
+      "properties": {
+        "site": {
+          "$ref": "#/$defs/SiteId"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "selected": {
+          "$ref": "#/$defs/Flag"
+        },
+        "recipe_version": {
+          "$ref": "#/$defs/RecipeVersion"
+        }
+      }
+    },
+    "SiteStates": {
+      "description": "Every site with a recipe on the relay host, at most 256.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SiteState"
+      },
+      "maxItems": 256
+    },
+    "SiteId": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$",
+      "description": "The site a checked-in recipe covers, as the recipe names it (SEAM C2)."
+    },
+    "RecipeVersion": {
+      "description": "A recipe's version. Versions start at 1 and only grow.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "format": "uint64"
+    },
+    "SyncSeq": {
+      "description": "A sync frame's sequence number, per device key: one more than the device key's previous frame. Starts at 1.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "format": "uint64"
+    },
+    "SealedJar": {
+      "description": "A login jar sealed to the relay host's current sealing key with HPKE (RFC 9180) in base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305. enc is the encapsulated key; ct is the sealed JarContents. The info string and the associated data are in SEAM Wire.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enc",
+        "ct"
+      ],
+      "properties": {
+        "enc": {
+          "$ref": "#/$defs/X25519Key"
+        },
+        "ct": {
+          "$ref": "#/$defs/Ciphertext"
+        }
+      }
+    },
+    "X25519Key": {
+      "type": "string",
+      "maxLength": 43,
+      "minLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+      "description": "A raw 32-byte X25519 public key, canonical unpadded base64url."
+    },
+    "Ciphertext": {
+      "type": "string",
+      "minLength": 22,
+      "maxLength": 699051,
+      "pattern": "^([A-Za-z0-9_-]{4})*([A-Za-z0-9_-]{2}[AEIMQUYcgkosw048]|[A-Za-z0-9_-][AQgw])?$",
+      "description": "AEAD ciphertext with its 16-byte tag, at most 512 KiB, canonical unpadded base64url."
+    },
+    "Member": {
+      "description": "The provider's grant of membership to a device key the relay host asked about (SEAM C2, P5), the payload of a member envelope. Removal is a device revoke in the revocation log, and a grant never undoes it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "key_id",
+        "granted_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "member"
+        },
+        "key_id": {
+          "$ref": "#/$defs/KeyId"
+        },
+        "granted_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
+    "DeviceLabel": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]{1,64}$",
+      "description": "What the person called a paired device, shown when they approve or remove it."
+    },
+    "Flag": {
+      "description": "A yes or no.",
+      "type": "boolean"
+    },
+    "SiteRecipe": {
+      "description": "A checked-in site recipe (SEAM C2): what holds the site's login, and how to tell logged in from logged out. Only a site with a recipe syncs. Storage the recipe does not name never leaves the browser, and a jar holding any is refused (meaning.not_in_recipe); a kind of storage the schema does not know is schema.invalid. site is the registrable domain (eTLD+1), checked in review. Every origin is https at or below site; every storage item is at one of origins; every cookie domain is the host of one of origins or a parent domain of one, at or below site and not an IP address for a domain cookie; a partitioned cookie's top-level site is site (meaning.not_in_recipe). localStorage, IndexedDB and OPFS items are the origin's first-party storage in a top-level context; partitioned (third-party) storage is never exported or imported. Each item appears once (schema.invalid).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "site",
+        "version",
+        "origins",
+        "cookies",
+        "local_storage",
+        "indexed_db",
+        "opfs",
+        "logged_in"
+      ],
+      "properties": {
+        "type": {
+          "const": "site_recipe"
+        },
+        "site": {
+          "$ref": "#/$defs/SiteId"
+        },
+        "version": {
+          "$ref": "#/$defs/RecipeVersion"
+        },
+        "origins": {
+          "$ref": "#/$defs/RecipeOrigins"
+        },
+        "cookies": {
+          "$ref": "#/$defs/CookieSpecs"
+        },
+        "local_storage": {
+          "$ref": "#/$defs/LocalStorageKeys"
+        },
+        "indexed_db": {
+          "$ref": "#/$defs/IndexedDbKeys"
+        },
+        "opfs": {
+          "$ref": "#/$defs/OpfsFiles"
+        },
+        "logged_in": {
+          "$ref": "#/$defs/LoginCheck"
+        }
+      }
+    },
+    "RecipeOrigins": {
+      "description": "The origins whose storage the recipe covers, at most 8, each once.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Origin"
+      },
+      "maxItems": 8,
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "CookieSpecs": {
+      "description": "The cookies that hold the login, at most 64.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CookieSpec"
+      },
+      "maxItems": 64,
+      "minItems": 1
+    },
+    "CookieSpec": {
+      "description": "A cookie by name, domain, host-only flag, path and partition. host_only is true for a cookie set without a Domain attribute, which only domain itself receives. partition_key is present only for a partitioned (CHIPS) cookie. A __Host- or __Host-Http- cookie (prefix in any case) is host-only at path /. A recipe names each cookie once.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "domain",
+        "host_only",
+        "path"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/CookieName"
+        },
+        "domain": {
+          "$ref": "#/$defs/CookieDomain"
+        },
+        "host_only": {
+          "$ref": "#/$defs/Flag"
+        },
+        "path": {
+          "$ref": "#/$defs/CookiePath"
+        },
+        "partition_key": {
+          "$ref": "#/$defs/CookiePartition"
+        }
+      }
+    },
+    "CookieName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[!#-'*+.0-9A-Z^-z|~-]{1,256}$",
+      "description": "A cookie name: an RFC 6265 token."
+    },
+    "CookieDomain": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$",
+      "description": "A cookie's domain: a lowercase host, without a leading dot."
+    },
+    "CookiePath": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@/-]{0,1023}$",
+      "description": "A cookie path exactly as the browser stores it: starts with /, URL path characters without %, \\ or a . or .. segment, so canonicalization never changes it."
+    },
+    "LocalStorageKeys": {
+      "description": "The localStorage keys that hold the login, at most 64.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LocalStorageKey"
+      },
+      "maxItems": 64
+    },
+    "LocalStorageKey": {
+      "description": "One localStorage key at an origin.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "key"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "key": {
+          "$ref": "#/$defs/StorageKey"
+        }
+      }
+    },
+    "IndexedDbKeys": {
+      "description": "The IndexedDB records that hold the login, at most 64.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/IndexedDbKey"
+      },
+      "maxItems": 64
+    },
+    "IndexedDbKey": {
+      "description": "One IndexedDB record at an origin, by database, object store and key. key is the record's key as canonical JSON: a string, an integer or an array of those, with no whitespace and no escape it does not need (dates and binary keys are not supported). For a store with an inline key path, the importer extracts the key from the value at that path before it writes, and refuses the record unless a key is there and equals key; it never lets the store generate one.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "database",
+        "store",
+        "key"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "database": {
+          "$ref": "#/$defs/StorageName"
+        },
+        "store": {
+          "$ref": "#/$defs/StorageName"
+        },
+        "key": {
+          "$ref": "#/$defs/StorageKey"
+        }
+      }
+    },
+    "OpfsFiles": {
+      "description": "The origin private file system files that hold the login, at most 16.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/OpfsFile"
+      },
+      "maxItems": 16
+    },
+    "OpfsFile": {
+      "description": "One file in an origin's private file system, by path.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "path": {
+          "$ref": "#/$defs/OpfsPath"
+        }
+      }
+    },
+    "StorageKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]{1,1024}$",
+      "description": "A storage key, without control characters."
+    },
+    "StorageName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]{1,256}$",
+      "description": "An IndexedDB database or object store name, without control characters."
+    },
+    "OpfsPath": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^(/[^/\\\\\\u0000-\\u001f\\u007f]{1,255}){1,16}$",
+      "description": "A file's path in the origin private file system: one to 16 names, each after a /. A name is never . or .., and holds no \\ or control character."
+    },
+    "LoginCheck": {
+      "description": "How the relay host tells logged in from logged out after an import: it fetches url (at one of the recipe's origins) with the imported session; logged in means a status in status and, when signed_out_path is given, a final URL (after redirects) whose path is not exactly signed_out_path.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "url",
+        "status"
+      ],
+      "properties": {
+        "type": {
+          "const": "fetch"
+        },
+        "url": {
+          "$ref": "#/$defs/Url"
+        },
+        "status": {
+          "$ref": "#/$defs/HttpStatuses"
+        },
+        "signed_out_path": {
+          "$ref": "#/$defs/UrlPath"
+        }
+      }
+    },
+    "HttpStatuses": {
+      "description": "HTTP statuses, at most 8, each once.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/HttpStatus"
+      },
+      "maxItems": 8,
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "HttpStatus": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599,
+      "description": "An HTTP status code."
+    },
+    "JarContents": {
+      "description": "The plaintext a sealed jar carries (SealedJar), at most 524272 bytes (the 512 KiB ciphertext limit less the 16-byte tag; parse.too_large): the site's login as its recipe names it, never more. It holds at least one item, each once (schema.invalid); signing out is a logout frame, never an empty jar. The relay host checks every item against the recipe it holds for that site and version before it imports (meaning.not_in_recipe). Values are secret: they never appear in a message the agent reads, in logs, argv or audit events.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "site",
+        "recipe_version",
+        "cookies",
+        "local_storage",
+        "indexed_db",
+        "opfs"
+      ],
+      "properties": {
+        "type": {
+          "const": "jar_contents"
+        },
+        "site": {
+          "$ref": "#/$defs/SiteId"
+        },
+        "recipe_version": {
+          "$ref": "#/$defs/RecipeVersion"
+        },
+        "cookies": {
+          "$ref": "#/$defs/JarCookies"
+        },
+        "local_storage": {
+          "$ref": "#/$defs/JarLocalStorage"
+        },
+        "indexed_db": {
+          "$ref": "#/$defs/JarIndexedDb"
+        },
+        "opfs": {
+          "$ref": "#/$defs/JarOpfs"
+        }
+      }
+    },
+    "JarCookies": {
+      "description": "At most 64 cookies.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JarCookie"
+      },
+      "maxItems": 64
+    },
+    "JarCookie": {
+      "description": "A cookie the recipe names, with its value and attributes. expires_at_ms is absent for a session cookie. A partitioned cookie, a SameSite=None cookie and a __Secure-, __Host-, __Http- or __Host-Http- cookie are secure; an __Http- or __Host-Http- cookie is HttpOnly; name and value together are at most 4096 bytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "domain",
+        "host_only",
+        "path",
+        "value",
+        "secure",
+        "http_only",
+        "same_site"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/CookieName"
+        },
+        "domain": {
+          "$ref": "#/$defs/CookieDomain"
+        },
+        "host_only": {
+          "$ref": "#/$defs/Flag"
+        },
+        "path": {
+          "$ref": "#/$defs/CookiePath"
+        },
+        "partition_key": {
+          "$ref": "#/$defs/CookiePartition"
+        },
+        "value": {
+          "$ref": "#/$defs/CookieValue"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "secure": {
+          "$ref": "#/$defs/Flag"
+        },
+        "http_only": {
+          "$ref": "#/$defs/Flag"
+        },
+        "same_site": {
+          "$ref": "#/$defs/SameSite"
+        }
+      }
+    },
+    "CookieValue": {
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^[!#-+--:<-\\[\\]-~]{0,4096}$",
+      "description": "A cookie value: RFC 6265 cookie-octets."
+    },
+    "SameSite": {
+      "description": "A cookie's SameSite attribute; unspecified when the cookie was set without one (Chrome's unspecified, which it treats as lax).",
+      "enum": [
+        "strict",
+        "lax",
+        "none",
+        "unspecified"
+      ]
+    },
+    "JarLocalStorage": {
+      "description": "At most 64 localStorage items.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JarLocalStorageItem"
+      },
+      "maxItems": 64
+    },
+    "JarLocalStorageItem": {
+      "description": "A localStorage key the recipe names, with its value.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "key",
+        "value"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "key": {
+          "$ref": "#/$defs/StorageKey"
+        },
+        "value": {
+          "$ref": "#/$defs/StorageValue"
+        }
+      }
+    },
+    "JarIndexedDb": {
+      "description": "At most 64 IndexedDB records.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JarIndexedDbItem"
+      },
+      "maxItems": 64
+    },
+    "JarIndexedDbItem": {
+      "description": "An IndexedDB record the recipe names, with its value as JSON text under the parse stage's rules (no fraction, exponent or lone surrogate). Values that are not JSON are not supported.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "database",
+        "store",
+        "key",
+        "value"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "database": {
+          "$ref": "#/$defs/StorageName"
+        },
+        "store": {
+          "$ref": "#/$defs/StorageName"
+        },
+        "key": {
+          "$ref": "#/$defs/StorageKey"
+        },
+        "value": {
+          "$ref": "#/$defs/StorageValue"
+        }
+      }
+    },
+    "JarOpfs": {
+      "description": "At most 16 files.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JarOpfsFile"
+      },
+      "maxItems": 16
+    },
+    "JarOpfsFile": {
+      "description": "An origin private file system file the recipe names, with its bytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path",
+        "content"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "path": {
+          "$ref": "#/$defs/OpfsPath"
+        },
+        "content": {
+          "$ref": "#/$defs/FileBytes"
+        }
+      }
+    },
+    "StorageValue": {
+      "type": "string",
+      "maxLength": 65536,
+      "description": "A stored value as text, at most 65536 code points."
+    },
+    "FileBytes": {
+      "type": "string",
+      "maxLength": 174763,
+      "pattern": "^([A-Za-z0-9_-]{4})*([A-Za-z0-9_-]{2}[AEIMQUYcgkosw048]|[A-Za-z0-9_-][AQgw])?$",
+      "description": "A file's bytes, at most 128 KiB, canonical unpadded base64url."
     },
     "PublicKey": {
       "type": "string",
@@ -2083,6 +3084,35 @@
           }
         }
       ]
+    },
+    "SchemefulSite": {
+      "type": "string",
+      "maxLength": 261,
+      "pattern": "^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$",
+      "description": "A schemeful site: https and a registrable domain, no port. In a site recipe it is always the recipe's own site."
+    },
+    "CookiePartition": {
+      "description": "A partitioned (CHIPS) cookie's partition, as Chrome's CookiePartitionKey gives it: the top-level site and whether the frame that set it had a cross-site ancestor. Two cookies that differ in either are different cookies.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "top_level_site",
+        "has_cross_site_ancestor"
+      ],
+      "properties": {
+        "top_level_site": {
+          "$ref": "#/$defs/SchemefulSite"
+        },
+        "has_cross_site_ancestor": {
+          "$ref": "#/$defs/Flag"
+        }
+      }
+    },
+    "UrlPath": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@/-]{0,1023}$",
+      "description": "A URL path as the WHATWG URL standard serializes it: starts with /, no query, fragment, %, \\ or . or .. segment, so no spelling of a dot segment can hide the path the browser reports."
     }
   }
 }

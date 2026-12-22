@@ -22,9 +22,13 @@ pub mod lease;
 pub mod pairing;
 pub mod provider;
 pub mod provider_reject;
+pub mod recipe;
+pub mod recipe_reject;
 pub mod reject;
 pub mod reject_more;
 pub mod suite;
+pub mod sync;
+pub mod sync_reject;
 
 use std::collections::BTreeMap;
 
@@ -47,20 +51,23 @@ use latch_seam::sign::{
 use latch_seam::types::{
     AdapterEvidence, Approval, Capability, ChannelBinding, Decision, Descriptor, DispatchAck,
     Envelope, ErrorTag, Handshake, Heartbeat, HostToProvider, LeaseReply, LeaseRequest, Pairing,
-    PayloadType, ProviderHandshake, ProviderToHost, Receipt, Revoke, SessionLease,
+    PayloadType, ProviderHandshake, ProviderToHost, Receipt, Revoke, SessionLease, SyncFrame,
+    SyncReply, SyncToExtension, SyncToHost,
 };
 use latch_seam::validate::Target;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// Every key label fixtures use. Seeds are derived, never stored.
-pub const KEY_LABELS: [&str; 6] = [
+pub const KEY_LABELS: [&str; 8] = [
     "provider",
     "other-provider",
     "session",
     "other-session",
     "host",
     "other-host",
+    "device",
+    "other-device",
 ];
 
 /// The receiver's clock in every fixture with a context.
@@ -282,6 +289,20 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
                 lease::check_refusal(&request, st, ctx.get("refusal"));
             }
         }
+        Target::SyncToHost => {
+            if let SyncToHost::Frame { frame } = from(&value) {
+                sync::run_frame(&frame, ctx, &trusted, now_ms)?;
+            }
+        }
+        Target::SiteRecipe => latch_seam::meaning::check_recipe(&from(&value))?,
+        Target::JarContents => {
+            latch_seam::meaning::check_jar_contents(&from(&value), &from(&ctx["recipe"]))?
+        }
+        Target::SyncToExtension => {
+            if let SyncToExtension::Reply { reply } = from(&value) {
+                sync::run_reply(&reply, ctx, &trusted)?;
+            }
+        }
         Target::LeaseReply => {
             let reply: LeaseReply = from(&value);
             let offered: Vec<Capability> = from(&ctx["offered"]);
@@ -346,6 +367,16 @@ fn run_envelope(
         }
         PayloadType::SessionLease => {
             open_as::<SessionLease>(envelope, trusted, want, Target::SessionLease).map(|_| ())
+        }
+        PayloadType::Sync => {
+            open_as::<SyncFrame>(envelope, trusted, want, Target::SyncFrame).map(|_| ())
+        }
+        PayloadType::SyncReply => {
+            open_as::<SyncReply>(envelope, trusted, want, Target::SyncReply).map(|_| ())
+        }
+        PayloadType::Member => {
+            open_as::<latch_seam::types::Member>(envelope, trusted, want, Target::Member)
+                .map(|_| ())
         }
         PayloadType::DispatchAck => {
             let ack: DispatchAck = open_as(envelope, trusted, want, Target::DispatchAck)?;
@@ -496,6 +527,7 @@ fn run_provider_to_host(
                 .collect();
             check_receipt_ack(&operation_id, *seq, &pending)
         }
+        ProviderToHost::Member { member } => sync::run_member(&member, ctx, trusted),
         _ => Ok(()),
     }
 }
@@ -674,7 +706,7 @@ fn run_pairing(
     }
 }
 
-fn from<T: serde::de::DeserializeOwned>(value: &Value) -> T {
+pub fn from<T: serde::de::DeserializeOwned>(value: &Value) -> T {
     serde_json::from_value(value.clone()).expect("context field")
 }
 
@@ -702,5 +734,12 @@ fn round_trip(target: Target, value: &Value) {
         Target::Pairing => check::<Pairing>(value),
         Target::LeaseRequest => check::<LeaseRequest>(value),
         Target::LeaseReply => check::<LeaseReply>(value),
+        Target::SyncToHost => check::<SyncToHost>(value),
+        Target::SyncToExtension => check::<SyncToExtension>(value),
+        Target::SyncFrame => check::<SyncFrame>(value),
+        Target::SyncReply => check::<SyncReply>(value),
+        Target::Member => check::<latch_seam::types::Member>(value),
+        Target::SiteRecipe => check::<latch_seam::types::SiteRecipe>(value),
+        Target::JarContents => check::<latch_seam::types::JarContents>(value),
     }
 }
