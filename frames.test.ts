@@ -88,13 +88,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/carriers': `${report}<div style="height:2000px"></div><select aria-label=Carrier onchange="say('chose '+selectedIndex)"><option>Standard<option disabled id=first>Express<option>Express</select><script>onscroll=()=>first.disabled=false</script>`,
       // One is replaced as it is reached, one drops the choice once made.
       '/swaps': `<title>Top</title><iframe ${style} src="${other}/swap"></iframe>`,
-      '/swap': `<select aria-label=Drops onchange="options[1].remove()"><option>Standard<option>Express</select><select aria-label=Sold oninput="options[1].remove()" onchange="document.title='sent'"><option>Standard<option>Express</select><select aria-label=Clears onchange="selectedIndex=-1"><option>Standard<option id="-1">Express</select><select aria-label=Turns onchange="options[1].disabled=false;options[2].disabled=true;selectedIndex=1"><option>Standard<option disabled>Express<option>Express</select><div style="height:2000px"></div><select id=s aria-label=Swaps><option>Standard<option>Express</select><script>onscroll=()=>{onscroll=null;s.replaceWith(s.cloneNode(true))}</script>`,
+      '/swap': `<select aria-label=Drops onchange="options[1].remove()"><option>Standard<option>Express</select><select aria-label=Sold oninput="options[1].remove()" onchange="document.title='sent'"><option>Standard<option>Express</select><select aria-label=Full oninput="options[1].disabled=true" onchange="document.title='sent'"><option>Standard<option>Express</select><select aria-label=Clears onchange="selectedIndex=-1"><option>Standard<option id="-1">Express</select><select aria-label=Turns onchange="options[1].disabled=false;options[2].disabled=true;selectedIndex=1"><option>Standard<option disabled>Express<option>Express</select><div style="height:2000px"></div><select id=s aria-label=Swaps><option>Standard<option>Express</select><script>onscroll=()=>{onscroll=null;s.replaceWith(s.cloneNode(true))}</script>`,
       '/locks': `<title>Top</title><iframe ${style} src="${other}/lock"></iframe>`,
       '/lock': `<input aria-label=Date value=Before onfocus="this.readOnly=true">`,
       '/redraws': `<title>Top</title><iframe ${style} src="${other}/redraw"></iframe>`,
       '/redraw': `<input id=passed aria-label=Code value=Before oninput="const i=cloneNode();i.oninput=null;i.value='Before';this.replaceWith(i)">`,
       // The page's handler takes the field out of the frame.
       '/departs': `<title>Top</title><iframe ${style} srcdoc="<input aria-label=Code oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><select aria-label=Size oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><option>S<option>M</select>"></iframe>`,
+      '/cart': `<title>Top</title><iframe ${style} srcdoc="<title>cart</title><input aria-label=Amount value=1 oninput='value=String()' onchange='document.title=String(1)'><input aria-label=Phone oninput='value=value.trim()' onchange='document.title=String(2)'>"></iframe>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -391,7 +392,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     )
     await wait(200)
     assert.ok(!said.includes('chose 1'), said.join())
-    for (const name of ['Drops', 'Sold', 'Clears', 'Turns', 'Swaps']) {
+    for (const name of ['Drops', 'Sold', 'Full', 'Clears', 'Turns', 'Swaps']) {
       await open('/swaps')
       await on('select', `combobox "${name}"`, { text: 'Express' }).then(
         // Scroll events can come after the choice; then it must have held.
@@ -417,6 +418,15 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       /Outcome uncertain/,
     )
     await see(/textbox "Code" "Before"/)
+    // Nor one it clears, which is not sent on. One it reformats is.
+    await open('/cart')
+    for (const [name, title] of [['Amount', 'cart'], ['Phone', '2']]) {
+      await assert.rejects(
+        on('fill', `textbox "${name}"`, { text: ' 12 ' }),
+        /Outcome uncertain/,
+      )
+      await see(new RegExp(`RootWebArea "${title}"`))
+    }
     for (const [op, what, text] of [['fill', 'textbox "Code"', 'After'], ['select', 'combobox "Size"', 'M']]) {
       await open('/departs')
       await assert.rejects(on(op, what, { text }), /Outcome uncertain/)

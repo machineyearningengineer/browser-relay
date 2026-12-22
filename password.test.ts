@@ -78,6 +78,8 @@ function site() {
     if (req.url === '/component')
       return html(`<div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<form><input type=password aria-label=Password><input type=password aria-label=Confirm></form>'</script>`)
     if (req.url === '/verify') verified.push(req.url)
+    if (req.url === '/reset')
+      return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm autocomplete="section-a new-password"><input type=password aria-label=Code autocomplete=one-time-code oninput="fetch('/verify')"><input type=password aria-label=Pin oninput="fetch('/verify')"></form>`)
     // The second moves to another form when it is filled.
     if (req.url === '/wizard')
       return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm oninput="other.append(this)"></form><form id=other onchange="fetch('/verify')"></form>`)
@@ -517,6 +519,15 @@ test(
       new: true,
     })
     assert.equal(r.state().password.filled, 1)
+    assert.deepEqual(web.verified, [])
+    await tool('open_url', { url: origin + '/reset' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: 'reset@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 2)
     assert.deepEqual(web.verified, [])
     await tool('open_url', { url: origin + '/wizard' })
     await tool('inspect_page')

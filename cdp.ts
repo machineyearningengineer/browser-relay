@@ -976,10 +976,16 @@ async function password(
     // Only fields of the same form. Without a form nothing says which fields
     // belong together.
     const form=this.form
-    if(confirm&&form)for(const f of this.getRootNode().querySelectorAll('input'))
-      if(f!==this&&f.form===form&&!f.value&&usable(f))fields.push(f)
+    // One of them, the next: it confirms the first. A field marked for anything
+    // else, such as a one-time code, is not it.
+    const plain=f=>/^(|on|off|(.* )?new-password( webauthn)?)$/i.test((f.getAttribute('autocomplete')||'').trim())
+    if(confirm&&form){
+      const others=[...this.getRootNode().querySelectorAll('input')].filter(f=>f!==this&&f.form===form&&!f.value&&plain(f)&&usable(f))
+      const next=others.find(f=>this.compareDocumentPosition(f)&4)||others[0]
+      if(next)fields.push(next)
+    }
     const done=[]
-    const fits=f=>usable(f)&&(f===this||this.form===form&&f.form===form)
+    const fits=f=>usable(f)&&(f===this||this.form===form&&f.form===form&&plain(f))
     const ready=f=>fits(f)&&(f===this||!f.value)
     const holds=f=>fits(f)&&f.value===value
     for(const f of fields){
@@ -1472,7 +1478,7 @@ async function fillField(
      if(matches.length!==1||match!==globalThis[Symbol.for('picked')])return false
      this.selectedIndex=match.index
      // The page may move or replace the field, or change the choices, in answer.
-     const holds=()=>this.isConnected&&this.ownerDocument===document&&this.options.item(this.selectedIndex)===match&&match.label===label
+     const holds=()=>this.isConnected&&this.ownerDocument===document&&this.options.item(this.selectedIndex)===match&&match.label===label&&!match.matches(':disabled')&&!this.matches(':disabled')
      this.dispatchEvent(new Event('input',{bubbles:true}))
      if(!holds())return false
      this.dispatchEvent(new Event('change',{bubbles:true}))
@@ -1489,7 +1495,8 @@ async function fillField(
      const here=()=>this.isConnected&&this.ownerDocument===document
      this.dispatchEvent(new Event('input',{bubbles:true,composed:true}))
      // The page may move it or put another field in its place.
-     if(!here())return false
+     // One it cleared is not sent on. One it only reformats is.
+     if(!here()||(value&&!this.value))return false
      this.dispatchEvent(new Event('change',{bubbles:true}))
      return here()&&this.value===value
    }`,
