@@ -12,10 +12,10 @@ import {
   readFileSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
-import { agentName, client, mcp } from './client.js'
+import { agentName, client, mcp, run } from './client.js'
 import { viewer } from './view.js'
 import { serve, executable } from './relay.js'
-import { checkName, checkNewSession } from './layout.js'
+import { checkName, checkNewSession, leaseSocket } from './layout.js'
 import { doctor, down, localHost, up } from './up.js'
 
 process.umask(0o077)
@@ -63,21 +63,46 @@ async function showPair(dir: string, given?: string) {
   )
 }
 
+// Every caller waits for the same cleanup, however many signals arrive.
+let stopped: Promise<void> | undefined
 function stop() {
-  if (stopping) return
   stopping = true
-  return (async () => {
+  return (stopped ??= (async () => {
     for (const task of clean.reverse()) await task()
-  })()
+  })())
 }
 let stopping = false
-/**
- * The Luau runner's environment: empty, except the agent it speaks for, so a
- * standalone workflow is attributed like its adapter's calls.
- */
-function runnerEnv(): Record<string, string> {
-  const agent = agentName()
-  return agent ? { BROWSER_RELAY_AGENT: agent } : {}
+// Luau source from stdin: at most 64 KiB of UTF-8, read until `signal`.
+async function readSource(signal: AbortSignal) {
+  const chunks: Buffer[] = []
+  let size = 0
+  const aborted = new Promise<never>((_, reject) => {
+    if (signal.aborted) reject(signal.reason)
+    signal.addEventListener('abort', () => reject(signal.reason), {
+      once: true,
+    })
+  })
+  aborted.catch(() => {})
+  const input = process.stdin.iterator({ destroyOnReturn: true })
+  try {
+    for (;;) {
+      const next = await Promise.race([input.next(), aborted])
+      if (next.done) break
+      chunks.push(next.value)
+      size += next.value.length
+      if (size > 65536) throw Error('Workflow exceeds 64 KiB')
+    }
+  } finally {
+    // Read in full, or given up on: a pending read would keep the process.
+    process.stdin.destroy()
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(
+      Buffer.concat(chunks),
+    )
+  } catch {
+    throw Error('Workflow source is not valid UTF-8')
+  }
 }
 async function main() {
   if (v.version && !cmd && process.argv.length === 3) {
@@ -436,27 +461,54 @@ async function main() {
     if (v['no-open']) console.log(ui.file)
     else await ui.open()
   }
-  if (cmd === 'luau' && network) {
-    const child = spawn(executable('browser-relay-luau'), [path], {
-      stdio: 'inherit',
-      env: runnerEnv(),
-    })
-    clean.push(() => {
-      if (child.exitCode === null) child.kill()
-    })
-    process.exitCode = await new Promise((resolve, reject) => {
-      child.once('error', reject)
-      child.once('exit', (code) => resolve(code ?? 1))
-    })
-    return stop()
-  }
+  // A workflow runs through this process's connection, which holds the
+  // agent's lease (handshake.ts): the runner never reaches the agent socket.
   if (cmd === 'luau' && !v.ssh) {
-    const program = executable('browser-relay-luau')
-    const env = runnerEnv()
-    if (process.execve) process.execve(program, [program, path], env)
-    const result = spawnSync(program, [path], { stdio: 'inherit', env })
-    process.exitCode = result.status ?? 1
-    return
+    // Interrupted at any point, the command fails; a run stops its runner
+    // and cleans up first.
+    const interrupt = new AbortController()
+    let finished = false
+    let running: Promise<string> | undefined
+    let c: Awaited<ReturnType<typeof client>> | undefined
+    clean.push(async () => {
+      if (!finished) {
+        process.exitCode = 1
+        interrupt.abort()
+        process.stdin.destroy()
+        await running?.catch(() => {})
+      }
+      c?.close()
+    })
+    // The runner's watchdog starts with the run. Reading the source,
+    // connecting and the handshake get the bound it gave them, and only
+    // they do: the connection outlives it.
+    const late = () => Error('Workflow timed out. Inspect before continuing.')
+    const startup = new AbortController()
+    const timer = setTimeout(() => startup.abort(), 10000)
+    const stopped = AbortSignal.any([startup.signal, interrupt.signal])
+    let source: string
+    try {
+      source = await readSource(stopped)
+      c = await client(path, undefined, stopped)
+    } catch (e) {
+      throw startup.signal.aborted
+        ? late()
+        : interrupt.signal.aborted
+          ? Error('Workflow interrupted before it started.')
+          : e
+    } finally {
+      clearTimeout(timer)
+    }
+    running = run(
+      c.call,
+      executable('browser-relay-luau'),
+      source,
+      interrupt.signal,
+    )
+    const result = await running
+    finished = true
+    console.log(JSON.stringify({ result }))
+    return stop()
   }
   if (v.ssh) {
     const tmp = mkdtempSync(
@@ -531,6 +583,15 @@ async function main() {
     const forward = reverse
       ? ['-R', remote + ':' + path]
       : ['-L', path + ':' + remote]
+    // An agent asks the browser host for its lease beside the agent socket
+    // (handshake.ts). Over -L the caller already logs in as the browser
+    // host's user; a reverse route would let the far machine name any agent,
+    // so duplex carries no lease socket yet.
+    if (role === 'agent' && !reverse)
+      forward.push(
+        '-L',
+        leaseSocket(path) + ':' + join(setup.stdout, 'lease.sock'),
+      )
     const tunnel = spawn('ssh', [...opts, '-M', '-NT', ...forward, v.ssh], {
       stdio: ['ignore', 'ignore', 'inherit'],
     })

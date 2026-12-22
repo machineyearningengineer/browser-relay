@@ -77,6 +77,8 @@ function line(stream: Duplex, max: number, ms: number) {
       () => done(Error('The lease channel did not answer')),
       ms,
     )
+    // Waiting alone never keeps a process whose callers have given up.
+    timer.unref()
     stream.on('data', data)
     stream.once('end', end)
     stream.once('error', done)
@@ -158,6 +160,7 @@ export async function leaseFromSocket(
   version: string,
 ) {
   const socket = connect(path)
+  socket.unref()
   try {
     await new Promise<void>((resolve, reject) => {
       socket.once('connect', resolve)
