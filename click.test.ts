@@ -52,6 +52,8 @@ const page =
   // What changes is beside the button, inside the same component.
   '<x-o></x-o><script>document.querySelector("x-o").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"this.nextSibling.textContent=\'Accepted\'\\">Send</button><b></b>"</script>' +
   '<x-p><button onclick="document.querySelector(\'x-p\').shadowRoot.querySelector(\'b\').textContent=\'Accepted\'">Post</button></x-p><script>document.querySelector("x-p").attachShadow({mode:"open"}).innerHTML="<slot></slot><b></b>"</script>' +
+  // Fields named like the steps from a node to what holds it.
+  '<form><button type=button onclick="document.title=\'form\'">Form</button><select name=assignedSlot></select><input name=parentElement></form>' +
   // An icon that is a component of its own is part of its button.
   '<button onclick="document.title=\'icon\'"><x-i aria-label=Icon style="display:block;width:40px;height:20px"></x-i></button><script>document.querySelector("x-i").attachShadow({mode:"open"}).innerHTML="<svg width=40 height=20></svg>"</script>' +
   // In the viewport, but scrolled out of the list that holds it.
@@ -122,6 +124,8 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
     assert.equal((await click(name)).effect, undefined)
   await click('Lazy')
   assert.equal(await title(), 'lazy')
+  await click('Form')
+  assert.equal(await title(), 'form')
   await click('Icon')
   assert.equal(await title(), 'icon')
   await click('Listed')

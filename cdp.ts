@@ -442,11 +442,12 @@ async function frames(top: Send, session: string) {
   return { all: [...found.values()], whole }
 }
 // The accessibility nodes of the page, then of each frame it shows.
-async function* trees(send: Send) {
+async function* trees(send: Send, missed = { any: false }) {
   type Nodes = Protocol.Accessibility.AXNode[]
   type Read = { frame: Frame; nodes: Nodes; inside: Promise<Read>[] }
   const start = Date.now()
-  const { all } = await frames(send, id)
+  const { all, whole } = await frames(send, id)
+  missed.any = !whole
   // Shared with the search for frames, so hangs in both do not add up.
   const patience = Math.max(1500, start + 3000 - Date.now())
   // One read at a time in each process, all processes side by side and each
@@ -454,12 +455,14 @@ async function* trees(send: Send) {
   // process is not asked again.
   const turns = new Map<Send, Promise<unknown>>()
   const stuck = new Set<Send>()
-  // Counted from the page's own answer, which is never cut short.
+  // Counted from the page's own answer, which is never cut short. Frames that are
+  // slow but do answer get longer than one that does not.
   let end = Infinity
   let done = false
   function read(frame: Frame): Promise<Read> {
     const answer = (turns.get(frame.send) ?? Promise.resolve()).then(
       async (): Promise<Nodes> => {
+        if (stuck.has(frame.send)) missed.any = true
         if (done || stuck.has(frame.send)) return []
         const asked = frame
           .send('Accessibility.getFullAXTree', { frameId: frame.id })
@@ -467,12 +470,15 @@ async function* trees(send: Send) {
         // Only the page itself is worth failing for.
         if (!frame.owner) {
           const nodes = await asked
-          end = Date.now() + patience
+          end = Date.now() + 8000
           return nodes
         }
         return within(Math.min(patience, end - Date.now()), asked).catch(
           (e: Error) => {
-            if (e.message === LATE) stuck.add(frame.send)
+            if (e.message === LATE) {
+              stuck.add(frame.send)
+              missed.any = true
+            }
             return []
           },
         )
@@ -531,7 +537,8 @@ async function inspect(send: Send, offset = 0) {
   refs.clear()
   let tree = ''
   let line = 0
-  for await (const { frame, nodes } of trees(send)) {
+  const missed = { any: false }
+  for await (const { frame, nodes } of trees(send, missed)) {
     const names = new Map<string, string>()
     for (const n of nodes) {
       const outer = names.get(n.parentId ?? '')
@@ -602,8 +609,10 @@ async function inspect(send: Send, offset = 0) {
   // Say when the tree was cut. A later offset, counted in lines, reads the rest.
   const truncated = tree.length >= 30000
   // Cut between lines: half of @e123 is a different element.
-  if (tree.length > 30000)
-    tree = tree.slice(0, tree.lastIndexOf('\n', 29999) + 1 || 30000)
+  if (truncated)
+    tree = tree.length > 30000 ? tree.slice(0, tree.lastIndexOf('\n', 29999) + 1 || 30000) : tree
+  else if (missed.any)
+    tree += 'Note: an iframe did not answer in time and is left out. Inspect again to retry.\n'
   return { tree, tabs: list(), truncated, offset }
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
@@ -686,10 +695,18 @@ async function point(send: Send, x: number, y: number) {
 }
 // The element whose shadow tree holds a node. Not asked of a document, where a
 // form named host would answer.
-const HOST = `const hostOf = (n) => {
+// Read past a form, whose fields can take over these names.
+const HOST = `const native = (from, name) => {
+  const { get } = Object.getOwnPropertyDescriptor(from.prototype, name)
+  return (n) => get.call(n)
+}
+const parentOf = native(Node, 'parentElement'), slotOf = native(Element, 'assignedSlot')
+const hostOf = (n) => {
   const root = n.getRootNode()
-  return root === n.ownerDocument ? null : root.host
-}`
+  return root.nodeType === 11 && root.host || null
+}
+// What this is drawn inside.
+const up = (n) => slotOf(n) || parentOf(n) || hostOf(n)`
 // Things that act by themselves when clicked.
 const ROLES =
   'button link checkbox radio switch option tab menuitem menuitemcheckbox menuitemradio combobox slider spinbutton treeitem'
@@ -720,7 +737,7 @@ const HIT = `function (px, py, w, h0) {
   // A control between the point and the target would take the click.
   // Goes by what is drawn inside what, so slotted text is inside its slot.
   const free = (at, top, x, y) => {
-    for (let e = at; e && e !== top; e = e.assignedSlot || e.parentElement || hostOf(e))
+    for (let e = at; e && e !== top; e = up(e))
       if (acts(e) || !deep(e, x, y)) return false
     return true
   }
@@ -756,7 +773,7 @@ const HIT = `function (px, py, w, h0) {
   if (p) return [...p, innerWidth, innerHeight]
   const [x, y] = points[0]
   if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return 'away'
-  for (let e = this; e; e = e.parentElement || hostOf(e)) {
+  for (let e = this; e; e = parentOf(e) || hostOf(e)) {
     const b = e.getBoundingClientRect(), c = getComputedStyle(e)
     if (e !== this && e !== document.body && e !== document.documentElement &&
       (c.overflowX !== 'visible' || c.overflowY !== 'visible') &&
@@ -1119,7 +1136,7 @@ const WATCH = `function () {
   s.m = new MutationObserver((r) => { s.n += r.length })
   const all = { subtree: true, childList: true, attributes: true, characterData: true }
   // A component shows its state inside its own root, and may be in another's.
-  for (let n = this; n; n = n.assignedSlot || n.parentElement || hostOf(n)) s.m.observe(n.getRootNode(), all)
+  for (let n = this; n; n = up(n)) s.m.observe(n.getRootNode(), all)
   if (this.shadowRoot) s.m.observe(this.shadowRoot, all)
   return s
 }`
@@ -1221,8 +1238,8 @@ const SEALED =
 type Root = { id: number; closed: boolean }
 // Page script cannot see into a closed shadow root, so a control there would take
 // the click unnoticed. Its own reference is the way to it.
-async function refuseSealed(send: Send, backendNodeId: number) {
-  for (let roots: Root[] = [{ id: backendNodeId, closed: false }]; roots.length; )
+async function refuseSealed(send: Send, roots: Root[]) {
+  while (roots.length)
     roots = (await batches(roots, (root) => scan(send, root))).flat()
 }
 // Refuses a control in this closed root. Returns the roots inside, each read by
@@ -1255,9 +1272,8 @@ async function scan(send: Send, { id, closed }: Root) {
   }
   return roots
 }
-// Text slotted into a closed root may sit inside a control there, and no script
-// can tell. So a component around it must not hold any.
-async function refuseSlotted(send: Send, backendNodeId: number) {
+// The closed shadow roots of a node and of everything it is drawn inside.
+async function closedAround(send: Send, backendNodeId: number) {
   const objectGroup = 'around'
   try {
     const { object } = await resolve(send, backendNodeId, objectGroup)
@@ -1267,25 +1283,26 @@ async function refuseSlotted(send: Send, backendNodeId: number) {
       functionDeclaration: `function(){
       ${HOST}
       const out=[]
-      for(let e=this.parentElement||hostOf(this);e;e=e.assignedSlot||e.parentElement||hostOf(e))if(!e.shadowRoot)out.push(e)
+      for(let e=this;e;e=up(e))if(!e.shadowRoot)out.push(e)
       return out}`,
     })
     const { result: around } = await send('Runtime.getProperties', {
       objectId: list.objectId!,
       ownProperties: true,
     })
-    await batches(
+    const roots = await batches(
       around.filter((p) => p.value?.subtype === 'node'),
       async (p) => {
         const { node } = await send('DOM.describeNode', {
           objectId: p.value!.objectId,
           depth: 0,
         })
-        for (const root of node.shadowRoots ?? [])
-          if (root.shadowRootType === 'closed')
-            await scan(send, { id: root.backendNodeId, closed: true })
+        return (node.shadowRoots ?? [])
+          .filter((root) => root.shadowRootType === 'closed')
+          .map((root) => ({ id: root.backendNodeId, closed: true }))
       },
     )
+    return roots.flat()
   } finally {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
@@ -1295,7 +1312,7 @@ async function refuseSlotted(send: Send, backendNodeId: number) {
 async function locate(send: Send, backendNodeId: number, frame: Frame) {
   let at = found(await onNode(send, backendNodeId, HIT))
   const own = { x: at[0], y: at[1] }
-  await refuseSealed(send, backendNodeId)
+  await refuseSealed(send, [{ id: backendNodeId, closed: false }])
   // Its place counts only from the frame it was listed in.
   if ((await documentOf(send, backendNodeId)) !== frame.doc)
     throw new Refused('Inspect again')
@@ -1356,7 +1373,9 @@ async function place(send: Send, backendNodeId: number) {
   )
   if (hit === false) throw new Refused('Inspect again')
   const [x, y] = found(hit)
-  await before(refuseSealed(send, backendNodeId), 'Could not check what is under it')
+  await before(
+    refuseSealed(send, [{ id: backendNodeId, closed: false }]),
+    'Could not check what is under it')
   return { x, y, own: { x, y } }
 }
 // Click the centre of a node, refusing before input if something else covers it.
@@ -1445,7 +1464,7 @@ const clickToEdit = (send: Send, backendNodeId: number) =>
     `function(){
     if(!this.isConnected||this.getAttribute('aria-disabled')==='true'||!this.getClientRects().length)return false
     ${HOST}
-    for(let e=this;e;e=e.assignedSlot||e.parentElement||hostOf(e))
+    for(let e=this;e;e=up(e))
       if(e.matches(${JSON.stringify('button,a,select,label,summary,' + ROLES)}))return false
     const role=this.getAttribute('role')
     return role==='textbox'||(!role&&['DIV','SPAN','TD'].includes(this.tagName))
@@ -1569,9 +1588,20 @@ async function focusedField(send: Send, backendNodeId: number) {
   const release = () => {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
-  // Spaces, case and number formatting can differ between a cell and its editor.
-  const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff,$€£¥%]/g,'').toLowerCase()
-      const short=(s)=>/^-?\\d+\\.\\d+$/.test(s)?s.replace(/\\.?0+$/,''):s`
+  // Spacing, case and number formatting can differ between a cell and its editor.
+  // Two different numbers never pass for one.
+  const plain = `const plain=(s)=>s.replace(/[\\u200b\\ufeff]/g,'').replace(/\\s+/g,' ').trim().toLowerCase()
+      const number=(s)=>{
+        const m=/^(-?)([$€£¥]?) ?(-?)(\\d{1,3}(?:[ ,]\\d{3})+|\\d+)(\\.\\d+)?(?: ?([$€£¥%]))?$/.exec(s)
+        return m&&{digits:m[1]+m[3]+m[4].replace(/[ ,]/g,'')+(m[5]||'').replace(/\\.?0+$/,''),unit:m[2]+(m[6]||'')}
+      }
+      const alike=(a,b)=>{
+        if(a===b)return true
+        const x=number(a),y=number(b)
+        return !!x&&!!y&&x.digits===y.digits&&(x.unit===y.unit||!x.unit||!y.unit)
+      }
+      // Text the editor holds but does not show would be lost too.
+      const whole=(e)=>e.textContent.replace(/[\\s\\u200b\\ufeff]/g,'').toLowerCase()===e.innerText.replace(/[\\s\\u200b\\ufeff]/g,'').toLowerCase()`
   const setUp = async () => {
     const { object } = await resolve(send, backendNodeId, objectGroup)
     return send('Runtime.callFunctionOn', {
@@ -1580,8 +1610,10 @@ async function focusedField(send: Send, backendNodeId: number) {
       functionDeclaration: `function(){
       ${plain}
       const d=this.ownerDocument,r=this.getBoundingClientRect(),old=new Set()
-      const add=root=>{for(const e of root.querySelectorAll('*')){old.add(e);if(e.shadowRoot)add(e.shadowRoot);if(/^I?FRAME$/.test(e.tagName)&&e.contentDocument)add(e.contentDocument)}}
+      const add=root=>{if(old.has(root))return;old.add(root);for(const e of root.querySelectorAll('*')){old.add(e);if(e.shadowRoot)add(e.shadowRoot);if(/^(I?FRAME|OBJECT)$/.test(e.tagName)&&e.contentDocument)add(e.contentDocument)}}
       add(d)
+      // And the documents around this one, as far as they share its origin.
+      for(let w=d.defaultView;w&&w!==w.parent;){w=w.parent;try{add(w.document)}catch{}}
       return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.innerText),old}}`,
     })
   }
@@ -1599,8 +1631,9 @@ async function focusedField(send: Send, backendNodeId: number) {
       ${plain}
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
       if(a!==c&&(this.old.has(a)||a.contains(c)))return null
-      const held=plain(a.isContentEditable?a.textContent:a.value)
-      if(held&&short(held)!==short(this.text))return null
+      const held=plain(a.isContentEditable?a.innerText:a.value)
+      if(a.isContentEditable&&!whole(a))return null
+      if(held&&!alike(held,this.text))return null
       if(a.isContentEditable&&a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
       if(a===c)return a
       if(c.isConnected&&c.getClientRects().length){
@@ -1758,7 +1791,11 @@ async function operate(a: DriverAction, human: boolean) {
         return fillEditor(own, backendNodeId, a.text, !!frame)
       if (!(await before(clickToEdit(own, backendNodeId))))
         throw new Refused('Expected a text field')
-      await before(refuseSlotted(own, backendNodeId))
+      // Text slotted into a closed root may sit inside a control there, and no
+      // script can tell. So a component around it must not hold any.
+      await before(
+        closedAround(own, backendNodeId).then((r) => refuseSealed(own, r)),
+      )
       // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
       // After the click, input has reached the page: any failure is uncertain.
       const editor = await before(focusedField(own, backendNodeId))
@@ -1787,7 +1824,11 @@ async function operate(a: DriverAction, human: boolean) {
     return fillField(own, backendNodeId, a)
     return
   }
-  const changed = await watch(own, backendNodeId, frame)
+  // A change inside a closed root goes unseen, so none can be ruled out there.
+  const sealed = await closedAround(own, backendNodeId).catch(() => [])
+  const changed = sealed.length
+    ? undefined
+    : await watch(own, backendNodeId, frame)
   try {
     await click(own, backendNodeId, send, frame)
   } catch (e) {

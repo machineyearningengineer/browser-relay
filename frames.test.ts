@@ -93,6 +93,11 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       // The same from a frame, and an editor that opens on another number.
       '/mover': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=f.contentDocument.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div><iframe id=f srcdoc="<input aria-label=Filter value=March>"></iframe>`,
       '/ids': `<title>Top</title><div role=textbox aria-label=Grid style="width:200px;height:24px" onclick="const i=document.createElement('input');i.value='9007199254740993';this.replaceChildren(i);i.focus()">9007199254740992</div>`,
+      '/decimals': `<title>Top</title><div role=textbox aria-label=Grid style="width:200px;height:24px" onclick="const i=document.createElement('input');i.value='12,5';this.replaceChildren(i);i.focus()">1,25</div>`,
+      // The cell is in a frame, and the filter in the page around it.
+      '/lifts': `<title>Top</title><input aria-label=Filter value=March><iframe src="/lifted"></iframe>`,
+      '/lifted': `<div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=parent.document.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div>`,
+      '/doubled': `<title>Top</title><div id=h><div role=textbox aria-label=Grid>Renew</div></div><script>const r=h.attachShadow({mode:'closed'});r.innerHTML='<div><slot></slot></div>';r.firstChild.attachShadow({mode:'open'}).innerHTML='<button onclick="document.title=\\'Secret\\'"><slot></slot></button>'</script>`,
       '/sealed': `<title>Top</title><div id=h><div role=textbox aria-label=Grid>Renew</div></div><script>h.attachShadow({mode:'closed'}).innerHTML='<button onclick="document.title=\\'Secret\\'"><slot></slot></button>'</script>`,
       '/caption': `<title>Top</title><div role=MenuItemCheckbox onclick="document.title='Secret'"><div role=textbox aria-label=Grid>Renew</div></div>`,
       // The cell shrinks, with a search field right below it.
@@ -316,7 +321,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor a neighbour of a cell that opens an editor', async () => {
-    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes', '/drafts', '/drafts?hidden', '/picker', '/mover', '/ids']) {
+    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes', '/drafts', '/drafts?hidden', '/picker', '/mover', '/ids', '/decimals', '/lifts']) {
       await open(path)
       await assert.rejects(
         on('fill', 'textbox "Grid"', { text: 'Secret' }),
@@ -326,7 +331,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       assert.doesNotMatch(tree!, /Secret/)
       if (/notes|drafts/.test(path)) assert.match(tree!, /long draft/)
     }
-    for (const path of ['/caption', '/sealed']) {
+    for (const path of ['/caption', '/sealed', '/doubled']) {
       await open(path)
       await assert.rejects(
         on('fill', 'textbox "Grid"', { text: 'Secret' }),
@@ -451,6 +456,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       assert.match(s.tree!, /button "Healthy"/)
     }
     assert.ok(s)
+    assert.match(s.tree!, /Note: an iframe did not answer[^\n]*\n$/)
     await a.act(s, 'click', { selector: ref(s.tree!, 'button "Page"') })
     await heard('Top:top')
   })
