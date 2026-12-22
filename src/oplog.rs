@@ -60,24 +60,44 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Every line of the log. A final line cut short by a crash is dropped; any
-/// other unreadable line fails, so a damaged log is never silently trusted.
-fn read(path: &Path) -> Result<Vec<V>> {
+/// The states of latch docs/SEAM.md's Action lifecycle that Relay records.
+const STATES: [&str; 10] = [
+    "admitted",
+    "described",
+    "decided",
+    "awaiting",
+    "ready",
+    "reserved",
+    "dispatching",
+    "done",
+    "unknown",
+    "refused",
+];
+
+/// Every line of the log, and the length of its complete lines. A final line
+/// without its newline was never synced, so it is not part of the log; any
+/// other unreadable line, or an unknown state, fails, so a damaged log is
+/// never silently trusted.
+fn read(path: &Path) -> Result<(Vec<V>, u64)> {
     let raw = match fs::read(path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], 0)),
         Err(e) => return Err(e.into()),
     };
-    let complete = raw.ends_with(b"\n");
-    let parts: Vec<&[u8]> = raw
+    let whole = raw.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let parts: Vec<&[u8]> = raw[..whole]
         .split(|&b| b == b'\n')
         .filter(|l| !l.is_empty())
         .collect();
     let mut out = vec![];
     for (i, line) in parts.iter().enumerate() {
         match serde_json::from_slice::<V>(line) {
-            Ok(v) if v["operation_id"].is_string() && v["state"].is_string() => out.push(v),
-            _ if i + 1 == parts.len() && !complete => {}
+            Ok(v)
+                if v["operation_id"].is_string()
+                    && v["state"].as_str().is_some_and(|s| STATES.contains(&s)) =>
+            {
+                out.push(v)
+            }
             _ => bail!(
                 "The operation log {} is damaged at line {}",
                 path.display(),
@@ -85,7 +105,7 @@ fn read(path: &Path) -> Result<Vec<V>> {
             ),
         }
     }
-    Ok(out)
+    Ok((out, whole as u64))
 }
 
 /// The latest line of each operation, oldest operation first.
@@ -104,15 +124,20 @@ fn fold(lines: Vec<V>) -> VecDeque<V> {
 }
 
 impl Log {
-    /// Opens the session's log, finishing what a crash left open. Returns the
-    /// log and whether an operation was cut off in `dispatching`.
-    pub fn open(dir: &Path) -> Result<(Self, bool)> {
+    /// Opens the session's log, finishing what a crash left open. When an
+    /// operation was cut off in `dispatching` (or `reserved`), `review` runs
+    /// and must make the need for a person's review durable before the
+    /// outcome is written; the result says whether it ran.
+    pub fn open(dir: &Path, review: impl FnOnce() -> Result<()>) -> Result<(Self, bool)> {
         let path = dir.join(FILE);
-        let latest = fold(read(&path)?);
-        // Carry over the receipt of the record this log replaces.
+        let existed = path.exists();
+        let (lines, whole) = read(&path)?;
+        let latest = fold(lines);
+        // Carry over the record this log replaces. It exists only if an older
+        // version ran since this log was last written, so it is the newest.
         let legacy = dir.join(LEGACY);
         let mut carried = vec![];
-        if latest.is_empty() && legacy.exists() {
+        if legacy.exists() {
             let last: V = serde_json::from_slice(&fs::read(&legacy)?)?;
             let state = match last["state"].as_str() {
                 Some("pending") => Some("dispatching"),
@@ -126,32 +151,45 @@ impl Log {
             }
         }
         let mut cut = false;
-        for v in latest
+        // An operation whose latest line is carried over is finished there.
+        let finishing: Vec<V> = latest
             .iter()
             .chain(carried.iter())
+            .filter(|v| !finished(v["state"].as_str().unwrap_or("")))
             .cloned()
-            .collect::<Vec<_>>()
-        {
+            .collect();
+        for v in finishing {
             let state = v["state"].as_str().unwrap_or("");
-            if !finished(state) {
-                let outcome = if state == "dispatching" {
-                    "unknown"
-                } else {
-                    "refused"
-                };
-                cut |= state == "dispatching";
-                carried.push(
-                    json!({"operation_id":v["operation_id"],"ticket":v["ticket"],
-                    "state":outcome,"time":now()}),
-                );
-            }
+            let outcome = if matches!(state, "dispatching" | "reserved") {
+                "unknown"
+            } else {
+                "refused"
+            };
+            cut |= outcome == "unknown";
+            carried.push(
+                json!({"operation_id":v["operation_id"],"ticket":v["ticket"],
+                "state":outcome,"time":now()}),
+            );
+        }
+        if cut {
+            review()?;
         }
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(&path)?;
-        let lines = read(&path)?.len();
+        // A final line a crash cut short is removed before anything follows it.
+        if file.metadata()?.len() > whole {
+            file.set_len(whole)?;
+            file.sync_all()?;
+        }
+        // A new log's name must survive a crash before anything relies on it.
+        if !existed {
+            file.sync_all()?;
+            sync_dir(dir)?;
+        }
+        let lines = read(&path)?.0.len();
         let mut log = Self {
             path,
             file,
@@ -254,8 +292,9 @@ impl Log {
 /// adapter, which compare memory with disk.
 #[cfg(any(test, fuzzing))]
 pub fn receipt(dir: &Path) -> Result<V> {
-    Ok(match fold(read(&dir.join(FILE))?).back() {
-        Some(v) => json!({"ticket":v["ticket"],"state":legacy(v["state"].as_str().unwrap_or(""))}),
+    Ok(match fold(read(&dir.join(FILE))?.0).back() {
+        Some(v) => json!({"ticket":v["ticket"],"state":legacy(v["state"].as_str().unwrap_or("")),
+            "operation_id":v["operation_id"]}),
         None => V::Null,
     })
 }
@@ -268,18 +307,27 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         dir
     }
+    fn open(dir: &Path) -> Result<(Log, bool)> {
+        Log::open(dir, || Ok(()))
+    }
 
     #[test]
     fn a_restart_turns_dispatching_into_unknown_and_earlier_stages_into_refused() -> Result<()> {
         let dir = temp();
-        let (mut log, cut) = Log::open(&dir)?;
+        let (mut log, cut) = open(&dir)?;
         assert!(!cut);
         log.record("a", &json!("t1"), &["admitted", "dispatching", "done"])?;
         log.record("b", &json!("t2"), &["admitted"])?;
         log.record("c", &json!("t3"), &["admitted", "dispatching"])?;
         drop(log);
-        let (log, cut) = Log::open(&dir)?;
-        assert!(cut);
+        // The review is made durable before the outcome is written.
+        let (log, cut) = Log::open(&dir, || {
+            let (lines, _) = read(&dir.join(FILE))?;
+            assert!(lines.iter().all(|v| v["state"] != "unknown"));
+            fs::write(dir.join("reviewed"), [])?;
+            Ok(())
+        })?;
+        assert!(cut && dir.join("reviewed").exists());
         let states: Vec<_> = log
             .latest
             .iter()
@@ -291,40 +339,76 @@ mod tests {
             })
             .collect();
         assert_eq!(states, [("a", "done"), ("b", "refused"), ("c", "unknown")]);
-        assert_eq!(receipt(&dir)?, json!({"ticket":"t3","state":"unknown"}));
+        assert_eq!(receipt(&dir)?["state"], "unknown");
         // A second restart finds nothing left to finish.
         drop(log);
-        assert!(!Log::open(&dir)?.1);
+        assert!(!open(&dir)?.1);
         fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[test]
-    fn a_torn_last_line_is_dropped_and_a_damaged_log_refuses() -> Result<()> {
+    fn a_review_that_fails_leaves_the_operation_to_finish_next_time() -> Result<()> {
         let dir = temp();
-        let (mut log, _) = Log::open(&dir)?;
+        let (mut log, _) = open(&dir)?;
         log.record("a", &json!("t1"), &["admitted", "dispatching"])?;
         drop(log);
-        let mut f = fs::OpenOptions::new().append(true).open(dir.join(FILE))?;
-        f.write_all(br#"{"operation_id":"a","sta"#)?;
-        drop(f);
-        let (_, cut) = Log::open(&dir)?;
-        assert!(cut, "the torn outcome is not an outcome");
-        fs::write(dir.join(FILE), "not json\n{}\n")?;
-        assert!(Log::open(&dir).is_err());
+        assert!(Log::open(&dir, || anyhow::bail!("disk full")).is_err());
+        assert!(open(&dir)?.1, "still cut off, so still reviewed");
         fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[test]
-    fn the_old_record_is_carried_over_once() -> Result<()> {
+    fn a_torn_last_line_is_removed_and_a_damaged_log_refuses() -> Result<()> {
         let dir = temp();
-        fs::write(dir.join(LEGACY), r#"{"ticket":"t0","state":"pending"}"#)?;
-        let (log, cut) = Log::open(&dir)?;
+        let (mut log, _) = open(&dir)?;
+        log.record("a", &json!("t1"), &["admitted", "dispatching"])?;
+        drop(log);
+        for torn in [
+            &br#"{"operation_id":"a","sta"#[..],
+            br#"{"operation_id":"a","state":"done"}"#,
+        ] {
+            let mut f = fs::OpenOptions::new().append(true).open(dir.join(FILE))?;
+            f.write_all(torn)?;
+            drop(f);
+            let (mut log, _) = open(&dir)?;
+            log.record("b", &json!("t2"), &["admitted"])?;
+            drop(log);
+            // Every later restart still reads the log.
+            open(&dir)?;
+            open(&dir)?;
+        }
+        assert_eq!(receipt(&dir)?["state"], "refused");
+        for damaged in [
+            "not json\n{}\n",
+            "{\"operation_id\":\"a\",\"state\":\"dispatChing\"}\n",
+        ] {
+            fs::write(dir.join(FILE), damaged)?;
+            assert!(open(&dir).is_err(), "{damaged}");
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_old_record_is_carried_over_even_after_a_rollback() -> Result<()> {
+        let dir = temp();
+        fs::write(dir.join(LEGACY), r#"{"ticket":"t0","state":"completed"}"#)?;
+        let (mut log, cut) = open(&dir)?;
+        assert!(!cut && !dir.join(LEGACY).exists());
+        assert_eq!(
+            receipt(&dir)?,
+            json!({"ticket":"t0","state":"completed","operation_id":log.last().unwrap()["operation_id"]})
+        );
+        log.record("a", &json!("t1"), &["admitted", "dispatching", "done"])?;
+        drop(log);
+        // An older version ran since and crashed mid-action: its record is newest.
+        fs::write(dir.join(LEGACY), r#"{"ticket":"t9","state":"pending"}"#)?;
+        let (log, cut) = open(&dir)?;
         assert!(cut);
-        assert_eq!(log.last().unwrap()["state"], "unknown");
-        assert!(!dir.join(LEGACY).exists());
-        assert_eq!(receipt(&dir)?, json!({"ticket":"t0","state":"unknown"}));
+        assert_eq!(log.last().unwrap()["ticket"], "t9");
+        assert_eq!(receipt(&dir)?["state"], "unknown");
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -332,7 +416,7 @@ mod tests {
     #[test]
     fn the_log_stays_bounded_and_keeps_the_latest() -> Result<()> {
         let dir = temp();
-        let (mut log, _) = Log::open(&dir)?;
+        let (mut log, _) = open(&dir)?;
         for i in 0..(LIMIT / 3 + 10) {
             log.record(
                 &format!("op{i}"),
@@ -340,10 +424,11 @@ mod tests {
                 &["admitted", "dispatching", "done"],
             )?;
         }
-        let lines = read(&dir.join(FILE))?.len();
+        let lines = read(&dir.join(FILE))?.0.len();
         assert!(lines <= LIMIT, "{lines} lines");
         let last = LIMIT / 3 + 9;
-        assert_eq!(receipt(&dir)?, json!({"ticket":last,"state":"completed"}));
+        assert_eq!(receipt(&dir)?["ticket"], json!(last));
+        assert_eq!(receipt(&dir)?["operation_id"], json!(format!("op{last}")));
         let leftovers = fs::read_dir(&dir)?.count();
         assert_eq!(leftovers, 1, "no temporary files");
         fs::remove_dir_all(dir)?;

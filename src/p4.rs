@@ -50,6 +50,7 @@ enum Act {
     DriverReply {
         outcome: String,
     },
+    DriverDispatch,
     DriverChanged,
     DriverFrame {
         current: bool,
@@ -69,6 +70,7 @@ enum Ctl {
 #[serde(tag = "tag", content = "value")]
 enum Receipt {
     NoReceipt,
+    Admitted,
     Pending,
     Completed,
     Refused,
@@ -118,10 +120,15 @@ struct StreamMsg {
     epoch: i64,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+struct DispatchMsg {
+    ok: bool,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "tag", content = "value")]
 enum DriverMsg {
     Action(ActionMsg),
     Stream(StreamMsg),
+    Dispatch(DispatchMsg),
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Pend {
@@ -226,6 +233,7 @@ fn error_kind(text: &str) -> Result<Fault> {
 fn receipt(v: &V) -> Result<Receipt> {
     Ok(match v["state"].as_str() {
         None => Receipt::NoReceipt,
+        Some("admitted") => Receipt::Admitted,
         Some("pending") => Receipt::Pending,
         Some("completed") => Receipt::Completed,
         Some("refused") => Receipt::Refused,
@@ -283,11 +291,10 @@ impl P4 {
     fn open(&mut self) -> Result<()> {
         let (tx, rx) = mpsc::channel(1024);
         let dir = self.dir.clone().context("No directory")?;
-        self.session = Some(Session::new(
-            dir,
-            tx,
-            OPS.iter().map(|s| s.to_string()).collect(),
-        )?);
+        let mut session = Session::new(dir, tx, OPS.iter().map(|s| s.to_string()).collect())?;
+        // The adapter's driver asks before an action's first input, as cdp.ts does.
+        session.dispatch = true;
+        self.session = Some(session);
         self.pipe = Some(rx);
         self.peers.clear();
         self.slots.clear();
@@ -380,6 +387,12 @@ impl P4 {
         };
         self.session()?.driver_event(v)
     }
+    /// The driver asks to dispatch the action in flight, by its operation ID.
+    fn dispatch(&mut self) -> Result<()> {
+        let s = self.session()?;
+        let op = s.last["operation_id"].clone();
+        s.driver_event(json!({"dispatch":op}))
+    }
     fn frame(&mut self, current: bool) -> Result<()> {
         let epoch = self.epoch(current)?;
         self.session()?
@@ -402,6 +415,7 @@ impl P4 {
             ApproverRequest(who: String, op: String, current: bool) =>
                 self.run(Act::ApproverRequest { who, op, current })?,
             DriverReply(outcome: String) => self.run(Act::DriverReply { outcome })?,
+            DriverDispatch => self.run(Act::DriverDispatch)?,
             DriverChanged => self.run(Act::DriverChanged)?,
             DriverFrame(current: bool) => self.run(Act::DriverFrame { current })?,
             Restart => self.run(Act::Restart)?,
@@ -424,6 +438,7 @@ impl P4 {
                 self.human(&who, &op, current)
             }
             Act::DriverReply { outcome } => self.reply(&outcome),
+            Act::DriverDispatch => self.dispatch(),
             Act::DriverChanged => self.session()?.driver_event(json!({"changed":true})),
             Act::DriverFrame { current } => self.frame(current),
             Act::Restart => self.restart(),
@@ -434,7 +449,9 @@ impl P4 {
         let mut to_driver = Vec::new();
         let pipe = self.pipe.as_mut().context("No pipe")?;
         while let Ok(v) = pipe.try_recv() {
-            to_driver.push(if let Some(on) = v["stream"].as_bool() {
+            to_driver.push(if let Some(ok) = v["ok"].as_bool() {
+                DriverMsg::Dispatch(DispatchMsg { ok })
+            } else if let Some(on) = v["stream"].as_bool() {
                 DriverMsg::Stream(StreamMsg {
                     on,
                     epoch: self.epochs.number(&v["epoch"]),
@@ -650,6 +667,7 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
                 Act::ViewerRequest { op, .. } => format!("viewer {op}"),
                 Act::Disconnect { who } => format!("gone {who}"),
                 Act::DriverReply { outcome } => format!("reply {outcome}"),
+                Act::DriverDispatch => "dispatch".into(),
                 Act::Restart => "restart".into(),
                 _ => String::new(),
             });
@@ -816,6 +834,7 @@ mod props {
         );
         let driver = prop_oneof![
             4 => Just(r#"{"result":{}}"#.to_owned()),
+            3 => Just(r#"{"dispatch":"$O"}"#.to_owned()),
             1 => Just(r#"{"error":"Driver failed"}"#.to_owned()),
             1 => Just(r#"{"error":true,"refused":"Target moved"}"#.to_owned()),
             1 => Just(r#"{"changed":true}"#.to_owned()),

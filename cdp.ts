@@ -327,6 +327,23 @@ async function inspect(send: Send, offset = 0) {
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
 class Refused extends Error {}
+// The core writes `dispatching` only when asked, right before the first input
+// reaches the page, and answers no if control or the epoch moved since the
+// action was admitted (SEAM, P6). Human actions and reads have no operation.
+let operation: string | undefined
+let committed = false
+const answers = new Map<string, (ok: boolean) => void>()
+async function commit() {
+  if (!operation || committed) return
+  const asked = operation
+  const ok = await new Promise<boolean>((resolve) => {
+    answers.set(asked, resolve)
+    emit({ dispatch: asked })
+  })
+  answers.delete(asked)
+  if (!ok) throw new Refused('Control changed before acting')
+  committed = true
+}
 async function target(send: Send, selector: string) {
   if (selector.startsWith('@')) {
     const backendNodeId = refs.get(selector)
@@ -347,6 +364,7 @@ async function target(send: Send, selector: string) {
 async function point(send: Send, x: number, y: number) {
   if (!(x >= 0 && x < width && y >= 0 && y < height))
     throw new Refused('Bounds')
+  await commit()
   for (const type of ['mousePressed', 'mouseReleased'] as const)
     await send('Input.dispatchMouseEvent', {
       type,
@@ -478,6 +496,7 @@ async function password(
     created = false
   }
   secrets.add(secret)
+  await commit()
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   // A new password also goes into the form's empty confirm field. Focus leaves
   // the fields afterwards, so no caret differs between two screenshots.
@@ -548,6 +567,7 @@ const editable = (send: Send, backendNodeId: number) =>
   }`,
   )
 async function fillEditor(send: Send, backendNodeId: number, text: string) {
+  await commit()
   // Focus and select the editor's own contents so typing replaces only this field.
   const ready = await onNode<boolean>(
     send,
@@ -694,6 +714,7 @@ async function fillField(
     [a.text],
   )
   if (problem) throw new Refused(problem)
+  await commit()
   // Keep focus, selection and input on the same element. No caller-provided code.
   const done = await onNode<boolean>(
     send,
@@ -822,6 +843,7 @@ async function press(
     windowsVirtualKeyCode: vk,
     modifiers: m,
   }
+  await commit()
   await send('Input.dispatchKeyEvent', {
     ...event,
     type: text ? 'keyDown' : 'rawKeyDown',
@@ -857,6 +879,7 @@ async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
     const key = [...pages.keys()][a.index]
     if (!key) throw new Refused('Unknown tab')
+    await commit()
     if (key !== page.targetId) await activate(key, false)
     return
   }
@@ -865,6 +888,7 @@ async function operate(a: DriverAction, human: boolean) {
     const key = keys[a.index]
     if (!key) throw new Refused('Unknown tab')
     if (keys.length === 1) throw new Refused('Keep one tab')
+    await commit()
     if (key === page.targetId)
       await activate(keys.findLast((k) => k !== key)!, false)
     closing = key
@@ -901,9 +925,13 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (a.op === 'goto' && !/^https?:$/.test(URL.parse(a.url)?.protocol ?? ''))
     throw new Refused('Invalid URL')
-  if (a.op === 'goto') return navigate(events, send, id, a.url)
+  if (a.op === 'goto') {
+    await commit()
+    return navigate(events, send, id, a.url)
+  }
   if (a.op === 'back') {
     const { currentIndex, entries } = await send('Page.getNavigationHistory')
+    await commit()
     if (currentIndex > 0)
       await send('Page.navigateToHistoryEntry', {
         entryId: entries[currentIndex - 1].id,
@@ -912,11 +940,13 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (a.op === 'key') return press(send, a)
   if (a.op === 'text') {
+    await commit()
     await send('Input.insertText', { text: a.text })
     return
   }
   if (a.op === 'point') return point(send, a.x, a.y)
   if (a.op === 'scroll') {
+    await commit()
     await send('Input.dispatchMouseEvent', {
       type: 'mouseWheel',
       x: 640,
@@ -957,6 +987,7 @@ async function operate(a: DriverAction, human: boolean) {
       ))
     )
       throw new Refused('Expected a file input')
+    await commit()
     await send('DOM.setFileInputFiles', { backendNodeId, files: [path] })
     return
   }
@@ -1002,6 +1033,7 @@ async function operate(a: DriverAction, human: boolean) {
 }
 emit({
   protocol: 1,
+  dispatch: true,
   keys: [
     ...Object.keys(virtual).filter((key) => agentKeys.test(key)),
     ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
@@ -1028,22 +1060,44 @@ emit({
   ],
 })
 browser.ready()
-for await (const line of createInterface({ input: process.stdin })) {
+// Lines are read while an action runs, so the core's answer to `dispatch`
+// reaches commit(); actions still run one at a time, in order.
+let queue = Promise.resolve()
+const input = createInterface({ input: process.stdin })
+input.on('line', (line) => {
   const msg = JSON.parse(line)
+  if (msg.dispatch !== undefined) {
+    answers.get(msg.dispatch)?.(msg.ok === true)
+    return
+  }
   if (msg.stream !== undefined) {
     void stream(msg.stream ? page : null, msg.epoch)
-    continue
+    return
   }
+  queue = queue.then(() => act(msg))
+})
+async function act(msg: {
+  action: DriverAction
+  human: boolean
+  operation?: string
+}) {
+  operation = typeof msg.operation === 'string' ? msg.operation : undefined
+  committed = false
   try {
     const result = await operate(msg.action, msg.human)
+    // An action that touched nothing still asks, so its success is recorded
+    // only while the agent holds control.
+    await commit()
     emit({ result: result ?? {} })
   } catch (error) {
+    // After commit, input may have reached the page: never a refusal.
     emit(
-      error instanceof Refused
+      error instanceof Refused && !committed
         ? { error: true, refused: error.message }
         : { error: true },
     )
   } finally {
+    operation = undefined
     // Field edits keep node identity, so refs survive them; anything that can
     // open, close or navigate needs a fresh look. Navigation also clears refs.
     if (
@@ -1062,4 +1116,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       refs.clear()
   }
 }
+await new Promise((resolve) => input.once('close', resolve))
+await queue
 await browser.close()
