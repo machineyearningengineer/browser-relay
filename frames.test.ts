@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { chrome } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
@@ -435,4 +437,59 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     await a.act(s, 'click', { selector: ref(s.tree!, 'button "Page"') })
     await heard('Top:top')
   })
+})
+
+// Request interception attaches to every frame on sessions of its own. They must
+// not replace the driver's, or frames would vanish without a word.
+test('frames are read while requests are intercepted', { timeout: 60000 }, async (t) => {
+  const home = mkdtempSync('/tmp/br-frames-')
+  const pages: Record<string, string> = {
+    '/': '<iframe src="http://localhost:PORT/middle"></iframe>',
+    '/middle': '<p>Middle</p><iframe src="http://127.0.0.1:PORT/deep"></iframe>',
+    '/deep': '<p>Deep</p>',
+  }
+  const site = createServer((req, res) =>
+    res
+      .writeHead(200, { 'Content-Type': 'text/html' })
+      .end((pages[req.url!] ?? '').replace('PORT', String(port))),
+  ).listen(0, '127.0.0.1')
+  await once(site, 'listening')
+  const { port } = site.address() as import('node:net').AddressInfo
+  const fetches = new URL('./fetch.js', import.meta.url).href
+  const driver = spawn(
+    process.execPath,
+    [
+      '--import',
+      `data:text/javascript,import{register}from"${fetches}";register({name:"all",decide(){}})`,
+      'cdp.js',
+      home,
+      '',
+      chrome!,
+    ],
+    { env: { ...process.env, HOME: home }, stdio: ['pipe', 'pipe', 'inherit'] },
+  )
+  t.after(async () => {
+    driver.stdin.end()
+    if (driver.exitCode === null) await once(driver, 'close')
+    site.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const lines = createInterface({ input: driver.stdout })[Symbol.asyncIterator]()
+  async function act(action: object) {
+    driver.stdin.write(JSON.stringify({ action, human: false }) + '\n')
+    for (;;) {
+      const { value, done } = await lines.next()
+      assert.ok(!done, 'driver ended')
+      const reply = JSON.parse(value)
+      assert.ok(!reply.error, value)
+      if (reply.result) return reply.result
+    }
+  }
+  await act({ op: 'goto', url: `http://127.0.0.1:${port}/` })
+  let tree = ''
+  for (let i = 0; i < 60 && !/Middle[^]*Deep/.test(tree); i++) {
+    tree = (await act({ op: 'inspect' })).tree
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  assert.match(tree, /Middle[^]*Deep/)
 })

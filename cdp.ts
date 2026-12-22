@@ -19,6 +19,8 @@ import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
 import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
+import { guard } from './fetch.js'
+import './fetch-handlers.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -130,6 +132,9 @@ const remote = new Map<
   string,
   { session: string; parent: string; holder?: string; ready: Promise<boolean> }
 >()
+// The driver's own sessions: the page's and its frames'. Interception (fetch.ts)
+// attaches to the same frames on sessions of its own, which say nothing here.
+const mine = new Set<string>()
 const follow = (send: Send) =>
   send('Target.setAutoAttach', {
     autoAttach: true,
@@ -144,7 +149,8 @@ const follows = (send: Send) =>
     () => false,
   )
 events.on('Target.attachedToTarget', ({ sessionId, targetInfo: t }, parent) => {
-  if (t.type !== 'iframe' || !parent) return
+  if (t.type !== 'iframe' || !parent || !mine.has(parent)) return
+  mine.add(sessionId)
   remote.set(t.targetId, {
     session: sessionId,
     parent,
@@ -158,6 +164,7 @@ events.on('Target.detachedFromTarget', ({ sessionId }) => {
 })
 // The frames inside a session that is gone. Not every one is reported.
 function forget(session: string) {
+  mine.delete(session)
   for (const [key, r] of remote)
     if (r.parent === session) {
       remote.delete(key)
@@ -165,9 +172,22 @@ function forget(session: string) {
       forget(r.session)
     }
 }
+// The agent's goto in flight, by URL without its fragment (which never
+// reaches the network). Its first GET document request in the active tab's
+// main frame is the agent's; anything else, a POST, another tab, a redirect
+// or a viewer's goto, is the page's.
+let goto: string | undefined
+const bare = (url: string) => url.split('#')[0]
+function agentGoto(target: string, url: string, method: string) {
+  if (goto === undefined || target !== page?.targetId) return false
+  if (method !== 'GET' || bare(url) !== goto) return false
+  goto = undefined
+  return true
+}
 async function activate(targetId: string, notify = true) {
   const previous = id
   const next = await browser.attach(targetId)
+  mine.add(next)
   const nextSend = browser.session(next)
   await nextSend('Page.enable')
   await Promise.all([
@@ -235,6 +255,9 @@ async function fallback(tried: Set<string>) {
   tried.add(next)
   await activate(next).catch(() => fallback(tried))
 }
+// Every target's requests pause for the Fetch handlers (fetch.ts), from
+// before any page runs.
+await guard(browser, agentGoto, (line) => process.stderr.write(line))
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
   filter: [{ type: 'page' }],
@@ -1546,7 +1569,12 @@ async function operate(a: DriverAction, human: boolean) {
     throw new Refused('Invalid URL')
   if (a.op === 'goto') {
     await commit()
-    return navigate(events, send, id, a.url)
+    if (!human) goto = bare(new URL(a.url).href)
+    try {
+      return await navigate(events, send, id, a.url)
+    } finally {
+      goto = undefined
+    }
   }
   if (a.op === 'back') {
     const { currentIndex, entries } = await send('Page.getNavigationHistory')

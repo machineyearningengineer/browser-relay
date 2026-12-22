@@ -20,6 +20,10 @@ dist/direct.js
 dist/direct.d.ts
 dist/events.js
 dist/events.d.ts
+dist/fetch.js
+dist/fetch.d.ts
+dist/fetch-handlers.js
+dist/fetch-handlers.d.ts
 dist/layout.js
 dist/layout.d.ts
 dist/media.js
