@@ -43,7 +43,7 @@ This stdio adapter uses one process per caller. A trusted launcher can map an au
 
 Text results are limited to 16 KiB. A longer page tree is cut between lines and returns `truncated` with `nextOffset`. Pass that as `offset` to `inspect_page` for the next part. Each part is a fresh inspection, so only its own references work and lines can shift if the page changes. Restart at 0 when that happens. Invalid arguments are refused before anything reaches the service, and the error names the argument. Encoded screenshots over 1 MiB return an error. Retrieve a fresh snapshot after a failed capture.
 
-The tree lists the page first, then each visible iframe followed by those inside it. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused. `fill` works only on a field itself. A cell that opens its editor on a click is refused before any input: click it, inspect, check the field that opened, then fill that. The line of the element with keyboard focus starts with `focused`, and is listed even if it has no name or text. Frames are read one after another, so if focus moves meanwhile, two lines or none can be marked: inspect again. An editor inside a web component can be marked but not filled. A fill replaces everything in the field. A cross-origin frame that does not answer within a few seconds is left out. Its `Iframe` line remains, and a `Note:` line at the end of the tree says so.
+The tree lists the page first, then each visible iframe followed by those inside it. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused. `fill` works only on a field itself. A cell that opens its editor on a click is refused before any input: click it, check the field that opened, then fill that. The line of the element with keyboard focus starts with `focused`, and is listed even if it has no name or text. Frames are read one after another, so if focus moves meanwhile, two lines or none can be marked: inspect again. An editor inside a web component can be marked but not filled. A fill replaces everything in the field. A cross-origin frame that does not answer within a few seconds is left out. Its `Iframe` line remains, and a `Note:` line at the end of the tree says so.
 
 ### Native sessions
 
@@ -72,6 +72,8 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 | point | x, y in a 1280 × 800 viewport |
 | scroll | dy |
 | key, text | key or text respectively |
+
+A click on something that is not a control, such as a spreadsheet cell, can return `focused`, a line that names the text field that took focus: `@e12 textbox "Name" value="text"`. Text over 200 characters is cut there and its length given. Its reference works in the next action, and the references of the last inspect keep working too, as they do after a fill. Relay does not know if the field belongs to the cell, so check its name and text before filling it. If no text field took focus, or focus is in another document, `focused` starts with `none:`, names no reference, and a fresh inspect is needed. Relay waits up to half a second for an editor to open.
 
 The MCP adapter adds `fill_form` when the driver supports fill or select. Its `fields` is a list of up to 50 `{selector, text, op}` entries, where op is fill (the default when supported) or select. Each entry runs as its own fill or select action on the previous result's ticket, so every edit keeps its receipt and only the model round trips between them go away. It stops at the first failure and says which field failed; earlier fields stay filled.
 
@@ -202,13 +204,29 @@ The MCP adapter offers the same runner as `run_workflow` with a `source` argumen
 | `browser("inspect")` | Current accessibility tree, up to 30,000 characters. Required first. |
 | `browser("inspect", line)` | The tree from that line on. Empty past the end. |
 | `browser("goto", url)` | Empty string |
-| `browser("click", selector)` | Empty string |
+| `browser("click", selector)` | `none` if nothing changed, the `focused` line after a click on a cell, otherwise an empty string |
 | `browser("fill", selector, value)`, `browser("select", selector, label)` | Empty string |
 | `browser("handoff")` | Fresh tree after explicit human return |
 
 The runner binds commands to one epoch and supplies the last action ticket. Unexpected takeover ends the run on its next call. An explicit `handoff` with `wait: true` reserves the reply for the same connection. A controller disconnect cancels it. Only handback issues a new epoch to the waiting client. A fresh inspect is mandatory and counts as a second call. Never retry an action on a timeout.
 
 Limits are 32 browser calls, 64 KiB of source and result each (`run_workflow` returns the first 16 KiB of the result), 16 KiB per argument, a 4 MiB VM heap and 100,000 Luau interrupt checks. The watchdog allows five seconds of computation between calls, 15 seconds per browser operation and 120 seconds for handoff. A timeout ends the worker. A pending site action may still complete.
+
+To fill many cells that open an editor, click and fill each one in a script, and check the field before filling it. Relay only reports which field took focus. It may be a search box, or hold more text than the cell showed.
+
+```lua
+local tree = browser("inspect")
+for name, new in {B1 = "12", B2 = "15"} do
+  local cell = assert(string.match(tree, '(@e%d+) textbox "' .. name .. '"'))
+  local got = browser("click", cell)
+  -- Stop unless the name, or the text, is this cell's.
+  local field = assert(string.match(got, '^(@e%d+) textbox "' .. name .. '" '), got)
+  browser("fill", field, new)
+end
+return browser("inspect")
+```
+
+With the inspect at each end, one script fills up to 15 cells.
 
 ## Driver protocol v1
 

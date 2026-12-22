@@ -1044,6 +1044,12 @@ const editable = (send: Send, backendNodeId: number, framed: boolean) =>
   }`,
     [framed],
   )
+// What has focus in a document, looking into components.
+const ACTIVE = `(root)=>{
+  let a=root.activeElement
+  while(a?.shadowRoot?.activeElement)a=a.shadowRoot.activeElement
+  return a
+}`
 // The editor itself has focus, not a sibling or another field nested inside it.
 const FOCUSED = `if(document.activeElement!==this)return false`
 async function enter(
@@ -1612,6 +1618,90 @@ async function press(
   await send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
   if (copied) return { copied }
 }
+// Whether this is a plain cell, not part of something a click sets off. Keeps
+// what had focus, to tell what the click moves it to. Changes nothing.
+const CELL = `function(){
+  ${HOST}
+  globalThis[Symbol.for('held')]=(${ACTIVE})(this.ownerDocument)
+  for(let e=this;e;e=up(e))
+    if(e.matches(${JSON.stringify([':any-link,button,input,select,textarea,label,summary', ...ROLES].join())}))return false
+  return true
+}`
+// The text field that took focus since, 'away' for a frame, or null.
+const OPENED = `function(){
+  const a=(${ACTIVE})(this)
+  if(!a||!a.isConnected||a===globalThis[Symbol.for('held')])return null
+  if(/^(i?frame|object|embed)$/.test(a.localName))return 'away'
+  if(!a.getClientRects().length||a.getAttribute('aria-disabled')==='true')return null
+  if(['input','textarea'].includes(a.localName))return ${KINDS}.includes(a.type)&&!a.matches(':disabled')&&!a.readOnly?a:null
+  // One in a component cannot be filled.
+  return a.isContentEditable&&a.getRootNode()===this?a:null
+}`
+// What a click on a cell opened, for the agent to check and name. Nothing is
+// filled here, and nothing says that this field belongs to the cell.
+async function opened(own: Send, doc: number, frame: Frame | undefined, tab: string) {
+  const objectGroup = 'opened' + ++asked
+  try {
+    let away = false
+    // An editor can take a moment to mount.
+    for (let i = 0; i < 6; i++) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, 100))
+      const { object } = await resolve(own, doc, objectGroup)
+      const { result } = await own('Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        objectGroup,
+        functionDeclaration: OPENED,
+      })
+      away = result.value === 'away'
+      // A frame remembers its focus after focus has moved to a page around it.
+      for (let o = frame?.owner; o && !away; o = o.frame.owner)
+        away = !(await onNode<boolean>(
+          home(o.frame),
+          o.node,
+          `function(){return this.getRootNode().activeElement===this}`,
+        ))
+      if (away || !result.objectId) continue
+      const { node } = await own('DOM.describeNode', { objectId: result.objectId })
+      const backendNodeId = node.backendNodeId
+      const { nodes } = await own('Accessibility.getPartialAXTree', {
+        backendNodeId,
+        fetchRelatives: false,
+      })
+      const text = await onNode<string>(
+        own,
+        backendNodeId,
+        `function(){return this.type==='password'?'':String(this.value??this.innerText)}`,
+      )
+      if ((await documentOf(own, backendNodeId)) !== doc) return
+      // A click can open or switch to another tab.
+      if (page.targetId !== tab) return
+      const short = (value: unknown) => {
+        const s = mask(String(value ?? ''))
+        return s.length > 200
+          ? JSON.stringify(s.slice(0, 200)) + ` (cut, ${s.length} characters)`
+          : JSON.stringify(s)
+      }
+      const key = '@e' + ++ref
+      refs.set(key, {
+        frame: frame ?? { id: tab, loader: '', host: '', send: own },
+        node: backendNodeId,
+        doc,
+      })
+      kept = true
+      return `${key} ${nodes[0]?.role?.value ?? 'generic'} ${short(nodes[0]?.name?.value)} value=${short(text)}`
+    }
+    return away
+      ? 'none: focus is in another document, inspect'
+      : 'none: no text field took focus, inspect'
+  } catch {
+    // The page moved on, so there is nothing to name.
+  } finally {
+    own('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+  }
+}
+// Set when a click on a cell opened a field in the same document. Then the
+// other references stay, as after a fill, so the next cell needs no inspect.
+let kept = false
 async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
     const key = [...pages.keys()][a.index]
@@ -1747,11 +1837,14 @@ async function operate(a: DriverAction, human: boolean) {
       // Finding the editor a cell opens would be a guess, and the text replaces
       // all that is in it. So the agent looks first and names it itself.
       throw new Refused(
-        'Expected a text field. If this is a cell that opens one, click it and inspect. Its editor should be marked focused. Check that it is the right one, then fill it. That replaces all its text',
+        'Expected a text field. If this is a cell that opens one, click it: the result gives the field that took focus. Check that its name and text fit the cell, then fill it, which replaces all its text. For many cells, use run_workflow if you have it',
       )
     }
     return fillField(own, backendNodeId, a)
   }
+  const tab = page.targetId
+  const doc = await before(documentOf(own, backendNodeId))
+  const cell = await before(onNode<boolean>(own, backendNodeId, CELL))
   const changed = await watch(own, backendNodeId, frame)
   try {
     await click(own, backendNodeId, send, frame)
@@ -1760,6 +1853,7 @@ async function operate(a: DriverAction, human: boolean) {
     throw e
   }
   if (changed && !(await changed())) return { effect: 'none' }
+  if (cell && doc) return { focused: await opened(own, doc, frame, tab) }
 }
 emit({
   protocol: 1,
@@ -1846,6 +1940,7 @@ async function act(msg: {
     // Field edits keep node identity, so refs survive them; anything that can
     // open, close or navigate needs a fresh look. Navigation also clears refs.
     if (
+      !kept &&
       ![
         'inspect',
         'screenshot',
@@ -1859,6 +1954,7 @@ async function act(msg: {
       ].includes(msg.action.op)
     )
       refs.clear()
+    kept = false
   }
 }
 await new Promise((resolve) => input.once('close', resolve))

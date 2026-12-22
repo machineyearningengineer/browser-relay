@@ -8,6 +8,22 @@ import { join } from 'node:path'
 import { serve } from './relay.js'
 import { client, socket } from './client.js'
 
+// Ten cells that each open their own editor, some of them late, and three whose
+// click puts focus elsewhere.
+const sheet = `<input id=search aria-label=Search value=keep><iframe id=f srcdoc="<input>"></iframe>
+  ${Array.from({ length: 10 }, (_, i) => `<div role=textbox aria-label=B${i} onclick="edit(this,${i % 2 ? 150 : 0})">old ${i}</div>`).join('')}
+  <div role=textbox aria-label=Trap onclick="search.focus()">old</div>
+  <div role=textbox aria-label=Away onclick="f.contentDocument.querySelector('input').focus()">old</div>
+  <div role=textbox aria-label=Plain tabindex=0>old</div>
+  <script>function edit(cell,ms){
+    if(cell.firstElementChild)return
+    const e=document.createElement('input')
+    e.value=cell.textContent;e.setAttribute('aria-label','Editor '+cell.getAttribute('aria-label'))
+    e.onblur=()=>{cell.textContent=e.value}
+    cell.style.background='yellow';cell.dataset.open=1
+    setTimeout(()=>{cell.replaceChildren(e);e.focus()},ms)
+  }</script>`
+
 test(
   'bounded Luau workflow, explicit handback and interrupted approval',
   { timeout: 30000 },
@@ -19,7 +35,7 @@ test(
       res
         .writeHead(200, { 'Content-Type': 'text/html' })
         .end(
-          '<input id="field"><button onclick="document.querySelector(\'h1\').textContent=field.value">Next</button><h1>Ready</h1>',
+          req.url === '/sheet' ? sheet : '<input id="field"><button onclick="document.querySelector(\'h1\').textContent=field.value">Next</button><h1>Ready</h1>',
         ),
     ).listen(0, '127.0.0.1')
     t.after(() => server.close())
@@ -72,6 +88,37 @@ test(
       /32 calls/,
     )
     await assert.rejects(run(' '.repeat(65537)), /64 KiB/)
+    const at = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`
+    // One inspect, then two calls a cell. The script checks each field it is given.
+    const filled = await run(`
+      browser("inspect")
+      browser("goto","${at}/sheet")
+      local tree = browser("inspect")
+      for i = 0, 9 do
+        local cell = string.match(tree, '(@e%d+) textbox "B' .. i .. '"')
+        local got = browser("click", cell)
+        local field = string.match(got, '^(@e%d+) textbox "Editor B' .. i .. '" value="old ' .. i .. '"$')
+        assert(field, got)
+        browser("fill", field, "new " .. i)
+      end
+      return browser("inspect")
+    `)
+    for (let i = 0; i < 10; i++) assert.match(filled, new RegExp(`"new ${i}"`))
+    assert.doesNotMatch(filled, /"old \d/)
+    // Relay names what took focus and leaves it alone.
+    const elsewhere = await run(`
+      local out = ""
+      for _, name in {"Trap", "Away", "Plain"} do
+        local cell = string.match(browser("inspect"), '(@e%d+) textbox "' .. name .. '"')
+        out = out .. browser("click", cell) .. "\\n"
+      end
+      return out .. browser("inspect")
+    `)
+    assert.match(
+      elsewhere,
+      /^@e\d+ textbox "Search" value="keep"\nnone: focus is in another document, inspect\nnone: no text field took focus, inspect\n/,
+    )
+    assert.match(elsewhere, /textbox "Search" "keep"/)
     const wait = (mode) =>
       new Promise<string>((resolve, reject) => {
         const timer = setTimeout(

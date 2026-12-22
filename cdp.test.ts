@@ -150,9 +150,10 @@ test(
       )
       const untouched = (await a.resume(grid.last!.next)).snapshot!
       assert.doesNotMatch(untouched.tree!, /focused @e\d+ generic|Remote OK/)
-      await a.act(untouched, 'click', {
+      const clicked = await a.act(untouched, 'click', {
         selector: untouched.tree!.match(/(@e\d+) textbox "Cell"/)![1],
       })
+      assert.match(clicked.focused!, /^@e\d+ generic "" value=""$/)
       const opened = await a.inspect()
       const editor = opened.tree!.match(/focused (@e\d+) generic/)
       assert.ok(editor, opened.tree)
