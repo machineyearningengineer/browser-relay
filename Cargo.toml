@@ -18,11 +18,15 @@ chacha20poly1305 = "0.10"
 getrandom = "0.3"
 sha2 = "0.10"
 zeroize = "1"
+# SEAM's types, validators and signing, vendored by lane S2 (seam/): grants,
+# leases and the agent handshake (src/grants.rs).
+latch-seam = { path = "seam/v1/rust" }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "zeroize"] }
+serde = { version = "1", features = ["derive"] }
 # Test-only, behind the p4 feature: model replay and property tests (src/p4.rs).
 itf = { version = "0.4", optional = true }
 proptest = { version = "1", optional = true, default-features = false, features = ["std"] }
 quint-connect = { version = "=0.1.2", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
@@ -33,7 +37,7 @@ serde = "1"
 zbus = "5"
 
 [features]
-p4 = ["dep:itf", "dep:proptest", "dep:quint-connect", "dep:serde"]
+p4 = ["dep:itf", "dep:proptest", "dep:quint-connect"]
 
 [lints.rust]
 # cargo-fuzz sets cfg(fuzzing) to compile src/fuzz.rs into fuzz/.

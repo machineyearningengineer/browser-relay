@@ -24,8 +24,12 @@ dist/fetch.js
 dist/fetch.d.ts
 dist/fetch-handlers.js
 dist/fetch-handlers.d.ts
+dist/grants.js
+dist/grants.d.ts
 dist/layout.js
 dist/layout.d.ts
+dist/lease.js
+dist/lease.d.ts
 dist/media.js
 dist/media.d.ts
 dist/passwords.js

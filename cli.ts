@@ -33,6 +33,9 @@ const { positionals, values: v } = parseArgs({
     identity: { type: 'string' },
     'pair-origin': { type: 'string' },
     device: { type: 'string' },
+    agent: { type: 'string' },
+    observe: { type: 'boolean' },
+    days: { type: 'string' },
     port: { type: 'string' },
     'exit-on-close': { type: 'boolean' },
     'viewer-socket': { type: 'string' },
@@ -77,7 +80,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [--agent NAME [--observe] [--days N]]',
     )
   checkName(v.session)
   if (
@@ -88,6 +91,8 @@ async function main() {
       'pair',
       'devices',
       'revoke',
+      'grant',
+      'grants',
       'serve',
       'list',
       'terminal',
@@ -147,6 +152,49 @@ async function main() {
     if (checks.some((c) => c.level === 'fail')) process.exitCode = 1
     return
   }
+  // Built-in grants (SEAM C0): which agents may ask this Identity's lease
+  // socket for a lease, with which scopes, until when.
+  if (cmd === 'grant' || cmd === 'grants' || (cmd === 'revoke' && v.agent)) {
+    const allowed = {
+      grant: ['session', 'agent', 'observe', 'days'],
+      grants: ['session'],
+      revoke: ['session', 'agent'],
+    }[cmd]
+    if (
+      Object.keys(v).some((k) => !allowed.includes(k)) ||
+      (cmd !== 'grants' && !v.agent) ||
+      (v.days !== undefined && !/^[1-9][0-9]{0,2}$/.test(v.days))
+    )
+      throw Error(
+        'Use grant --agent NAME [--observe] [--days N], revoke --agent NAME, or grants',
+      )
+    const dir = join(homedir(), '.browser-relay', v.session)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const { grantStore } = await import('./grants.js')
+    const store = grantStore(dir)
+    const until = (ms: number) => new Date(ms).toISOString()
+    if (cmd === 'grant') {
+      const g = store.grant(
+        v.agent!,
+        v.observe ? ['observe'] : ['act', 'observe'],
+        v.days ? Number(v.days) : undefined,
+      )
+      return console.log(
+        `Granted ${g.agent} ${g.scopes.join(' and ')} on ${v.session} until ${until(g.expires_at_ms)}.`,
+      )
+    }
+    if (cmd === 'revoke')
+      return console.log(
+        store.revoke(v.agent!)
+          ? `Revoked ${v.agent} on ${v.session}. It gets no new lease; grant it again to let it back.`
+          : `${v.agent} has no grant on ${v.session}.`,
+      )
+    for (const g of store.list())
+      console.log(
+        `${g.agent}  ${g.scopes.join(',')}  ${g.state}  until ${until(g.expires_at_ms)}`,
+      )
+    return
+  }
   if (cmd === 'pair' || cmd === 'devices' || cmd === 'revoke') {
     const allowed = {
       pair: ['session', 'pair-origin'],
@@ -158,7 +206,7 @@ async function main() {
       (cmd === 'revoke' && !/^([0-9a-f]{8}|all)$/.test(v.device ?? ''))
     )
       throw Error(
-        'Use pair [--pair-origin HTTPS_ORIGIN], devices, or revoke --device ID|all',
+        'Use pair [--pair-origin HTTPS_ORIGIN], devices, revoke --device ID|all, or revoke --agent NAME',
       )
     const dir = join(homedir(), '.browser-relay', v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })

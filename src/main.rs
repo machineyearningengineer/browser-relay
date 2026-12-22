@@ -26,6 +26,9 @@ use uuid::Uuid;
 // Wired into admission and the provider channel by the next lane G change.
 #[cfg_attr(not(test), allow(dead_code))]
 mod policy;
+// Built-in grants and the lease channel (SEAM C0, C1). Not part of the fuzzed actor.
+#[cfg(not(fuzzing))]
+mod grants;
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
 mod oplog;
@@ -745,6 +748,11 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[0] == "--password-store" {
         return secret::main(Path::new(&args[1]));
     }
+    // `browser-relay grant` (src/grants.rs).
+    #[cfg(not(fuzzing))]
+    if args.len() == 2 && args[0] == "--grants" {
+        return grants::main(Path::new(&args[1]));
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -780,6 +788,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     let agent = bind(&dir, "agent.sock")?;
     let viewer = bind(&dir, "viewer.sock")?;
     let approval = bind(&dir, "approval.sock")?;
+    let leases = lease_listener(&dir)?;
+    let session_dir = dir.clone();
     let (tx, mut rx) = mpsc::channel::<V>(64);
     let writer = tokio::spawn(async move {
         while let Some(v) = rx.recv().await {
@@ -829,6 +839,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             s=agent.accept()=>(s?.0,Role::Agent),
             s=viewer.accept()=>(s?.0,Role::Viewer),
             s=approval.accept()=>(s?.0,Role::Approver),
+            s=async { leases.as_ref().unwrap().accept().await }, if leases.is_some() => {
+                lease_channel(s?.0, session_dir.clone());
+                continue
+            },
         };
         next += 1;
         let id = next;
@@ -848,6 +862,53 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     Ok(())
 }
+
+/// The built-in lease channel (src/grants.rs). Not in the fuzz build, which
+/// drives the actor alone.
+#[cfg(not(fuzzing))]
+fn lease_listener(dir: &Path) -> Result<Option<UnixListener>> {
+    bind(dir, "lease.sock").map(Some)
+}
+#[cfg(fuzzing)]
+fn lease_listener(_: &Path) -> Result<Option<UnixListener>> {
+    Ok(None)
+}
+/// One `lease_request` and one reply, then the connection closes. Only this
+/// OS user may ask (SEAM C1, Direct): the session directory's owner.
+#[cfg(not(fuzzing))]
+fn lease_channel(stream: UnixStream, dir: PathBuf) {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncReadExt;
+    tokio::spawn(async move {
+        let owner = fs::metadata(&dir)?.uid();
+        if stream.peer_cred()?.uid() != owner {
+            return Ok(());
+        }
+        let (read, mut write) = stream.into_split();
+        let mut line = Vec::new();
+        let limit = latch_seam::MAX_MESSAGE_BYTES as u64 + 1;
+        timeout(
+            Duration::from_secs(5),
+            BufReader::new(read.take(limit)).read_until(b'\n', &mut line),
+        )
+        .await??;
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        let reply =
+            tokio::task::spawn_blocking(move || grants::lease(&dir, &line, grants::now_ms()))
+                .await?;
+        timeout(
+            Duration::from_secs(5),
+            write.write_all(format!("{reply}\n").as_bytes()),
+        )
+        .await??;
+        write.shutdown().await?;
+        Ok::<(), anyhow::Error>(())
+    });
+}
+#[cfg(fuzzing)]
+fn lease_channel(_: UnixStream, _: PathBuf) {}
 
 // Model replay and property tests for spec/p4. Compiled only for `cargo test --features p4`.
 #[cfg(all(test, feature = "p4"))]

@@ -1,0 +1,692 @@
+//! Built-in grants and session leases (latch `docs/SEAM.md` C0 and C1, PLAN
+//! R4): Relay as its own provider, with no latch.
+//!
+//! - `provider.key`: the Identity's Ed25519 provider key, a 0600 file in the
+//!   0700 session directory, made once and never replaced. It signs session
+//!   leases; the agent handshake verifies them against its public half.
+//!   SECURITY.md says why it is a file and not in the OS secret store.
+//! - `grants.json`: one grant per agent, written by `browser-relay grant`
+//!   through `browser-relay-core --grants SESSION_DIR`. A revoke is written,
+//!   and synced, before the reply that reports it, so a lease asked for after
+//!   it never exists.
+//! - `lease.sock`: the built-in lease channel, the Direct topology of C1. One
+//!   `lease_request` and one reply per connection, from this OS user only. A
+//!   lease is delegated to the session key the request names, for the scopes
+//!   asked, and lasts at most an hour and never past its grant. Every refusal
+//!   about authority is `not_granted`, so a caller learns nothing about which
+//!   agents exist or were revoked.
+use anyhow::{Context, Result, bail};
+use ed25519_dalek::SigningKey;
+use latch_seam::{
+    GENERATION,
+    decode::{b64url_decode, b64url_encode, decode_bytes, decode_value},
+    meaning::{LeaseChannel, LeaseGrant, LeaseState, check_lease_request, lease_refusal},
+    sign::sign_envelope,
+    types::{Capability, ErrorTag, LeaseRequest, PayloadType, Scope},
+    validate::Target,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as V, json};
+use std::{
+    fs,
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub const KEY: &str = "provider.key";
+pub const GRANTS: &str = "grants.json";
+const LOCK: &str = "grants.lock";
+/// The longest a lease lasts. An adapter asks again for its next connection.
+pub const LEASE_MS: u64 = 60 * 60 * 1000;
+/// The longest a grant lasts, and its default.
+const MAX_DAYS: u64 = 366;
+const DEFAULT_DAYS: u64 = 90;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// What the built-in lease channel offers.
+const CAPABILITIES: [&str; 2] = ["seam.core", "seam.lease"];
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Grant {
+    pub agent: String,
+    /// Each lease names its grant as `parent_lease_id`, so a new grant for the
+    /// same agent never revives a lease issued under an old one.
+    pub grant_id: String,
+    pub scopes: Vec<Scope>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<u64>,
+}
+impl Grant {
+    pub fn live(&self, now: u64) -> bool {
+        self.revoked_at_ms.is_none() && now < self.expires_at_ms
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+pub struct Grants {
+    pub grants: Vec<Grant>,
+}
+impl Grants {
+    /// The agent's latest grant, live or not.
+    pub fn of(&self, agent: &str) -> Option<&Grant> {
+        self.grants.iter().rev().find(|g| g.agent == agent)
+    }
+}
+
+/// The session directory's Identity, which every lease names. SEAM's
+/// Identity names are narrower than session names.
+pub fn identity(dir: &Path) -> Result<String> {
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid session directory")?;
+    let valid = !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && name.as_bytes()[0] != b'-';
+    if !valid {
+        bail!(
+            "Session {name:?} cannot hold grants: use a session named with lower-case letters, digits and -, starting with a letter or digit"
+        )
+    }
+    Ok(name.into())
+}
+
+pub fn load(dir: &Path) -> Result<Grants> {
+    match fs::read(dir.join(GRANTS)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("grants.json is damaged"),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Grants::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Writes a file and syncs it and its directory before returning.
+fn durable_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, dir.join(name))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn save(dir: &Path, grants: &Grants) -> Result<()> {
+    durable_write(dir, GRANTS, &serde_json::to_vec_pretty(grants)?)
+}
+
+/// The Identity's provider key, made on first use. A key file that exists
+/// is never replaced: leases issued under it must keep verifying.
+pub fn provider_key(dir: &Path) -> Result<SigningKey> {
+    let path = dir.join(KEY);
+    match fs::read_to_string(&path).map(Zeroizing::new) {
+        Ok(text) => {
+            let mode = fs::metadata(&path)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                bail!("provider.key is readable by others; it must be mode 0600")
+            }
+            let seed = Zeroizing::new(
+                b64url_decode(text.trim())
+                    .map_err(|_| anyhow::anyhow!("provider.key is damaged"))?,
+            );
+            let seed: [u8; 32] = seed[..].try_into().context("provider.key is damaged")?;
+            return Ok(SigningKey::from_bytes(&seed));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut seed[..]).map_err(|e| anyhow::anyhow!("No randomness: {e}"))?;
+    // Written whole, then linked into place: a crash never leaves a torn key,
+    // and of two processes making one at once, the second reads the first's.
+    let tmp = dir.join(format!(".{KEY}.{}", Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(Zeroizing::new(b64url_encode(&seed[..])).as_bytes())?;
+    file.sync_all()?;
+    let linked = fs::hard_link(&tmp, &path);
+    fs::remove_file(&tmp)?;
+    match linked {
+        Ok(()) => {
+            fs::File::open(dir)?.sync_all()?;
+            Ok(SigningKey::from_bytes(&seed))
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => provider_key(dir),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn lock(dir: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(LOCK))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn scopes(request: &V) -> Result<Vec<Scope>> {
+    let Some(list) = request.get("scopes") else {
+        return Ok(vec![Scope::Act, Scope::Observe]);
+    };
+    let scopes: Vec<Scope> = serde_json::from_value(list.clone()).context("Unknown scope")?;
+    if scopes.is_empty() {
+        bail!("A grant needs a scope")
+    }
+    Ok(scopes)
+}
+
+/// One request from `browser-relay grant`: grant, revoke or list.
+pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
+    identity(dir)?;
+    let agent = || -> Result<String> {
+        let agent = request["agent"].as_str().context("Name the agent")?;
+        if !valid_agent(agent) {
+            bail!(
+                "Invalid agent name. Use 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit"
+            )
+        }
+        Ok(agent.into())
+    };
+    let _held = lock(dir)?;
+    let mut grants = load(dir)?;
+    match request["op"].as_str() {
+        Some("grant") => {
+            let agent = agent()?;
+            let scopes = scopes(request)?;
+            let days = request["days"].as_u64().unwrap_or(DEFAULT_DAYS);
+            if !(1..=MAX_DAYS).contains(&days) {
+                bail!("A grant lasts 1 to {MAX_DAYS} days")
+            }
+            // Leases are signed with this key: make it before the grant.
+            provider_key(dir)?;
+            let expires_at_ms = now + days * DAY_MS;
+            // The same grant again extends it, so its open connections stay;
+            // a different one replaces it, and its leases go with it.
+            match grants.grants.iter_mut().rev().find(|g| g.agent == agent) {
+                Some(g) if g.live(now) && g.scopes == scopes => {
+                    g.expires_at_ms = g.expires_at_ms.max(expires_at_ms)
+                }
+                found => {
+                    if let Some(g) = found.filter(|g| g.revoked_at_ms.is_none()) {
+                        g.revoked_at_ms = Some(now)
+                    }
+                    grants.grants.push(Grant {
+                        agent: agent.clone(),
+                        grant_id: format!("grant-{}", Uuid::new_v4().simple()),
+                        scopes,
+                        issued_at_ms: now,
+                        expires_at_ms,
+                        revoked_at_ms: None,
+                    })
+                }
+            }
+            save(dir, &grants)?;
+            Ok(json!({"granted": summary(grants.of(&agent).context("Grant lost")?, now)}))
+        }
+        Some("revoke") => {
+            let agent = agent()?;
+            let mut revoked = false;
+            for g in grants.grants.iter_mut().filter(|g| g.agent == agent) {
+                if g.revoked_at_ms.is_none() {
+                    g.revoked_at_ms = Some(now);
+                    revoked = true
+                }
+            }
+            if revoked {
+                save(dir, &grants)?
+            }
+            Ok(json!({"revoked": revoked}))
+        }
+        Some("list") => {
+            let mut latest: Vec<&Grant> = Vec::new();
+            for g in &grants.grants {
+                match latest.iter_mut().find(|l| l.agent == g.agent) {
+                    Some(l) => *l = g,
+                    None => latest.push(g),
+                }
+            }
+            Ok(json!({"grants": latest.iter().map(|g| summary(g, now)).collect::<Vec<_>>()}))
+        }
+        _ => bail!("Unknown request"),
+    }
+}
+
+fn summary(g: &Grant, now: u64) -> V {
+    json!({
+        "agent": g.agent,
+        "scopes": g.scopes,
+        "expires_at_ms": g.expires_at_ms,
+        "state": if g.revoked_at_ms.is_some() { "revoked" } else if now >= g.expires_at_ms { "expired" } else { "live" },
+    })
+}
+
+/// SEAM's `AgentName`: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+pub fn valid_agent(agent: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    (1..=64).contains(&agent.len())
+        && agent.as_bytes()[0].is_ascii_alphanumeric()
+        && agent.bytes().all(ok)
+}
+
+/// `browser-relay-core --grants SESSION_DIR`: one JSON request on stdin, one
+/// JSON reply on stdout.
+pub fn main(dir: &Path) -> Result<()> {
+    let mut input = String::new();
+    std::io::stdin().take(4096).read_to_string(&mut input)?;
+    let reply = serde_json::from_str::<V>(&input)
+        .context("Invalid request")
+        .and_then(|request| handle(dir, &request, now_ms()))
+        .unwrap_or_else(|e| json!({"error": e.to_string()}));
+    println!("{reply}");
+    Ok(())
+}
+
+fn error_reply(tag: ErrorTag) -> V {
+    let mut reply = json!({"type": "error", "tag": tag});
+    if tag == ErrorTag::MeaningVersionMismatch {
+        reply["supported"] = json!([GENERATION])
+    }
+    reply
+}
+
+/// Answers one line from the lease channel.
+pub fn lease(dir: &Path, line: &[u8], now: u64) -> V {
+    let request: LeaseRequest = match decode_bytes(Target::LeaseRequest, line) {
+        Ok(r) => r,
+        Err(tag) => return error_reply(tag),
+    };
+    let offered: Vec<Capability> = CAPABILITIES
+        .iter()
+        .filter_map(|c| serde_json::from_value(json!(c)).ok())
+        .collect();
+    let common = match check_lease_request(&request, GENERATION, &offered) {
+        Ok(c) => c,
+        Err(tag) => return error_reply(tag),
+    };
+    let refused = |reason: &str| json!({"type": "refused", "request_id": request.request_id, "reason": reason});
+    // A store that cannot be read: the provider cannot sign now.
+    let ready = identity(dir).and_then(|id| Ok((id, load(dir)?, provider_key(dir)?)));
+    let Ok((identity, grants, key)) = ready else {
+        return refused("unavailable");
+    };
+    let grant = request.agent.as_ref().and_then(|a| grants.of(a.as_str()));
+    let ids = [identity.as_str()];
+    let state = LeaseState {
+        channel: LeaseChannel::Direct,
+        grant: grant.map(|g| LeaseGrant {
+            agent: &g.agent,
+            identities: &ids,
+            scopes: &g.scopes,
+            direct: true,
+            revoked: g.revoked_at_ms.is_some(),
+            expired: now >= g.expires_at_ms,
+        }),
+        unavailable: false,
+    };
+    if let Some(reason) = lease_refusal(&request, &state) {
+        return json!({"type": "refused", "request_id": request.request_id, "reason": reason});
+    }
+    let Some(grant) = grant else {
+        return refused("not_granted");
+    };
+    let lease_id = format!("lease-{}", Uuid::new_v4().simple());
+    let expires_at_ms = grant.expires_at_ms.min(now + LEASE_MS);
+    let payload = json!({
+        "type": "session_lease",
+        "lease_id": lease_id,
+        "parent_lease_id": grant.grant_id,
+        "agent": grant.agent,
+        "identities": [identity],
+        "scopes": request.scopes,
+        "session_key": request.session_key,
+        "issued_at_ms": now,
+        "expires_at_ms": expires_at_ms,
+    });
+    let Ok(payload) = serde_json::to_vec(&payload) else {
+        return refused("unavailable");
+    };
+    let signed = decode_value(Target::SessionLease, &payload)
+        .and_then(|_| sign_envelope(&key, PayloadType::SessionLease, &payload));
+    match signed {
+        Ok(envelope) => json!({
+            "type": "lease",
+            "request_id": request.request_id,
+            "capabilities": common,
+            "lease": envelope,
+            "lease_id": lease_id,
+            "expires_at_ms": expires_at_ms,
+        }),
+        Err(_) => refused("unavailable"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latch_seam::{
+        decode::decode_bytes,
+        sign::open_envelope,
+        types::{LeaseReply, SessionLease},
+    };
+
+    fn session() -> (tempdir::Dir, std::path::PathBuf) {
+        let base = tempdir::Dir::new();
+        let dir = base.path().join("work");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        (base, dir)
+    }
+    mod tempdir {
+        pub struct Dir(std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                let p = std::env::temp_dir().join(format!("grants-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&p).unwrap();
+                Dir(p)
+            }
+            pub fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    const KEY_B64: &str = "c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI";
+    fn ask(agent: Option<&str>, scopes: &[&str], identities: Option<&[&str]>) -> Vec<u8> {
+        let mut r = json!({
+            "type": "lease_request", "generation": "seam/v1",
+            "tool": {"name": "browser-relay", "version": "0.4.0"},
+            "capabilities": ["seam.core", "seam.lease"], "request_id": "lr-1",
+            "session_key": KEY_B64, "scopes": scopes,
+        });
+        if let Some(a) = agent {
+            r["agent"] = json!(a)
+        }
+        if let Some(ids) = identities {
+            r["identities"] = json!(ids)
+        }
+        serde_json::to_vec(&r).unwrap()
+    }
+    fn reply(v: &V) -> LeaseReply {
+        // Every reply must pass SEAM's own validator.
+        decode_bytes(Target::LeaseReply, &serde_json::to_vec(v).unwrap()).unwrap()
+    }
+    fn reason(v: &V) -> String {
+        match reply(v) {
+            LeaseReply::Refused { reason, .. } => serde_json::to_value(reason)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .into(),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_granted_agent_gets_a_lease_signed_for_its_session_key() {
+        let (_base, dir) = session();
+        let now = 1_800_000_000_000;
+        handle(
+            &dir,
+            &json!({"op":"grant","agent":"claude-code","days":1}),
+            now,
+        )
+        .unwrap();
+        let v = lease(&dir, &ask(Some("claude-code"), &["act"], None), now);
+        let LeaseReply::Lease {
+            lease: envelope,
+            expires_at_ms,
+            capabilities,
+            ..
+        } = reply(&v)
+        else {
+            panic!("no lease: {v}")
+        };
+        assert_eq!(*expires_at_ms, now + LEASE_MS);
+        assert!(capabilities.0.iter().any(|c| c.as_str() == "seam.lease"));
+        let key = provider_key(&dir).unwrap().verifying_key();
+        let payload = open_envelope(&envelope, &[key], PayloadType::SessionLease).unwrap();
+        let s: SessionLease = decode_bytes(Target::SessionLease, &payload).unwrap();
+        assert_eq!(s.agent.as_str(), "claude-code");
+        assert_eq!(
+            s.identities
+                .0
+                .iter()
+                .map(|i| i.as_str())
+                .collect::<Vec<_>>(),
+            ["work"]
+        );
+        assert_eq!(s.scopes.0, [Scope::Act]);
+        assert_eq!(s.session_key.as_str(), KEY_B64);
+        let grant = load(&dir).unwrap().grants[0].clone();
+        assert_eq!(
+            s.parent_lease_id.as_deref().map(|s| s.as_str()),
+            Some(grant.grant_id.as_str())
+        );
+        // Never past the grant.
+        let late = grant.expires_at_ms - 1000;
+        let LeaseReply::Lease { expires_at_ms, .. } = reply(&lease(
+            &dir,
+            &ask(Some("claude-code"), &["act"], None),
+            late,
+        )) else {
+            panic!()
+        };
+        assert_eq!(*expires_at_ms, grant.expires_at_ms);
+    }
+
+    #[test]
+    fn every_refusal_about_authority_is_not_granted() {
+        let (_base, dir) = session();
+        let now = 1_800_000_000_000;
+        handle(
+            &dir,
+            &json!({"op":"grant","agent":"watcher","scopes":["observe"],"days":1}),
+            now,
+        )
+        .unwrap();
+        handle(&dir, &json!({"op":"grant","agent":"gone","days":1}), now).unwrap();
+        handle(&dir, &json!({"op":"revoke","agent":"gone"}), now).unwrap();
+        for (request, at) in [
+            (ask(Some("stranger"), &["act"], None), now),
+            (ask(None, &["act"], None), now),
+            (ask(Some("watcher"), &["act"], None), now),
+            (ask(Some("watcher"), &["observe"], Some(&["other"])), now),
+            (ask(Some("watcher"), &["observe"], None), now + DAY_MS),
+            (ask(Some("gone"), &["act"], None), now),
+        ] {
+            assert_eq!(reason(&lease(&dir, &request, at)), "not_granted");
+        }
+        assert!(matches!(
+            reply(&lease(
+                &dir,
+                &ask(Some("watcher"), &["observe"], Some(&["work"])),
+                now
+            )),
+            LeaseReply::Lease { .. }
+        ));
+    }
+
+    #[test]
+    fn a_regrant_keeps_its_leases_and_a_changed_one_cuts_them() {
+        let (_base, dir) = session();
+        let now = 1_800_000_000_000;
+        handle(&dir, &json!({"op":"grant","agent":"a","days":1}), now).unwrap();
+        let first = load(&dir).unwrap().grants[0].grant_id.clone();
+        handle(&dir, &json!({"op":"grant","agent":"a","days":30}), now + 1).unwrap();
+        let g = load(&dir).unwrap();
+        assert_eq!(g.grants.len(), 1);
+        assert_eq!(g.grants[0].grant_id, first);
+        assert_eq!(g.grants[0].expires_at_ms, now + 1 + 30 * DAY_MS);
+        handle(
+            &dir,
+            &json!({"op":"grant","agent":"a","scopes":["observe"]}),
+            now + 2,
+        )
+        .unwrap();
+        let g = load(&dir).unwrap();
+        assert_eq!(g.grants.len(), 2);
+        assert_eq!(g.grants[0].revoked_at_ms, Some(now + 2));
+        assert_ne!(g.of("a").unwrap().grant_id, first);
+        // A revoke, then a grant: a new grant, never the old one revived.
+        handle(&dir, &json!({"op":"revoke","agent":"a"}), now + 3).unwrap();
+        handle(
+            &dir,
+            &json!({"op":"grant","agent":"a","scopes":["observe"]}),
+            now + 4,
+        )
+        .unwrap();
+        let g = load(&dir).unwrap();
+        assert_eq!(g.grants.len(), 3);
+        assert!(g.grants[..2].iter().all(|g| g.revoked_at_ms.is_some()));
+        let listed = handle(&dir, &json!({"op":"list"}), now + 5).unwrap();
+        assert_eq!(listed["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["grants"][0]["state"], "live");
+    }
+
+    #[test]
+    fn malformed_requests_get_an_error_and_names_are_checked() {
+        let (_base, dir) = session();
+        let now = 1_800_000_000_000;
+        for line in [&b"{"[..], b"{\"type\":\"lease_request\"}", b"[]"] {
+            assert!(matches!(
+                reply(&lease(&dir, line, now)),
+                LeaseReply::Error { .. }
+            ));
+        }
+        let mut old: V = serde_json::from_slice(&ask(Some("a"), &["act"], None)).unwrap();
+        old["generation"] = json!("seam/v2");
+        let v = lease(&dir, &serde_json::to_vec(&old).unwrap(), now);
+        assert_eq!(v["tag"], "meaning.version_mismatch");
+        assert_eq!(v["supported"], json!(["seam/v1"]));
+        old["generation"] = json!("seam/v1");
+        old["capabilities"] = json!(["seam.core"]);
+        assert_eq!(
+            lease(&dir, &serde_json::to_vec(&old).unwrap(), now)["tag"],
+            "meaning.no_common_capability"
+        );
+        assert!(handle(&dir, &json!({"op":"grant","agent":"-bad"}), now).is_err());
+        assert!(handle(&dir, &json!({"op":"grant","agent":"a","days":0}), now).is_err());
+        assert!(handle(&dir, &json!({"op":"grant","agent":"a","scopes":[]}), now).is_err());
+        let upper = dir.parent().unwrap().join("Work");
+        fs::create_dir(&upper).unwrap();
+        assert!(handle(&upper, &json!({"op":"grant","agent":"a"}), now).is_err());
+        assert_eq!(
+            reason(&lease(&upper, &ask(Some("a"), &["act"], None), now)),
+            "unavailable"
+        );
+    }
+
+    /// Every `lease_request` fixture on the direct path, accepted or rejected,
+    /// gets the reply SEAM expects from the built-in lease channel.
+    #[test]
+    fn the_seam_lease_request_fixtures_hold() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("seam/v1/fixtures");
+        let mut ran = 0;
+        for kind in ["accept", "reject"] {
+            for entry in fs::read_dir(root.join(kind)).unwrap() {
+                let f: V =
+                    serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
+                if f["message"] != "LeaseRequest" {
+                    continue;
+                }
+                let state = &f["context"]["lease_state"];
+                // Fronted is latch's (lane D2); built-in grants are all direct.
+                if state["channel"] == "fronted" || state["grant"]["direct"] == false {
+                    continue;
+                }
+                let (_base, dir) = session();
+                let now = f["context"]["now_ms"].as_u64().unwrap_or(1_800_000_000_000);
+                if let Some(g) = state.get("grant") {
+                    let grant = Grant {
+                        agent: g["agent"].as_str().unwrap().into(),
+                        grant_id: "grant-1".into(),
+                        scopes: serde_json::from_value(g["scopes"].clone()).unwrap(),
+                        issued_at_ms: 0,
+                        expires_at_ms: if g["expired"] == true {
+                            now
+                        } else {
+                            now + DAY_MS
+                        },
+                        revoked_at_ms: (g["revoked"] == true).then_some(now),
+                    };
+                    assert_eq!(g["identities"], json!(["work"]), "{}", f["description"]);
+                    save(
+                        &dir,
+                        &Grants {
+                            grants: vec![grant],
+                        },
+                    )
+                    .unwrap();
+                }
+                provider_key(&dir).unwrap();
+                if state["unavailable"] == true {
+                    fs::set_permissions(dir.join(KEY), fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                let v = lease(&dir, f["input"].as_str().unwrap().as_bytes(), now);
+                let why = format!("{}: {v}", f["description"]);
+                if kind == "reject" {
+                    assert_eq!(v["type"], "error", "{why}");
+                    assert_eq!(v["tag"], f["expect"]["error"], "{why}");
+                } else if let Some(r) = f["context"]["refusal"].as_str() {
+                    assert_eq!(reason(&v), r, "{why}");
+                } else {
+                    assert!(matches!(reply(&v), LeaseReply::Lease { .. }), "{why}");
+                }
+                ran += 1;
+            }
+        }
+        assert!(ran >= 9, "only {ran} fixtures ran");
+    }
+
+    #[test]
+    fn the_provider_key_is_made_once_private_and_never_replaced() {
+        let (_base, dir) = session();
+        let a = provider_key(&dir).unwrap();
+        let b = provider_key(&dir).unwrap();
+        assert_eq!(a.to_bytes(), b.to_bytes());
+        assert_eq!(
+            fs::metadata(dir.join(KEY)).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(dir.join(KEY), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(provider_key(&dir).is_err());
+        assert_eq!(
+            reason(&lease(&dir, &ask(Some("a"), &["act"], None), 1)),
+            "unavailable"
+        );
+        // No stray temporary files.
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(KEY)]);
+    }
+}
