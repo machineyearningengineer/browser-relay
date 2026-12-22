@@ -853,3 +853,34 @@ test('a direct agent route asks for leases only for the agents it names', async 
     /Only an agent route/,
   )
 })
+
+test('a person sees status and running sessions without a grant', async (t) => {
+  const { base } = await core(t)
+  const root = dirname(base)
+  const { BROWSER_RELAY_AGENT: _, ...env } = process.env
+  const cli = (home: string, ...args: string[]) =>
+    new Promise<any>((resolve, reject) =>
+      execFile(
+        process.execPath,
+        ['cli.js', ...args],
+        {
+          timeout: 20000,
+          env: { ...env, HOME: home },
+        },
+        (error, out, err) =>
+          error
+            ? reject(Error(err || error.message))
+            : resolve(JSON.parse(out)),
+      ),
+    )
+  assert.equal(
+    (await cli(root, 'status', '--session', 'work')).identity,
+    'work',
+  )
+  assert.deepEqual(
+    (await cli(root, 'list')).map((s: { name: string }) => s.name),
+    ['work'],
+  )
+  // Nor does it count as an agent that named itself nothing.
+  assert.deepEqual(grantStore(base).list().ungranted.unnamed, [])
+})

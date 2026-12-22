@@ -132,14 +132,21 @@ export async function sessions() {
     busy: boolean
     engine: string
   }[] = []
-  const dirs = entries.filter(
-    (d) => d.isDirectory() && validName(d.name),
-  )
+  const dirs = entries.filter((d) => d.isDirectory() && validName(d.name))
   for (let i = 0; i < dirs.length; i += 8) {
     await Promise.all(
       dirs.slice(i, i + 8).map(async ({ name }) => {
-        const path = join(base, name, 'agent.sock')
-        if (!(await lstat(path).catch(() => null))?.isSocket()) return
+        // Discovery is a person's as much as an agent's, so it asks the
+        // approval endpoint, which needs no grant and only answers status.
+        // A duplex session has the agent socket alone.
+        const found = async (file: string) => {
+          const path = join(base, name, file)
+          const socket = (await lstat(path).catch(() => null))?.isSocket()
+          return socket ? path : undefined
+        }
+        const path =
+          (await found('approval.sock')) ?? (await found('agent.sock'))
+        if (!path) return
         const controller = AbortSignal.timeout(1200)
         const c = await client(path, undefined, controller).catch(() => null)
         if (!c) return
