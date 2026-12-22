@@ -1747,7 +1747,7 @@ async function operate(a: DriverAction, human: boolean) {
       // Finding the editor a cell opens would be a guess, and the text replaces
       // all that is in it. So the agent looks first and names it itself.
       throw new Refused(
-        'Expected a text field. If this is a cell that opens one, click it and inspect. Its editor should be marked focused. Check that it is the right one, then fill it. That replaces all its text. For several cells, a script can do these steps if you have run_workflow',
+        'Expected a text field. If this is a cell that opens one, inspect, click it and inspect again. Its editor should be marked focused. Check that it is the right one, then fill it. That replaces all its text. For several cells, a script can do these steps if you have run_workflow',
       )
     }
     return fillField(own, backendNodeId, a)

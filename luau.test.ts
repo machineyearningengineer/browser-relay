@@ -8,26 +8,37 @@ import { join } from 'node:path'
 import { serve } from './relay.js'
 import { client, socket } from './client.js'
 
-// Ten cells that each open an editor, and one that focuses a search box.
+// Ten cells that each open an editor, one that focuses a search box, and one whose
+// editor holds more than it shows.
 const sheet = `<input id=search aria-label=Search value=keep>
   ${Array.from({ length: 10 }, (_, i) => `<div role=textbox aria-label=B${i} onclick="edit(this)">old ${i}</div>`).join('')}
   <div role=textbox aria-label=Trap onclick="search.focus()">old</div>
-  <script>function edit(cell){
+  <div role=textbox aria-label=Long onclick="edit(this,'Title and a draft')">Title</div>
+  <script>function edit(cell,text=cell.textContent){
     if(cell.firstElementChild)return
     const e=document.createElement('input')
-    e.value=cell.textContent;e.setAttribute('aria-label','Editor '+cell.getAttribute('aria-label'))
+    e.value=text;e.setAttribute('aria-label','Editor '+cell.getAttribute('aria-label'))
     e.onblur=()=>{cell.textContent=e.value}
     cell.replaceChildren(e);e.focus()
   }</script>`
-// Click, inspect, check, fill. The script stops if the editor is not the cell's.
-const cells = (names: string) => `
+// Click, inspect, check, fill. The script stops unless one field is focused, and it
+// is the cell's editor with just the text the cell showed.
+const cells = (texts: string) => `
   local tree = browser("inspect")
-  for _, name in {${names}} do
-    browser("click", string.match(tree, '(@e%d+) textbox "' .. name .. '"'))
+  local function only(pattern)
+    local found
+    for ref in string.gmatch(tree, pattern) do
+      assert(not found, "more than one " .. pattern)
+      found = ref
+    end
+    return assert(found, "no " .. pattern)
+  end
+  for name, old in {${texts}} do
+    local shows = '" "' .. old .. '"'
+    assert(browser("click", only('(@e%d+) textbox "' .. name .. shows)) ~= "none", "nothing opened")
     tree = browser("inspect")
-    local line = string.match(tree, "focused @e%d+[^\\n]*") or "nothing focused"
-    local field = string.match(line, '^focused (@e%d+) textbox "Editor ' .. name .. '" "old')
-    assert(field, line)
+    local field = only("\\nfocused (@e%d+)")
+    assert(field == only('\\nfocused (@e%d+) textbox "Editor ' .. name .. shows))
     browser("fill", field, "new " .. name)
   end
   return "done"`
@@ -99,13 +110,15 @@ test(
     const at = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`
     await run(`browser("inspect"); return browser("goto","${at}/sheet")`)
     // 31 of the 32 calls a script has.
-    const ten = Array.from({ length: 10 }, (_, i) => `"B${i}"`).join()
+    const ten = Array.from({ length: 10 }, (_, i) => `B${i}="old ${i}"`).join()
     assert.equal(await run(cells(ten)), 'done')
-    await assert.rejects(run(cells('"Trap"')), /focused @e\d+ textbox "Search" "keep"/)
+    await assert.rejects(run(cells('Trap="old"')), /no \s*focused .*Editor Trap/)
+    await assert.rejects(run(cells('Long="Title"')), /no \s*focused .*Editor Long/)
     const filled = await run('return browser("inspect")')
     for (let i = 0; i < 10; i++) assert.match(filled, new RegExp(`"new B${i}"`))
     assert.doesNotMatch(filled, /"old \d/)
     assert.match(filled, /textbox "Search" "keep"/)
+    assert.match(filled, /textbox "Editor Long" "Title and a draft"/)
     const wait = (mode) =>
       new Promise<string>((resolve, reject) => {
         const timer = setTimeout(

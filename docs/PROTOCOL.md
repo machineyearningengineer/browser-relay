@@ -43,7 +43,7 @@ This stdio adapter uses one process per caller. A trusted launcher can map an au
 
 Text results are limited to 16 KiB. A longer page tree is cut between lines and returns `truncated` with `nextOffset`. Pass that as `offset` to `inspect_page` for the next part. Each part is a fresh inspection, so only its own references work and lines can shift if the page changes. Restart at 0 when that happens. Invalid arguments are refused before anything reaches the service, and the error names the argument. Encoded screenshots over 1 MiB return an error. Retrieve a fresh snapshot after a failed capture.
 
-The tree lists the page first, then each visible iframe followed by those inside it. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused. `fill` works only on a field itself. A cell that opens its editor on a click is refused before any input: click it, inspect, check the field that opened, then fill that. The line of the element with keyboard focus starts with `focused`, and is listed even if it has no name or text. Frames are read one after another, so if focus moves meanwhile, two lines or none can be marked: inspect again. An editor inside a web component can be marked but not filled. A fill replaces everything in the field. A cross-origin frame that does not answer within a few seconds is left out. Its `Iframe` line remains, and a `Note:` line at the end of the tree says so.
+The tree lists the page first, then each visible iframe followed by those inside it. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused. `fill` works only on a field itself. A cell that opens its editor on a click is refused before any input: click it, inspect, check the field that opened, then fill that. The line of the element with keyboard focus starts with `focused`, and is listed even if it has no name or text. Frames are read one after another, so if focus moves meanwhile, two lines or none can be marked: inspect again. A rich-text editor inside a web component can be marked but not filled. A fill replaces everything in the field. A cross-origin frame that does not answer within a few seconds is left out. Its `Iframe` line remains, and a `Note:` line at the end of the tree says so.
 
 ### Native sessions
 
@@ -202,7 +202,7 @@ The MCP adapter offers the same runner as `run_workflow` with a `source` argumen
 | `browser("inspect")` | Current accessibility tree, up to 30,000 characters. Required first. |
 | `browser("inspect", line)` | The tree from that line on. Empty past the end. |
 | `browser("goto", url)` | Empty string |
-| `browser("click", selector)` | Empty string |
+| `browser("click", selector)` | `none` if nothing changed within 2 seconds, otherwise an empty string |
 | `browser("fill", selector, value)`, `browser("select", selector, label)` | Empty string |
 | `browser("handoff")` | Fresh tree after explicit human return |
 
@@ -210,16 +210,24 @@ The runner binds commands to one epoch and supplies the last action ticket. Unex
 
 Limits are 32 browser calls, 64 KiB of source and result each (`run_workflow` returns the first 16 KiB of the result), 16 KiB per argument, a 4 MiB VM heap and 100,000 Luau interrupt checks. The watchdog allows five seconds of computation between calls, 15 seconds per browser operation and 120 seconds for handoff. A timeout ends the worker. A pending site action may still complete.
 
-To fill cells that open an editor, let a script click each one, inspect, check the editor and fill it. That is three calls a cell, so one script fills up to ten. The focused field may be another one, such as a search box, or hold more text than the cell showed, so stop unless its name and text are what you expect.
+To fill cells that open an editor, let a script click each one, inspect, check the editor and fill it. That is three calls a cell, so one script fills up to ten. The focused field may be another one, such as a search box, or hold more text than the cell showed, so stop unless exactly one field is focused and its name and text are what you expect. This example is for an editor with the name of its cell. Escape characters such as `-` and `.` in a pattern with `%`.
 
 ```lua
 local tree = browser("inspect")
+local function only(pattern)
+  local found
+  for ref in string.gmatch(tree, pattern) do
+    assert(not found, "more than one " .. pattern)
+    found = ref
+  end
+  return assert(found, "no " .. pattern)
+end
 for name, text in {B1 = {"10", "12"}, B2 = {"8", "15"}} do
-  browser("click", assert(string.match(tree, '(@e%d+) textbox "' .. name .. '"')))
+  local shows = ' textbox "' .. name .. '" "' .. text[1] .. '"'
+  assert(browser("click", only("(@e%d+)" .. shows)) ~= "none", "nothing opened")
   tree = browser("inspect")
-  local line = string.match(tree, "focused @e%d+[^\n]*") or "nothing focused"
-  local field = string.match(line, "@e%d+")
-  assert(line == "focused " .. tostring(field) .. ' textbox "' .. name .. '" "' .. text[1] .. '"', line)
+  local field = only("\nfocused (@e%d+)")
+  assert(field == only("\nfocused (@e%d+)" .. shows))
   browser("fill", field, text[2])
 end
 return "done"
