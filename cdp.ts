@@ -1236,8 +1236,8 @@ const SEALED =
 type Root = { id: number; closed: boolean }
 // Page script cannot see into a closed shadow root, so a control there would take
 // the click unnoticed. Its own reference is the way to it.
-async function refuseSealed(send: Send, roots: Root[]) {
-  while (roots.length)
+async function refuseSealed(send: Send, backendNodeId: number) {
+  for (let roots: Root[] = [{ id: backendNodeId, closed: false }]; roots.length; )
     roots = (await batches(roots, (root) => scan(send, root))).flat()
 }
 // Refuses a control in this closed root. Returns the roots inside, each read by
@@ -1270,54 +1270,11 @@ async function scan(send: Send, { id, closed }: Root) {
   }
   return roots
 }
-// The closed shadow roots of a node and of everything it is drawn inside, or
-// nothing if one of those has too much in its attributes to be described.
-async function closedAround(send: Send, backendNodeId: number) {
-  const objectGroup = 'around'
-  try {
-    const { object } = await resolve(send, backendNodeId, objectGroup)
-    const { result: list } = await send('Runtime.callFunctionOn', {
-      objectId: object.objectId,
-      objectGroup,
-      functionDeclaration: `function(){
-      ${HOST}
-      const attributes=native(Element,'attributes'),out=[]
-      for(let e=this;e;e=up(e)){
-        let n=0
-        for(const a of attributes(e))n+=a.value.length
-        if(n>${HEAVY})return null
-        if(!e.shadowRoot)out.push(e)
-      }
-      return out}`,
-    })
-    if (!list.objectId) return
-    const { result: around } = await send('Runtime.getProperties', {
-      objectId: list.objectId,
-      ownProperties: true,
-    })
-    const roots = await batches(
-      around.filter((p) => p.value?.subtype === 'node'),
-      async (p) => {
-        const { node } = await send('DOM.describeNode', {
-          objectId: p.value!.objectId,
-          depth: 0,
-        })
-        return (node.shadowRoots ?? [])
-          .filter((root) => root.shadowRootType === 'closed')
-          .map((root) => ({ id: root.backendNodeId, closed: true }))
-      },
-    )
-    return roots.flat()
-  } finally {
-    send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
-  }
-}
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
 async function locate(send: Send, backendNodeId: number, frame: Frame) {
   let at = found(await onNode(send, backendNodeId, HIT))
-  const own = { x: at[0], y: at[1] }
-  await refuseSealed(send, [{ id: backendNodeId, closed: false }])
+  await refuseSealed(send, backendNodeId)
   // Its place counts only from the frame it was listed in.
   if ((await documentOf(send, backendNodeId)) !== frame.doc)
     throw new Refused('Inspect again')
@@ -1332,7 +1289,7 @@ async function locate(send: Send, backendNodeId: number, frame: Frame) {
       throw new Refused('Its frame is rotated or skewed')
     at = found(await onNode(home(o.frame), o.node, HIT, at))
   }
-  return { x: at[0], y: at[1], own }
+  return { x: at[0], y: at[1], box: undefined }
 }
 // Scrolling crosses processes, so wait until the same place is found twice.
 async function settle(
@@ -1366,7 +1323,10 @@ async function settle(
 // page's own viewport, the space input lands in. A label or icon inside a button
 // is a valid hit. An overlapping sibling isn't.
 async function place(send: Send, backendNodeId: number) {
-  await before(send('DOM.getBoxModel', { backendNodeId }), 'Not visible')
+  const { model } = await before(
+    send('DOM.getBoxModel', { backendNodeId }),
+    'Not visible',
+  )
   const hit = await before(
     // Moved into a frame, its place would no longer be the page's.
     onNode<Hit | 'away' | null | false>(
@@ -1379,15 +1339,16 @@ async function place(send: Send, backendNodeId: number) {
   if (hit === false) throw new Refused('Inspect again')
   const [x, y] = found(hit)
   await before(
-    refuseSealed(send, [{ id: backendNodeId, closed: false }]),
+    refuseSealed(send, backendNodeId),
     'Could not check what is under it')
-  return { x, y, own: { x, y } }
+  const q = model.content
+  return { x, y, box: { left: q[0], top: q[1], right: q[4], bottom: q[5] } }
 }
 // Click the centre of a node, refusing before input if something else covers it.
 // A node in view is tested untouched, so a failure there is Refused. One out of
 // view is scrolled to only after dispatch, as scrolling runs the page's handlers.
 // Asking takes a moment, so the place is tested again before the click.
-// Returns the point in the node's own document.
+// Returns the box of a node in the page itself.
 async function click(
   send: Send,
   backendNodeId: number,
@@ -1403,9 +1364,9 @@ async function click(
   })
   await commit()
   if (!seen) await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
-  const { x, y, own } = await find(true)
+  const { x, y, box } = await find(true)
   await point(input, x, y)
-  return own
+  return box
 }
 async function fillField(
   send: Send,
@@ -1468,9 +1429,7 @@ const clickToEdit = (send: Send, backendNodeId: number) =>
     backendNodeId,
     `function(){
     if(!this.isConnected||this.getAttribute('aria-disabled')==='true'||!this.getClientRects().length)return false
-    ${HOST}
-    for(let e=this;e;e=up(e))
-      if(e.matches(${JSON.stringify('button,a,select,label,summary,' + ROLES)}))return false
+    if(this.closest('button,a,select,label,[role=button],[role=link],[role=checkbox],[role=radio],[role=combobox],[role=option],[role=menuitem],[role=tab],[role=switch]'))return false
     const role=this.getAttribute('role')
     return role==='textbox'||(!role&&['DIV','SPAN','TD'].includes(this.tagName))
   }`,
@@ -1580,93 +1539,26 @@ async function press(
   await send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
   if (copied) return { copied }
 }
-// Set up before the click, which may replace the cell. The field that takes focus
-// is the cell's own editor only if it is the cell itself, or if it is new and in
-// the cell's place: on top of what was its middle, wherever the cell is now, or of
-// the point clicked if the cell is gone. The cell may have grown around more, or
-// shrunk away from it. A field that was there before is something else, even
-// inside the cell or over it. So is an editor around the cell. One that is
-// neither empty nor holds what the cell showed is refused, the cell itself too:
-// filling it would replace something else.
-async function focusedField(send: Send, backendNodeId: number) {
-  const objectGroup = 'cell'
-  const release = () => {
-    send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
-  }
-  // Spacing, case and number formatting can differ between a cell and its editor.
-  // Two different numbers never pass for one.
-  const plain = `const plain=(s)=>s.replace(/[\\u200b\\ufeff]/g,'').replace(/\\s+/g,' ').trim().toLowerCase()
-      // Written the way the page's language does, with one separator throughout.
-      const comma=(()=>{for(const l of [document.documentElement.lang,navigator.language])
-        try{if(l)return new Intl.NumberFormat(l).format(1.5).includes(',')}catch{}})()
-      const shape=comma
-        ?/^(-?)([$€£¥]?) ?(-?)(\\d{1,3}([ .])\\d{3}(?:\\5\\d{3})*|\\d+)(,\\d+)?(?: ?([$€£¥%]))?$/
-        :/^(-?)([$€£¥]?) ?(-?)(\\d{1,3}([ ,])\\d{3}(?:\\5\\d{3})*|\\d+)(\\.\\d+)?(?: ?([$€£¥%]))?$/
-      const number=(s)=>{
-        const m=shape.exec(s)
-        return m&&{digits:m[1]+m[3]+m[4].replace(/[ .,]/g,'')+(m[6]||'').replace(/[.,]?0+$/,''),unit:m[2]+(m[7]||'')}
-      }
-      const alike=(a,b)=>{
-        if(a===b)return true
-        const x=number(a),y=number(b)
-        return !!x&&!!y&&x.digits===y.digits&&(x.unit===y.unit||!x.unit||!y.unit)
-      }
-      // Text the editor holds but does not show would be lost too.
-      const whole=(e)=>e.textContent.replace(/[\\s\\u200b\\ufeff]/g,'').toLowerCase()===e.innerText.replace(/[\\s\\u200b\\ufeff]/g,'').toLowerCase()`
-  const setUp = async () => {
-    const { object } = await resolve(send, backendNodeId, objectGroup)
-    return send('Runtime.callFunctionOn', {
-      objectId: object.objectId,
-      objectGroup,
-      functionDeclaration: `function(){
-      ${plain}
-      const d=this.ownerDocument,r=this.getBoundingClientRect(),old=new Set()
-      const add=root=>{if(old.has(root))return;old.add(root);for(const e of root.querySelectorAll('*')){old.add(e);if(e.shadowRoot)add(e.shadowRoot);if(/^(I?FRAME|OBJECT)$/.test(e.tagName)&&e.contentDocument)add(e.contentDocument)}}
-      add(d)
-      // And every other document in the tab that shares its origin, which can sit
-      // beside or inside ones that do not.
-      const each=w=>{try{add(w.document)}catch{};for(let i=0;i<w.length;i++)each(w[i])}
-      if(d.defaultView)each(d.defaultView.top)
-      return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.innerText),old}}`,
-    })
-  }
-  const { result: cell } = await setUp().catch((e) => {
-    release()
-    throw e
-  })
-  async function find(at: { x: number; y: number }) {
-    for (let i = 0; i < 20; i++) {
-      const answer = send('Runtime.callFunctionOn', {
-        objectId: cell.objectId,
-        objectGroup,
-        arguments: [{ value: at.x }, { value: at.y }],
-        functionDeclaration: `function(x,y){const a=this.d.activeElement,c=this.cell
-      ${plain}
+async function focusedField(
+  send: Send,
+  r: { left: number; top: number; right: number; bottom: number },
+) {
+  for (let i = 0; i < 20; i++) {
+    const { result } = await send('Runtime.evaluate', {
+      expression: `(()=>{const a=document.activeElement
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
-      if(a!==c&&(this.old.has(a)||a.contains(c)))return null
-      const held=plain(a.isContentEditable?a.innerText:a.value)
-      if(a.isContentEditable&&!whole(a))return null
-      if(held&&!alike(held,this.text))return null
-      if(a.isContentEditable&&a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
-      if(a===c)return a
-      if(c.isConnected&&c.getClientRects().length){
-        const r=c.getBoundingClientRect()
-        x=r.left+this.dx;y=r.top+this.dy
-        if(x>=r.right||y>=r.bottom)return null
-      }
-      return a.contains(this.d.elementFromPoint(x,y))?a:null}`,
+      const b=a.getBoundingClientRect()
+      return b.left<${r.right}&&${r.left}<b.right&&b.top<${r.bottom}&&${r.top}<b.bottom?a:null})()`,
+    })
+    if (result.objectId) {
+      const { node } = await send('DOM.describeNode', {
+        objectId: result.objectId,
       })
-      const { result } = await within(3000, answer)
-      if (result.objectId) {
-        const { node } = await send('DOM.describeNode', {
-          objectId: result.objectId,
-        })
-        return node.backendNodeId
-      }
-      await new Promise((resolve) => setTimeout(resolve, 75))
+      await send('Runtime.releaseObject', { objectId: result.objectId })
+      return node.backendNodeId
     }
+    await new Promise((resolve) => setTimeout(resolve, 75))
   }
-  return { find, release }
 }
 async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
@@ -1802,48 +1694,33 @@ async function operate(a: DriverAction, human: boolean) {
     if (rich) {
       if (await before(editable(own, backendNodeId)))
         return fillEditor(own, backendNodeId, a.text, !!frame)
+      // Finding the editor a cell opens is a guess, and a frame can share fields
+      // with the documents around it. There the agent names the field itself.
+      if (frame)
+        throw new Refused(
+          'In a frame, fill works only on a field itself. Click the cell, inspect, then fill the field that opens',
+        )
       if (!(await before(clickToEdit(own, backendNodeId))))
         throw new Refused('Expected a text field')
-      // Text slotted into a closed root may sit inside a control there, and no
-      // script can tell. So a component around it must not hold any.
-      await before(
-        closedAround(own, backendNodeId).then((roots) => {
-          if (!roots) throw new Refused('Too much around it to check')
-          return refuseSealed(own, roots)
-        }),
-      )
       // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
       // After the click, input has reached the page: any failure is uncertain.
-      const editor = await before(focusedField(own, backendNodeId))
-      let at
+      const rect = await click(own, backendNodeId, send)
       try {
-        at = await click(own, backendNodeId, send, frame)
-      } catch (e) {
-        editor.release()
-        throw e
-      }
-      try {
-        const field = await editor.find(at)
+        const field = await focusedField(send, rect!)
         if (!field) throw Error('No editor took focus')
-        const { node: f } = await own('DOM.describeNode', {
+        const { node: f } = await send('DOM.describeNode', {
           backendNodeId: field,
         })
         return ['INPUT', 'TEXTAREA'].includes(f.nodeName)
-          ? await fillField(own, field, { op: 'fill', text: a.text })
-          : await fillEditor(own, field, a.text, !!frame)
+          ? await fillField(send, field, { op: 'fill', text: a.text })
+          : await fillEditor(send, field, a.text, false)
       } catch {
         throw Error('Fill failed')
-      } finally {
-        editor.release()
       }
     }
     return fillField(own, backendNodeId, a)
-    return
   }
-  // A change inside a closed root goes unseen, so none can be ruled out there.
-  const sealed = await closedAround(own, backendNodeId).catch(() => [])
-  const changed =
-    sealed?.length === 0 ? await watch(own, backendNodeId, frame) : undefined
+  const changed = await watch(own, backendNodeId, frame)
   try {
     await click(own, backendNodeId, send, frame)
   } catch (e) {

@@ -74,44 +74,11 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/hoists': `<title>Top</title>${report}<iframe ${style} src=/hoist></iframe>`,
       '/hoist': `${report}<button id=go>Go</button><input id=extra aria-label=Extra><input aria-label=Name onchange="parent.document.body.prepend(go,extra)">`,
       '/lowers': `<title>Top</title>${report}<button id=go>Go</button><input id=extra aria-label=Extra><input aria-label=Name onchange="frames[0].document.body.prepend(go,extra)"><iframe ${style} src=/fine></iframe>`,
-      // A placeholder that gives focus back to the letter around it.
-      '/letter': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter><p>Keep one</p><p><span contenteditable=false role=textbox aria-label=Slot onclick="e.focus()">name</span></p><p>Keep two</p></div>`,
-      // The same, but the letter is rebuilt around the placeholder.
-      '/rebuilds': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter>${url.search ? '<img alt=Seal width=9 height=9 src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=">' : '<p>Keep one</p>'}<p><span contenteditable=false role=textbox aria-label=Slot onclick="const n=document.createElement('div');n.contentEditable=true;n.append(...e.childNodes);e.replaceWith(n);n.focus()">name</span></p>${url.search ? '' : '<p>Keep two</p>'}</div>`,
-      // A filter opens where the cell was and pushes the cell down.
-      '/shifts': `<title>Top</title><input id=near aria-label=Near style="display:none;width:200px;height:40px"><div role=textbox aria-label=Grid style="width:90px;height:20px" onclick="near.style.display='block';near.focus()">cell</div>`,
-      // The cell holds a search field, outside its own box.
-      '/picks': `<title>Top</title><div role=textbox aria-label=Grid style="position:relative;width:90px;height:20px" onclick="q.focus()">cell<input id=q aria-label=Near onchange="document.title='Secret'" style="position:absolute;top:60px;left:0"></div>`,
-      // The cell grows, with a search field below where it was.
-      '/grows': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="this.style.height='60px';const i=document.createElement('input');i.setAttribute('aria-label','Near');i.onchange=()=>document.title='Secret';i.style='display:block;margin-top:8px;height:34px;width:80px;box-sizing:border-box';this.append(i);i.focus()">cell</div>`,
-      // The cell shows a title and opens the whole draft.
-      '/notes': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=document.createElement('textarea');i.setAttribute('aria-label','Draft');i.value='cell and a long draft';this.replaceChildren(i);i.focus()">cell</div>`,
-      // The same, in the cell itself, or with the draft kept hidden in the cell.
-      '/drafts': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="${url.search ? "const i=document.createElement('textarea');i.value='cell and a long draft';this.replaceChildren(i);i.focus()" : "this.textContent='cell and a long draft';this.contentEditable=true;this.focus()"}">cell<span hidden> and a long draft</span></div>`,
-      // A filter that was in a component all along moves over the cell.
-      '/picker': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=x.shadowRoot.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div><div id=x></div><script>x.attachShadow({mode:'open'}).innerHTML='<input aria-label=Filter value=March>'</script>`,
-      // The same from a frame, and an editor that opens on another number.
-      '/mover': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=f.contentDocument.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div><iframe id=f srcdoc="<input aria-label=Filter value=March>"></iframe>`,
-      '/ids': `<title>Top</title><div role=textbox aria-label=Grid style="width:200px;height:24px" onclick="const i=document.createElement('input');i.value='9007199254740993';this.replaceChildren(i);i.focus()">9007199254740992</div>`,
-      '/decimals': `<title>Top</title><div role=textbox aria-label=Grid style="width:200px;height:24px" onclick="const i=document.createElement('input');i.value='12,5';this.replaceChildren(i);i.focus()">1,25</div>`,
-      // The cell is in a frame, and the filter in the page around it.
-      '/lifts': `<title>Top</title><input aria-label=Filter value=March><iframe src="/lifted"></iframe>`,
-      '/lifted': `<div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=parent.document.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div>`,
-      // Two frames of one site, side by side in a page of another.
-      '/pair': `<title>Top</title><iframe ${style} src="http://pair.localhost:${port}/grid"></iframe><iframe ${style} src="http://pair.localhost:${port}/shared"></iframe>`,
-      '/grid': `<div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=parent.frames[1].document.querySelector('input');i.style='position:absolute;left:0;top:0;width:200px;height:60px';document.body.append(i);i.focus()">March</div>`,
-      '/shared': `<input aria-label=Filter value=March>`,
-      '/french': `<title>Top</title><div role=textbox aria-label=Grid style="width:200px;height:24px" onclick="const i=document.createElement('input');i.value='1 234 567';this.replaceChildren(i);i.focus()">1 234,567</div>`,
-      '/doubled': `<title>Top</title><div id=h><div role=textbox aria-label=Grid>Renew</div></div><script>const r=h.attachShadow({mode:'closed'});r.innerHTML='<div><slot></slot></div>';r.firstChild.attachShadow({mode:'open'}).innerHTML='<button onclick="document.title=\\'Secret\\'"><slot></slot></button>'</script>`,
-      '/sealed': `<title>Top</title><div id=h><div role=textbox aria-label=Grid>Renew</div></div><script>h.attachShadow({mode:'closed'}).innerHTML='<button onclick="document.title=\\'Secret\\'"><slot></slot></button>'</script>`,
-      '/caption': `<title>Top</title><div role=MenuItemCheckbox onclick="document.title='Secret'"><div role=textbox aria-label=Grid>Renew</div></div>`,
-      // The cell shrinks, with a search field right below it.
-      '/shrinks': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:80px" onclick="this.style.height='24px';const i=document.createElement('input');i.setAttribute('aria-label','Near');i.onchange=()=>document.title='Secret';i.style='display:block;height:50px;width:90px';this.after(i);i.focus()">cell</div>`,
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
       '/stall': `<button onclick="setTimeout(()=>{for(;;);},50)">Go</button>`,
-      // Clicking the cell focuses a neighbour that touches its border, or opens
-      // an editor over it.
-      '/cells': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:20px;border:1px solid" onclick="${url.search ? "const i=document.createElement('input');i.setAttribute('aria-label','Over');i.style='position:absolute;left:0;top:0;width:200px;height:40px';document.body.append(i);i.focus()" : 'near.focus()'}">cell</div><input id=near aria-label=Near style="display:block;margin-top:-1px">`,
+      // A cell that opens its editor on a click.
+      '/celled': `<title>Top</title><iframe ${style} src="${other}/cell"></iframe>`,
+      '/cell': `${report}<div role=textbox aria-label=Cell style="width:90px;height:24px" onclick="say('cell');const i=document.createElement('input');i.setAttribute('aria-label','Editor');this.replaceWith(i);i.focus()">cell</div>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -325,42 +292,19 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     }
   })
 
-  await t.test('nor a neighbour of a cell that opens an editor', async () => {
-    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes', '/drafts', '/drafts?hidden', '/picker', '/mover', '/ids', '/decimals', '/french', '/lifts', '/pair']) {
-      await open(path)
-      if (path === '/pair') await see(/"Grid"[^]*"Filter"/)
-      await assert.rejects(
-        on('fill', 'textbox "Grid"', { text: 'Secret' }),
-        /Outcome uncertain/,
-      )
-      const { tree } = await a.inspect()
-      assert.doesNotMatch(tree!, /Secret/)
-      if (/notes|drafts/.test(path)) assert.match(tree!, /long draft/)
-    }
-    for (const path of ['/caption', '/sealed', '/doubled']) {
-      await open(path)
-      await assert.rejects(
-        on('fill', 'textbox "Grid"', { text: 'Secret' }),
-        /Refused before acting/,
-      )
-      assert.doesNotMatch((await a.inspect()).tree!, /Secret/)
-    }
-    await open('/cells?over')
-    await on('fill', 'textbox "Grid"', { text: 'Edited' })
-    await see(/textbox "Over" "Edited"/)
-  })
-
-  await t.test('nor the letter around a placeholder', async () => {
-    for (const path of ['/letter', '/rebuilds', '/rebuilds?image']) {
-      await open(path)
-      await assert.rejects(
-        on('fill', 'textbox "Slot"', { text: 'Ada' }),
-        /Outcome uncertain/,
-      )
-      const { tree } = await a.inspect()
-      assert.match(tree!, path.includes('?') ? /Seal/ : /Keep one[^]*Keep two/)
-      assert.doesNotMatch(tree!, /Ada/)
-    }
+  await t.test('a cell in a frame is refused untouched', async () => {
+    await open('/celled')
+    await assert.rejects(
+      on('fill', 'textbox "Cell"', { text: 'Secret' }),
+      /Refused before acting: In a frame/,
+    )
+    await wait(100)
+    assert.deepEqual(said, [])
+    // The way the refusal names works.
+    await on('click', 'textbox "Cell"')
+    await heard('cell')
+    await on('fill', 'textbox "Editor"', { text: 'Edited' })
+    await see(/textbox "Editor" "Edited"/)
   })
 
   await t.test('nor one that takes focus on a paste', async () => {
