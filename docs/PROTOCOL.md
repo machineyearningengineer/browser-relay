@@ -185,10 +185,10 @@ says to update Browser Relay on both machines. Without
 `BROWSER_RELAY_AGENT`, or without a grant, the client says which command
 fixes it. A host without the header predates grants and gets no handshake.
 `--ssh` forwards the remote `lease.sock` beside the local end of the agent
-socket, `duplex` forwards the browser host's into the agent host's session,
-and a `--direct` route for the agent role carries both over its one mTLS
-route (a lease request starts with `{`, an agent connection with its HTTP
-upgrade). The host side comes next (PLAN R4).
+socket; the caller already logs in as the browser host's user. `duplex` and
+`--direct` routes carry no lease socket yet: through them the far machine
+could name any agent granted here, so they will get one limited to the
+agents the route names. The host side comes next (PLAN R4).
 
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A tab switch or close rotates the epoch, so inspect again for fresh indexes. If the service restarts, the MCP adapter reconnects on the next tool call; the call that was in flight still reports a disconnect and is never replayed. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the protocol number, the identity (the session name, which a duplex keeps on the agent host), the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. A viewer `key` carries `key`, `code`, CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) and `mac`, the viewer's platform. The driver swaps Ctrl and Meta when that differs from its own, and copy or cut returns `{ copied }`. An agent names a key such as `Enter` or `PageDown`. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. References survive fill, select, upload, text, key and scroll. Other actions invalidate them. Alternate drivers can expose a subset. Read their selector semantics before use.
 

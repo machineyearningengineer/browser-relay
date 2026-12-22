@@ -4,7 +4,6 @@ import { execFile, spawn, spawnSync } from 'node:child_process'
 import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { connect, createServer as createNetServer } from 'node:net'
+import { connect } from 'node:net'
 import { createServer } from 'node:http'
 import { WebSocketServer } from 'ws'
 import { once } from 'node:events'
@@ -24,9 +23,8 @@ import { Duplex } from 'node:stream'
 import { executable } from './relay.js'
 import { grantStore, notices } from './grants.js'
 import { client, socket } from './client.js'
-import { checkNewSession, leaseSocket } from './layout.js'
+import { checkNewSession } from './layout.js'
 import { SEAM_HEADER } from './handshake.js'
-import { direct, identity as createIdentity, share } from './direct.js'
 import {
   LeaseRefused,
   leaseFromSocket,
@@ -630,7 +628,7 @@ test('a client on another generation, or refused, says what to do and asks again
   assert.notDeepEqual(seen[1].lease, seen[0].lease)
 })
 
-test('an agent reaches its lease over SSH and over a direct route', async (t) => {
+test('an agent reaches its lease over SSH', async (t) => {
   const { base, dir } = await core(t)
   grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })
   asAgent(t)('claude-code')
@@ -693,37 +691,4 @@ if (forwards.length) {
   )
   assert.equal(JSON.parse(stdout).agent, 'claude-code')
   assert.equal(seen.length, 1)
-
-  // A direct route for the agent role carries the lease socket too.
-  const ids = mkdtempSync('/tmp/br-ids-')
-  t.after(() => rmSync(ids, { recursive: true, force: true }))
-  const [server, device] = ['server', 'device'].map((n) => {
-    createIdentity(join(ids, n), '127.0.0.1')
-    return join(ids, n)
-  })
-  copyFileSync(join(device, 'cert.pem'), join(server, 'peer.pem'))
-  copyFileSync(join(server, 'cert.pem'), join(device, 'peer.pem'))
-  const probe = createNetServer().listen(0, '127.0.0.1')
-  await once(probe, 'listening')
-  const port = (probe.address() as import('node:net').AddressInfo).port
-  await new Promise((r) => probe.close(r))
-  const route = { host: '127.0.0.1', port, role: 'agent', session: 'far' }
-  const stopShare = await share({
-    ...route,
-    dir: server,
-    path: join(remote, 'agent.sock'),
-  })
-  t.after(stopShare)
-  const near = join(local, 'peer.sock')
-  const stopDirect = await direct({
-    ...route,
-    dir: device,
-    path: near,
-    lease: leaseSocket(near),
-  })
-  t.after(stopDirect)
-  const c = await client(near)
-  assert.equal(c.welcome?.agent, 'claude-code')
-  c.close()
-  assert.equal(seen.length, 2)
 })

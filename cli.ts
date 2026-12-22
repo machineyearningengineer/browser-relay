@@ -370,7 +370,6 @@ async function main() {
         host: (v.listen || v.direct)!,
         inbound: !!v.listen,
         path,
-        ...(role === 'agent' ? { lease: leaseSocket(path) } : {}),
       }),
     )
   }
@@ -497,7 +496,7 @@ async function main() {
         remoteDir +
         '" && cd "$HOME/' +
         remoteDir +
-        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock lease.sock && pwd'
+        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock && pwd'
       : ' && printf %s "$HOME/' + remoteDir + '"'
 
     const setup = spawnSync(
@@ -520,16 +519,14 @@ async function main() {
       ? ['-R', remote + ':' + path]
       : ['-L', path + ':' + remote]
     // An agent asks the browser host for its lease beside the agent socket
-    // (handshake.ts), so that socket travels with it.
-    if (role === 'agent') {
-      const [there, here] = [
-        join(setup.stdout, 'lease.sock'),
-        leaseSocket(path),
-      ]
+    // (handshake.ts). Over -L the caller already logs in as the browser
+    // host's user; a reverse route would let the far machine name any agent,
+    // so duplex carries no lease socket yet.
+    if (role === 'agent' && !reverse)
       forward.push(
-        ...(reverse ? ['-R', there + ':' + here] : ['-L', here + ':' + there]),
+        '-L',
+        leaseSocket(path) + ':' + join(setup.stdout, 'lease.sock'),
       )
-    }
     const tunnel = spawn('ssh', [...opts, '-M', '-NT', ...forward, v.ssh], {
       stdio: ['ignore', 'ignore', 'inherit'],
     })
@@ -556,7 +553,7 @@ async function main() {
             v.ssh!,
             'cd "$HOME/' +
               remoteDir +
-              '" && rm -f agent.sock lease.sock duplex && cd .. && rmdir ' +
+              '" && rm -f agent.sock duplex && cd .. && rmdir ' +
               name,
           ],
           { timeout: 5000 },
