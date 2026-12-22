@@ -8,27 +8,29 @@ import { join } from 'node:path'
 import { serve } from './relay.js'
 import { client, socket } from './client.js'
 
-// Ten cells that each open their own editor, some of them late, and three whose
-// click puts focus elsewhere.
-const sheet = `<input id=search aria-label=Search value=keep><iframe id=f srcdoc="<input>"></iframe>
-  ${Array.from({ length: 10 }, (_, i) => `<div role=textbox aria-label=B${i} onclick="edit(this,${i % 2 ? 150 : 0})">old ${i}</div>`).join('')}
+// Ten cells that each open an editor, and one that focuses a search box.
+const sheet = `<input id=search aria-label=Search value=keep>
+  ${Array.from({ length: 10 }, (_, i) => `<div role=textbox aria-label=B${i} onclick="edit(this)">old ${i}</div>`).join('')}
   <div role=textbox aria-label=Trap onclick="search.focus()">old</div>
-  <div role=textbox aria-label=Away onclick="f.contentDocument.querySelector('input').focus()">old</div>
-  <input id=shared aria-label="Shared S1" value="draft 1" style="display:block">
-  <div role=textbox aria-label=S1 onclick="share(this,1)">draft 1</div>
-  <div role=textbox aria-label=S2 onclick="share(this,2)">draft 2</div>
-  <ul><li role=textbox aria-label=List onclick="this.contentEditable=true;this.focus()">Full draft</li></ul>
-  <div role=textbox aria-label=Pin onclick="secret.focus()">old</div><input id=secret type=password aria-label=Secret value=1234>
-  <div role=textbox aria-label=Plain tabindex=0 onclick="style.color='red'">old</div>
-  <script>function share(cell,n){shared.setAttribute('aria-label','Shared S'+n);shared.value='draft '+n;cell.style.color='red';shared.focus()}
-  function edit(cell,ms){
+  <script>function edit(cell){
     if(cell.firstElementChild)return
     const e=document.createElement('input')
     e.value=cell.textContent;e.setAttribute('aria-label','Editor '+cell.getAttribute('aria-label'))
     e.onblur=()=>{cell.textContent=e.value}
-    cell.style.background='yellow';cell.dataset.open=1
-    setTimeout(()=>{cell.replaceChildren(e);e.focus()},ms)
+    cell.replaceChildren(e);e.focus()
   }</script>`
+// Click, inspect, check, fill. The script stops if the editor is not the cell's.
+const cells = (names: string) => `
+  local tree = browser("inspect")
+  for _, name in {${names}} do
+    browser("click", string.match(tree, '(@e%d+) textbox "' .. name .. '"'))
+    tree = browser("inspect")
+    local line = string.match(tree, "focused @e%d+[^\\n]*") or "nothing focused"
+    local field = string.match(line, '^focused (@e%d+) textbox "Editor ' .. name .. '" "old')
+    assert(field, line)
+    browser("fill", field, "new " .. name)
+  end
+  return "done"`
 
 test(
   'bounded Luau workflow, explicit handback and interrupted approval',
@@ -95,55 +97,15 @@ test(
     )
     await assert.rejects(run(' '.repeat(65537)), /64 KiB/)
     const at = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`
-    // One inspect, then two calls a cell. The script checks each field it is given.
-    const filled = await run(`
-      browser("inspect")
-      browser("goto","${at}/sheet")
-      local tree = browser("inspect")
-      for i = 0, 9 do
-        local cell = string.match(tree, '(@e%d+) textbox "B' .. i .. '"')
-        local got = browser("click", cell)
-        local field = string.match(got, '^(@e%d+) textbox "Editor B' .. i .. '" value="old ' .. i .. '"$')
-        assert(field, got)
-        browser("fill", field, "new " .. i)
-      end
-      return browser("inspect")
-    `)
-    for (let i = 0; i < 10; i++) assert.match(filled, new RegExp(`"new ${i}"`))
+    await run(`browser("inspect"); return browser("goto","${at}/sheet")`)
+    // 31 of the 32 calls a script has.
+    const ten = Array.from({ length: 10 }, (_, i) => `"B${i}"`).join()
+    assert.equal(await run(cells(ten)), 'done')
+    await assert.rejects(run(cells('"Trap"')), /focused @e\d+ textbox "Search" "keep"/)
+    const filled = await run('return browser("inspect")')
+    for (let i = 0; i < 10; i++) assert.match(filled, new RegExp(`"new B${i}"`))
     assert.doesNotMatch(filled, /"old \d/)
-    // Relay names what took focus and leaves it alone.
-    const elsewhere = await run(`
-      local out = ""
-      for _, name in {"Trap", "Away", "List", "Pin", "Plain"} do
-        local cell = string.match(browser("inspect"), '(@e%d+) textbox "' .. name .. '"')
-        out = out .. browser("click", cell) .. "\\n"
-      end
-      return out .. browser("inspect")
-    `)
-    assert.match(
-      elsewhere,
-      /^@e\d+ textbox "Search" value="keep"\nnone: focus is in another document, inspect\n@e\d+ textbox "List" value="Full draft"\n@e\d+ textbox "Secret" value=\(hidden\)\nnone: no text field took focus, inspect\n/,
-    )
-    assert.match(elsewhere, /textbox "Search" "keep"/)
-    // One editor for two cells. Its reference is good until the next click.
-    const share = `
-      local tree = browser("inspect")
-      local function open(name)
-        local cell = string.match(tree, '(@e%d+) textbox "' .. name .. '"')
-        return browser("click", cell)
-      end
-      local one = open("S1")
-      local two = open("S2")`
-    assert.match(
-      await run(share + '\nreturn one .. "\\n" .. two'),
-      /^@e\d+ textbox "Shared S1" value="draft 1"\n@e\d+ textbox "Shared S2" value="draft 2"$/,
-    )
-    for (const field of ['one', `string.match(tree, '(@e%d+) textbox "Shared')`])
-      await assert.rejects(
-        run(`${share}\nreturn browser("fill", string.match(${field}, "@e%d+"), "wrong")`),
-        /Refused before acting: Inspect again/,
-      )
-    assert.match(await run('return browser("inspect")'), /textbox "Shared S2" "draft 2"/)
+    assert.match(filled, /textbox "Search" "keep"/)
     const wait = (mode) =>
       new Promise<string>((resolve, reject) => {
         const timer = setTimeout(

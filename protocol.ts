@@ -39,9 +39,6 @@ export interface Result extends Status {
   // A click after which nothing changed within 2 s: no navigation, DOM change,
   // focus move, new tab or control state change.
   effect?: 'none'
-  // After a click on a cell: the text field that took focus, as a reference, role,
-  // name and value, or 'none: ' and why. It may not be the cell's own.
-  focused?: string
   // fill_password's receipt: never the value (#33).
   password?: {
     origin: string

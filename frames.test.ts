@@ -98,8 +98,6 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/redraw': `<input id=passed aria-label=Code value=Before oninput="const i=cloneNode();i.oninput=null;i.value='Before';this.replaceWith(i)">`,
       // The page's handler takes the field out of the frame.
       '/departs': `<title>Top</title><iframe ${style} srcdoc="<input aria-label=Code oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><select aria-label=Size oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><option>S<option>M</select>"></iframe>`,
-      // One editor for two empty cells. Enter moves it on, or it goes by itself.
-      '/shared': `<title>Top</title><div style="position:relative;height:90px"><div role=textbox aria-label=E1 style="height:30px" onclick="put(0);${url.search ? 'setTimeout(put,1500,1)' : ''}"></div><div role=textbox aria-label=E2 style="height:30px"></div><input id=e aria-label=Editor hidden style="position:absolute;left:0;height:20px" onkeydown="if(event.key==='Enter')put(1)"></div><p id=p>None</p><script>function put(i){e.hidden=false;e.style.top=i*30+'px';e.focus();p.textContent='On E'+(i+1)}</script>`,
       '/cart': `<title>Top</title><iframe ${style} srcdoc="<title>cart</title><input aria-label=Amount value=1 oninput='value=String()' onchange='document.title=String(1)'><input aria-label=Post oninput='disabled=true' onchange='document.title=String(1)'><form id=other onchange='document.title=String(1)'></form><form><input aria-label=Step oninput='other.append(this)'></form><input type=number aria-label=Count value=5 onchange='document.title=String(1)'><input aria-label=Late value=5 onfocus='type=/number/.source'><input aria-label=Volume value=75 onfocus='type=/range/.source'><input type=email aria-label=Mail value=a@b.test><form><input aria-label=Trip oninput='loose.append(this)'></form><p id=loose onchange='document.title=String(1)'></p><input aria-label=Phone oninput='value=value.trim()' onchange='document.title=String(2)'>"></iframe>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
@@ -179,8 +177,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       await open(path)
       const s = await see(/button "Go"/)
       assert.match(s.tree!, new RegExp(`RootWebArea "${title}" .*frame=`))
-      const go = await on('click', 'button "Go"')
-      assert.equal(go.effect ?? go.focused, undefined)
+      assert.equal((await on('click', 'button "Go"')).effect, undefined)
       await heard(title + ':go')
       await see(/button "Went"/)
       assert.equal((await on('click', 'button "Dead"')).effect, 'none')
@@ -199,12 +196,10 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       )
       await wait(100)
       assert.deepEqual(said, [])
-      const cell = await on('click', 'textbox "Grid"')
+      await on('click', 'textbox "Grid"')
       await heard(title + ':cell')
-      const field = cell.focused!.match(/^(@e\d+) textbox "Cell" value=""$/)
-      assert.ok(field, cell.focused)
-      await a.act(cell, 'fill', { selector: field[1], text: 'Edited\ntwice' })
       await see(/focused @e\d+ textbox "Cell"/)
+      await on('fill', 'textbox "Cell"', { text: 'Edited\ntwice' })
       await see(/textbox "Cell" "Edited\\ntwice"/)
       await on('upload', 'button "File', { file: 'sample.txt' })
       await see(/sample\.txt/)
@@ -347,38 +342,6 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       await on('fill', 'textbox "Plain"', { text: 'First\nsecond' })
       await see(/"Plain" "First\s*(\\n)*\s*second"/)
     }
-  })
-
-  await t.test('a field a click returned is filled only while it is still the same', async () => {
-    const opened = async (path: string) => {
-      await open(path)
-      const clicked = await on('click', 'textbox "E1"')
-      const field = clicked.focused!.match(/^(@e\d+) textbox "Editor" value=""$/)
-      assert.ok(field, clicked.focused)
-      return { clicked, selector: field[1] }
-    }
-    const fresh = await opened('/shared')
-    const done = await a.act(fresh.clicked, 'fill', { selector: fresh.selector, text: 'right' })
-    await assert.rejects(
-      a.act(done, 'fill', { selector: fresh.selector, text: 'wrong' }),
-      /Refused before acting: Inspect again/,
-    )
-    await see(/textbox "Editor" "right"/)
-    // The next cell is empty too, so the name and text stay the same.
-    const moved = await opened('/shared')
-    const pressed = await a.act(moved.clicked, 'key', { key: 'Enter' })
-    await assert.rejects(
-      a.act(pressed, 'fill', { selector: moved.selector, text: 'wrong' }),
-      /Refused before acting: Inspect again/,
-    )
-    const left = await opened('/shared?self')
-    await wait(2000)
-    await assert.rejects(
-      a.act(left.clicked, 'fill', { selector: left.selector, text: 'wrong' }),
-      /Refused before acting: The field has changed since the click/,
-    )
-    const { tree } = await see(/On E2/)
-    assert.doesNotMatch(tree!, /wrong/)
   })
 
   await t.test('nor a neighbour or a field inside the editor', async () => {
