@@ -1052,6 +1052,32 @@ const ACTIVE = `(root)=>{
 }`
 // The editor itself has focus, not a sibling or another field nested inside it.
 const FOCUSED = `if(document.activeElement!==this)return false`
+// Typed text goes to whatever has focus when it arrives. Until it has, text bound
+// for anything but this editor is stopped. Gives up by itself, so that a lost
+// connection cannot leave a person unable to type.
+const GUARD = `function(){
+  ${FOCUSED}
+  const guard={landed:false,stray:false}
+  const check=e=>{
+    if(e.target===this)guard.landed=true
+    else{
+      guard.stray=true
+      e.preventDefault()
+      e.stopImmediatePropagation()
+    }
+  }
+  addEventListener('beforeinput',check,true)
+  guard.stop=()=>removeEventListener('beforeinput',check,true)
+  setTimeout(guard.stop,10000)
+  globalThis[Symbol.for('guard')]=guard
+  return true
+}`
+// Whether the text reached the editor and nothing else. No text may send no event.
+const UNGUARD = `function(empty){
+  const guard=globalThis[Symbol.for('guard')]
+  guard?.stop()
+  return !!guard&&(guard.landed||empty)&&!guard.stray
+}`
 async function enter(
   send: Send,
   backendNodeId: number,
@@ -1101,11 +1127,21 @@ async function enter(
       [text],
     )
     if (!done) throw Error('Fill failed')
-  } else if (!pasted) await send('Input.insertText', { text })
-  return onNode<string>(
+  } else if (!pasted) {
+    if (!(await onNode<boolean>(send, backendNodeId, GUARD))) throw Error('Fill failed')
+    let landed = false
+    try {
+      await send('Input.insertText', { text })
+    } finally {
+      landed = await onNode<boolean>(send, backendNodeId, UNGUARD, [!text])
+    }
+    if (!landed) throw Error('Fill failed')
+  }
+  return onNode<string | null>(
     send,
     backendNodeId,
-    `function(){return this.innerText}`,
+    // One the page has replaced may still hold the text, but nobody sees it.
+    `function(){return this.isConnected&&this.ownerDocument===document?this.innerText:null}`,
   )
 }
 async function fillEditor(
@@ -1148,12 +1184,18 @@ async function fillEditor(
   const typed = await enter(send, backendNodeId, text, framed).catch(() => {
     throw Error('Fill failed')
   })
+  // Line by line, as a lost break or space changes the text. Editors differ in how
+  // many blank lines they show between two lines, and keep some spaces as
+  // non-breaking ones.
   const plain = (s: string) =>
     s
       .replace(/[\u200b\ufeff]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-  if (plain(typed) !== plain(text)) throw Error('Fill failed')
+      .replace(/\u00a0/g, ' ')
+      .split(/\r\n|\r|\n/)
+      .map((line) => line.trimEnd())
+      .filter(Boolean)
+      .join('\n')
+  if (typed === null || plain(typed) !== plain(text)) throw Error('Fill failed')
 }
 // Watch the node's document so a click that changes nothing (a dead Submit)
 // is told apart from one that worked. Focus moving onto the clicked element
