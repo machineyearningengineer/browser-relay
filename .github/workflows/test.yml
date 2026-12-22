@@ -45,12 +45,16 @@ jobs:
           import assert from 'node:assert/strict'
           import { mkdirSync } from 'node:fs'
           import { serve } from './dist/relay.js'
+          import { grantStore } from './dist/grants.js'
           import { sessions, connect } from './dist/sdk.js'
           const dir = process.env.HOME + '/.browser-relay/demo'
           mkdirSync(dir, { recursive: true })
           const stop = await serve(dir)
           try {
             assert.equal((await sessions())[0].name, 'demo')
+            process.env.BROWSER_RELAY_AGENT = 'smoke'
+            await assert.rejects(connect('demo'), /browser-relay grant --agent smoke/)
+            grantStore(process.env.HOME + '/.browser-relay').grant('smoke', ['act', 'observe'], { days: 1 })
             const session = await connect('demo')
             try { assert.ok((await session.resume()).snapshot) }
             finally { session.close() }
