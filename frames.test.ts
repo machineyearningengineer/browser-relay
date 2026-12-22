@@ -78,6 +78,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/rebuilds': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter>${url.search ? '<img alt=Seal width=9 height=9 src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=">' : '<p>Keep one</p>'}<p><span contenteditable=false role=textbox aria-label=Slot onclick="const n=document.createElement('div');n.contentEditable=true;n.append(...e.childNodes);e.replaceWith(n);n.focus()">name</span></p>${url.search ? '' : '<p>Keep two</p>'}</div>`,
       // A filter opens where the cell was and pushes the cell down.
       '/shifts': `<title>Top</title><input id=near aria-label=Near style="display:none;width:200px;height:40px"><div role=textbox aria-label=Grid style="width:90px;height:20px" onclick="near.style.display='block';near.focus()">cell</div>`,
+      // The cell holds a search field, outside its own box.
+      '/picks': `<title>Top</title><div role=textbox aria-label=Grid style="position:relative;width:90px;height:20px" onclick="q.focus()">cell<input id=q aria-label=Near onchange="document.title='Secret'" style="position:absolute;top:60px;left:0"></div>`,
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
       '/stall': `<button onclick="setTimeout(()=>{for(;;);},50)">Go</button>`,
       // Clicking the cell focuses a neighbour that touches its border, or opens
@@ -297,7 +299,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor a neighbour of a cell that opens an editor', async () => {
-    for (const path of ['/cells', '/shifts']) {
+    for (const path of ['/cells', '/shifts', '/picks']) {
       await open(path)
       await assert.rejects(
         on('fill', 'textbox "Grid"', { text: 'Secret' }),
@@ -362,9 +364,9 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
 
   await t.test('text that arrived is never called refused', async () => {
     await open('/gone')
-    await assert.rejects(
-      on('fill', 'textbox "Note"', { text: 'x' }),
-      (e: Error) => !/Refused|Nothing reached/.test(e.message),
+    // The frame goes once it has the text, before or after the fill is confirmed.
+    await on('fill', 'textbox "Note"', { text: 'x' }).catch((e: Error) =>
+      assert.doesNotMatch(e.message, /Refused|Nothing reached/),
     )
     await heard('typed')
   })

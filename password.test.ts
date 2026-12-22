@@ -73,7 +73,7 @@ function site() {
       return html(`<p id=p>Empty</p><button onclick="p.textContent='Empty'">Clear</button><script>onmessage=e=>p.textContent=e.data</script>`)
     // Separate panels, with no form to say what belongs together.
     if (req.url === '/panels')
-      return html(`<input type=password aria-label=New><input type=password aria-label=Token>`)
+      return html(`<input type=password aria-label=New><input type=password aria-label=Token><input type=password autocomplete="section-a current-password" aria-label=Current>`)
     // A field that moves into a frame when it takes focus.
     if (req.url === '/flees')
       return html(`<iframe></iframe><input id=pw type=password aria-label=Password onfocus="frames[0].document.body.append(this)">`)
@@ -472,6 +472,13 @@ test(
     await tool('capture_screenshot')
     // Without a form, no other field is taken for its confirm field.
     await tool('open_url', { url: origin + '/panels' })
+    await tool('inspect_page')
+    const wrong = await tool(
+      'fill_password',
+      { selector: ref('Current'), account: 'panel@example.test', new: true },
+      true,
+    )
+    assert.match(wrong.content[0].text, /current password.*Nothing reached/)
     await tool('inspect_page')
     await tool('fill_password', {
       selector: ref('New'),

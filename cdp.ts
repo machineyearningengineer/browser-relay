@@ -354,7 +354,7 @@ async function frames(top: Send, session: string) {
       if (frame.owner && kept.has(frame.owner.frame)) kept.add(frame)
     return { own: [...kept], whole: kept.size === all.length }
   }
-  const end = Date.now() + 5000
+  const end = Date.now() + 3000
   const soon = <T>(work: Promise<T>) =>
     within(Math.min(1500, end - Date.now()), work)
   // Everything asked of a frame's process shares one short wait. An answer
@@ -455,11 +455,19 @@ async function* trees(send: Send) {
       const inside: Promise<Read>[] = []
       // In the order the page holds them, not the order they answered, so a
       // later offset continues where the last read stopped.
-      for (const n of nodes) {
+      const byId = new Map(nodes.map((n) => [n.nodeId, n]))
+      const ahead = nodes.slice(0, 1)
+      for (let n = ahead.pop(); n; n = ahead.pop()) {
         const node = n.backendDOMNodeId ?? 0
         const f = !n.ignored && held.get(node)
         if (f) inside.push(read(f))
         if (f) held.delete(node)
+        for (const key of n.childIds?.toReversed() ?? []) {
+          const child = byId.get(key)
+          if (child) ahead.push(child)
+          // Each node is listed under one parent, so none is met twice.
+          byId.delete(key)
+        }
       }
       return { frame, nodes, inside }
     })
@@ -647,7 +655,7 @@ const HOST = `const hostOf = (n) => {
 }`
 // Things that act by themselves when clicked.
 const CONTROLS = [
-  'a[href],button,input,select,textarea,summary,iframe,frame,object,embed',
+  'a[href],button,input,select,textarea,label,summary,iframe,frame,object,embed',
   '[onclick],[contenteditable]:not([contenteditable=false])',
   ...'button link checkbox radio switch option tab menuitem textbox combobox'
     .split(' ')
@@ -665,13 +673,27 @@ const HIT = `function (px, py, w, h0) {
     r.left + kx * (this.clientLeft + l + fx * (this.clientWidth - l - n(s.paddingRight))),
     r.top + ky * (this.clientTop + t + fy * (this.clientHeight - t - n(s.paddingBottom)))]
   ${HOST}
+  const area = (e) => {
+    const b = e.getBoundingClientRect()
+    return b.width * b.height
+  }
+  // A label's field, and the button that a component is made of, are the target.
+  const own = (e) => {
+    if (e === this.control) return true
+    let h = e
+    while (h && h !== this && !this.contains(h)) h = hostOf(h)
+    return h === this && area(e) * 2 >= area(this)
+  }
   // A control between the point and the target would take the click.
-  const free = (at, x, y) => {
-    for (let e = at; e && e !== this; e = e.parentElement) {
-      if (e.matches(${JSON.stringify(CONTROLS)}) && e !== this.control) return false
-      if (e.shadowRoot && !free(e.shadowRoot.elementFromPoint(x, y), x, y)) return false
-    }
+  const free = (at, top, x, y) => {
+    for (let e = at; e && e !== top; e = e.parentElement)
+      if (e.matches(${JSON.stringify(CONTROLS)}) && !own(e) || !deep(e, x, y)) return false
     return true
+  }
+  const deep = (e, x, y) => {
+    const at = e.shadowRoot && e.shadowRoot.elementFromPoint(x, y)
+    // It can answer with the host itself, or with what is slotted into it.
+    return !at || at.getRootNode() !== e.shadowRoot || free(at, null, x, y)
   }
   const on = (x, y) => {
     if (!isFinite(x + y)) return false
@@ -679,14 +701,14 @@ const HIT = `function (px, py, w, h0) {
     // Slotted content is not the target's own: it may be a control of its own.
     for (let t = this; t; t = hostOf(t)) {
       const at = t.getRootNode().elementFromPoint(x, y)
-      if (!t.contains(at) || !w && t === this && !free(at, x, y)) return false
+      if (!t.contains(at) || !w && t === this && !(free(at, this, x, y) && deep(this, x, y))) return false
     }
     return true
   }
   // What a frame shows is named by its own references, not by its element.
   if (!w && /^(I?FRAME|OBJECT|EMBED)$/.test(this.tagName)) return null
   const points = w ? [inside(px / w, py / h0)]
-    : [[r.left + r.width / 2, r.top + r.height / 2], inside(.5, .5)]
+    : [inside(.5, .5), [r.left + r.width / 2, r.top + r.height / 2]].filter(([x, y]) => isFinite(x + y))
   const p = points.find(([x, y]) => on(x, y))
   if (p) return [...p, innerWidth, innerHeight]
   const [x, y] = points[0]
@@ -790,14 +812,17 @@ async function password(
   const problem = await onNode<string>(
     send,
     backendNodeId,
-    `function(){
+    `function(fresh){
     // Runs in the field's own realm: window and top are unforgeable, so a
     // field inside any frame, same-origin or not, is refused here.
+    const current=(this.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
+    if(fresh&&current)return 'This field is for the current password, not a new one'
     if(window!==window.top||this.ownerDocument!==document)return 'Expected a password field in the page itself, not a frame'
     if(this.tagName!=='INPUT'||this.type!=='password')return 'Expected a password field'
     if(!this.isConnected||this.matches(':disabled')||this.readOnly||!this.checkVisibility({visibilityProperty:true}))return 'Field is disabled, read-only or hidden'
     return ''
   }`,
+    [a.new === true],
   )
   if (problem) throw new Refused(problem)
   const entry = { origin, account: a.account }
@@ -841,12 +866,14 @@ async function password(
     // Checked again right before each write: the page's own handlers may
     // hide or disable a field after the one before it is filled.
     // They may also move it into a frame, before or after this code starts.
-    const usable=f=>window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
+    // A new password never goes where the current one belongs.
+    const current=f=>(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
+    const usable=f=>!(confirm&&current(f))&&window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
     const fields=[this]
     // Only fields of the same form. Without a form nothing says which fields
-    // belong together, and a current password is never the new one.
+    // belong together.
     if(confirm&&this.form)for(const f of document.querySelectorAll('input'))
-      if(f!==this&&f.form===this.form&&!f.value&&f.autocomplete!=='current-password'&&usable(f))fields.push(f)
+      if(f!==this&&f.form===this.form&&!f.value&&usable(f))fields.push(f)
     const done=[]
     for(const f of fields){
       f.focus()
@@ -1072,7 +1099,8 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
             functionDeclaration: SEEN,
             returnByValue: true,
           })
-          const { result } = await (frame ? within(1500, answer) : answer)
+          // Too slow to tell in time, which is not the same as no change.
+          const { result } = await within(end - Date.now(), answer)
           if (result.value !== false) return true
         }
         await new Promise((resolve) => setTimeout(resolve, 100))
@@ -1365,10 +1393,11 @@ async function press(
   if (copied) return { copied }
 }
 // Set up before the click, which may replace the cell. The field that takes focus
-// is the cell's own editor only if it is inside the cell, or if it is new and on
-// top of the cell's middle, or of the point clicked if the cell is gone. A field
-// that was there before is something else, even if it now covers the cell. So is
-// an editor with more in it than the cell's text: filling it would replace that.
+// is the cell's own editor only if it is the cell itself, or if it is new and in
+// the cell's place: on top of its middle, or of the point clicked if the cell is
+// gone. A field that was there before is something else, even inside the cell or
+// over it. So is an editor around the cell or with more in it than plain text of
+// the cell's: filling it would replace that.
 async function focusedField(send: Send, backendNodeId: number) {
   const objectGroup = 'cell'
   const release = () => {
@@ -1402,12 +1431,19 @@ async function focusedField(send: Send, backendNodeId: number) {
         functionDeclaration: `function(x,y){const a=this.d.activeElement,c=this.cell
       ${plain}
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
-      if(c.isConnected&&c.contains(a))return a
+      if(a===c)return a
       if(this.old.has(a))return null
-      if(a.isContentEditable&&(!this.text.includes(plain(a.textContent))||a.querySelector('img,svg,video,audio,canvas,iframe,object,embed,table,hr,input,button')))return null
+      const within=c.contains(a)
+      if(!within&&a.isContentEditable){
+        if(a.contains(c)||!this.text.includes(plain(a.textContent)))return null
+        if(a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
+      }
       if(c.isConnected&&c.getClientRects().length){
         const r=c.getBoundingClientRect()
         x=(r.left+r.right)/2;y=(r.top+r.bottom)/2
+        // A tall cell can hold a shorter editor.
+        const b=a.getBoundingClientRect(),mx=(b.left+b.right)/2,my=(b.top+b.bottom)/2
+        if(within&&mx>=r.left&&mx<r.right&&my>=r.top&&my<r.bottom)return a
       }
       return a.contains(this.d.elementFromPoint(x,y))?a:null}`,
       })

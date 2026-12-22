@@ -27,7 +27,14 @@ const page =
   '<div style="position:relative;width:600px"><button style="width:600px;padding-left:400px" onclick="document.title=\'padded\'">Padded</button><div onclick="document.title=\'wrong\'" style="position:absolute;left:400px;right:0;top:0;bottom:0"></div></div>' +
   // A control of its own sits in the middle of the card, or fills it.
   '<div role=button aria-label=Card onclick="document.title=\'card\'" style="position:relative;width:200px;height:30px;padding-left:400px">Order<button onclick="event.stopPropagation();document.title=\'delete\'" style="position:absolute;left:250px;width:100px;top:0;height:30px">Delete</button></div>' +
-  '<div role=button aria-label=Full style="width:60px"><button onclick="document.title=\'delete\'" style="width:60px">Delete</button></div>'
+  '<div role=button aria-label=Full style="width:60px"><button onclick="document.title=\'delete\'" style="width:60px">Delete</button></div>' +
+  // The same in a web component, and with a label for a field elsewhere.
+  '<x-c role=button aria-label=Kit onclick="document.title=\'kit\'" style="display:block;position:relative;width:200px;height:30px;padding-left:400px"></x-c><script>document.querySelector("x-c").attachShadow({mode:"open"}).innerHTML="Order<button onclick=\\"event.stopPropagation();document.title=\'delete\'\\" style=\\"position:absolute;left:250px;width:100px;top:0;height:30px\\">Delete</button>"</script>' +
+  '<div role=button aria-label=Named style="width:60px"><label for=far style="display:block;width:60px">Far</label></div><input type=checkbox id=far onchange="document.title=\'far\'">' +
+  // An icon that is a component of its own is part of its button.
+  '<button onclick="document.title=\'icon\'"><x-i aria-label=Icon style="display:block;width:40px;height:20px"></x-i></button><script>document.querySelector("x-i").attachShadow({mode:"open"}).innerHTML="<svg width=40 height=20></svg>"</script>' +
+  // In the viewport, but scrolled out of the list that holds it.
+  '<div style="height:60px;overflow:auto"><div style="height:400px"></div><button onclick="document.title=\'listed\'">Listed</button></div>'
 
 test('clicks after scrolling land; a covered button is refused', { timeout: 30000 }, async (t) => {
   const home = mkdtempSync('/tmp/br-click-'),
@@ -76,6 +83,13 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   assert.equal(await title(), 'card')
   await assert.rejects(click('Full'), /Refused before acting: Covered/)
   assert.equal(await title(), 'card')
+  await click('Kit')
+  assert.equal(await title(), 'kit')
+  await assert.rejects(click('Named'), /Refused before acting: Covered/)
+  await click('Icon')
+  assert.equal(await title(), 'icon')
+  await click('Listed')
+  assert.equal(await title(), 'listed')
   await click('Up')
   // Out of view, it is scrolled to only after dispatch, so the refusal comes
   // as an uncertain outcome that still says why.
