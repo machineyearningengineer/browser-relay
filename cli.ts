@@ -63,14 +63,47 @@ async function showPair(dir: string, given?: string) {
   )
 }
 
+// Every caller waits for the same cleanup, however many signals arrive.
+let stopped: Promise<void> | undefined
 function stop() {
-  if (stopping) return
   stopping = true
-  return (async () => {
+  return (stopped ??= (async () => {
     for (const task of clean.reverse()) await task()
-  })()
+  })())
 }
 let stopping = false
+// Luau source from stdin: at most 64 KiB of UTF-8, read until `signal`.
+async function readSource(signal: AbortSignal) {
+  const chunks: Buffer[] = []
+  let size = 0
+  const aborted = new Promise<never>((_, reject) => {
+    if (signal.aborted) reject(signal.reason)
+    signal.addEventListener('abort', () => reject(signal.reason), {
+      once: true,
+    })
+  })
+  aborted.catch(() => {})
+  const input = process.stdin.iterator({ destroyOnReturn: true })
+  try {
+    for (;;) {
+      const next = await Promise.race([input.next(), aborted])
+      if (next.done) break
+      chunks.push(next.value)
+      size += next.value.length
+      if (size > 65536) throw Error('Workflow exceeds 64 KiB')
+    }
+  } finally {
+    // Read in full, or given up on: a pending read would keep the process.
+    process.stdin.destroy()
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(
+      Buffer.concat(chunks),
+    )
+  } catch {
+    throw Error('Workflow source is not valid UTF-8')
+  }
+}
 async function main() {
   if (v.version && !cmd && process.argv.length === 3) {
     const pkg = new URL('../package.json', import.meta.url)
@@ -431,56 +464,47 @@ async function main() {
   // A workflow runs through this process's connection, which holds the
   // agent's lease (handshake.ts): the runner never reaches the agent socket.
   if (cmd === 'luau' && !v.ssh) {
-    // The runner's watchdog starts with the run; reading the source,
-    // connecting and the handshake get the bound it gave them.
-    const startup = AbortSignal.timeout(10000)
-    const late = () => Error('Workflow timed out. Inspect before continuing.')
-    const chunks: Buffer[] = []
-    let size = 0
-    const input = process.stdin.iterator({ destroyOnReturn: true })
-    const timedOut = new Promise<never>((_, reject) =>
-      startup.addEventListener(
-        'abort',
-        () => {
-          // A read still pending would keep the process alive.
-          process.stdin.destroy()
-          reject(late())
-        },
-        { once: true },
-      ),
-    )
-    timedOut.catch(() => {})
-    for (;;) {
-      const next = await Promise.race([input.next(), timedOut])
-      if (next.done) break
-      chunks.push(next.value)
-      size += next.value.length
-      if (size > 65536) throw Error('Workflow exceeds 64 KiB')
-    }
-    let source: string
-    try {
-      source = new TextDecoder('utf-8', { fatal: true }).decode(
-        Buffer.concat(chunks),
-      )
-    } catch {
-      throw Error('Workflow source is not valid UTF-8')
-    }
-    const runner = executable('browser-relay-luau')
-    const c = await client(path, undefined, startup).catch((e) => {
-      throw startup.aborted ? late() : e
-    })
-    clean.push(c.close)
-    // Interrupted, the run stops its runner and cleans up before exiting,
-    // and the command fails.
+    // Interrupted at any point, the command fails; a run stops its runner
+    // and cleans up first.
     const interrupt = new AbortController()
     let finished = false
-    const running = run(c.call, runner, source, interrupt.signal)
+    let running: Promise<string> | undefined
+    let c: Awaited<ReturnType<typeof client>> | undefined
     clean.push(async () => {
-      if (finished) return
-      process.exitCode = 1
-      interrupt.abort()
-      await running.catch(() => {})
+      if (!finished) {
+        process.exitCode = 1
+        interrupt.abort()
+        process.stdin.destroy()
+        await running?.catch(() => {})
+      }
+      c?.close()
     })
+    // The runner's watchdog starts with the run. Reading the source,
+    // connecting and the handshake get the bound it gave them, and only
+    // they do: the connection outlives it.
+    const late = () => Error('Workflow timed out. Inspect before continuing.')
+    const startup = new AbortController()
+    const timer = setTimeout(() => startup.abort(), 10000)
+    const stopped = AbortSignal.any([startup.signal, interrupt.signal])
+    let source: string
+    try {
+      source = await readSource(stopped)
+      c = await client(path, undefined, stopped)
+    } catch (e) {
+      throw startup.signal.aborted
+        ? late()
+        : interrupt.signal.aborted
+          ? Error('Workflow interrupted before it started.')
+          : e
+    } finally {
+      clearTimeout(timer)
+    }
+    running = run(
+      c.call,
+      executable('browser-relay-luau'),
+      source,
+      interrupt.signal,
+    )
     const result = await running
     finished = true
     console.log(JSON.stringify({ result }))

@@ -261,8 +261,18 @@ export async function mcp(path: string, query = '') {
       if (method === 'tools/list' || method === 'initialize') {
         try {
           await ensureConnection()
-        } catch {
-          out({ id, error: { code: -32603, message: 'Relay unavailable' } })
+        } catch (e) {
+          // A refused handshake says what to fix; anything else is down.
+          const message = (e as Error).message
+          out({
+            id,
+            error: {
+              code: -32603,
+              message: message.startsWith('Browser Relay is not running')
+                ? 'Relay unavailable'
+                : message,
+            },
+          })
           continue
         }
       }

@@ -722,7 +722,7 @@ test('a connection that fails during the handshake is an error, never a crash', 
 function luau(
   home: string,
   session: string,
-  input: Buffer,
+  input: Buffer | undefined,
   stopAfter?: number,
 ) {
   const child = spawn(
@@ -736,7 +736,8 @@ function luau(
   let stderr = ''
   child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d))
   child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d))
-  child.stdin.end(input)
+  // Without input, stdin stays open, as a producer still writing.
+  if (input) child.stdin.end(input)
   if (stopAfter) setTimeout(() => child.kill('SIGTERM'), stopAfter).unref()
   return once(child, 'exit').then(([code]) => ({ code, stdout, stderr }))
 }
@@ -768,4 +769,19 @@ test('browser-relay luau fails a stalled start, bad source and an interrupted ru
   assert.equal(stopped.code, 1, stopped.stderr)
   assert.equal(stopped.stdout, '')
   assert.match(stopped.stderr, /interrupted/)
+
+  // Interrupted before it starts, it fails too.
+  const early = await luau(home, 'work', undefined, 2000)
+  assert.equal(early.code, 1, early.stderr)
+  assert.equal(early.stdout, '')
+
+  // The start's bound ends with the start: a browser call may take the
+  // runner's own 15 seconds.
+  // A fresh browser: the interrupted inspect above is still pending there.
+  const fresh = dirname((await core(t)).base)
+  const started = Date.now()
+  const slow = await luau(fresh, 'work', Buffer.from('browser("inspect")'))
+  assert.equal(slow.code, 1)
+  assert.match(slow.stderr, /timed out/)
+  assert.ok(Date.now() - started > 12000, slow.stderr)
 })
