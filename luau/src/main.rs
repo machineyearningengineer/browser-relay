@@ -73,7 +73,11 @@ impl Agent {
             }
             "handoff" => {
                 ensure!(self.steps <= 31, "Reserve two calls for handoff");
-                self.call(json!({"op":"handoff","wait":true}))?;
+                let mut request = json!({"op":"handoff","wait":true});
+                if let Some(purpose) = a {
+                    request["purpose"] = json!(purpose);
+                }
+                self.call(request)?;
                 json!({"op":"inspect"})
             }
             _ => bail!("Unsupported browser operation"),
