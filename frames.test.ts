@@ -76,6 +76,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/lowers': `<title>Top</title>${report}<button id=go>Go</button><input id=extra aria-label=Extra><input aria-label=Name onchange="frames[0].document.body.prepend(go,extra)"><iframe ${style} src=/fine></iframe>`,
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
       '/stall': `<button onclick="setTimeout(()=>{for(;;);},50)">Go</button>`,
+      '/parts': `<title>Top</title><iframe ${style} src="${other}/part"></iframe>`,
+      '/part': `${report}<div id=h></div><article contenteditable aria-label=Article onfocus="say('focus')"><h2>Title</h2></article><script>h.attachShadow({mode:'open'}).innerHTML='<input aria-label=Card>'</script>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -321,6 +323,18 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
         const { tree } = await a.inspect()
         assert.doesNotMatch(tree!, /"(Inner|Other)" "Secret/, tree)
       }
+  })
+
+  await t.test('a field in a component is filled, a line in an editor is not', async () => {
+    await open('/parts')
+    await on('fill', 'textbox "Card"', { text: 'Typed' })
+    await see(/textbox "Card" "Typed"/)
+    await assert.rejects(
+      on('fill', 'heading "Title"', { text: 'Secret' }),
+      /Refused before acting: In a frame/,
+    )
+    await wait(100)
+    assert.deepEqual(said, [])
   })
 
   await t.test('an editable list item is an editor', async () => {

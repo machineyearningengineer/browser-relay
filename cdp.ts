@@ -604,13 +604,14 @@ async function inspect(send: Send, offset = 0) {
     }
     if (tree.length >= 30000) break
   }
+  // A line like any other, so paging past the end still ends.
+  if (missed.any && tree.length < 30000 && line++ >= offset)
+    tree += 'Note: an iframe did not answer in time and is left out. Inspect again to retry.\n'
   // Say when the tree was cut. A later offset, counted in lines, reads the rest.
   const truncated = tree.length >= 30000
   // Cut between lines: half of @e123 is a different element.
-  if (truncated)
-    tree = tree.length > 30000 ? tree.slice(0, tree.lastIndexOf('\n', 29999) + 1 || 30000) : tree
-  else if (missed.any)
-    tree += 'Note: an iframe did not answer in time and is left out. Inspect again to retry.\n'
+  if (tree.length > 30000)
+    tree = tree.slice(0, tree.lastIndexOf('\n', 29999) + 1 || 30000)
   return { tree, tabs: list(), truncated, offset }
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
@@ -1021,13 +1022,16 @@ async function holdsSecret({ send, id: frameId }: Frame) {
   )
 }
 // Rich-text editors (contenteditable) ignore value setters; they take typed text.
-const editable = (send: Send, backendNodeId: number) =>
+// In a frame, only an editor itself will do, not a heading or line within one.
+const editable = (send: Send, backendNodeId: number, framed: boolean) =>
   onNode<boolean>(
     send,
     backendNodeId,
-    `function(){
+    `function(framed){
+    if(framed&&!this.matches('[contenteditable]:not([contenteditable=false i],[contenteditable=inherit i])'))return false
     return this.isConnected&&this.isContentEditable&&this.getAttribute('aria-disabled')!=='true'&&this.getClientRects().length>0
   }`,
+    [framed],
   )
 // The editor itself has focus, not a sibling or another field nested inside it.
 const FOCUSED = `if(document.activeElement!==this)return false`
@@ -1411,10 +1415,11 @@ async function fillField(
    }`
       : `function(value){
      this.focus()
-     if(document.activeElement!==this)return false
+     // Inside a component, the page itself sees only the component as focused.
+     if(this.ownerDocument!==document||this.getRootNode().activeElement!==this)return false
      const proto=this.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
      Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
-     this.dispatchEvent(new Event('input',{bubbles:true}))
+     this.dispatchEvent(new Event('input',{bubbles:true,composed:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
      return this.value===value
    }`,
@@ -1692,7 +1697,7 @@ async function operate(a: DriverAction, human: boolean) {
     if (a.op === 'select' && node.nodeName !== 'SELECT')
       throw new Refused('Expected a select')
     if (rich) {
-      if (await before(editable(own, backendNodeId)))
+      if (await before(editable(own, backendNodeId, !!frame)))
         return fillEditor(own, backendNodeId, a.text, !!frame)
       // Finding the editor a cell opens is a guess, and a frame can share fields
       // with the documents around it. There the agent names the field itself.
