@@ -979,13 +979,14 @@ async function password(
     if(confirm&&form)for(const f of this.getRootNode().querySelectorAll('input'))
       if(f!==this&&f.form===form&&!f.value&&usable(f))fields.push(f)
     const done=[]
+    const ready=f=>usable(f)&&(f===this||!f.value&&this.form===form&&f.form===form)
     for(const f of fields){
-      f.focus()
-      // After focus, which may run the page's handlers, and before the write.
-      if(!usable(f)||(f!==this&&(f.value||this.form!==form||f.form!==form))){if(f===this)break;continue}
+      // Focus may run the page's handlers, so before it and before the write.
+      if(ready(f))f.focus()
+      if(!ready(f)){if(f===this)break;continue}
       set.call(f,value)
       f.dispatchEvent(new Event('input',{bubbles:true}))
-      f.dispatchEvent(new Event('change',{bubbles:true}))
+      if(f.ownerDocument===document)f.dispatchEvent(new Event('change',{bubbles:true}))
       done.push(f)
     }
     document.activeElement?.blur()
@@ -1468,10 +1469,12 @@ async function fillField(
      const match=matches[0]
      if(matches.length!==1||match!==globalThis[Symbol.for('picked')])return false
      this.selectedIndex=match.index
+     const here=()=>this.isConnected&&this.ownerDocument===document
      this.dispatchEvent(new Event('input',{bubbles:true}))
+     // The page may move or replace the field, or change the choices, in answer.
+     if(!here())return false
      this.dispatchEvent(new Event('change',{bubbles:true}))
-     // The page may have changed the choices in answer.
-     return this.isConnected&&this.options.item(this.selectedIndex)===match&&match.label===label
+     return here()&&this.options.item(this.selectedIndex)===match&&match.label===label
    }`
       : `function(value){
      this.focus()
@@ -1481,10 +1484,12 @@ async function fillField(
      if(this.matches(':disabled')||this.readOnly)return false
      const proto=this.localName==='input'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
      Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
+     const here=()=>this.isConnected&&this.ownerDocument===document
      this.dispatchEvent(new Event('input',{bubbles:true,composed:true}))
+     // The page may move it or put another field in its place.
+     if(!here())return false
      this.dispatchEvent(new Event('change',{bubbles:true}))
-     // The page may have put another field in its place.
-     return this.isConnected&&this.value===value
+     return here()&&this.value===value
    }`,
     [a.text],
   )

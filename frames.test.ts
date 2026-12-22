@@ -93,6 +93,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/lock': `<input aria-label=Date value=Before onfocus="this.readOnly=true">`,
       '/redraws': `<title>Top</title><iframe ${style} src="${other}/redraw"></iframe>`,
       '/redraw': `<input id=passed aria-label=Code value=Before oninput="const i=cloneNode();i.oninput=null;i.value='Before';this.replaceWith(i)">`,
+      // The page's handler takes the field out of the frame.
+      '/departs': `<title>Top</title><iframe ${style} srcdoc="<input aria-label=Code oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><select aria-label=Size oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><option>S<option>M</select>"></iframe>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -414,6 +416,11 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       /Outcome uncertain/,
     )
     await see(/textbox "Code" "Before"/)
+    for (const [op, what, text] of [['fill', 'textbox "Code"', 'After'], ['select', 'combobox "Size"', 'M']]) {
+      await open('/departs')
+      await assert.rejects(on(op, what, { text }), /Outcome uncertain/)
+      await see(/RootWebArea "Top"/)
+    }
   })
 
   await t.test('an editable list item is an editor', async () => {

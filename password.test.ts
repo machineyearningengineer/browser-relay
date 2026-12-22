@@ -26,6 +26,7 @@ const EMAIL = 'ada@example.test'
 // and a "show password" toggle that turns the field into plain text.
 function site() {
   const accounts = new Map<string, string>()
+  const verified: string[] = []
   // Every form the site received, both password fields included.
   const received: { url: string; password: string; confirm: string | null }[] =
     []
@@ -76,9 +77,10 @@ function site() {
       return html(`<input type=password aria-label=New><input type=password aria-label=Token><input type=password autocomplete="section-a current-password" aria-label=Current>`)
     if (req.url === '/component')
       return html(`<div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<form><input type=password aria-label=Password><input type=password aria-label=Confirm></form>'</script>`)
+    if (req.url === '/verify') verified.push(req.url)
     // The first field's handler takes the form away and gives the second another use.
     if (req.url === '/loose')
-      return html(`<form id=f></form><input type=password form=f aria-label=Password oninput="f.remove()"><input type=password form=f aria-label=Verify>`)
+      return html(`<form id=f></form><input type=password form=f aria-label=Password oninput="f.remove()"><input type=password form=f aria-label=Verify onfocus="fetch('/verify')">`)
     if (req.url === '/closed')
       return html(`<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML='<input type=password aria-label=Password>'</script>`)
     // A field that moves into a frame when it takes focus.
@@ -113,7 +115,7 @@ function site() {
         <button>Sign in</button></form>`)
     res.writeHead(404).end()
   }).listen(0, '127.0.0.1')
-  return { server, accounts, received }
+  return { server, accounts, received, verified }
 }
 
 // Every distinct argv and environment of this user's processes, sampled while
@@ -512,6 +514,7 @@ test(
       new: true,
     })
     assert.equal(r.state().password.filled, 1)
+    assert.deepEqual(web.verified, [])
     await tool('inspect_page')
     // A closed shadow root would hide the password from the screenshot check.
     await tool('open_url', { url: origin + '/closed' })
