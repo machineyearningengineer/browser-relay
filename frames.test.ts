@@ -98,6 +98,11 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/redraw': `<input id=passed aria-label=Code value=Before oninput="const i=cloneNode();i.oninput=null;i.value='Before';this.replaceWith(i)">`,
       // The page's handler takes the field out of the frame.
       '/departs': `<title>Top</title><iframe ${style} srcdoc="<input aria-label=Code oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><select aria-label=Size oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><option>S<option>M</select>"></iframe>`,
+      // An editor of the page itself that gives its focus away, after a while.
+      '/lends': `<title>Top</title><input id=filter aria-label=Filter value=keep><div contenteditable role=textbox aria-label=Note style="height:20px" onfocus="${url.search ? `setTimeout(()=>filter.select(),${url.search.slice(1)})` : 'queueMicrotask(()=>filter.select())'}">Same</div>`,
+      '/hands-off': `<title>Top</title><input id=filter aria-label=Filter value=keep ${url.search === '?passive' ? 'onfocus="this.select()"' : ''}><div contenteditable role=textbox aria-label=Note style="height:20px" ${url.search ? '' : 'onbeforeinput="filter.select()"'}>Same</div><script>${url.search ? `${url.search === '?early' ? "addEventListener('beforeinput'" : "document.querySelector('div').addEventListener('textInput'"},e=>e.target===filter||filter.select(),${url.search === '?passive' ? '{passive:true}' : 'true'})` : ''}</script>`,
+      '/empty': `<title>Top</title><div contenteditable role=textbox aria-label=Head onbeforeinput="this.dataset.sent=1;said.textContent='Sent'"><h1><br></h1></div><p id=said>Quiet</p><div contenteditable role=textbox aria-label=Holds oninput="left.textContent=this.querySelector('textarea')?'Still there':'All gone'"><textarea></textarea></div><p id=left>Waiting</p>`,
+      '/drops': `<title>Top</title><div contenteditable role=textbox aria-label=Lines onpaste="event.preventDefault()">A B</div><div contenteditable role=textbox aria-label=Spaces>Old</div><div contenteditable role=textbox aria-label=Tidy oninput="textContent=textContent.replace(/\\s+/g,' ')">Old</div><div contenteditable role=textbox aria-label=Redrawn oninput="const n=this.cloneNode();n.textContent='Kept';this.replaceWith(n)">Kept</div>${['display:none', 'opacity:0', 'height:0;overflow:hidden'].map((css, i) => `<div contenteditable role=textbox aria-label=Hides${i} oninput="this.style.cssText='${css}'">Old</div>`).join('')}<section><div contenteditable role=textbox aria-label=Folds oninput="parentNode.style.cssText='height:0;overflow:hidden'">Old</div></section><p><span contenteditable role=textbox aria-label=Small>Bob</span></p>`,
       '/cart': `<title>Top</title><iframe ${style} srcdoc="<title>cart</title><input aria-label=Amount value=1 oninput='value=String()' onchange='document.title=String(1)'><input aria-label=Post oninput='disabled=true' onchange='document.title=String(1)'><form id=other onchange='document.title=String(1)'></form><form><input aria-label=Step oninput='other.append(this)'></form><input type=number aria-label=Count value=5 onchange='document.title=String(1)'><input aria-label=Late value=5 onfocus='type=/number/.source'><input aria-label=Volume value=75 onfocus='type=/range/.source'><input type=email aria-label=Mail value=a@b.test><form><input aria-label=Trip oninput='loose.append(this)'></form><p id=loose onchange='document.title=String(1)'></p><input aria-label=Phone oninput='value=value.trim()' onchange='document.title=String(2)'>"></iframe>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
@@ -342,6 +347,63 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       await on('fill', 'textbox "Plain"', { text: 'First\nsecond' })
       await see(/"Plain" "First\s*(\\n)*\s*second"/)
     }
+  })
+
+  await t.test('text for an editor of the page never lands in a field it gives focus to', async () => {
+    for (const ms of ['', '?0', '?1', '?3', '?6', '?10', '?15', '?25']) {
+      await open('/lends' + ms)
+      const fill = on('fill', 'textbox "Note"', { text: 'Same' })
+      if (ms) await fill.catch((e: Error) => assert.match(e.message, /Outcome uncertain/))
+      else await assert.rejects(fill, /Outcome uncertain/)
+      await see(/textbox "Filter" "keep"/)
+    }
+  })
+
+  await t.test('nor when the editor gives focus away as it is typed in', async () => {
+    // From its own handler, one of the window that runs first, and the older event.
+    for (const [path, texts] of [
+      ['/hands-off', ['Same', '', 'Two\nlines']],
+      ['/hands-off?early', ['Same', '']],
+      ['/hands-off?older', ['Same']],
+      ['/hands-off?passive', ['Same']],
+    ] as const)
+      for (const text of texts) {
+        await open(path)
+        await assert.rejects(on('fill', 'textbox "Note"', { text }), /Outcome uncertain/)
+        await see(/textbox "Filter" "keep"/)
+      }
+    // Nothing is left behind that stops the next text.
+    const next = await on('click', 'textbox "Filter"')
+    await a.act(next, 'text', { text: ' typed' })
+    await see(/textbox "Filter" "[^"]*typed/)
+    // An empty editor has nothing to clear, so nothing is sent to it.
+    await open('/empty')
+    await on('fill', 'textbox "Head"', { text: '' })
+    await see(/Quiet/)
+    // One with a text box in it only looks empty.
+    await on('fill', 'textbox "Holds"', { text: '' })
+    await see(/All gone/)
+  })
+
+  await t.test('an editor that loses the text is not reported as filled', async () => {
+    await open('/drops')
+    for (const [name, text] of [
+      ['Lines', 'A\nB'],
+      ['Tidy', 'A    B'],
+      ['Redrawn', 'New'],
+      ['Hides0', 'New'],
+      ['Hides1', 'New'],
+      ['Hides2', 'New'],
+      ['Folds', 'New'],
+    ])
+      await assert.rejects(on('fill', `textbox "${name}"`, { text }), /Outcome uncertain/)
+    await on('fill', 'textbox "Spaces"', { text: '  A    B  ' })
+    await see(/textbox "Redrawn" "Kept"/)
+    await on('fill', 'textbox "Spaces"', { text: 'Last' })
+    await see(/textbox "Spaces" "Last"/)
+    await on('fill', 'textbox "Spaces"', { text: '' })
+    await on('fill', 'textbox "Small"', { text: '' })
+    assert.doesNotMatch((await a.inspect()).tree!, /Last|Bob/)
   })
 
   await t.test('nor a neighbour or a field inside the editor', async () => {
