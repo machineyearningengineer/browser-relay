@@ -1,0 +1,18 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "requested": [
+      "qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y"
+    ]
+  },
+  "description": "A grant signed by a key that is not the provider's.",
+  "expect": {
+    "error": "auth.unknown_key",
+    "stage": "auth",
+    "state": "message_refused"
+  },
+  "input": "{\"member\":{\"kid\":\"vDMV1CSTV4MAfp1TTRdD21id77IpK8_-b7296PW11go\",\"payload\":\"eyJncmFudGVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJrZXlfaWQiOiJxc1NTU1UtZ0hZcGJ0RGIwN25YeWdGVVVJVmU2MmlSenRORXd4LWdMMDhZIiwidHlwZSI6Im1lbWJlciJ9\",\"payload_type\":\"member\",\"sig\":\"ECPcj45jAjoGbekHdePAWbSjfZUIuz1s8UxyPiEcwPurNzmQLFYEHDemc8nUSBbWH3G1vXLJ12iEU3-4maDfDQ\"},\"type\":\"member\"}",
+  "message": "ProviderToHost"
+}

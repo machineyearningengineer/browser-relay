@@ -1,0 +1,30 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "logout",
+    "sync_host": {
+      "checking": false,
+      "current": false,
+      "epoch": 3,
+      "last_seq": 9,
+      "logouts": 1,
+      "member": false,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": false,
+      "valid_session": false
+    }
+  },
+  "description": "A logout needs only a paired key: it applies with sync off, the key removed and its sequence number old.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJsb2dvdXRzIjoxLCJzZXEiOjUsInNpdGUiOiJleGFtcGxlLmNvbSIsInR5cGUiOiJsb2dvdXQifQ\",\"payload_type\":\"sync\",\"sig\":\"uNezHnuLfZLmnEcd6iHMZspTXy_9D3duBwqQTLvDv9vi9SifytbsQqWCaZGJoR3_bYC9XcehNYqn2yETEY4aAg\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

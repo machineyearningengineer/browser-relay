@@ -194,12 +194,13 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       // refusal names works.
       await assert.rejects(
         on('fill', 'textbox "Grid"', { text: 'Secret' }),
-        /Refused before acting: In a frame/,
+        /Refused before acting: Expected a text field/,
       )
       await wait(100)
       assert.deepEqual(said, [])
       await on('click', 'textbox "Grid"')
       await heard(title + ':cell')
+      await see(/focused @e\d+ textbox "Cell"/)
       await on('fill', 'textbox "Cell"', { text: 'Edited\ntwice' })
       await see(/textbox "Cell" "Edited\\ntwice"/)
       await on('upload', 'button "File', { file: 'sample.txt' })
@@ -365,7 +366,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     )
     await assert.rejects(
       on('fill', 'heading "Title"', { text: 'Secret' }),
-      /Refused before acting: In a frame/,
+      /Refused before acting: Expected a text field/,
     )
     await wait(100)
     assert.deepEqual(said, [])

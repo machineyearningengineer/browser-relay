@@ -1,0 +1,11 @@
+{
+  "context": {
+    "recipe_check": true
+  },
+  "description": "A recipe whose login is one cookie, with no other storage and no signed-out path.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"cookies\":[{\"domain\":\"example.com\",\"host_only\":true,\"name\":\"sid\",\"path\":\"/\"}],\"indexed_db\":[],\"local_storage\":[],\"logged_in\":{\"status\":[200,204],\"type\":\"fetch\",\"url\":\"https://example.com/\"},\"opfs\":[],\"origins\":[\"https://example.com\"],\"site\":\"example.com\",\"type\":\"site_recipe\",\"version\":2}",
+  "message": "SiteRecipe"
+}

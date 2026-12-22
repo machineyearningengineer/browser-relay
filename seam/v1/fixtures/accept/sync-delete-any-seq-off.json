@@ -1,0 +1,30 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "delete",
+    "sync_host": {
+      "checking": false,
+      "current": true,
+      "epoch": 3,
+      "last_seq": 9,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": false,
+      "valid_session": false
+    }
+  },
+  "description": "A delete applies by its epoch, whatever its sequence number and the switch.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJlcG9jaCI6MywibG9nb3V0cyI6MSwic2VxIjo1LCJzaXRlIjoiZXhhbXBsZS5jb20iLCJ0eXBlIjoiZGVsZXRlIn0\",\"payload_type\":\"sync\",\"sig\":\"mNKOdeKKd6uk9Y475E4Gip_n7ZAka00qahKnmH3cTR3yXQ0dL0mF162JdpFoocmlRvPgB683hPMGl4P0a_ztAQ\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

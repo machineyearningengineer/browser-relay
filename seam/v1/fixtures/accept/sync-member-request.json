@@ -1,0 +1,8 @@
+{
+  "description": "The host asks the provider to grant a newly paired device key.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"key\":\"QjKpWOFvUp2v4HPlhY6EfsKndlIkTPu8iCliYfI4RTg\",\"label\":\"Work laptop\",\"request_id\":\"mr-1\",\"type\":\"member_request\"}",
+  "message": "HostToProvider"
+}

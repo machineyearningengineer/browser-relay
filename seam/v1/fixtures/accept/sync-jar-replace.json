@@ -1,0 +1,30 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "import",
+    "sync_host": {
+      "checking": false,
+      "current": true,
+      "epoch": 3,
+      "last_seq": 4,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": true,
+      "valid_session": true
+    }
+  },
+  "description": "The person asked to replace the host's valid session: the host imports the jar.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJlcG9jaCI6MywiZXhwb3J0ZWRfYXRfbXMiOjE3OTk5OTk5NDAwMDAsImxvZ291dHMiOjEsInJlY2lwZV92ZXJzaW9uIjoyLCJyZXBsYWNlIjp0cnVlLCJzZWFsZWQiOnsiY3QiOiJ4S0gxdkhnR0VTd3FlazhTOTVOWmNyUVZfWEtIQ1pxRXdhcXNTRG1Rd2lLNXJjdHdEVnFTYm5DM2Q0UFRBTVNzIiwiZW5jIjoiT3VDU2FzRGNxLXc0U0RHYnl1OHFZVEpBTmNzeUhwN0xGeVROX1BldFlMdyJ9LCJzZWFsaW5nX2tleSI6IndFN3lDZGJDR0t3WVBKY1BQLVdOVkdBakYzZVZ6UGxVMmlvLXduejZ1Q1EiLCJzZXEiOjUsInNpdGUiOiJleGFtcGxlLmNvbSIsInR5cGUiOiJqYXIifQ\",\"payload_type\":\"sync\",\"sig\":\"lACGjB_iajOrz9WogOqNNMsQgDo6NQNIBXCQpxEyTGdb2-mahamEaf5eKupHlm9JIxBWbOWxpHx56pzsx_36Aw\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

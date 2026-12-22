@@ -1,0 +1,32 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "import",
+    "sync_host": {
+      "checking": false,
+      "current": true,
+      "epoch": 3,
+      "last_seq": 4,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": true,
+      "valid_session": false
+    }
+  },
+  "description": "No frame type exports a jar out of the host.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJlcG9jaCI6MywibG9nb3V0cyI6MSwic2VxIjo1LCJzaXRlIjoiZXhhbXBsZS5jb20iLCJ0eXBlIjoiZXhwb3J0In0\",\"payload_type\":\"sync\",\"sig\":\"SrC7575qWUmZonz7Jt0t4DDlYs_2eHxBumdvYS2s-S0LMBPVRL4QUdONE1o_2IzTBQ7tomI5vQa7vD4_R5nsBQ\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

@@ -84,6 +84,16 @@ function run(f) {
     }
   } else if (f.message === 'LeaseReply') {
     seam.checkLeaseReply(value, ctx.request_id, ctx.offered)
+  } else if (f.message === 'SyncToHost' && value.type === 'frame') {
+    const frame = seam.openAs(value.frame, trusted, 'sync', 'SyncFrame')
+    const outcome = seam.decideSync(frame, { ...ctx.sync_host, now_ms: nowMs })
+    if (outcome !== ctx.outcome) throw new Error(`sync outcome: got ${outcome}, expected ${ctx.outcome}`)
+  } else if (f.message === 'SiteRecipe') {
+    seam.checkRecipe(value)
+  } else if (f.message === 'JarContents') {
+    seam.checkJarContents(value, ctx.recipe)
+  } else if (f.message === 'SyncToExtension' && value.type === 'reply') {
+    seam.checkSyncReply(seam.openAs(value.reply, trusted, 'sync_reply', 'SyncReply'), ctx.open)
   }
 }
 
@@ -94,6 +104,9 @@ const MESSAGE_OF = {
   dispatch_ack: 'DispatchAck',
   heartbeat: 'Heartbeat',
   revoke: 'Revoke',
+  sync: 'SyncFrame',
+  sync_reply: 'SyncReply',
+  member: 'Member',
 }
 
 function runEnvelope(envelope, want, ctx, trusted, nowMs) {
@@ -153,6 +166,8 @@ function runProviderToHost(value, ctx, trusted, nowMs) {
     samePosition(seam.checkRevocations(revokes, value.latest_seq, ctx.revocation), ctx.after, 'this page')
   } else if (value.type === 'receipt_ack') {
     seam.checkReceiptAck(value.operation_id, value.seq, ctx.pending)
+  } else if (value.type === 'member') {
+    seam.checkMember(seam.openAs(value.member, trusted, 'member', 'Member'), ctx.requested)
   }
 }
 

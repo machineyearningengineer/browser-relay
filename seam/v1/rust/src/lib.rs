@@ -18,6 +18,7 @@ pub mod decode;
 pub mod json;
 pub mod meaning;
 pub mod pairing;
+pub mod recipe;
 pub mod sign;
 pub mod validate;
 

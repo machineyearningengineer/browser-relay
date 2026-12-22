@@ -7,7 +7,8 @@
 
 use crate::types::{
     AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DispatchAck, ErrorTag,
-    Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Receipt, Revoke, Scope,
+    Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Member, Receipt, Revoke, Scope, SyncFrame,
+    SyncOutcome, SyncReply,
 };
 
 /// Version and capability negotiation for an `auth` frame against the
@@ -519,3 +520,149 @@ pub fn check_lease_reply(
         LeaseReply::Refused { .. } | LeaseReply::Error { .. } => Ok(()),
     }
 }
+
+/// The offline queue limit for a login jar: 24 hours (SEAM C2, P5's QMAX).
+pub const SYNC_QUEUE_LIMIT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// What the relay host knows about a sync frame's key and site when it
+/// decides the frame (SEAM C2, P5). The key passed the auth stage, so it is
+/// paired with this host.
+pub struct SyncHost<'a> {
+    /// The provider granted the key and the host has not applied its removal.
+    pub member: bool,
+    /// The highest sequence number the host has seen from the key.
+    pub last_seq: u64,
+    /// The highest logout count the host has seen in a logout from the key.
+    pub logouts: u64,
+    /// The Identity's sync switch.
+    pub sync_on: bool,
+    /// The host could admit an agent operation now: provider channel up,
+    /// revocation log synced, heartbeat fresh (C5).
+    pub current: bool,
+    /// An import of the frame's site is being checked.
+    pub checking: bool,
+    /// The host's current sealing key (base64url X25519).
+    pub sealing_key: &'a str,
+    /// The recipe versions the host has for the site; empty when it has no
+    /// recipe for it.
+    pub recipe_versions: &'a [u64],
+    /// The site's epoch and whether a member has selected it under it.
+    pub epoch: u64,
+    pub selected: bool,
+    /// The host's browser holds a session for the site that the recipe's
+    /// logged-in check accepts.
+    pub valid_session: bool,
+    pub now_ms: u64,
+}
+
+/// The relay host's decision on a sync frame, in the order SyncOutcome
+/// lists (P5's `receive`). None for a state read, which decides nothing.
+/// A logout needs only a paired key; a delete applies by its epoch, whatever
+/// its sequence number, the switch and whether the host still has a recipe
+/// for the site.
+pub fn decide_sync(frame: &SyncFrame, host: &SyncHost<'_>) -> Option<SyncOutcome> {
+    use SyncOutcome as O;
+    let below_logout = matches!(frame, SyncFrame::Jar { logouts, .. } if logouts.0 < host.logouts);
+    let (seq, epoch) = match frame {
+        SyncFrame::State { .. } => return None,
+        SyncFrame::Logout { .. } => return Some(O::Logout),
+        SyncFrame::Jar { seq, epoch, .. }
+        | SyncFrame::Select { seq, epoch, .. }
+        | SyncFrame::Delete { seq, epoch, .. } => (seq.get(), epoch.0),
+    };
+    let delete = matches!(frame, SyncFrame::Delete { .. });
+    let select = matches!(frame, SyncFrame::Select { .. });
+    let recipe_known = match frame {
+        SyncFrame::Jar { recipe_version, .. } => {
+            host.recipe_versions.contains(&recipe_version.get())
+        }
+        SyncFrame::Select { .. } => !host.recipe_versions.is_empty(),
+        _ => true,
+    };
+    Some(if !host.member {
+        O::NotMember
+    } else if (!delete && seq <= host.last_seq) || below_logout {
+        O::Replay
+    } else if !delete && !host.sync_on {
+        O::SyncOff
+    } else if !host.current {
+        O::Unavailable
+    } else if host.checking && !select {
+        O::Busy
+    } else if matches!(frame, SyncFrame::Jar { sealing_key, .. } if sealing_key.as_str() != host.sealing_key)
+    {
+        O::StaleHostKey
+    } else if !recipe_known {
+        O::UnknownRecipe
+    } else if epoch != host.epoch {
+        O::StaleEpoch
+    } else if select {
+        O::Select
+    } else if delete {
+        O::Delete
+    } else if !host.selected {
+        O::NotSelected
+    } else if let SyncFrame::Jar {
+        exported_at_ms,
+        replace,
+        ..
+    } = frame
+    {
+        if host.now_ms.saturating_sub(exported_at_ms.0) > SYNC_QUEUE_LIMIT_MS {
+            O::Expired
+        } else if host.valid_session && !replace.0 {
+            O::Kept
+        } else {
+            O::Import
+        }
+    } else {
+        unreachable!("every other frame returned above")
+    })
+}
+
+/// What an extension has open with its relay host: its own key ID, the
+/// sequence numbers of frames it sent without a reply yet, the nonces of
+/// state reads without a reply, and the newest state_seq it applied.
+pub struct OpenSync<'a> {
+    pub key_id: &'a str,
+    pub seqs: &'a [u64],
+    pub nonces: &'a [&'a str],
+    pub state_seq: u64,
+}
+
+/// The extension's check of a host's sync reply (after its envelope
+/// verified with the host's key): it must answer one of this key's open
+/// frames or reads (`meaning.unknown_operation`), and its state must not be
+/// older than the newest applied (`meaning.stale_sequence`).
+pub fn check_sync_reply(reply: &SyncReply, open: &OpenSync<'_>) -> Result<(), ErrorTag> {
+    let (key_id, answers, state) = match reply {
+        SyncReply::Outcome {
+            key_id, seq, state, ..
+        } => (key_id, open.seqs.contains(&seq.get()), state),
+        SyncReply::State {
+            key_id,
+            nonce,
+            state,
+        } => (key_id, open.nonces.contains(&nonce.as_str()), state),
+    };
+    if key_id.as_str() != open.key_id || !answers {
+        return Err(ErrorTag::MeaningUnknownOperation);
+    }
+    if state.state_seq.0 < open.state_seq {
+        return Err(ErrorTag::MeaningStaleSequence);
+    }
+    Ok(())
+}
+
+/// The relay host's check of a provider's member grant (after its envelope
+/// verified with the provider's key): it must name a key the host asked
+/// about (`meaning.unknown_operation`).
+pub fn check_member(member: &Member, requested: &[&str]) -> Result<(), ErrorTag> {
+    if requested.contains(&member.key_id.as_str()) {
+        Ok(())
+    } else {
+        Err(ErrorTag::MeaningUnknownOperation)
+    }
+}
+
+pub use crate::recipe::{check_jar_contents, check_recipe};

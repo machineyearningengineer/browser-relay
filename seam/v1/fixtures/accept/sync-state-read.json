@@ -1,0 +1,30 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": null,
+    "sync_host": {
+      "checking": false,
+      "current": true,
+      "epoch": 3,
+      "last_seq": 4,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": true,
+      "valid_session": false
+    }
+  },
+  "description": "A state read decides nothing.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJub25jZSI6IlZ0T1I3aExodnFHNk96T1NKQncwT3NFNlIwd08tdHdZQ2ZxYy05bkN3TXMiLCJ0eXBlIjoic3RhdGUifQ\",\"payload_type\":\"sync\",\"sig\":\"rvhYlSDEP3EsFeYYSc6ZyKPTm-q7CVF3otlxqp2g8OtdIAHOc9jBDcSsm9bCfkoDFY57sszTGrrl7SSPtwFJBQ\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

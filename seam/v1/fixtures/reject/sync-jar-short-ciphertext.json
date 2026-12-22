@@ -1,0 +1,32 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "import",
+    "sync_host": {
+      "checking": false,
+      "current": true,
+      "epoch": 3,
+      "last_seq": 4,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": true,
+      "valid_session": false
+    }
+  },
+  "description": "A ciphertext shorter than its 16-byte tag.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJlcG9jaCI6MywiZXhwb3J0ZWRfYXRfbXMiOjE3OTk5OTk5NDAwMDAsImxvZ291dHMiOjEsInJlY2lwZV92ZXJzaW9uIjoyLCJyZXBsYWNlIjpmYWxzZSwic2VhbGVkIjp7ImN0IjoiQndjSEJ3Y0hCd2MiLCJlbmMiOiJPdUNTYXNEY3EtdzRTREdieXU4cVlUSkFOY3N5SHA3TEZ5VE5fUGV0WUx3In0sInNlYWxpbmdfa2V5Ijoid0U3eUNkYkNHS3dZUEpjUFAtV05WR0FqRjNlVnpQbFUyaW8td256NnVDUSIsInNlcSI6NSwic2l0ZSI6ImV4YW1wbGUuY29tIiwidHlwZSI6ImphciJ9\",\"payload_type\":\"sync\",\"sig\":\"wLu7hShi4JzvSgSQv2-MeMrs55bU3DoEPWTBTBt5gtkSp20sBJIhhHCOy7TEGb-wUvc7ZUuog1SF8NkDA4kXBg\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}

@@ -1,0 +1,25 @@
+{
+  "context": {
+    "keys": [
+      "host"
+    ],
+    "open": {
+      "key_id": "qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y",
+      "nonces": [
+        "VtOR7hLhvqG6OzOSJBw0OsE6R0wO-twYCfqc-9nCwMs"
+      ],
+      "seqs": [
+        5
+      ],
+      "state_seq": 6
+    }
+  },
+  "description": "A state with the switch locked but sync on, which no host holds.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"reply\":{\"kid\":\"FdY8-BwFAvDqqxQuaalLWKvDkpCwJujoDr9H__bm-vE\",\"payload\":\"eyJrZXlfaWQiOiJxc1NTU1UtZ0hZcGJ0RGIwN25YeWdGVVVJVmU2MmlSenRORXd4LWdMMDhZIiwib3V0Y29tZSI6ImltcG9ydCIsInNlcSI6NSwic3RhdGUiOnsibGFzdF9zZXEiOjUsImxvY2tlZCI6dHJ1ZSwibG9nb3V0cyI6MSwibWVtYmVyc2hpcCI6Im1lbWJlciIsInNlYWxpbmdfa2V5Ijoid0U3eUNkYkNHS3dZUEpjUFAtV05WR0FqRjNlVnpQbFUyaW8td256NnVDUSIsInNpdGVzIjpbeyJlcG9jaCI6MywicmVjaXBlX3ZlcnNpb24iOjIsInNlbGVjdGVkIjp0cnVlLCJzaXRlIjoiZXhhbXBsZS5jb20ifV0sInN0YXRlX3NlcSI6Nywic3luYyI6Im9uIn0sInR5cGUiOiJvdXRjb21lIn0\",\"payload_type\":\"sync_reply\",\"sig\":\"2_9ndOFYI-KBZtV6AfR6f7blLKTsJyeh_Lb83qHNUtt5HzyEeIUwzIKAJ-3OZ1zh0p6b3xlFGlUhLUHfIMtgBA\"},\"type\":\"reply\"}",
+  "message": "SyncToExtension"
+}

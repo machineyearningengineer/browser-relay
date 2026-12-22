@@ -1,0 +1,8 @@
+{
+  "description": "The host refused a frame before deciding it.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"tag\":\"auth.unknown_key\",\"type\":\"error\"}",
+  "message": "SyncToExtension"
+}

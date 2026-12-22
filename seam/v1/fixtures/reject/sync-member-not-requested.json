@@ -1,0 +1,18 @@
+{
+  "context": {
+    "keys": [
+      "provider"
+    ],
+    "requested": [
+      "qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y"
+    ]
+  },
+  "description": "A grant for a key the host never asked about.",
+  "expect": {
+    "error": "meaning.unknown_operation",
+    "stage": "meaning",
+    "state": "message_refused"
+  },
+  "input": "{\"member\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJncmFudGVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJrZXlfaWQiOiJ1emdFVDBQaUc4bWZtUnhDNkRXVGRYeUJYelFlb0paYTJGR0wtcVQtZ1JjIiwidHlwZSI6Im1lbWJlciJ9\",\"payload_type\":\"member\",\"sig\":\"bL6YGTyp6iyxX2bW_0gSbtbVkCIqZ469mxtq85QxTvhSEJ5qMM-jpLY96M83Z_NJPADaJMVXX_ODmUG6uj5pDg\"},\"type\":\"member\"}",
+  "message": "ProviderToHost"
+}

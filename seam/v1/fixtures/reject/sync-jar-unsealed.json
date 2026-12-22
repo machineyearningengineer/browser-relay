@@ -1,0 +1,32 @@
+{
+  "context": {
+    "keys": [
+      "device"
+    ],
+    "outcome": "import",
+    "sync_host": {
+      "checking": false,
+      "current": true,
+      "epoch": 3,
+      "last_seq": 4,
+      "logouts": 1,
+      "member": true,
+      "recipe_versions": [
+        1,
+        2
+      ],
+      "sealing_key": "wE7yCdbCGKwYPJcPP-WNVGAjF3eVzPlU2io-wnz6uCQ",
+      "selected": true,
+      "sync_on": true,
+      "valid_session": false
+    }
+  },
+  "description": "A jar must be sealed.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"frame\":{\"kid\":\"qsSSSU-gHYpbtDb07nXygFUUIVe62iRztNEwx-gL08Y\",\"payload\":\"eyJlcG9jaCI6MywiZXhwb3J0ZWRfYXRfbXMiOjE3OTk5OTk5NDAwMDAsImxvZ291dHMiOjEsInJlY2lwZV92ZXJzaW9uIjoyLCJyZXBsYWNlIjpmYWxzZSwic2VhbGluZ19rZXkiOiJ3RTd5Q2RiQ0dLd1lQSmNQUC1XTlZHQWpGM2VWelBsVTJpby13bno2dUNRIiwic2VxIjo1LCJzaXRlIjoiZXhhbXBsZS5jb20iLCJ0eXBlIjoiamFyIn0\",\"payload_type\":\"sync\",\"sig\":\"ChA2KxFPJ5BsGCdmtsBvAxCFtRPZmmsIZD5QiWbzSW0Y6-KE8Ios_BX0neqcOFyrcnJRFBsZQhy-p4YpobALDA\"},\"type\":\"frame\"}",
+  "message": "SyncToHost"
+}
