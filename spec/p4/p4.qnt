@@ -9,6 +9,7 @@
  * What is modelled, one action per actor entry point:
  *   connect / disconnect     Event::Join / Event::Gone; an agent joins granted
  *   revoke                   the agent's grant or lease ends while it is connected
+ *   beat                     Event::Ended: a heartbeat finds that agent's grant ended
  *   agentRequest             Session::request from agent.sock
  *   viewerRequest            Session::request from viewer.sock
  *   approverRequest          Session::request from approval.sock
@@ -103,6 +104,7 @@ module p4 {
     | Connect({ who: str })
     | Disconnect({ who: str })
     | Revoke({ who: str })
+    | Beat({ who: str })
     | AgentRequest({ who: str, op: str, current: bool, fresh: bool, wait: bool, purpose: str })
     | ViewerRequest({ who: str, op: str, current: bool })
     | ApproverRequest({ who: str, op: str, current: bool })
@@ -348,6 +350,15 @@ module p4 {
     else if (wasViewer and st2.slots.v1 == 0) stream(st2)
     else st2
 
+  // The heartbeat found the grant ended. An action or read in flight finishes
+  // and is reported first; otherwise the connection closes. Rust also keeps a
+  // waiting handoff, and an observing agent, when only the lease ran out:
+  // `revoke` here ends the grant, so the model has no such case.
+  pure def ended(st: Sess, c: int): Sess = match st.pending {
+    | Busy(p) => if (p.peer == c) st else gone(st, c)
+    | Idle => gone(st, c)
+  }
+
   // A new Session on the same directory. Only the operation log and the marker
   // survive. An action cut off in dispatching (Pending) becomes Unknown at once,
   // and the marker keeps the agent out until a person reviews.
@@ -412,6 +423,14 @@ module p4 {
     act' = Revoke({ who: who }),
   }
 
+  action doBeat(who: str): bool = all {
+    who.in(AGENTS),
+    connOf(s.slots, who) != 0,
+    connOf(s.slots, who).in(s.revoked),
+    s' = ended(begin(s), connOf(s.slots, who)),
+    act' = Beat({ who: who }),
+  }
+
   pure def epochFor(st: Sess, current: bool): int = if (current) st.epoch else -1
 
   action doAgent(who: str, op: str, current: bool, fresh: bool, wait: bool, purpose: str): bool = all {
@@ -460,6 +479,7 @@ module p4 {
   action connect = { nondet who = SLOTS.oneOf() doConnect(who) }
   action disconnect = { nondet who = SLOTS.oneOf() doDisconnect(who) }
   action revoke = { nondet who = AGENTS.oneOf() doRevoke(who) }
+  action beat = { nondet who = AGENTS.oneOf() doBeat(who) }
   action agentRequest = {
     nondet who = AGENTS.oneOf()
     nondet pick = 0.to(AGENT_OPS.length() - 1).oneOf()
@@ -488,6 +508,7 @@ module p4 {
     connect,
     disconnect,
     revoke,
+    beat,
     agentRequest,
     agentRequest,
     agentRequest,
@@ -592,6 +613,7 @@ module p4 {
     nondet who = Set("a1", "v1").oneOf()
     any { doConnect(who), doDisconnect(who) },
     doRevoke("a1"),
+    doBeat("a1"),
     nondet op = Set("inspect", "click").oneOf()
     nondet current = Bool.oneOf()
     doAgent("a1", op, current, true, false, ""),
@@ -649,12 +671,26 @@ module p4 {
       .then(doReply("refused"))
       .expect(s.lastState == Refused and s.replies == List({ to: 1, reply: Rejected(ERefused) }))
 
-  // Revoked after dispatching: the action finishes and is reported.
+  // Revoked after dispatching: the action finishes and is reported, though
+  // heartbeats come meanwhile; the next one closes the connection.
   run revokeAfterDispatchTest =
-    admittedWindowTest.then(doDispatch).then(doRevoke("a1")).then(doReply("ok"))
+    admittedWindowTest.then(doDispatch).then(doRevoke("a1")).then(doBeat("a1")).then(doReply("ok"))
       .expect(s.lastState == Completed and s.replies == List({ to: 1, reply: Answered }))
       .then(doAgent("a1", "click", true, true, false, ""))
       .expect(s.replies == List({ to: 1, reply: Rejected(ENotGranted) }))
+      .then(doBeat("a1"))
+      .expect(s.slots.a1 == 0 and s.driver == 0)
+
+  // Revoked while its handoff waits: the connection closes, and the person
+  // keeps the page.
+  run revokeWhileWaitingTest =
+    init
+      .then(doConnect("a1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .then(doReply("ok"))
+      .then(doAgent("a1", "handoff", true, false, true, "question"))
+      .then(doRevoke("a1")).then(doBeat("a1"))
+      .expect(s.slots.a1 == 0 and s.parked == 0 and s.control == Paused)
 
   // After dispatching, a refusal is uncertain, in the receipt and the reply.
   run refusedAfterDispatchTest =

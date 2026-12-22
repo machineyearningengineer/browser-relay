@@ -65,8 +65,12 @@ struct Peer {
 enum Event {
     Join(Id, Peer),
     Request(Id, V),
+    /// Its lease or grant no longer holds, as its heartbeat found.
+    Ended(Id),
     Gone(Id),
 }
+/// The grants lock, held shared while a revoke must wait; none without grants.
+type Hold = Option<fs::File>;
 /// What an agent hears when its grant or lease ended on an open connection.
 const NOT_GRANTED: &str = "Not granted now: this agent's grant or lease ended. Connect again; if that is refused, run browser-relay grants on the browser host.";
 /// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`: a
@@ -155,11 +159,10 @@ async fn connection(
             _=heartbeat.tick()=>{
                 if !alive {break}
                 // A revoked, replaced or expired grant, or an expired lease,
-                // ends the connection (SEAM C5); a driver's leaving rotates
-                // the epoch.
+                // ends the connection (SEAM C5) once the actor, which knows
+                // what it still waits for, agrees; then `rx` closes.
                 if let Some(b) = &bound && !holds(b, &dir).await {
-                    eprintln!("Browser Relay: {}'s lease or grant ended; closing its connection", b.agent);
-                    break
+                    events.send(Event::Ended(id)).await?;
                 }
                 if role == Role::Agent && recorded.elapsed() >= Duration::from_secs(3600) {
                     recorded = std::time::Instant::now();
@@ -478,10 +481,32 @@ impl Session {
     }
     /// Whether this connection's agent is still granted, read from the
     /// grants now: at admission and again before dispatching (SEAM C5).
-    fn granted(&self, id: Id) -> bool {
-        self.peers
-            .get(&id)
-            .is_some_and(|p| p.bound.as_ref().is_none_or(|b| b.holds(&self.dir)))
+    /// The caller keeps the hold until it has recorded what it started, so
+    /// a revoke that reported success orders after it, never before.
+    fn granted(&self, id: Id) -> Option<Hold> {
+        match &self.peers.get(&id)?.bound {
+            Some(b) => b.hold(&self.dir),
+            None => Some(None),
+        }
+    }
+    /// Whether a connection whose lease or grant ended stays open a while:
+    /// its action or read in flight finishes and is reported. If only the
+    /// lease ran out, a handoff still waiting for a person does too, and an
+    /// observing agent keeps its events: it could only ever ask for status.
+    fn keeps(&self, id: Id) -> bool {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.peer == id && !p.human)
+        {
+            return true;
+        }
+        let waits = self.parked.as_ref().is_some_and(|(peer, _)| *peer == id);
+        self.peers.get(&id).is_some_and(|p| {
+            p.bound
+                .as_ref()
+                .is_some_and(|b| (waits || !b.act) && b.grant_live(&self.dir))
+        })
     }
     fn request(&mut self, id: Id, a: V) -> Result<()> {
         let Some(p) = self.peers.get_mut(&id) else {
@@ -515,10 +540,15 @@ impl Session {
             self.reply(id, key, status);
             return Ok(());
         }
-        if !human && !self.granted(id) {
+        // Held to the end, so what this admits is recorded and sent first.
+        let _hold = if human {
+            None
+        } else if let Some(hold) = self.granted(id) {
+            hold
+        } else {
             self.reject(id, key, NOT_GRANTED);
             return Ok(());
-        }
+        };
         if a["epoch"] != self.epoch {
             self.reject(id, key, "Control changed. Inspect again.");
             return Ok(());
@@ -685,10 +715,12 @@ impl Session {
             // Moving to `dispatching` needs the freshness admission had: the
             // agent still granted and in control under the action's epoch
             // (SEAM, P6).
-            let ok = self
+            let hold = self
                 .pending
                 .as_ref()
-                .is_some_and(|p| !p.human && p.epoch == self.epoch && self.granted(p.peer))
+                .filter(|p| !p.human && p.epoch == self.epoch)
+                .and_then(|p| self.granted(p.peer));
+            let ok = hold.is_some()
                 && self.control == Control::Agent
                 && self.last["state"] == "admitted"
                 && op.is_string()
@@ -788,6 +820,15 @@ impl Session {
                     } else {
                         self.stream()?
                     }
+                }
+            }
+            Event::Ended(id) => {
+                if self.peers.contains_key(&id) && !self.keeps(id) {
+                    eprintln!(
+                        "Browser Relay: an agent's lease or grant ended; closing its connection"
+                    );
+                    // Dropping the peer closes its socket, after any reply.
+                    self.event(Event::Gone(id))?
                 }
             }
             Event::Gone(id) => {
@@ -1088,7 +1129,10 @@ struct Bound {
 }
 #[cfg(fuzzing)]
 impl Bound {
-    fn holds(&self, _: &Path) -> bool {
+    fn hold(&self, _: &Path) -> Option<Hold> {
+        Some(None)
+    }
+    fn grant_live(&self, _: &Path) -> bool {
         true
     }
 }
@@ -1209,6 +1253,154 @@ mod tests {
         s.change(Control::Paused, "handoff")?;
         assert!(!s.idle(), "a person holds the page");
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// An agent with an action at the driver, waiting to dispatch, in a
+    /// session of its own account.
+    #[cfg(not(fuzzing))]
+    fn admitted() -> Result<(PathBuf, Session, mpsc::Receiver<V>, mpsc::Receiver<Message>)> {
+        let account = std::env::temp_dir().join(fresh());
+        let dir = account.join("work");
+        fs::create_dir_all(&dir)?;
+        let (tx, driver) = mpsc::channel(64);
+        let mut s = Session::new(dir, tx, vec!["inspect".into(), "click".into()])?;
+        s.dispatch = true;
+        let (tx, replies) = mpsc::channel(64);
+        s.event(Event::Join(
+            1,
+            Peer {
+                role: Role::Agent,
+                tx,
+                sent: 0,
+                waiting: false,
+                watch: false,
+                bound: Some(handshake::granted(&account, "a")?),
+            },
+        ))?;
+        let epoch = s.epoch.clone();
+        s.request(1, json!({"op":"inspect","epoch":epoch,"id":1}))?;
+        s.driver_event(json!({"result":{}}))?;
+        let ticket = s.last["next"].clone();
+        s.request(
+            1,
+            json!({"op":"click","epoch":epoch,"ticket":ticket,"id":2}),
+        )?;
+        assert_eq!(s.last["state"], "admitted");
+        Ok((account, s, driver, replies))
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_revoke_that_reported_success_comes_before_no_dispatch() -> Result<()> {
+        let revoke = |account: &Path| {
+            grants::handle(
+                account,
+                &json!({"op":"revoke","agent":"a"}),
+                grants::now_ms(),
+            )
+        };
+        // A revoke under way: the dispatch waits for it, then is refused.
+        let (account, mut s, _driver, _replies) = admitted()?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(account.join("grants.lock"))?;
+        lock.lock()?;
+        let writer = std::thread::spawn({
+            let account = account.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut g = grants::load(&account).unwrap();
+                g.grants[0].revoked_at_ms = Some(1);
+                fs::write(account.join("grants.json"), serde_json::to_vec(&g).unwrap()).unwrap();
+                drop(lock);
+            }
+        });
+        let op = s.last["operation_id"].clone();
+        s.driver_event(json!({"dispatch":op}))?;
+        writer.join().unwrap();
+        assert_eq!(s.last["state"], "admitted");
+        fs::remove_dir_all(account)?;
+        // Raced: what the log holds once the revoke reports is final.
+        let mut started = 0;
+        for i in 0..60u64 {
+            let (account, mut s, _driver, _replies) = admitted()?;
+            let op = s.last["operation_id"].clone();
+            let revoked = std::thread::spawn({
+                let account = account.clone();
+                move || {
+                    std::thread::sleep(Duration::from_micros(i * 50));
+                    revoke(&account).unwrap();
+                    oplog::receipt(&account.join("work")).unwrap()
+                }
+            });
+            std::thread::sleep(Duration::from_millis(1));
+            s.driver_event(json!({"dispatch":op}))?;
+            let reported = revoked.join().unwrap();
+            assert_eq!(reported["state"], s.last["state"], "trial {i}");
+            started += u32::from(s.last["state"] == "pending");
+            fs::remove_dir_all(account)?;
+        }
+        eprintln!("{started} of 60 dispatched before the revoke");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_lapsed_lease_closes_only_a_connection_nothing_waits_on() -> Result<()> {
+        let (account, mut s, _driver, mut replies) = admitted()?;
+        let lapse = |s: &mut Session| {
+            let p = s.peers.get_mut(&1).unwrap();
+            p.bound = p.bound.take().map(handshake::Bound::lapsed);
+        };
+        let op = s.last["operation_id"].clone();
+        s.driver_event(json!({"dispatch":op}))?;
+        lapse(&mut s);
+        // In flight: it finishes and is reported, then the connection ends.
+        s.event(Event::Ended(1))?;
+        s.driver_event(json!({"result":{}}))?;
+        s.event(Event::Ended(1))?;
+        assert!(s.peers.is_empty() && s.driver.is_none());
+        let mut last = V::Null;
+        while let Ok(m) = replies.try_recv() {
+            let v: V = serde_json::from_str(&m.into_text()?)?;
+            if v["id"] == 2 {
+                last = v;
+            }
+        }
+        assert!(last["result"].is_object(), "{last}");
+        // The peer's sender is gone, so its socket closes.
+        assert_eq!(
+            replies.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Disconnected
+        );
+        fs::remove_dir_all(account)?;
+
+        // Waiting for a person, it stays while the grant does, and hears
+        // the handback; an observing agent keeps its events the same way.
+        for observing in [false, true] {
+            let (account, mut s, _driver, _replies) = admitted()?;
+            s.pending = None;
+            lapse(&mut s);
+            if observing {
+                let p = s.peers.get_mut(&1).unwrap();
+                p.bound = p.bound.take().map(handshake::Bound::observing);
+            } else {
+                s.parked = Some((1, json!(3)));
+            }
+            s.event(Event::Ended(1))?;
+            assert!(s.peers.contains_key(&1));
+            grants::handle(
+                &account,
+                &json!({"op":"revoke","agent":"a"}),
+                grants::now_ms(),
+            )?;
+            s.event(Event::Ended(1))?;
+            assert!(s.peers.is_empty() && s.parked.is_none());
+            fs::remove_dir_all(account)?;
+        }
         Ok(())
     }
 

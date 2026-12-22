@@ -21,6 +21,8 @@ zeroize = "1"
 # SEAM's types, validators and signing, vendored by lane S2 (seam/): grants,
 # leases and the agent handshake (src/grants.rs).
 latch-seam = { path = "seam/v1/rust" }
+# A clock that runs on through sleep (src/handshake.rs).
+rustix = { version = "1", features = ["time"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "zeroize"] }
 serde = { version = "1", features = ["derive"] }
 # Test-only, behind the p4 feature: model replay and property tests (src/p4.rs).

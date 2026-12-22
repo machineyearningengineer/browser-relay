@@ -15,10 +15,7 @@ use latch_seam::{
 };
 use serde::Deserialize;
 use serde_json::{Value as V, json};
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path};
 
 /// Set on the upgrade response of a host that runs the handshake; its value
 /// is the generation.
@@ -76,8 +73,8 @@ pub struct Bound {
     pub act: bool,
     grant_id: String,
     lease_expires_at_ms: u64,
-    /// The same moment on a clock nobody can set back.
-    ends: Instant,
+    /// The same moment on `uptime_ms`, a clock nobody can set back.
+    ends_ms: u64,
 }
 impl Bound {
     fn new(agent: String, act: bool, grant_id: String, expires: u64, now: u64) -> Self {
@@ -86,7 +83,7 @@ impl Bound {
             act,
             grant_id,
             lease_expires_at_ms: expires,
-            ends: Instant::now() + Duration::from_millis(expires.saturating_sub(now)),
+            ends_ms: uptime_ms() + expires.saturating_sub(now),
         }
     }
     /// Whether the agent may still act: its lease has not expired, by the
@@ -95,17 +92,52 @@ impl Bound {
     /// Reads the grants each time, so a revoke counts at once; a store that
     /// cannot be read refuses.
     pub fn holds(&self, dir: &Path) -> bool {
-        self.holds_at(dir, grants::now_ms(), Instant::now())
+        self.holds_at(dir, grants::now_ms(), uptime_ms())
     }
-    fn holds_at(&self, dir: &Path, now: u64, instant: Instant) -> bool {
-        now < self.lease_expires_at_ms
-            && instant < self.ends
-            && dir
-                .parent()
-                .and_then(|account| grants::load(account).ok())
-                .and_then(|g| g.of(&self.agent).cloned())
-                .is_some_and(|g| g.grant_id == self.grant_id && g.valid(now))
+    fn holds_at(&self, dir: &Path, now: u64, uptime: u64) -> bool {
+        now < self.lease_expires_at_ms && uptime < self.ends_ms && self.live_at(dir, now)
     }
+    /// `holds`, with the grants locked against a revoke until the result is
+    /// dropped.
+    pub fn hold(&self, dir: &Path) -> Option<Option<fs::File>> {
+        let lock = grants::hold(dir.parent()?)?;
+        self.holds(dir).then_some(Some(lock))
+    }
+    /// Whether the grant alone is still live, whatever became of the lease.
+    pub fn grant_live(&self, dir: &Path) -> bool {
+        self.live_at(dir, grants::now_ms())
+    }
+    fn live_at(&self, dir: &Path, now: u64) -> bool {
+        dir.parent()
+            .and_then(|account| grants::load(account).ok())
+            .and_then(|g| g.of(&self.agent).cloned())
+            .is_some_and(|g| g.grant_id == self.grant_id && g.valid(now))
+    }
+    /// The same binding with its lease run out.
+    #[cfg(test)]
+    pub fn lapsed(mut self) -> Self {
+        self.ends_ms = 0;
+        self
+    }
+    /// The same binding under an observe-only lease.
+    #[cfg(test)]
+    pub fn observing(mut self) -> Self {
+        self.act = false;
+        self
+    }
+}
+
+/// Milliseconds since boot, asleep or awake. `Instant` stops while the
+/// machine sleeps, on macOS and Linux, so a clock set back before a sleep
+/// would have stretched a lease by the time asleep.
+fn uptime_ms() -> u64 {
+    use rustix::time::{ClockId, clock_gettime};
+    #[cfg(target_os = "linux")]
+    let now = clock_gettime(ClockId::Boottime);
+    // On macOS this one runs on through sleep.
+    #[cfg(not(target_os = "linux"))]
+    let now = clock_gettime(ClockId::Monotonic);
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
 }
 
 fn error(tag: ErrorTag, message: Option<&str>) -> V {
@@ -243,13 +275,13 @@ mod tests {
         let dir = account.join("work");
         fs::create_dir_all(&dir)?;
         let bound = granted(&account, "a")?;
-        let (now, start) = (grants::now_ms(), Instant::now());
+        let (now, start) = (grants::now_ms(), uptime_ms());
         let hour = 3_600_000;
         assert!(bound.holds(&dir));
         // The lease expires by the host's clock.
         assert!(!bound.holds_at(&dir, now + hour, start));
         // A clock set back does not extend it: the time passed counts too.
-        assert!(!bound.holds_at(&dir, now, start + Duration::from_millis(hour)));
+        assert!(!bound.holds_at(&dir, now, start + hour));
         // Set back to before the grant was made, nothing is granted.
         assert!(!bound.holds_at(&dir, now - hour, start));
         // A damaged, unreadable or missing store grants nothing.

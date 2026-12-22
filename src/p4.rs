@@ -32,6 +32,9 @@ enum Act {
     Revoke {
         who: String,
     },
+    Beat {
+        who: String,
+    },
     AgentRequest {
         who: String,
         op: String,
@@ -356,6 +359,11 @@ impl P4 {
         crate::grants::handle(self.account()?, &request, crate::grants::now_ms())?;
         Ok(())
     }
+    /// Its connection's heartbeat finds the grant ended (`connection`).
+    fn beat(&mut self, who: &str) -> Result<()> {
+        let id = *self.slots.get(who).context("Not connected")?;
+        self.session()?.event(Event::Ended(id))
+    }
     fn disconnect(&mut self, who: &str) -> Result<()> {
         let id = self.slots.remove(who).context("Not connected")?;
         self.peers.remove(&id);
@@ -437,6 +445,7 @@ impl P4 {
             Connect(who: String) => self.run(Act::Connect { who })?,
             Disconnect(who: String) => self.run(Act::Disconnect { who })?,
             Revoke(who: String) => self.run(Act::Revoke { who })?,
+            Beat(who: String) => self.run(Act::Beat { who })?,
             AgentRequest(who: String, op: String, current: bool, fresh: bool, wait: bool, purpose: String) =>
                 self.run(Act::AgentRequest { who, op, current, fresh, wait, purpose })?,
             ViewerRequest(who: String, op: String, current: bool) =>
@@ -456,6 +465,7 @@ impl P4 {
             Act::Connect { who } => self.connect(&who),
             Act::Disconnect { who } => self.disconnect(&who),
             Act::Revoke { who } => self.revoke(&who),
+            Act::Beat { who } => self.beat(&who),
             Act::AgentRequest {
                 who,
                 op,
@@ -647,6 +657,7 @@ fn model_scenarios_replay_against_the_actor() -> Result<()> {
         "revokeRefusesNextActionTest",
         "revokeBeforeDispatchTest",
         "revokeAfterDispatchTest",
+        "revokeWhileWaitingTest",
     ] {
         runner::run_test(
             P4::default(),
