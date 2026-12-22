@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { serve } from './relay.js'
 import { WebSocketServer } from 'ws'
-import { catalog, content, invalid, limit, scope } from './tools.js'
+import { catalog, content, invalid, limit, scope, workflowHandoffs } from './tools.js'
 import { grantTestAgent } from './testing.js'
 
 const fields = [{ selector: 'input', text: 'Ada' }]
@@ -433,6 +433,19 @@ test('filters fail closed and large results stay bounded', () => {
     ['get_status', 'inspect_page'],
   )
   assert.equal(catalog(operations, true, scope('', '')).tools.length, 0)
+  // What a workflow may pause for: unset, listed, none, unknown.
+  const runs = (handoffs?: string[]) =>
+    catalog(operations, true, { ...scope(''), handoffs }).tools.find(
+      (x) => x.name === 'run_workflow',
+    )! as { _meta?: object; description: string }
+  assert.equal(workflowHandoffs(undefined), undefined)
+  assert.equal(runs()._meta, undefined)
+  assert.deepEqual(workflowHandoffs(''), [])
+  assert.doesNotMatch(runs([]).description, /handoff/)
+  for (const allowed of [undefined, [], ['authentication', 'verification', 'question']])
+    assert.ok(runs(allowed).description.length < 250)
+  assert.deepEqual(workflowHandoffs('question'), ['question'])
+  assert.throws(() => workflowHandoffs('question,captcha'), /Unknown purpose.*captcha/)
   const tabs = [
     { host: 'a', active: true },
     { host: 'b', active: false },

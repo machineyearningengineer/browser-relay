@@ -153,3 +153,99 @@ test(
     probe.terminate()
   },
 )
+
+test(
+  'a launcher limits what a workflow may pause for, however the script asks',
+  { timeout: 30000 },
+  async (t) => {
+    const dir = mkdtempSync('/tmp/relay-run-')
+    const stop = await serve(dir)
+    const proc = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        'import {mcp} from "./client.js";await mcp(process.argv[1])',
+        join(dir, 'agent.sock'),
+      ],
+      {
+        env: {
+          ...process.env,
+          BROWSER_RELAY_WORKFLOW_HANDOFFS: 'authentication, question',
+        },
+      },
+    )
+    const h = socket(join(dir, 'viewer.sock'))
+    t.after(async () => {
+      h.terminate()
+      proc.kill()
+      await stop()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const states: any[] = []
+    let changed = () => {}
+    h.on('message', (data, binary) => {
+      if (binary) return
+      states.push(JSON.parse(data.toString()))
+      changed()
+    })
+    await once(h, 'open')
+    const until = async (mode: string) => {
+      for (;;) {
+        const state = states.find((s) => s.mode === mode)
+        if (state) return state
+        await new Promise<void>((resolve) => (changed = resolve))
+      }
+    }
+    const replies = new Map<number, (r: any) => void>()
+    createInterface({ input: proc.stdout }).on('line', (line) => {
+      const msg = JSON.parse(line)
+      replies.get(msg.id)?.(msg.result)
+    })
+    let id = 0
+    const rpc = (method: string, params?: object) =>
+      new Promise<any>((resolve) => {
+        replies.set(++id, resolve)
+        proc.stdin.write(JSON.stringify({ id, method, params }) + '\n')
+      })
+    const script = async (source: string) => {
+      const r = await rpc('tools/call', {
+        name: 'run_workflow',
+        arguments: { source: 'browser("inspect"); ' + source },
+      })
+      return { failed: r.isError === true, text: r.content[0].text as string }
+    }
+    await rpc('initialize')
+    const { tools } = await rpc('tools/list')
+    const listed = tools.find((x) => x.name === 'run_workflow')
+    assert.deepEqual(listed._meta, {
+      'browser-relay/workflow-handoffs': ['authentication', 'question'],
+    })
+    assert.match(
+      listed.inputSchema.properties.source.description,
+      /purpose is authentication, question; it must be named/,
+    )
+
+    for (const [source, why] of [
+      ['return browser("handoff", "verification")', /refuses a workflow handoff for verification/],
+      ['return browser("hand" .. "off", "veri" .. "fication")', /handoff for verification/],
+      ['return browser("handoff")', /names no purpose/],
+      ['return browser("handoff", "captcha")', /handoff for captcha/],
+    ] as const) {
+      const r = await script(source)
+      assert.equal(r.failed, true, source)
+      assert.match(r.text, why)
+      assert.match(r.text, /The browser was not paused/)
+    }
+    assert.ok(!states.some((s) => s.mode === 'paused'))
+
+    // An allowed purpose pauses, and the person sees it.
+    const waiting = script('browser("handoff", "authentication"); return "back"')
+    const paused = await until('paused')
+    assert.equal(paused.purpose, 'authentication')
+    h.send(JSON.stringify({ op: 'take', epoch: paused.epoch }))
+    const { epoch } = await until('human')
+    h.send(JSON.stringify({ op: 'release', epoch }))
+    assert.deepEqual(await waiting, { failed: false, text: 'back' })
+  },
+)

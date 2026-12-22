@@ -559,6 +559,8 @@ async function main() {
       }
       c?.close()
     })
+    const { workflowCall, workflowHandoffs } = await import('./tools.js')
+    const handoffs = workflowHandoffs()
     // The runner's watchdog starts with the run. Reading the source,
     // connecting and the handshake get the bound it gave them, and only
     // they do: the connection outlives it.
@@ -580,7 +582,7 @@ async function main() {
       clearTimeout(timer)
     }
     running = run(
-      c.call,
+      workflowCall(c.call, handoffs),
       executable('browser-relay-luau'),
       source,
       interrupt.signal,
