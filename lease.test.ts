@@ -15,6 +15,7 @@ import {
 import { connect } from 'node:net'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { Duplex } from 'node:stream'
 import { executable } from './relay.js'
 import { grantStore } from './grants.js'
 import {
@@ -130,6 +131,14 @@ test('requestLease takes any connected stream, and refuses bad names before send
     '0.0.0',
   )
   assert.match(lease.leaseId, /^lease-/)
+  // A frame cut off before its LF gets no answer, only a closed channel.
+  const cut = connect(sock)
+  await new Promise((r) => cut.once('connect', r))
+  const heard: Buffer[] = []
+  cut.on('data', (d) => heard.push(d))
+  cut.end(JSON.stringify({ type: 'lease_request' }))
+  await new Promise((r) => cut.once('close', r))
+  assert.equal(Buffer.concat(heard).length, 0)
   // An observe grant never yields act.
   await assert.rejects(
     leaseFromSocket(
@@ -163,4 +172,42 @@ test('a person grants, lists and revokes with clear errors', async (t) => {
     /can hold grants/,
   )
   assert.deepEqual(store.list(), [])
+})
+
+test('a reply that is not a valid answer closes the channel; a refusal does not', async () => {
+  // A stream whose far side answers each request with the given reply.
+  const channel = (reply: (id: string) => object) => {
+    const stream: Duplex = new Duplex({
+      read() {},
+      write(chunk, _enc, done) {
+        const { request_id } = JSON.parse(String(chunk))
+        stream.push(JSON.stringify(reply(request_id)) + '\n')
+        done()
+      },
+    })
+    return stream
+  }
+  const ask = (stream: Duplex) =>
+    requestLease(stream, sessionKey(), { agent: 'a', scopes: ['act'] }, '0.0.0')
+  for (const reply of [
+    () => ({ type: 'refused', request_id: 'lr-other', reason: 'not_granted' }),
+    () => ({ nonsense: true }),
+    () => ({
+      type: 'error',
+      tag: 'meaning.version_mismatch',
+      supported: ['seam/v2'],
+    }),
+  ]) {
+    const stream = channel(reply)
+    await assert.rejects(ask(stream))
+    assert.equal(stream.destroyed, true, JSON.stringify(reply()))
+  }
+  const open = channel((id) => ({
+    type: 'refused',
+    request_id: id,
+    reason: 'not_granted',
+  }))
+  await assert.rejects(ask(open), LeaseRefused)
+  assert.equal(open.destroyed, false)
+  open.destroy()
 })

@@ -152,6 +152,10 @@ fn save(dir: &Path, grants: &Grants) -> Result<()> {
 /// The Identity's provider key, made on first use. A key file that exists
 /// is never replaced: leases issued under it must keep verifying.
 pub fn provider_key(dir: &Path) -> Result<SigningKey> {
+    make_key(dir, true)
+}
+
+fn make_key(dir: &Path, first: bool) -> Result<SigningKey> {
     let path = dir.join(KEY);
     match fs::read_to_string(&path).map(Zeroizing::new) {
         Ok(text) => {
@@ -188,27 +192,47 @@ pub fn provider_key(dir: &Path) -> Result<SigningKey> {
             fs::File::open(dir)?.sync_all()?;
             Ok(SigningKey::from_bytes(&seed))
         }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => provider_key(dir),
+        // Another process made it first: read theirs, once. A name that
+        // exists but cannot be read, such as a dangling link, is an error.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && first => make_key(dir, false),
         Err(e) => Err(e.into()),
     }
 }
 
+/// The writer's lock on the account's grants. Lease issuance holds it shared
+/// from reading the grant to signing, so a revoke, once reported, orders
+/// after every lease issued under the grant it ends.
 fn lock(dir: &Path) -> Result<fs::File> {
-    let file = fs::OpenOptions::new()
+    let file = open_lock(dir)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn lock_shared(dir: &Path) -> Result<fs::File> {
+    let file = open_lock(dir)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+fn open_lock(dir: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(dir.join(LOCK))?;
-    file.lock()?;
-    Ok(file)
+        .open(dir.join(LOCK))?)
 }
 
 fn scopes(request: &V) -> Result<Vec<Scope>> {
     let Some(list) = request.get("scopes") else {
         return Ok(vec![Scope::Act, Scope::Observe]);
     };
-    let scopes: Vec<Scope> = serde_json::from_value(list.clone()).context("Unknown scope")?;
+    let asked: Vec<Scope> = serde_json::from_value(list.clone()).context("Unknown scope")?;
+    // One order, so the same scopes in another order are the same grant.
+    let scopes: Vec<Scope> = [Scope::Act, Scope::Observe]
+        .into_iter()
+        .filter(|s| asked.contains(s))
+        .collect();
     if scopes.is_empty() {
         bail!("A grant needs a scope")
     }
@@ -233,10 +257,13 @@ pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
         Some("grant") => {
             let agent = agent()?;
             let scopes = scopes(request)?;
-            let days = request["days"].as_u64().unwrap_or(DEFAULT_DAYS);
-            if !(1..=MAX_DAYS).contains(&days) {
+            let days = match request.get("days") {
+                None => Some(DEFAULT_DAYS),
+                Some(d) => d.as_u64(),
+            };
+            let Some(days) = days.filter(|d| (1..=MAX_DAYS).contains(d)) else {
                 bail!("A grant lasts 1 to {MAX_DAYS} days")
-            }
+            };
             let identities = match request.get("identity") {
                 None => None,
                 Some(V::String(id)) if valid_identity(id) => Some(vec![id.clone()]),
@@ -337,7 +364,13 @@ fn error_reply(tag: ErrorTag) -> V {
 }
 
 /// Answers one line from the lease channel.
-pub fn lease(dir: &Path, line: &[u8], now: u64) -> V {
+pub fn lease(dir: &Path, line: &[u8]) -> V {
+    answer(dir, line, now_ms)
+}
+
+/// The clock is read under the lock, after the grant: a lease never starts
+/// before the grant it is issued under.
+fn answer(dir: &Path, line: &[u8], clock: impl FnOnce() -> u64) -> V {
     let request: LeaseRequest = match decode_bytes(Target::LeaseRequest, line) {
         Ok(r) => r,
         Err(tag) => return error_reply(tag),
@@ -354,11 +387,13 @@ pub fn lease(dir: &Path, line: &[u8], now: u64) -> V {
     // A store that cannot be read: the provider cannot sign now.
     let ready = identity(dir).and_then(|id| {
         let account = dir.parent().context("No account directory")?;
-        Ok((id, load(account)?, provider_key(dir)?))
+        let held = lock_shared(account)?;
+        Ok((id, held, load(account)?, provider_key(dir)?))
     });
-    let Ok((identity, grants, key)) = ready else {
+    let Ok((identity, _held, grants, key)) = ready else {
         return refused("unavailable");
     };
+    let now = clock();
     // A grant for other Identities is no grant here.
     let grant = request
         .agent
@@ -374,7 +409,7 @@ pub fn lease(dir: &Path, line: &[u8], now: u64) -> V {
             scopes: &g.scopes,
             direct: true,
             revoked: g.revoked_at_ms.is_some(),
-            expired: now >= g.expires_at_ms,
+            expired: now >= g.expires_at_ms || now < g.issued_at_ms,
         }),
         unavailable: false,
     };
@@ -418,6 +453,9 @@ pub fn lease(dir: &Path, line: &[u8], now: u64) -> V {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn lease(dir: &Path, line: &[u8], now: u64) -> V {
+        answer(dir, line, || now)
+    }
     use latch_seam::{
         decode::decode_bytes,
         sign::open_envelope,
@@ -696,7 +734,7 @@ mod tests {
             )
             .is_err()
         );
-        let upper = acct(&dir).join("Work");
+        let upper = acct(&dir).join("WorkUpper");
         fs::create_dir(&upper).unwrap();
         handle(acct(&dir), &json!({"op":"grant","agent":"a"}), now).unwrap();
         assert_eq!(
@@ -789,5 +827,69 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, [std::ffi::OsString::from(KEY)]);
+    }
+
+    #[test]
+    fn a_dangling_key_link_fails_once_and_does_not_loop() {
+        let (_base, dir) = session();
+        std::os::unix::fs::symlink(dir.join("nowhere"), dir.join(KEY)).unwrap();
+        assert!(provider_key(&dir).is_err());
+    }
+
+    #[test]
+    fn a_revoke_waits_for_a_lease_being_signed_and_orders_after_it() {
+        let (_base, dir) = session();
+        let now = now_ms();
+        handle(acct(&dir), &json!({"op":"grant","agent":"a","days":1}), now).unwrap();
+        // A writer holding the lock holds back issuance until it is done.
+        let held = lock(acct(&dir)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || tx.send(super::lease(&d, &ask(Some("a"), &["act"], None))));
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err()
+        );
+        let mut grants = load(acct(&dir)).unwrap();
+        grants.grants[0].revoked_at_ms = Some(now);
+        save(acct(&dir), &grants).unwrap();
+        drop(held);
+        let late = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(reason(&late), "not_granted");
+    }
+
+    #[test]
+    fn a_lease_never_starts_before_its_grant_and_scope_order_is_one_grant() {
+        let (_base, dir) = session();
+        let now = 1_800_000_000_000;
+        handle(
+            acct(&dir),
+            &json!({"op":"grant","agent":"a","scopes":["act","observe"],"days":1}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            reason(&lease(&dir, &ask(Some("a"), &["act"], None), now - 1)),
+            "not_granted"
+        );
+        let id = load(acct(&dir)).unwrap().grants[0].grant_id.clone();
+        handle(
+            acct(&dir),
+            &json!({"op":"grant","agent":"a","scopes":["observe","act"],"days":2}),
+            now,
+        )
+        .unwrap();
+        let grants = load(acct(&dir)).unwrap().grants;
+        assert_eq!((grants.len(), grants[0].grant_id.clone()), (1, id));
+        for days in [json!(0), json!(-1), json!(1.5), json!("7"), json!(367)] {
+            assert!(
+                handle(
+                    acct(&dir),
+                    &json!({"op":"grant","agent":"a","days":days}),
+                    now
+                )
+                .is_err()
+            );
+        }
     }
 }

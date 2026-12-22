@@ -108,9 +108,15 @@ export async function requestLease(
   const bytes = Buffer.from(JSON.stringify(request))
   // An agent name SEAM would refuse fails here, before anything is sent.
   seam.decodeBytes('LeaseRequest', bytes)
+  // Every reject closes the channel (SEAM C1). A refusal is an answer, and
+  // leaves it open for the next request.
+  const reject = (e: unknown): never => {
+    stream.destroy()
+    throw e
+  }
   const reply = line(stream, seam.MAX_MESSAGE_BYTES, ms)
   stream.write(Buffer.concat([bytes, Buffer.from('\n')]))
-  const answer = seam.decodeBytes('LeaseReply', await reply) as {
+  let answer: {
     type: 'lease' | 'refused' | 'error'
     request_id?: string
     capabilities?: string[]
@@ -120,13 +126,21 @@ export async function requestLease(
     reason?: string
     tag?: string
   }
-  seam.checkLeaseReply(answer, request.request_id, OFFERED)
+  try {
+    answer = seam.decodeBytes('LeaseReply', await reply) as typeof answer
+    seam.checkLeaseReply(answer, request.request_id, OFFERED)
+  } catch (e) {
+    reject(e)
+  }
+  answer = answer!
   if (answer.type === 'refused') throw new LeaseRefused(answer.reason!)
   if (answer.type === 'error')
-    throw Error(
-      answer.tag === 'meaning.version_mismatch'
-        ? 'The browser host speaks another seam version. Update Browser Relay on both machines.'
-        : 'The lease channel refused the request (' + answer.tag + ')',
+    reject(
+      Error(
+        answer.tag === 'meaning.version_mismatch'
+          ? 'The browser host speaks another seam version. Update Browser Relay on both machines.'
+          : 'The lease channel refused the request (' + answer.tag + ')',
+      ),
     )
   return {
     lease: answer.lease!,

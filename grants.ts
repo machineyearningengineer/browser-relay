@@ -46,7 +46,7 @@ export function grantStore(account: string) {
         op: 'grant',
         agent,
         scopes,
-        ...(days ? { days } : {}),
+        ...(days === undefined ? {} : { days }),
         ...(identity === undefined ? {} : { identity }),
       }).granted,
     revoke: (agent: string): boolean => ask({ op: 'revoke', agent }).revoked,

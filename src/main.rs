@@ -892,12 +892,12 @@ fn lease_channel(stream: UnixStream, dir: PathBuf) {
             BufReader::new(read.take(limit)).read_until(b'\n', &mut line),
         )
         .await??;
-        if line.last() == Some(&b'\n') {
-            line.pop();
+        // A frame ends with LF. Anything else (too long, or cut off) gets no
+        // answer; dropping the stream closes the channel.
+        if line.pop() != Some(b'\n') {
+            return Ok(());
         }
-        let reply =
-            tokio::task::spawn_blocking(move || grants::lease(&dir, &line, grants::now_ms()))
-                .await?;
+        let reply = tokio::task::spawn_blocking(move || grants::lease(&dir, &line)).await?;
         timeout(
             Duration::from_secs(5),
             write.write_all(format!("{reply}\n").as_bytes()),
