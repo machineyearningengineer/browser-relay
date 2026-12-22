@@ -1,4 +1,11 @@
-import { catalog, scope, content, invalid, limit } from './tools.js'
+import {
+  catalog,
+  scope,
+  content,
+  invalid,
+  limit,
+  workflowCall,
+} from './tools.js'
 import { eventChannel } from './events.js'
 import type { Action, Result } from './protocol.js'
 import { executable } from './relay.js'
@@ -367,7 +374,11 @@ export async function mcp(path: string, query = '') {
         running = true
         let text
         try {
-          text = await run(call, runner!, args.source as string)
+          text = await run(
+            workflowCall(call, caller.handoffs),
+            runner!,
+            args.source as string,
+          )
         } finally {
           running = false
         }
