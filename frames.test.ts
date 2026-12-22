@@ -85,6 +85,9 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       // Scrolling to the choices offers another one of the same name.
       '/ships': `<title>Top</title><iframe ${style} src="${other}/carriers"></iframe>`,
       '/carriers': `${report}<div style="height:2000px"></div><select aria-label=Carrier onchange="say('chose '+value)"><option>Standard<option value=A disabled id=first>Express<option value=B>Express</select><script>onscroll=()=>first.disabled=false</script>`,
+      // One is replaced as it is reached, one drops the choice once made.
+      '/swaps': `<title>Top</title><iframe ${style} src="${other}/swap"></iframe>`,
+      '/swap': `<select aria-label=Drops onchange="options[1].remove()"><option>Standard<option>Express</select><div style="height:2000px"></div><select id=s aria-label=Swaps><option>Standard<option>Express</select><script>onscroll=()=>{onscroll=null;s.replaceWith(s.cloneNode(true))}</script>`,
       '/locks': `<title>Top</title><iframe ${style} src="${other}/lock"></iframe>`,
       '/lock': `<input aria-label=Date value=Before onfocus="this.readOnly=true">`,
       '/fine': '<button>Healthy</button>',
@@ -376,6 +379,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     )
     await wait(200)
     assert.ok(!said.includes('chose A'), said.join())
+    for (const name of ['Drops', 'Swaps']) {
+      await open('/swaps')
+      await on('select', `combobox "${name}"`, { text: 'Express' }).then(
+        // Scroll events can come after the choice; then it must have held.
+        () => name === 'Swaps' || assert.fail('reported a choice that was dropped'),
+        (e: Error) => assert.match(e.message, /Outcome uncertain/),
+      )
+    }
     await open('/locks')
     await assert.rejects(
       on('fill', 'textbox "Date"', { text: 'After' }),

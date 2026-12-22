@@ -1242,9 +1242,15 @@ async function documentOf(send: Send, backendNodeId: number) {
 }
 const HEAVY = 16_000_000
 // About how long the browser's description of a node is, without the shadow roots
-// and frames inside it.
+// and frames inside it. Text has entries of its own there, and a character that
+// JSON escapes takes up to six.
 const WEIGHT = `function () {
-  return (this.outerHTML || this.innerHTML || '').length + 400 * this.querySelectorAll('*').length
+  const html = this.outerHTML || this.innerHTML || ''
+  if (html.length > ${HEAVY}) return html.length
+  let nodes = 0
+  for (const walk = document.createTreeWalker(this); walk.nextNode(); ) nodes++
+  const elements = this.querySelectorAll('*').length
+  return html.length + 5 * html.replace(/[ !#-\\[\\]-~]+/g, '').length + 400 * elements + 150 * (nodes - elements)
 }`
 const SEALED =
   /^(A|AREA|BUTTON|INPUT|SELECT|TEXTAREA|LABEL|SUMMARY|I?FRAME|OBJECT|EMBED|AUDIO|VIDEO)$/i
@@ -1418,7 +1424,7 @@ async function fillField(
     backendNodeId,
     a.op === 'select'
       ? `function(label,picked){
-     if(this.ownerDocument!==document||this.matches(':disabled'))return false
+     if(!this.isConnected||this.ownerDocument!==document||this.matches(':disabled'))return false
      // Scrolling to it may have changed the choices.
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      const match=matches[0]
@@ -1426,7 +1432,8 @@ async function fillField(
      this.selectedIndex=match.index
      this.dispatchEvent(new Event('input',{bubbles:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
-     return this.selectedIndex===match.index
+     // The page may have changed the choices in answer.
+     return this.isConnected&&this.options[this.selectedIndex]?.label===label
    }`
       : `function(value){
      this.focus()
