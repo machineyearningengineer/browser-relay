@@ -431,17 +431,58 @@ async function main() {
   // A workflow runs through this process's connection, which holds the
   // agent's lease (handshake.ts): the runner never reaches the agent socket.
   if (cmd === 'luau' && !v.ssh) {
+    // The runner's watchdog starts with the run; reading the source,
+    // connecting and the handshake get the bound it gave them.
+    const startup = AbortSignal.timeout(10000)
+    const late = () => Error('Workflow timed out. Inspect before continuing.')
     const chunks: Buffer[] = []
     let size = 0
-    for await (const chunk of process.stdin) {
-      chunks.push(chunk)
-      size += chunk.length
+    const input = process.stdin.iterator({ destroyOnReturn: true })
+    const timedOut = new Promise<never>((_, reject) =>
+      startup.addEventListener(
+        'abort',
+        () => {
+          // A read still pending would keep the process alive.
+          process.stdin.destroy()
+          reject(late())
+        },
+        { once: true },
+      ),
+    )
+    timedOut.catch(() => {})
+    for (;;) {
+      const next = await Promise.race([input.next(), timedOut])
+      if (next.done) break
+      chunks.push(next.value)
+      size += next.value.length
       if (size > 65536) throw Error('Workflow exceeds 64 KiB')
     }
+    let source: string
+    try {
+      source = new TextDecoder('utf-8', { fatal: true }).decode(
+        Buffer.concat(chunks),
+      )
+    } catch {
+      throw Error('Workflow source is not valid UTF-8')
+    }
     const runner = executable('browser-relay-luau')
-    const c = await client(path)
+    const c = await client(path, undefined, startup).catch((e) => {
+      throw startup.aborted ? late() : e
+    })
     clean.push(c.close)
-    const result = await run(c.call, runner, Buffer.concat(chunks).toString())
+    // Interrupted, the run stops its runner and cleans up before exiting,
+    // and the command fails.
+    const interrupt = new AbortController()
+    let finished = false
+    const running = run(c.call, runner, source, interrupt.signal)
+    clean.push(async () => {
+      if (finished) return
+      process.exitCode = 1
+      interrupt.abort()
+      await running.catch(() => {})
+    })
+    const result = await running
+    finished = true
     console.log(JSON.stringify({ result }))
     return stop()
   }

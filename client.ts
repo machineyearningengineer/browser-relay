@@ -43,10 +43,12 @@ export async function client(
   ws.once('upgrade', (res) => (seam = !!res.headers[SEAM_HEADER]))
   // Collected from the start: hello may arrive with the upgrade response.
   const read = frames(ws)
+  // From the start: an error during the handshake must close, not throw.
+  ws.on('error', () => ws.terminate())
   let welcome: Welcome | undefined
   try {
     await once(ws, 'open')
-    if (seam) welcome = await handshake(ws, read, path, agent)
+    if (seam) welcome = await handshake(ws, read, path, agent, signal)
   } catch (e) {
     // A refusal already closing sends its error frame first.
     if (ws.readyState !== WebSocket.CLOSING) ws.terminate()
@@ -69,7 +71,6 @@ export async function client(
   }
   ws.on('message', receive)
   for (const raw of read.stop()) receive(raw)
-  ws.on('error', () => ws.terminate())
   ws.on('close', () => {
     events?.close()
     for (const call of calls.values())
@@ -130,8 +131,10 @@ export async function run(
   call: (a: Action) => Promise<Result>,
   runner: string,
   source: string,
+  signal?: AbortSignal,
 ) {
   checkSource(source)
+  signal?.throwIfAborted()
   const dir = mkdtempSync(
     join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'br-run-'),
   )
@@ -152,7 +155,9 @@ export async function run(
     const sock = join(dir, 'run.sock')
     server.listen(sock)
     await once(server, 'listening')
-    const child = spawn(runner, [sock], { env: {} })
+    signal?.throwIfAborted()
+    // Stopped with its caller; the run reports failure, never a result.
+    const child = spawn(runner, [sock], { env: {}, signal })
     child.stdin.on('error', () => {})
     child.stdin.end(source)
     child.stdout.setEncoding('utf8')
@@ -161,7 +166,13 @@ export async function run(
     let err = ''
     child.stdout.on('data', (d) => (out += d))
     child.stderr.on('data', (d) => (err += d))
-    const [code] = await once(child, 'close')
+    // An abort kills the runner; it is awaited before cleaning up.
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('close', resolve)
+      child.once('error', (e) => child.pid === undefined && reject(e))
+    })
+    if (signal?.aborted)
+      throw Error('Workflow interrupted. Inspect before continuing.')
     if (code !== 0) throw Error(err.trim() || 'Workflow failed')
     return JSON.parse(out).result as string
   } finally {
@@ -199,7 +210,9 @@ export async function mcp(path: string, query = '') {
   // in flight at the drop already failed with "Disconnected"; nothing is replayed.
   let reconnecting: Promise<void> | undefined
   const reconnect = async () => {
-    const next = await client(path, events).catch(() => {
+    const next = await client(path, events).catch((e) => {
+      // A socket that cannot be reached; a refused handshake says why itself.
+      if (!(e as NodeJS.ErrnoException).code) throw e
       throw Error(
         'Browser Relay is not running for this session. Start it, then inspect.',
       )

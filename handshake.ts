@@ -185,6 +185,7 @@ export async function handshake(
   read: ReturnType<typeof frames>,
   agentSocket: string,
   agent: string | undefined,
+  signal?: AbortSignal,
 ): Promise<Welcome> {
   const refuse = (tag: string, message: string): never => {
     ws.send(
@@ -238,14 +239,26 @@ export async function handshake(
   const path = leaseSocket(agentSocket)
   let held: Held
   try {
-    held = await lease(path, agent)
+    // A caller that gives up stops waiting; the lease, shared with other
+    // connections in this process, is still fetched for them.
+    held = await new Promise<Held>((resolve, reject) => {
+      const stop = () => reject(signal!.reason)
+      if (signal?.aborted) return stop()
+      signal?.addEventListener('abort', stop, { once: true })
+      lease(path, agent)
+        .then(resolve, reject)
+        .finally(() => signal?.removeEventListener('abort', stop))
+    })
   } catch (e) {
     ws.close()
+    // Maybe no grant, or one that expired or covers other sessions or only
+    // observing: grants says which, and keeps its limits when renewing.
     if (e instanceof LeaseRefused && e.reason === 'not_granted')
       throw Error(
         agent +
-          ' has no grant for this browser. On the browser host, run: browser-relay grant --agent ' +
-          agent,
+          ' has no grant that covers this browser. On the browser host, run browser-relay grants to see why, or browser-relay grant --agent ' +
+          agent +
+          ' to let it act on every session there.',
       )
     throw e
   }
@@ -287,6 +300,7 @@ export async function handshake(
     reply.agent !== agent ||
     reply.lease_id !== held.leaseId ||
     reply.scope !== held.scope ||
+    !reply.capabilities.includes('seam.core') ||
     !reply.capabilities.every((c) => capabilities.includes(c))
   )
     return refuse(

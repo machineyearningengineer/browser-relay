@@ -13,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { connect } from 'node:net'
+import { connect, createServer as createNetServer } from 'node:net'
 import { createServer } from 'node:http'
 import { WebSocketServer } from 'ws'
 import { once } from 'node:events'
@@ -458,7 +458,7 @@ async function seamHost(
   t: import('node:test').TestContext,
   path: string,
   session: string,
-  { generation = seam.GENERATION as string, refuse = '' } = {},
+  { generation = seam.GENERATION as string, refuse = '', garbage = false } = {},
 ) {
   const http = createServer().listen(path)
   const wss = new WebSocketServer({ server: http })
@@ -475,6 +475,9 @@ async function seamHost(
       binding: 'unix',
     }
     ws.send(JSON.stringify(hello))
+    // A frame no WebSocket may send: the client errors while it fetches
+    // its lease.
+    if (garbage) (ws as any)._socket.write(Buffer.from([0x8f, 0x00]))
     let bound: { scope: string; agent: string } | undefined
     ws.on('message', (raw: Buffer) => {
       if (bound) {
@@ -585,7 +588,7 @@ test('a client proves the lease from beside the agent socket to a host that asks
   as('stranger')
   await assert.rejects(
     client(path),
-    /stranger has no grant for this browser\. On the browser host, run: browser-relay grant --agent stranger$/,
+    /stranger has no grant that covers this browser\. On the browser host, run browser-relay grants to see why, or browser-relay grant --agent stranger to let it act on every session there\.$/,
   )
   as(undefined)
   await assert.rejects(client(path), /^Error: Set BROWSER_RELAY_AGENT/)
@@ -691,4 +694,78 @@ if (forwards.length) {
   )
   assert.equal(JSON.parse(stdout).agent, 'claude-code')
   assert.equal(seen.length, 1)
+})
+
+test('a connection that fails during the handshake is an error, never a crash', async (t) => {
+  const { base, dir } = await core(t)
+  grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })
+  asAgent(t)('claude-code')
+  const path = join(dir, 'bad.sock')
+  await seamHost(t, path, dir, { garbage: true })
+  await assert.rejects(
+    client(path),
+    /closed the connection during the handshake/,
+  )
+  // A caller that gives up stops waiting at once.
+  const slow = join(dir, 'slow.sock')
+  await seamHost(t, slow, dir)
+  const controller = new AbortController()
+  controller.abort(Error('gave up'))
+  await assert.rejects(
+    client(slow, undefined, controller.signal),
+    /aborted|gave up/,
+  )
+})
+
+// browser-relay luau for session `session` under `home`, fed `input`;
+// SIGTERM after `stopAfter` ms when given.
+function luau(
+  home: string,
+  session: string,
+  input: Buffer,
+  stopAfter?: number,
+) {
+  const child = spawn(
+    process.execPath,
+    ['cli.js', 'luau', '--session', session],
+    {
+      env: { ...process.env, HOME: home, BROWSER_RELAY_AGENT: 'claude-code' },
+    },
+  )
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d))
+  child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d))
+  child.stdin.end(input)
+  if (stopAfter) setTimeout(() => child.kill('SIGTERM'), stopAfter).unref()
+  return once(child, 'exit').then(([code]) => ({ code, stdout, stderr }))
+}
+
+test('browser-relay luau fails a stalled start, bad source and an interrupted run', async (t) => {
+  const { base } = await core(t)
+  const home = dirname(base)
+  // A socket that accepts and never upgrades.
+  const stalled = join(base, 'stall')
+  mkdirSync(stalled, { mode: 0o700 })
+  const silent = createNetServer(() => {}).listen(join(stalled, 'agent.sock'))
+  await once(silent, 'listening')
+  t.after(() => silent.close())
+  const late = await luau(home, 'stall', Buffer.from('return 1'))
+  assert.equal(late.code, 1)
+  assert.match(late.stderr, /Workflow timed out/)
+
+  const bad = await luau(home, 'work', Buffer.from([0x72, 0xff, 0x0a]))
+  assert.equal(bad.code, 1)
+  assert.match(bad.stderr, /not valid UTF-8/)
+
+  // The test driver never answers inspect, so the run is still going.
+  const stopped = await luau(
+    home,
+    'work',
+    Buffer.from('browser("inspect") return "done"'),
+    1500,
+  )
+  assert.equal(stopped.code, 1, stopped.stderr)
+  assert.equal(stopped.stdout, '')
+  assert.match(stopped.stderr, /interrupted/)
 })
