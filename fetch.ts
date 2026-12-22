@@ -214,6 +214,9 @@ export async function guard(
       if (waiting) await send('Runtime.runIfWaitingForDebugger').catch(() => {})
     }
   }
+  // Adoptions under way, which startup waits for: a target counts as
+  // covered from the moment adoption starts, before Fetch is on.
+  const adopting = new Set<Promise<void>>()
   const attached = (
     event: {
       sessionId: string
@@ -222,10 +225,17 @@ export async function guard(
     },
     source?: string,
   ) => {
-    // A target paused at start by auto-attach, or a child of one of ours.
-    // Other sessions (the driver's own) are never adopted.
-    if (!(source && sessions.has(source)) && !event.waitingForDebugger) return
-    void adopt(event.sessionId, event.targetInfo, event.waitingForDebugger)
+    // From the root, a new target paused at start by auto-attach; under a
+    // session, only a child of one of ours. Sessions the driver opens, and
+    // children of them, are never adopted, even when they wait.
+    if (source ? !sessions.has(source) : !event.waitingForDebugger) return
+    const adoption = adopt(
+      event.sessionId,
+      event.targetInfo,
+      event.waitingForDebugger,
+    )
+    adopting.add(adoption)
+    void adoption.finally(() => adopting.delete(adoption))
   }
   const detached = (event: { sessionId: string; targetId?: string }) => {
     const own = sessions.get(event.sessionId)
@@ -251,6 +261,7 @@ export async function guard(
     })
     await adopt(sessionId, t, false)
   }
+  while (adopting.size) await Promise.all(adopting)
   return () => {
     browser.events.off('Fetch.requestPaused', paused)
     browser.events.off('Target.attachedToTarget', attached)
