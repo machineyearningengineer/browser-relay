@@ -199,6 +199,15 @@ export function connect(transport: Transport, onLost: () => void) {
     }
     pending.clear()
   }
+  // A detached session never replies, so its requests fail at once.
+  function gone(sessionId: string) {
+    for (const [id, entry] of pending)
+      if (entry.sessionId === sessionId) {
+        pending.delete(id)
+        clearTimeout(entry.timer)
+        entry.reject(Error('Target detached'))
+      }
+  }
   transport.onClose(() => {
     broken = true
     drop()
@@ -207,14 +216,8 @@ export function connect(transport: Transport, onLost: () => void) {
   transport.onMessage((message) => {
     const packet = JSON.parse(message)
     if (!packet.id) {
-      // A detached session never replies, so fail its requests now.
       if (packet.method === 'Target.detachedFromTarget')
-        for (const [id, entry] of pending)
-          if (entry.sessionId === packet.params.sessionId) {
-            pending.delete(id)
-            clearTimeout(entry.timer)
-            entry.reject(Error('Target detached'))
-          }
+        gone(packet.params.sessionId)
       events.emit(packet.method, packet.params, packet.sessionId)
       return
     }
@@ -258,6 +261,8 @@ export function connect(transport: Transport, onLost: () => void) {
   return {
     session,
     events,
+    // For a session that ended without its own event, such as one inside another.
+    gone,
     // Rejects everything in flight, as when the channel is lost.
     drop,
     // Timeout for each request sent from now on, in milliseconds.

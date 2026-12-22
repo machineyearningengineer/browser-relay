@@ -64,21 +64,25 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/gone': `<title>Top</title><iframe id=f ${style} src="${other}/goes"></iframe><script>onmessage=()=>f.remove()</script>`,
       '/goes': `${report}<div contenteditable role=textbox aria-label=Note style="height:20px" oninput="say('typed');parent.postMessage(1,'*')"></div>`,
       '/hung': `<title>Top</title>${report}<button id=top>Page</button>${`<iframe ${style} src="${other}/busy"></iframe>`.repeat(70)}<iframe ${style} src="http://fine.localhost:${port}/fine"></iframe>`,
+      '/family': `<title>Top</title><iframe ${style} src=/booking></iframe><iframe ${style} src=/support></iframe>`,
+      '/booking': `<p>Booking</p><iframe ${style} src="${other}/payment"></iframe>`,
+      '/payment': '<p>Payment</p>',
+      '/support': '<p>Support</p>',
       // A same-origin frame that hands its button to the page.
       '/hoists': `<title>Top</title>${report}<iframe ${style} src=/hoist></iframe>`,
-      '/hoist': `${report}<button id=go>Go</button><input aria-label=Name onchange="parent.document.body.prepend(go)">`,
-      '/lowers': `<title>Top</title>${report}<button id=go>Go</button><input aria-label=Name onchange="frames[0].document.body.prepend(go)"><iframe ${style} src=/fine></iframe>`,
+      '/hoist': `${report}<button id=go>Go</button><input id=extra aria-label=Extra><input aria-label=Name onchange="parent.document.body.prepend(go,extra)">`,
+      '/lowers': `<title>Top</title>${report}<button id=go>Go</button><input id=extra aria-label=Extra><input aria-label=Name onchange="frames[0].document.body.prepend(go,extra)"><iframe ${style} src=/fine></iframe>`,
       // A placeholder that gives focus back to the letter around it.
       '/letter': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter><p>Keep one</p><p><span contenteditable=false role=textbox aria-label=Slot onclick="e.focus()">name</span></p><p>Keep two</p></div>`,
       // The same, but the letter is rebuilt around the placeholder.
-      '/rebuilds': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter><p>Keep one</p><p><span contenteditable=false role=textbox aria-label=Slot onclick="const n=document.createElement('div');n.contentEditable=true;n.append(...e.childNodes);e.replaceWith(n);n.focus()">name</span></p><p>Keep two</p></div>`,
+      '/rebuilds': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter>${url.search ? '<img alt=Seal width=9 height=9 src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=">' : '<p>Keep one</p>'}<p><span contenteditable=false role=textbox aria-label=Slot onclick="const n=document.createElement('div');n.contentEditable=true;n.append(...e.childNodes);e.replaceWith(n);n.focus()">name</span></p>${url.search ? '' : '<p>Keep two</p>'}</div>`,
       // A filter opens where the cell was and pushes the cell down.
       '/shifts': `<title>Top</title><input id=near aria-label=Near style="display:none;width:200px;height:40px"><div role=textbox aria-label=Grid style="width:90px;height:20px" onclick="near.style.display='block';near.focus()">cell</div>`,
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
       '/stall': `<button onclick="setTimeout(()=>{for(;;);},50)">Go</button>`,
       // Clicking the cell focuses a neighbour that touches its border, or opens
       // an editor over it.
-      '/cells': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:20px;border:1px solid" onclick="${url.search ? "over.style.display='block';over" : 'near'}.focus()">cell</div><input id=near aria-label=Near style="display:block;margin-top:-1px"><input id=over aria-label=Over style="display:none;position:absolute;left:0;top:0;width:200px;height:40px">`,
+      '/cells': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:20px;border:1px solid" onclick="${url.search ? "const i=document.createElement('input');i.setAttribute('aria-label','Over');i.style='position:absolute;left:0;top:0;width:200px;height:40px';document.body.append(i);i.focus()" : 'near.focus()'}">cell</div><input id=near aria-label=Near style="display:block;margin-top:-1px">`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -218,24 +222,32 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     }
   })
 
-  await t.test('a button that changes document is refused', async () => {
-    for (const path of ['/hoists', '/lowers']) {
-      await open(path)
-      const s = await see(/button "Go"[^]*textbox "Name"/)
-      const go = ref(s.tree!, 'button "Go"')
-      const after = await a.act(s, 'fill', {
-        selector: ref(s.tree!, 'textbox "Name"'),
-        text: 'x',
-      })
-      await assert.rejects(
-        a.act(after, 'click', { selector: go }),
-        /Inspect again. Nothing reached/,
-      )
-      await wait(100)
-      assert.deepEqual(said, [])
-      await on('click', 'button "Go"')
-      await wait(100)
-    }
+  await t.test('a node that changes document is refused', async () => {
+    for (const path of ['/hoists', '/lowers'])
+      for (const [op, what] of [['click', 'button "Go"'], ['fill', 'textbox "Extra"']]) {
+        await open(path)
+        const s = await see(/button "Go"[^]*textbox "Name"/)
+        const selector = ref(s.tree!, what)
+        const after = await a.act(s, 'fill', {
+          selector: ref(s.tree!, 'textbox "Name"'),
+          text: 'x',
+        })
+        await assert.rejects(
+          a.act(after, op, { selector, ...(op === 'fill' && { text: 'Secret' }) }),
+          /Inspect again. Nothing reached/,
+        )
+        await wait(100)
+        assert.deepEqual(said, [])
+        assert.doesNotMatch((await a.inspect()).tree!, /Secret/)
+        await on('click', 'button "Go"')
+        await wait(100)
+      }
+  })
+
+  await t.test('a frame is followed by those inside it', async () => {
+    await open('/family')
+    const { tree } = await see(/Payment[^]*Support|Support[^]*Payment/)
+    assert.match(tree!, /Booking[^]*Payment[^]*Support/)
   })
 
   await t.test('long framed pages are read whole, page first', async () => {
@@ -299,14 +311,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor the letter around a placeholder', async () => {
-    for (const path of ['/letter', '/rebuilds']) {
+    for (const path of ['/letter', '/rebuilds', '/rebuilds?image']) {
       await open(path)
       await assert.rejects(
         on('fill', 'textbox "Slot"', { text: 'Ada' }),
         /Outcome uncertain/,
       )
       const { tree } = await a.inspect()
-      assert.match(tree!, /Keep one[^]*Keep two/)
+      assert.match(tree!, path.includes('?') ? /Seal/ : /Keep one[^]*Keep two/)
       assert.doesNotMatch(tree!, /Ada/)
     }
   })

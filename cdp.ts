@@ -161,6 +161,7 @@ function forget(session: string) {
   for (const [key, r] of remote)
     if (r.parent === session) {
       remote.delete(key)
+      browser.gone(r.session)
       forget(r.session)
     }
 }
@@ -413,7 +414,10 @@ async function frames(top: Send, session: string) {
 async function* trees(send: Send) {
   type Nodes = Protocol.Accessibility.AXNode[]
   type Read = { frame: Frame; nodes: Nodes; inside: Promise<Read>[] }
+  const start = Date.now()
   const { all } = await frames(send, id)
+  // Shared with the search for frames, so hangs in both do not add up.
+  const patience = Math.max(1500, start + 3000 - Date.now())
   // One read at a time in each process, all processes side by side and each
   // branch by itself, so hung ones cost one wait between them. After one, a
   // process is not asked again.
@@ -430,7 +434,7 @@ async function* trees(send: Send) {
           .then((r) => r.nodes)
         // Only the page itself is worth failing for.
         if (!frame.owner) return asked
-        return within(Math.min(3000, end - Date.now()), asked).catch(
+        return within(Math.min(patience, end - Date.now()), asked).catch(
           (e: Error) => {
             if (e.message === LATE) stuck.add(frame.send)
             return []
@@ -462,9 +466,10 @@ async function* trees(send: Send) {
   }
   const queue = [read(all[0])]
   try {
-    for (const next of queue) {
-      const { frame, nodes, inside } = await next
-      queue.push(...inside)
+    // Each frame is followed by the frames inside it.
+    while (queue.length) {
+      const { frame, nodes, inside } = await queue.shift()!
+      queue.unshift(...inside)
       yield { frame, nodes }
     }
   } finally {
@@ -568,12 +573,21 @@ async function target(send: Send, selector: string) {
   if (selector.startsWith('@')) {
     const ref = refs.get(selector)
     if (!ref) throw new Refused('Inspect again')
-    if (!ref.frame.owner) return { own: send, backendNodeId: ref.node }
+    // A page can move a node between its frames, where it may mean another thing.
+    const same = async (own: Send) => {
+      const doc = await documentOf(own, ref.node).catch(() => undefined)
+      if (doc !== ref.doc) throw new Refused('Inspect again')
+    }
+    if (!ref.frame.owner) {
+      await same(send)
+      return { own: send, backendNodeId: ref.node }
+    }
     // The page can navigate or replace a frame at any time since inspection.
     const frame = (await frames(send, id)).all.find(
       (f) => f.id === ref.frame.id && f.loader === ref.frame.loader,
     )
     if (!frame) throw new Refused('Inspect again')
+    await same(frame.send)
     const at = { ...frame, doc: ref.doc }
     return { own: frame.send, backendNodeId: ref.node, frame: at }
   }
@@ -609,25 +623,52 @@ const HOST = `const hostOf = (n) => {
   const root = n.getRootNode()
   return root === n.ownerDocument ? null : root.host
 }`
+// Things that act by themselves when clicked.
+const CONTROLS = [
+  'a[href],button,input,select,textarea,summary,iframe,frame,object,embed',
+  '[onclick],[contenteditable]:not([contenteditable=false])',
+  ...'button link checkbox radio switch option tab menuitem textbox combobox'
+    .split(' ')
+    .map((role) => `[role=${role}]`),
+].join()
 // The point to click, in its own document, or null if something else is there.
 // Given a point in a w by h frame, does the same for the element holding it.
 const HIT = `function (px, py, w, h0) {
-  const r = this.getBoundingClientRect()
-  let x = r.left + r.width / 2, y = r.top + r.height / 2
-  if (w) {
-    const s = getComputedStyle(this), n = parseFloat
-    const kx = r.width / this.offsetWidth, ky = r.height / this.offsetHeight
-    const l = n(s.paddingLeft), t = n(s.paddingTop)
-    x = r.left + kx * (this.clientLeft + l + px / w * (this.clientWidth - l - n(s.paddingRight)))
-    y = r.top + ky * (this.clientTop + t + py / h0 * (this.clientHeight - t - n(s.paddingBottom)))
-  }
-  // On top in its own tree, then each shadow host on top in the tree around it.
-  // Slotted content is not the target's own: it may be a control of its own.
+  const r = this.getBoundingClientRect(), s = getComputedStyle(this), n = parseFloat
+  const kx = r.width / this.offsetWidth, ky = r.height / this.offsetHeight
+  const l = n(s.paddingLeft), t = n(s.paddingTop)
+  // A point given as a share of the content box, on the page.
+  const inside = (fx, fy) => [
+    r.left + kx * (this.clientLeft + l + fx * (this.clientWidth - l - n(s.paddingRight))),
+    r.top + ky * (this.clientTop + t + fy * (this.clientHeight - t - n(s.paddingBottom)))]
   ${HOST}
-  for (let t = this; t; t = hostOf(t))
-    if (!t.contains(t.getRootNode().elementFromPoint(x, y))) return null
-  return [x, y, innerWidth, innerHeight]
+  // A control between the point and the target would take the click.
+  const free = (at, x, y) => {
+    for (let e = at; e && e !== this; e = e.parentElement) {
+      if (e.matches(${JSON.stringify(CONTROLS)}) && e !== this.control) return false
+      if (e.shadowRoot && !free(e.shadowRoot.elementFromPoint(x, y), x, y)) return false
+    }
+    return true
+  }
+  const on = (x, y) => {
+    if (!isFinite(x + y)) return false
+    // On top in its own tree, then each shadow host on top in the tree around it.
+    // Slotted content is not the target's own: it may be a control of its own.
+    for (let t = this; t; t = hostOf(t)) {
+      const at = t.getRootNode().elementFromPoint(x, y)
+      if (!t.contains(at) || !w && t === this && !free(at, x, y)) return false
+    }
+    return true
+  }
+  // What a frame shows is named by its own references, not by its element.
+  if (!w && /^(I?FRAME|OBJECT|EMBED)$/.test(this.tagName)) return null
+  const points = w ? [inside(px / w, py / h0)]
+    : [[r.left + r.width / 2, r.top + r.height / 2], inside(.5, .5)]
+  const p = points.find(([x, y]) => on(x, y))
+  return p ? [...p, innerWidth, innerHeight] : null
 }`
+const COVERED =
+  'Covered by another element or a control inside it; use that, close it or scroll'
 async function onNode<T>(
   send: Send,
   backendNodeId: number,
@@ -756,10 +797,10 @@ async function password(
     // They may also move it into a frame, before or after this code starts.
     const usable=f=>window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
     const fields=[this]
-    // Only fields with the same form owner: a formless field pairs only with
-    // other formless fields, never with another form's.
-    if(confirm)for(const f of document.querySelectorAll('input'))
-      if(f!==this&&f.form===this.form&&!f.value&&usable(f))fields.push(f)
+    // Only fields of the same form. Without a form nothing says which fields
+    // belong together, and a current password is never the new one.
+    if(confirm&&this.form)for(const f of document.querySelectorAll('input'))
+      if(f!==this&&f.form===this.form&&!f.value&&f.autocomplete!=='current-password'&&usable(f))fields.push(f)
     const done=[]
     for(const f of fields){
       f.focus()
@@ -901,7 +942,8 @@ async function fillEditor(
     return true
   }`,
   )
-  if (!ready) throw new Refused('Editor did not take focus')
+  // Taking focus runs the page's own code, so this is no longer a refusal.
+  if (!ready) throw Error('Fill failed')
   // From here text may have arrived, so no failure can claim that it did not.
   const typed = await enter(send, backendNodeId, text, framed).catch(() => {
     throw Error('Fill failed')
@@ -973,7 +1015,7 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
   // Poll for up to 2 s; a change ends the wait at once.
   return async (polls = 20) => {
     try {
-      for (let i = 0; i < polls; i++) {
+      for (const end = Date.now() + polls * 100; Date.now() < end; ) {
         if (page.targetId !== start.target || pages.size !== start.tabs)
           return true
         for (const { send, objectId } of seen) {
@@ -1035,7 +1077,7 @@ async function locate(send: Send, backendNodeId: number, frame: Frame) {
       throw new Refused('Its frame is rotated or skewed')
     at = await onNode<number[] | null>(o.frame.send, o.node, HIT, at)
   }
-  if (!at) throw new Refused('Covered by another element; close it or scroll')
+  if (!at) throw new Refused(COVERED)
   return { x: at[0], y: at[1], own }
 }
 // Scrolling crosses processes, so wait until the same place is found twice.
@@ -1087,7 +1129,7 @@ async function click(
     'Could not check what is under it',
   )
   if (hit === false) throw new Refused('Inspect again')
-  if (!hit) throw new Refused('Covered by another element; close it or scroll')
+  if (!hit) throw new Refused(COVERED)
   await point(input, hit[0], hit[1])
   return { x: hit[0], y: hit[1] }
 }
@@ -1256,11 +1298,10 @@ async function press(
   if (copied) return { copied }
 }
 // Set up before the click, which may replace the cell. The field that takes focus
-// is the cell's own editor only if it is inside the cell, or is on top of the
-// cell's middle, where the click proved that nothing else was. If the cell is
-// gone, that is the point clicked, and the field must be new. An editor around
-// the cell, or one that holds more than the cell's text, is never it: filling
-// that would replace everything else in it.
+// is the cell's own editor only if it is inside the cell, or if it is new and on
+// top of the cell's middle, or of the point clicked if the cell is gone. A field
+// that was there before is something else, even if it now covers the cell. So is
+// an editor with more in it than the cell's text: filling it would replace that.
 async function focusedField(send: Send, backendNodeId: number) {
   const objectGroup = 'cell'
   const release = () => {
@@ -1277,9 +1318,8 @@ async function focusedField(send: Send, backendNodeId: number) {
       objectGroup,
       functionDeclaration: `function(){
       ${plain}
-      const d=this.ownerDocument,around=[]
-      for(let n=this.parentNode;n;n=n.parentNode)around.push(n)
-      return{d,around,cell:this,text:plain(this.textContent),old:[...d.querySelectorAll('input,textarea,[contenteditable]')]}}`,
+      const d=this.ownerDocument
+      return{d,cell:this,text:plain(this.textContent),old:new Set(d.querySelectorAll('*'))}}`,
     })
   }
   const { result: cell } = await setUp().catch((e) => {
@@ -1296,8 +1336,8 @@ async function focusedField(send: Send, backendNodeId: number) {
       ${plain}
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
       if(c.isConnected&&c.contains(a))return a
-      if(this.around.includes(a)||a.isContentEditable&&!this.text.includes(plain(a.textContent)))return null
-      if(!c.isConnected&&this.old.includes(a))return null
+      if(this.old.has(a))return null
+      if(a.isContentEditable&&(!this.text.includes(plain(a.textContent))||a.querySelector('img,svg,video,audio,canvas,iframe,object,embed,table,hr,input,button')))return null
       if(c.isConnected&&c.getClientRects().length){
         const r=c.getBoundingClientRect()
         x=(r.left+r.right)/2;y=(r.top+r.bottom)/2

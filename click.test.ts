@@ -24,7 +24,10 @@ const page =
   // A web component: what its button holds belongs to the page around it.
   '<form name=host></form><x-b><button onclick="document.title=\'inner\'">Slotted</button></x-b><script>document.querySelector("x-b").attachShadow({mode:"open"}).innerHTML="<button aria-label=Open onclick=\\"document.title=\'slotted\'\\"><slot></slot></button>"</script>' +
   // Its middle is clear, but the middle of its content is under something else.
-  '<div style="position:relative;width:600px"><button style="width:600px;padding-left:400px" onclick="document.title=\'padded\'">Padded</button><div onclick="document.title=\'wrong\'" style="position:absolute;left:400px;right:0;top:0;bottom:0"></div></div>'
+  '<div style="position:relative;width:600px"><button style="width:600px;padding-left:400px" onclick="document.title=\'padded\'">Padded</button><div onclick="document.title=\'wrong\'" style="position:absolute;left:400px;right:0;top:0;bottom:0"></div></div>' +
+  // A control of its own sits in the middle of the card, or fills it.
+  '<div role=button aria-label=Card onclick="document.title=\'card\'" style="position:relative;width:200px;height:30px;padding-left:400px">Order<button onclick="event.stopPropagation();document.title=\'delete\'" style="position:absolute;left:250px;width:100px;top:0;height:30px">Delete</button></div>' +
+  '<div role=button aria-label=Full style="width:60px"><button onclick="document.title=\'delete\'" style="width:60px">Delete</button></div>'
 
 test('clicks after scrolling land; a covered button is refused', { timeout: 30000 }, async (t) => {
   const home = mkdtempSync('/tmp/br-click-'),
@@ -69,6 +72,10 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   assert.equal(await title(), 'up')
   await click('Padded')
   assert.equal(await title(), 'padded')
+  await click('Card')
+  assert.equal(await title(), 'card')
+  await assert.rejects(click('Full'), /Refused before acting: Covered/)
+  assert.equal(await title(), 'card')
   await click('Up')
   await assert.rejects(click('Hidden'), /Refused before acting: Covered/)
   assert.equal(await title(), 'up')
