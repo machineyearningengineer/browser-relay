@@ -90,6 +90,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/swap': `<select aria-label=Drops onchange="options[1].remove()"><option>Standard<option>Express</select><select aria-label=Clears onchange="selectedIndex=-1"><option>Standard<option id="-1">Express</select><select aria-label=Turns onchange="options[1].disabled=false;options[2].disabled=true;selectedIndex=1"><option>Standard<option disabled>Express<option>Express</select><div style="height:2000px"></div><select id=s aria-label=Swaps><option>Standard<option>Express</select><script>onscroll=()=>{onscroll=null;s.replaceWith(s.cloneNode(true))}</script>`,
       '/locks': `<title>Top</title><iframe ${style} src="${other}/lock"></iframe>`,
       '/lock': `<input aria-label=Date value=Before onfocus="this.readOnly=true">`,
+      '/redraws': `<title>Top</title><iframe ${style} src="${other}/redraw"></iframe>`,
+      '/redraw': `<input id=passed aria-label=Code value=Before oninput="const i=cloneNode();i.oninput=null;i.value='Before';replaceWith(i)">`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -393,6 +395,17 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       /Outcome uncertain/,
     )
     await see(/textbox "Date" "Before"/)
+  })
+
+  await t.test('a field replaced as it is filled is not reported as filled', async () => {
+    await open('/redraws')
+    // Its id is a name the driver uses.
+    await on('click', 'textbox "Code"')
+    await assert.rejects(
+      on('fill', 'textbox "Code"', { text: 'After' }),
+      /Outcome uncertain/,
+    )
+    await see(/textbox "Code" "Before"/)
   })
 
   await t.test('an editable list item is an editor', async () => {

@@ -76,6 +76,9 @@ function site() {
       return html(`<input type=password aria-label=New><input type=password aria-label=Token><input type=password autocomplete="section-a current-password" aria-label=Current>`)
     if (req.url === '/component')
       return html(`<div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<form><input type=password aria-label=Password><input type=password aria-label=Confirm></form>'</script>`)
+    // The first field's handler takes the form away and gives the second another use.
+    if (req.url === '/loose')
+      return html(`<form id=f></form><input type=password form=f aria-label=Password oninput="f.remove()"><input type=password form=f aria-label=Verify>`)
     if (req.url === '/closed')
       return html(`<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML='<input type=password aria-label=Password>'</script>`)
     // A field that moves into a frame when it takes focus.
@@ -499,6 +502,16 @@ test(
       new: true,
     })
     assert.equal(r.state().password.filled, 2)
+    await tool('inspect_page')
+    // Fields count together only while both are in the form they started in.
+    await tool('open_url', { url: origin + '/loose' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: 'loose@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 1)
     await tool('inspect_page')
     // A closed shadow root would hide the password from the screenshot check.
     await tool('open_url', { url: origin + '/closed' })

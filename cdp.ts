@@ -721,7 +721,8 @@ const CONTROLS = [
 // The point to click, in its own document, null if something else is there, or
 // 'away' if that part is out of view and needs a scroll. Changes nothing.
 // Given a point in a w by h frame, does the same for the element holding it.
-// With a key, keeps what it passed on the way, for PASSED to pick up.
+// With a key, keeps what it passed on the way, for PASSED to pick up. It is kept
+// under a symbol, as any name can be the id of an element.
 const HIT = `function (px, py, w, h0, key) {
   const r = this.getBoundingClientRect(), s = getComputedStyle(this), n = parseFloat
   const kx = r.width / this.offsetWidth, ky = r.height / this.offsetHeight
@@ -773,7 +774,7 @@ const HIT = `function (px, py, w, h0, key) {
   const points = w ? [inside(px / w, py / h0)]
     : [inside(.5, .5), [r.left + r.width / 2, r.top + r.height / 2]].filter(([x, y]) => isFinite(x + y))
   const p = points.find(([x, y]) => on(x, y))
-  if (p && key) (globalThis.passed ??= new Map()).set(key, passed)
+  if (p && key) (globalThis[Symbol.for('passed')] ??= new Map()).set(key, passed)
   if (p) return [...p, innerWidth, innerHeight]
   const [x, y] = points[0]
   if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return 'away'
@@ -797,6 +798,9 @@ const COVERED =
   'Covered by another element or a control inside it; use that, close it or scroll'
 // Which frame the nodes of a send are in. Without one, the page's own.
 const homes = new WeakMap<Send, string>()
+// Counts attempts. One that ran out of time may still be going, so each keeps
+// what it holds in the page under a number of its own.
+let asked = 0
 function home(frame: Frame) {
   const send = ((method: any, ...params: any[]) =>
     (frame.send as any)(method, ...params)) as Send
@@ -971,13 +975,14 @@ async function password(
     const fields=[this]
     // Only fields of the same form. Without a form nothing says which fields
     // belong together.
-    if(confirm&&this.form)for(const f of this.getRootNode().querySelectorAll('input'))
-      if(f!==this&&f.form===this.form&&!f.value&&usable(f))fields.push(f)
+    const form=this.form
+    if(confirm&&form)for(const f of this.getRootNode().querySelectorAll('input'))
+      if(f!==this&&f.form===form&&!f.value&&usable(f))fields.push(f)
     const done=[]
     for(const f of fields){
       f.focus()
       // After focus, which may run the page's handlers, and before the write.
-      if(!usable(f)||(f!==this&&(f.value||f.form!==this.form))){if(f===this)break;continue}
+      if(!usable(f)||(f!==this&&(f.value||this.form!==form||f.form!==form))){if(f===this)break;continue}
       set.call(f,value)
       f.dispatchEvent(new Event('input',{bubbles:true}))
       f.dispatchEvent(new Event('change',{bubbles:true}))
@@ -1229,7 +1234,7 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
 }
 // The document a node is in now. A page can move a node between its frames.
 async function documentOf(send: Send, backendNodeId: number) {
-  const objectGroup = 'document'
+  const objectGroup = 'document' + ++asked
   try {
     const { object } = await resolve(send, backendNodeId, objectGroup)
     const { result } = await send('Runtime.callFunctionOn', {
@@ -1258,8 +1263,8 @@ const ask = (all, nodes, room) => {
 // What HIT passed on its way from the point to the target.
 const PASSED = `function (nodes, room, key) {
   ${MAYBE}
-  const passed = globalThis.passed?.get(key)
-  globalThis.passed?.delete(key)
+  const kept = globalThis[Symbol.for('passed')], passed = kept?.get(key)
+  kept?.delete(key)
   return passed ? ask([...passed].filter(maybe), nodes, room) : 'gone'
 }`
 // Everything in a closed root, whose drawing cannot be followed from outside.
@@ -1273,7 +1278,6 @@ const WITHIN = `function (nodes, room) {
     })
   return control(this) ? 'control' : ask(all, nodes, room)
 }`
-let asked = 0
 // What one check may still ask about: elements, and characters of attributes.
 type Budget = { nodes: number; room: number }
 async function closedRoots(
@@ -1325,7 +1329,6 @@ async function refuseSealed(send: Send, backendNodeId: number, key: number) {
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
 async function locate(send: Send, backendNodeId: number, frame: Frame) {
-  // Its own, as an attempt that ran out of time may still be going.
   const key = ++asked
   let at = found(await onNode(send, backendNodeId, HIT, [0, 0, 0, 0, key]))
   await refuseSealed(send, backendNodeId, key)
@@ -1438,7 +1441,7 @@ async function fillField(
      if(!this.isConnected||this.matches(':disabled'))return 'Field is disabled'
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      if(matches.length!==1)return 'No single option labelled '+JSON.stringify(label)+'. Options: '+JSON.stringify(Array.from(this.options,o=>o.label).slice(0,50))
-     globalThis.picked=matches[0]
+     globalThis[Symbol.for('picked')]=matches[0]
      return ''
    }`
       : `function(){
@@ -1463,7 +1466,7 @@ async function fillField(
      // Scrolling to it may have changed the choices.
      const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      const match=matches[0]
-     if(matches.length!==1||match!==globalThis.picked)return false
+     if(matches.length!==1||match!==globalThis[Symbol.for('picked')])return false
      this.selectedIndex=match.index
      this.dispatchEvent(new Event('input',{bubbles:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
@@ -1480,7 +1483,8 @@ async function fillField(
      Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
      this.dispatchEvent(new Event('input',{bubbles:true,composed:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
-     return this.value===value
+     // The page may have put another field in its place.
+     return this.isConnected&&this.value===value
    }`,
     [a.text],
   )
