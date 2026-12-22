@@ -177,6 +177,7 @@ type Reply = {
   resolve: (value: unknown) => void
   reject: (err: Error) => void
   timer: NodeJS.Timeout
+  sessionId?: string
 }
 
 // A CDP client over any Transport. session(id) returns a typed send bound to a
@@ -198,6 +199,15 @@ export function connect(transport: Transport, onLost: () => void) {
     }
     pending.clear()
   }
+  // A detached session never replies, so its requests fail at once.
+  function gone(sessionId: string) {
+    for (const [id, entry] of pending)
+      if (entry.sessionId === sessionId) {
+        pending.delete(id)
+        clearTimeout(entry.timer)
+        entry.reject(Error('Target detached'))
+      }
+  }
   transport.onClose(() => {
     broken = true
     drop()
@@ -206,6 +216,8 @@ export function connect(transport: Transport, onLost: () => void) {
   transport.onMessage((message) => {
     const packet = JSON.parse(message)
     if (!packet.id) {
+      if (packet.method === 'Target.detachedFromTarget')
+        gone(packet.params.sessionId)
       events.emit(packet.method, packet.params, packet.sessionId)
       return
     }
@@ -216,6 +228,13 @@ export function connect(transport: Transport, onLost: () => void) {
     if (packet.error) reply.reject(Error('CDP command failed'))
     else reply.resolve(packet.result)
   })
+  // Counted per session, so frames that hang cannot use up the page's share.
+  function full(sessionId?: string) {
+    let own = 0
+    for (const entry of pending.values())
+      if (entry.sessionId === sessionId) own++
+    return own >= 64
+  }
   function session(sessionId?: string) {
     return function send<M extends keyof Commands>(
       method: M,
@@ -223,7 +242,7 @@ export function connect(transport: Transport, onLost: () => void) {
     ): Promise<Commands[M]['returnType']> {
       const id = ++serial
       return new Promise((resolve, reject) => {
-        if (closing || pending.size >= 64) return reject(Error('Unavailable'))
+        if (closing || full(sessionId)) return reject(Error('Unavailable'))
         if (broken) return reject(Error('Chromium disconnected'))
         const timer = setTimeout(() => {
           pending.delete(id)
@@ -233,6 +252,7 @@ export function connect(transport: Transport, onLost: () => void) {
           resolve: (value) => resolve(value as Commands[M]['returnType']),
           reject,
           timer,
+          sessionId,
         })
         transport.send(JSON.stringify({ id, sessionId, method, params }))
       })
@@ -241,6 +261,8 @@ export function connect(transport: Transport, onLost: () => void) {
   return {
     session,
     events,
+    // For a session that ended without its own event, such as one inside another.
+    gone,
     // Rejects everything in flight, as when the channel is lost.
     drop,
     // Timeout for each request sent from now on, in milliseconds.

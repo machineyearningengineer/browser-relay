@@ -26,6 +26,7 @@ const EMAIL = 'ada@example.test'
 // and a "show password" toggle that turns the field into plain text.
 function site() {
   const accounts = new Map<string, string>()
+  const verified: string[] = []
   // Every form the site received, both password fields included.
   const received: { url: string; password: string; confirm: string | null }[] =
     []
@@ -61,6 +62,63 @@ function site() {
         <input id=confirm name=confirm type=password aria-label="Confirm password">
         <button type=button id=show onclick="for(const f of document.querySelectorAll('[type=password],[data-shown]')){f.dataset.shown=1;f.type=f.type==='password'?'text':'password'}">Show password</button>
         <button>Create account</button></form>`)
+    const { port } = server.address() as import('node:net').AddressInfo
+    const frame = (path: string) =>
+      `<iframe src="http://${req.headers.host!.startsWith('127') ? 'localhost' : '127.0.0.1'}:${port}${path}"></iframe>`
+    if (req.url === '/framed')
+      return html(`<iframe src=/login></iframe>${frame('/login')}`)
+    // The page hands its password to a frame on another site, then drops it.
+    if (req.url === '/copies')
+      return html(`<input id=pw type=password aria-label=Password oninput="frames[0].postMessage(this.value,'*');setTimeout(()=>{this.remove();document.body.append('Copied')},500)">${frame('/keeps')}`)
+    if (req.url === '/keeps')
+      return html(`<p id=p>Empty</p><button onclick="p.textContent='Empty'">Clear</button><script>onmessage=e=>p.textContent=e.data</script>`)
+    // Separate panels, with no form to say what belongs together.
+    if (req.url === '/panels')
+      return html(`<input type=password aria-label=New><input type=password aria-label=Token><input type=password autocomplete="section-a current-password" aria-label=Current>`)
+    if (req.url === '/component')
+      return html(`<div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<form><input type=password aria-label=Password><input type=password aria-label=Confirm></form>'</script>`)
+    if (req.url === '/verify') verified.push(req.url)
+    if (req.url === '/reset')
+      return html(`<form><input type=password aria-label=Old autocomplete=off oninput="fetch('/verify')"><input type=password aria-label=Password><input type=password aria-label=Confirm autocomplete="section-a\n new-password"><input type=password aria-label=Code autocomplete=one-time-code oninput="fetch('/verify')"><input type=password aria-label=Pin oninput="fetch('/verify')"></form>`)
+    // The first is turned down, and a field for something else takes its place.
+    if (req.url === '/step')
+      return html(`<form><input type=password aria-label=Password oninput="value=String();disabled=true;pin.disabled=false"><input id=pin disabled type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
+    // Turned down only as focus leaves for the next field.
+    if (req.url === '/blurs')
+      return html(`<form><input type=password aria-label=Password onblur="value=String()"><input type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
+    if (req.url === '/coded')
+      return html(`<form><input type=password aria-label=Password><input type=password autocomplete="one-time-code new-password" aria-label=Code oninput="fetch('/verify')"><input type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
+    if (req.url === '/inert')
+      return html(`<form><input type=password aria-label=Password><div inert><input type=password aria-label=Pin oninput="fetch('/verify')"></div></form>`)
+    if (req.url === '/pins')
+      return html(`<form><input type=password aria-label=Password><input type=password maxlength=4 autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
+    if (req.url === '/family')
+      return html(`<form><input type=password aria-label=Password autocomplete="section-owner new-password"><input type=password aria-label=Member autocomplete="section-member new-password" oninput="fetch('/verify')"></form>`)
+    // The second moves to another form when it is filled.
+    if (req.url === '/wizard')
+      return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm oninput="other.append(this)"></form><form id=other onchange="fetch('/verify')"></form>`)
+    // The first field's handler takes the form away and gives the second another use.
+    if (req.url === '/loose')
+      return html(`<form id=f></form><input type=password form=f aria-label=Password oninput="f.remove()"><input type=password form=f aria-label=Verify onfocus="fetch('/verify')">`)
+    if (req.url === '/closed')
+      return html(`<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML='<input type=password aria-label=Password>'</script>`)
+    // A field that moves into a frame when it takes focus.
+    if (req.url === '/flees')
+      return html(`<iframe></iframe><input id=pw type=password aria-label=Password onfocus="frames[0].document.body.append(this)">`)
+    // A dropdown that shows the password as an option.
+    if (req.url === '/label')
+      return html(`<input id=pw type=password aria-label=Password oninput="pick.options[0].label=this.value"><select id=pick aria-label=Pick><option>One</option></select>`)
+    // Three other sites deep. Leaving it does not report every frame gone.
+    if (req.url === '/deep')
+      return html(`<iframe src="http://b.localhost:${port}/deep2"></iframe>`)
+    if (req.url === '/deep2') return html(`<iframe src="http://c.localhost:${port}/deep3"></iframe>`)
+    if (req.url === '/deep3') return html(`<iframe src="http://d.localhost:${port}/deep4"></iframe>`)
+    if (req.url === '/deep4') return html('<p>Deepest</p>')
+    if (req.url === '/plain') return html('<p>Plain</p>')
+    if (req.url === '/hangs')
+      return html(`<p>Page</p>${frame('/hung')}`)
+    if (req.url === '/hung')
+      return html('<script>onload=()=>setTimeout(()=>{for(;;);},300)</script>')
     if (req.url === '/odd')
       return html(`<form><input id=hidden type=password style="visibility:hidden">
         <fieldset disabled><input id=locked type=password aria-label=Locked></fieldset></form>`)
@@ -76,7 +134,7 @@ function site() {
         <button>Sign in</button></form>`)
     res.writeHead(404).end()
   }).listen(0, '127.0.0.1')
-  return { server, accounts, received }
+  return { server, accounts, received, verified }
 }
 
 // Every distinct argv and environment of this user's processes, sampled while
@@ -371,6 +429,184 @@ test(
     if (existsSync('/proc/self/cmdline')) assert.ok(watch.seen.size > 10)
     assert.ok(existsSync(join(r.dir, 'passwords.enc')))
     assert.equal(screens.length, 1)
+  },
+)
+
+test(
+  'passwords stay out of frames, and frames are checked before a screenshot',
+  { timeout: 60000 },
+  async (t) => {
+    const home = mkdtempSync('/tmp/br-password-')
+    const creds = join(home, 'creds')
+    mkdirSync(creds)
+    writeFileSync(join(creds, 'browser-relay-passwords'), 'k'.repeat(32), {
+      mode: 0o600,
+    })
+    const web = site()
+    await once(web.server, 'listening')
+    const port = (web.server.address() as import('node:net').AddressInfo).port
+    const origin = `http://127.0.0.1:${port}`
+    const cleanups: (() => Promise<void>)[] = []
+    t.after(async () => {
+      for (const fn of cleanups.reverse()) await fn()
+      web.server.close()
+      web.server.closeAllConnections()
+      rmSync(home, { recursive: true, force: true })
+    })
+    const r = await relay(
+      home,
+      { ...process.env, CREDENTIALS_DIRECTORY: creds },
+      (fn) => cleanups.push(fn),
+    )
+    const { tool, ref } = r
+    const see = async (text: RegExp) => {
+      for (let i = 0; i < 40; i++) {
+        await tool('inspect_page')
+        if (text.test(r.state().tree)) return
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      assert.fail(`${text} not in ${r.state().tree}`)
+    }
+    await tool('inspect_page')
+    await tool('open_url', { url: origin + '/framed' })
+    // One frame from the page's own site, one from another.
+    for (const index of [0, 1]) {
+      await see(/"Password"[^]*"Password"/)
+      const fields = [...r.state().tree.matchAll(/(@e\d+) textbox "Password"/g)]
+      const refused = await tool(
+        'fill_password',
+        { selector: fields[index][1], account: EMAIL, new: true },
+        true,
+      )
+      assert.match(refused.content[0].text, /not a frame.*Nothing reached/)
+    }
+    await tool('inspect_page')
+    await tool('open_url', { url: origin + '/copies' })
+    await see(/Empty/)
+    // Created now: neither refusal above saved one.
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: EMAIL,
+      new: true,
+    })
+    assert.equal(r.state().password.created, true)
+    await see(/Copied/)
+    assert.match(r.state().tree, /StaticText "\[password\]"/)
+    const copied = await tool('capture_screenshot', {}, true)
+    assert.match(copied.content[0].text, /still in the page/)
+    await tool('inspect_page')
+    await tool('click_element', { selector: ref('Clear') })
+    await see(/Empty/)
+    await tool('capture_screenshot')
+    // Without a form, no other field is taken for its confirm field.
+    await tool('open_url', { url: origin + '/panels' })
+    await tool('inspect_page')
+    const wrong = await tool(
+      'fill_password',
+      { selector: ref('Current'), account: 'panel@example.test', new: true },
+      true,
+    )
+    assert.match(wrong.content[0].text, /current password.*Nothing reached/)
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('New'),
+      account: 'panel@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 1)
+    // In a component each field is filled by itself.
+    await tool('open_url', { url: origin + '/component' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: 'component@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 1)
+    await tool('inspect_page')
+    await tool('open_url', { url: origin + '/reset' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: 'reset@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 2)
+    assert.deepEqual(web.verified, [])
+    for (const name of ['coded', 'inert', 'pins', 'family']) {
+      await tool('open_url', { url: `${origin}/${name}` })
+      await tool('inspect_page')
+      await tool('fill_password', {
+        selector: ref('Password'),
+        account: name + '@example.test',
+        new: true,
+      })
+      assert.equal(r.state().password.filled, 1)
+      assert.deepEqual(web.verified, [])
+    }
+    for (const name of ['loose', 'step', 'blurs', 'wizard']) {
+      await tool('open_url', { url: `${origin}/${name}` })
+      await tool('inspect_page')
+      const moved = await tool(
+        'fill_password',
+        { selector: ref('Password'), account: name + '@example.test', new: true },
+        true,
+      )
+      assert.match(moved.content[0].text, /Outcome uncertain/)
+      assert.deepEqual(web.verified, [])
+      await tool('inspect_page')
+    }
+    // A closed shadow root would hide the password from the screenshot check.
+    await tool('open_url', { url: origin + '/closed' })
+    await tool('inspect_page')
+    const closed = await tool(
+      'fill_password',
+      { selector: ref('Password'), account: EMAIL, new: false },
+      true,
+    )
+    assert.match(closed.content[0].text, /closed shadow root.*Nothing reached/)
+    await tool('inspect_page')
+    // Nothing is typed once the field has moved into a frame.
+    await tool('open_url', { url: origin + '/flees' })
+    await tool('inspect_page')
+    await tool(
+      'fill_password',
+      { selector: ref('Password'), account: EMAIL, new: false },
+      true,
+    )
+    await tool('inspect_page')
+    assert.doesNotMatch(r.state().tree, /textbox "Password" "/)
+    await tool('capture_screenshot')
+    // The refusal that lists a dropdown's options masks the password too.
+    await tool('open_url', { url: origin + '/label' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: EMAIL,
+      new: false,
+    })
+    await tool('inspect_page')
+    const options = await tool(
+      'fill_form',
+      { fields: [{ selector: ref('Pick'), op: 'select', text: 'Two' }] },
+      true,
+    )
+    assert.match(options.content[0].text, /Options: \["\[password\]"\]/)
+    await tool('inspect_page')
+    // Frames that are gone, with those inside them, refuse nothing.
+    await tool('open_url', { url: origin + '/deep' })
+    await see(/Deepest/)
+    await tool('capture_screenshot')
+    await tool('inspect_page')
+    await tool('open_url', { url: origin + '/plain' })
+    await tool('inspect_page')
+    await tool('capture_screenshot')
+    // A frame that cannot be read might hold it.
+    await tool('open_url', { url: origin + '/hangs' })
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    await tool('inspect_page')
+    const hung = await tool('capture_screenshot', {}, true)
+    assert.match(hung.content[0].text, /could not be checked/)
   },
 )
 
