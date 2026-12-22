@@ -721,7 +721,8 @@ const CONTROLS = [
 // The point to click, in its own document, null if something else is there, or
 // 'away' if that part is out of view and needs a scroll. Changes nothing.
 // Given a point in a w by h frame, does the same for the element holding it.
-const HIT = `function (px, py, w, h0) {
+// With a key, keeps what it passed on the way, for PASSED to pick up.
+const HIT = `function (px, py, w, h0, key) {
   const r = this.getBoundingClientRect(), s = getComputedStyle(this), n = parseFloat
   const kx = r.width / this.offsetWidth, ky = r.height / this.offsetHeight
   const l = n(s.paddingLeft), t = n(s.paddingTop)
@@ -757,7 +758,7 @@ const HIT = `function (px, py, w, h0) {
   }
   let passed
   const on = (x, y) => {
-    globalThis.passed = passed = new Set()
+    passed = new Set()
     if (!isFinite(x + y)) return false
     // On top in its own tree, then each shadow host on top in the tree around it.
     // Slotted content is not the target's own: it may be a control of its own.
@@ -772,6 +773,7 @@ const HIT = `function (px, py, w, h0) {
   const points = w ? [inside(px / w, py / h0)]
     : [inside(.5, .5), [r.left + r.width / 2, r.top + r.height / 2]].filter(([x, y]) => isFinite(x + y))
   const p = points.find(([x, y]) => on(x, y))
+  if (p && key) (globalThis.passed ??= new Map()).set(key, passed)
   if (p) return [...p, innerWidth, innerHeight]
   const [x, y] = points[0]
   if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return 'away'
@@ -1248,18 +1250,20 @@ async function documentOf(send: Send, backendNodeId: number) {
 // only about elements that can have a root and show none, each by itself.
 const MAYBE = `const maybe = (e) => !e.shadowRoot && (e.localName.includes('-') ||
   /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/.test(e.localName))
-const ask = (all) => {
+const ask = (all, nodes, room) => {
   let size = 0
   for (const e of all) for (const a of e.attributes) size += a.name.length + a.value.length
-  return all.length > 2000 || size > 5e6 ? 'much' : all
+  return all.length > nodes || size > room ? 'much' : Object.assign(all, { size })
 }`
 // What HIT passed on its way from the point to the target.
-const PASSED = `function () {
+const PASSED = `function (nodes, room, key) {
   ${MAYBE}
-  return globalThis.passed ? ask([...globalThis.passed].filter(maybe)) : 'gone'
+  const passed = globalThis.passed?.get(key)
+  globalThis.passed?.delete(key)
+  return passed ? ask([...passed].filter(maybe), nodes, room) : 'gone'
 }`
 // Everything in a closed root, whose drawing cannot be followed from outside.
-const WITHIN = `function () {
+const WITHIN = `function (nodes, room) {
   ${MAYBE}
   const all = []
   const control = (root) => !!root.querySelector('a,area,button,input,select,textarea,label,summary,iframe,frame,object,embed,audio,video,[role],[onclick],[contenteditable]') ||
@@ -1267,10 +1271,18 @@ const WITHIN = `function () {
       if (maybe(e)) all.push(e)
       return e.shadowRoot && control(e.shadowRoot)
     })
-  return control(this) ? 'control' : ask(all)
+  return control(this) ? 'control' : ask(all, nodes, room)
 }`
 let asked = 0
-async function closedRoots(send: Send, id: number, fn: string) {
+// What one check may still ask about: elements, and characters of attributes.
+type Budget = { nodes: number; room: number }
+async function closedRoots(
+  send: Send,
+  id: number,
+  fn: string,
+  left: Budget,
+  key?: number,
+) {
   const objectGroup = 'closed' + ++asked
   try {
     const { object } = await resolve(send, id, objectGroup)
@@ -1278,6 +1290,7 @@ async function closedRoots(send: Send, id: number, fn: string) {
       objectId: object.objectId,
       objectGroup,
       functionDeclaration: fn,
+      arguments: [left.nodes, left.room, key].map((value) => ({ value })),
     })
     if (result.value === 'control') throw new Refused(COVERED)
     if (result.value === 'much')
@@ -1288,6 +1301,8 @@ async function closedRoots(send: Send, id: number, fn: string) {
       ownProperties: true,
     })
     const hosts = items.filter((item) => /^\d+$/.test(item.name))
+    left.nodes -= hosts.length
+    left.room -= items.find((item) => item.name === 'size')!.value!.value
     const nodes = await batches(hosts, (item) =>
       send('DOM.describeNode', { objectId: item.value!.objectId }),
     )
@@ -1300,17 +1315,20 @@ async function closedRoots(send: Send, id: number, fn: string) {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
 }
-// Right after HIT, for the point it found.
-async function refuseSealed(send: Send, backendNodeId: number) {
-  const roots = await closedRoots(send, backendNodeId, PASSED)
+// For the point that the HIT with this key found.
+async function refuseSealed(send: Send, backendNodeId: number, key: number) {
+  const left = { nodes: 2000, room: 5e6 }
+  const roots = await closedRoots(send, backendNodeId, PASSED, left, key)
   for (let id = roots.pop(); id; id = roots.pop())
-    roots.push(...(await closedRoots(send, id, WITHIN)))
+    roots.push(...(await closedRoots(send, id, WITHIN, left)))
 }
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
 async function locate(send: Send, backendNodeId: number, frame: Frame) {
-  let at = found(await onNode(send, backendNodeId, HIT))
-  await refuseSealed(send, backendNodeId)
+  // Its own, as an attempt that ran out of time may still be going.
+  const key = ++asked
+  let at = found(await onNode(send, backendNodeId, HIT, [0, 0, 0, 0, key]))
+  await refuseSealed(send, backendNodeId, key)
   // Its place counts only from the frame it was listed in.
   if ((await documentOf(send, backendNodeId)) !== frame.doc)
     throw new Refused('Inspect again')
@@ -1363,19 +1381,21 @@ async function place(send: Send, backendNodeId: number) {
     send('DOM.getBoxModel', { backendNodeId }),
     'Not visible',
   )
+  const key = ++asked
   const hit = await before(
     // Moved into a frame, its place would no longer be the page's.
     onNode<Hit | 'away' | null | false>(
       send,
       backendNodeId,
-      `function(){return window===window.top&&this.ownerDocument===document&&(${HIT}).call(this)}`,
+      `function(key){return window===window.top&&this.ownerDocument===document&&(${HIT}).call(this,0,0,0,0,key)}`,
+      [key],
     ),
     'Could not check what is under it',
   )
   if (hit === false) throw new Refused('Inspect again')
   const [x, y] = found(hit)
   await before(
-    refuseSealed(send, backendNodeId),
+    refuseSealed(send, backendNodeId, key),
     'Could not check what is under it')
   const q = model.content
   return { x, y, box: { left: q[0], top: q[1], right: q[4], bottom: q[5] } }
@@ -1448,7 +1468,7 @@ async function fillField(
      this.dispatchEvent(new Event('input',{bubbles:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
      // The page may have changed the choices in answer.
-     return this.isConnected&&this.options[this.selectedIndex]===match&&match.label===label
+     return this.isConnected&&this.options.item(this.selectedIndex)===match&&match.label===label
    }`
       : `function(value){
      this.focus()
