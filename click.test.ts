@@ -35,6 +35,13 @@ const page =
   // A label that acts by itself, and a control no script can see.
   '<div role=button aria-label=Tagged style="width:60px"><label onclick="document.title=\'removed\'" style="display:block;width:60px">Remove</label></div>' +
   '<x-d role=button aria-label=Sealed style="display:block;width:60px;height:30px"></x-d><script>document.querySelector("x-d").attachShadow({mode:"closed"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\">Delete</button>"</script>' +
+  // Text the page puts inside a component's button, and a control with a fallback role.
+  '<x-e role=button aria-label=Slots style="display:block;width:60px;height:30px"><span>Remove</span></x-e><script>document.querySelector("x-e").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"document.title=\'delete\'\\" style=\\"width:60px;height:30px\\"><slot></slot></button>"</script>' +
+  '<div role=button aria-label=Fallback style="width:60px"><span role="switch checkbox" style="display:block;width:60px">On</span></div>' +
+  // More than one answer from the browser can carry.
+  '<div role=button aria-label=Heavy style="width:60px">Heavy<i></i></div><script>document.querySelector("[aria-label=Heavy] i").setAttribute("data-p","A".repeat(17e6))</script>' +
+  // Reading a component's own properties runs the page's code.
+  '<x-g role=button aria-label=Lazy style="display:block;width:60px;height:30px" onclick="document.title=window.ran||\'lazy\'">Lazy</x-g><script>for(const p of ["value","checked","open","control"])Object.defineProperty(document.querySelector("x-g"),p,{get(){window.ran="ran "+p}})</script>' +
   // An icon that is a component of its own is part of its button.
   '<button onclick="document.title=\'icon\'"><x-i aria-label=Icon style="display:block;width:40px;height:20px"></x-i></button><script>document.querySelector("x-i").attachShadow({mode:"open"}).innerHTML="<svg width=40 height=20></svg>"</script>' +
   // In the viewport, but scrolled out of the list that holds it.
@@ -92,9 +99,12 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   await assert.rejects(click('Named'), /Refused before acting: Covered/)
   await click('Tile')
   assert.equal(await title(), 'tile')
-  for (const name of ['Tagged', 'Sealed'])
+  for (const name of ['Tagged', 'Sealed', 'Slots', 'Fallback'])
     await assert.rejects(click(name), /\(?Covered/)
   assert.equal(await title(), 'tile')
+  await assert.rejects(click('Heavy'), /Too much inside it/)
+  await click('Lazy')
+  assert.equal(await title(), 'lazy')
   await click('Icon')
   assert.equal(await title(), 'icon')
   await click('Listed')

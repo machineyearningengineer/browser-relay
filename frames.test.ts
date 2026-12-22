@@ -86,6 +86,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/grows': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="this.style.height='60px';const i=document.createElement('input');i.setAttribute('aria-label','Near');i.onchange=()=>document.title='Secret';i.style='display:block;margin-top:8px;height:34px;width:80px;box-sizing:border-box';this.append(i);i.focus()">cell</div>`,
       // The cell shows a title and opens the whole draft.
       '/notes': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="const i=document.createElement('textarea');i.setAttribute('aria-label','Draft');i.value='cell and a long draft';this.replaceChildren(i);i.focus()">cell</div>`,
+      // The same, in the cell itself, or with the draft kept hidden in the cell.
+      '/drafts': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:24px" onclick="${url.search ? "const i=document.createElement('textarea');i.value='cell and a long draft';this.replaceChildren(i);i.focus()" : "this.textContent='cell and a long draft';this.contentEditable=true;this.focus()"}">cell<span hidden> and a long draft</span></div>`,
       // The cell shrinks, with a search field right below it.
       '/shrinks': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:80px" onclick="this.style.height='24px';const i=document.createElement('input');i.setAttribute('aria-label','Near');i.onchange=()=>document.title='Secret';i.style='display:block;height:50px;width:90px';this.after(i);i.focus()">cell</div>`,
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
@@ -307,7 +309,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor a neighbour of a cell that opens an editor', async () => {
-    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes']) {
+    for (const path of ['/cells', '/shifts', '/picks', '/grows', '/shrinks', '/notes', '/drafts', '/drafts?hidden']) {
       await open(path)
       await assert.rejects(
         on('fill', 'textbox "Grid"', { text: 'Secret' }),
@@ -315,7 +317,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       )
       const { tree } = await a.inspect()
       assert.doesNotMatch(tree!, /Secret/)
-      if (path === '/notes') assert.match(tree!, /long draft/)
+      if (/notes|drafts/.test(path)) assert.match(tree!, /long draft/)
     }
     await open('/cells?over')
     await on('fill', 'textbox "Grid"', { text: 'Edited' })

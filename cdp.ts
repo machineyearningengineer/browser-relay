@@ -377,7 +377,8 @@ async function frames(top: Send, session: string) {
       if (frame.owner && kept.has(frame.owner.frame)) kept.add(frame)
     return { own: [...kept], whole: kept.size === all.length }
   }
-  const end = Date.now() + 3000
+  // Counted from the page's own answer, which is never cut short.
+  let end = Infinity
   const soon = <T>(work: Promise<T>) =>
     within(Math.min(1500, end - Date.now()), work)
   // Everything asked of a frame's process shares one short wait. An answer
@@ -430,7 +431,9 @@ async function frames(top: Send, session: string) {
       }),
     )
   }
-  await visit(session, await local(top))
+  const own = await local(top)
+  end = Date.now() + 3000
+  await visit(session, own)
   return { all: [...found.values()], whole }
 }
 // The accessibility nodes of the page, then of each frame it shows.
@@ -685,9 +688,10 @@ const HOST = `const hostOf = (n) => {
 const CONTROLS = [
   'a[href],button,input,select,textarea,summary,iframe,frame,object,embed',
   '[onclick],[contenteditable]:not([contenteditable=false])',
-  ...'button link checkbox radio switch option tab menuitem textbox combobox'
+  // A role can list fallbacks.
+  ...'button link checkbox radio switch option tab menuitem menuitemcheckbox menuitemradio textbox searchbox combobox slider spinbutton treeitem'
     .split(' ')
-    .map((role) => `[role=${role}]`),
+    .map((role) => `[role~=${role} i]`),
 ].join()
 // The point to click, in its own document, null if something else is there, or
 // 'away' if that part is out of view and needs a scroll. Changes nothing.
@@ -705,15 +709,16 @@ const HIT = `function (px, py, w, h0) {
   const field = (e) => e.tagName === 'LABEL' ? e.control : null
   const acts = (e) => (e.matches(${JSON.stringify(CONTROLS)}) || field(e)) && e !== field(this)
   // A control between the point and the target would take the click.
+  // Goes by what is drawn inside what, so slotted text is inside its slot.
   const free = (at, top, x, y) => {
-    for (let e = at; e && e !== top; e = e.parentElement)
+    for (let e = at; e && e !== top; e = e.assignedSlot || e.parentElement || hostOf(e))
       if (acts(e) || !deep(e, x, y)) return false
     return true
   }
   const deep = (e, x, y) => {
     const at = e.shadowRoot && e.shadowRoot.elementFromPoint(x, y)
     // It can answer with the host itself, or with what is slotted into it.
-    return !at || at.getRootNode() !== e.shadowRoot || free(at, null, x, y)
+    return !at || at.getRootNode() !== e.shadowRoot || free(at, e, x, y)
   }
   const on = (x, y) => {
     if (!isFinite(x + y)) return false
@@ -1063,22 +1068,31 @@ async function fillEditor(
 // Watch the node's document so a click that changes nothing (a dead Submit)
 // is told apart from one that worked. Focus moving onto the clicked element
 // doesn't count; navigation, a new tab or any page error counts as a change.
+// Read only from the browser's own fields: on a component they can be the page's
+// code, and nothing may run that before the core agrees.
+const STATE = `const state = (e) =>
+    /^(INPUT|SELECT|TEXTAREA|DETAILS|DIALOG)$/.test(e.tagName) ? [e.checked, e.value, e.open] : []`
 const WATCH = `function () {
+  ${STATE}
   const d = this.ownerDocument
   const s = { n: 0, t: this, f: d.activeElement, u: d.location.href }
-  s.c = this.checked; s.v = this.value; s.o = this.open
+  s.s = state(this)
   s.m = new MutationObserver((r) => { s.n += r.length })
-  s.m.observe(d, { subtree: true, childList: true, attributes: true, characterData: true })
+  const all = { subtree: true, childList: true, attributes: true, characterData: true }
+  s.m.observe(d, all)
+  // A component shows its state inside its own root.
+  if (this.shadowRoot) s.m.observe(this.shadowRoot, all)
   return s
 }`
 const SEEN = `function () {
   const t = this.t, d = t.ownerDocument, a = d.activeElement
   ${HOST}
+  ${STATE}
   let own = t.contains(a)
   for (let n = t; a && n && !own; n = hostOf(n)) own = a.contains(n)
   const moved = a !== this.f && !own
   return this.n > 0 || moved || d.location.href !== this.u || !t.isConnected ||
-    t.checked !== this.c || t.value !== this.v || t.open !== this.o
+    state(t).some((v, i) => v !== this.s[i])
 }`
 // For a frame, the elements holding it are watched too: it may change the page.
 async function watch(send: Send, backendNodeId: number, frame?: Frame) {
@@ -1164,9 +1178,27 @@ async function documentOf(send: Send, backendNodeId: number) {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
 }
+const HEAVY = 16_000_000
+const WEIGHT = `function () {
+  let n = 0
+  const ahead = [this]
+  for (let e = ahead.pop(); e && n <= ${HEAVY}; e = ahead.pop()) {
+    n += 200 + (e.nodeValue || '').length
+    for (const a of e.attributes || []) n += a.name.length + a.value.length
+    for (let c = e.firstChild; c; c = c.nextSibling) ahead.push(c)
+    if (e.shadowRoot) ahead.push(e.shadowRoot)
+    if (/^I?FRAME$/.test(e.tagName) && e.contentDocument) ahead.push(e.contentDocument)
+    if (e.tagName === 'TEMPLATE') ahead.push(e.content)
+  }
+  return n
+}`
 // Page script cannot see into a closed shadow root, so a control there would take
 // the click unnoticed. Its own reference is the way to it.
 async function refuseSealed(send: Send, backendNodeId: number) {
+  // The answer carries every attribute, inline images too, and one over the
+  // transport's limit would end the connection.
+  if ((await onNode<number>(send, backendNodeId, WEIGHT)) > HEAVY)
+    throw new Refused('Too much inside it to check; use something inside it')
   const { node } = await send('DOM.describeNode', {
     backendNodeId,
     depth: -1,
@@ -1346,7 +1378,7 @@ const clickToEdit = (send: Send, backendNodeId: number) =>
     backendNodeId,
     `function(){
     if(!this.isConnected||this.getAttribute('aria-disabled')==='true'||!this.getClientRects().length)return false
-    if(this.closest('button,a,select,label,[role=button],[role=link],[role=checkbox],[role=radio],[role=combobox],[role=option],[role=menuitem],[role=tab],[role=switch]'))return false
+    if(this.closest('button,a,select,label,[role~=button],[role~=link],[role~=checkbox],[role~=radio],[role~=combobox],[role~=option],[role~=menuitem],[role~=tab],[role~=switch]'))return false
     const role=this.getAttribute('role')
     return role==='textbox'||(!role&&['DIV','SPAN','TD'].includes(this.tagName))
   }`,
@@ -1457,16 +1489,17 @@ async function press(
 // is the cell's own editor only if it is the cell itself, or if it is new and in
 // the cell's place: on top of what was its middle, wherever the cell is now, or of
 // the point clicked if the cell is gone. The cell may have grown around more, or
-// shrunk away from it. A field that was there before is something else, even inside the cell or
-// over it. So is an editor around the cell, or one with more in it than the cell
-// showed: filling it would replace that.
+// shrunk away from it. A field that was there before is something else, even
+// inside the cell or over it. So is an editor around the cell. One with more in
+// it than the cell showed is refused, the cell itself too: filling it would
+// replace that.
 async function focusedField(send: Send, backendNodeId: number) {
   const objectGroup = 'cell'
   const release = () => {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
-  // Spaces and number formatting can differ between a cell and its editor.
-  const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff,$€£¥%]/g,'')`
+  // Spaces, case and number formatting can differ between a cell and its editor.
+  const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff,$€£¥%]/g,'').toLowerCase()`
   const setUp = async () => {
     const { object } = await send('DOM.resolveNode', {
       backendNodeId,
@@ -1478,7 +1511,7 @@ async function focusedField(send: Send, backendNodeId: number) {
       functionDeclaration: `function(){
       ${plain}
       const d=this.ownerDocument,r=this.getBoundingClientRect()
-      return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.textContent),old:new Set(d.querySelectorAll('*'))}}`,
+      return{d,cell:this,dx:r.width/2,dy:r.height/2,text:plain(this.innerText),old:new Set(d.querySelectorAll('*'))}}`,
     })
   }
   const { result: cell } = await setUp().catch((e) => {
@@ -1494,10 +1527,10 @@ async function focusedField(send: Send, backendNodeId: number) {
         functionDeclaration: `function(x,y){const a=this.d.activeElement,c=this.cell
       ${plain}
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
-      if(a===c)return a
-      if(this.old.has(a))return null
-      if(a.contains(c)||!this.text.includes(plain(a.isContentEditable?a.textContent:a.value)))return null
+      if(a!==c&&(this.old.has(a)||a.contains(c)))return null
+      if(!this.text.includes(plain(a.isContentEditable?a.textContent:a.value)))return null
       if(a.isContentEditable&&a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
+      if(a===c)return a
       if(c.isConnected&&c.getClientRects().length){
         const r=c.getBoundingClientRect()
         x=r.left+this.dx;y=r.top+this.dy
