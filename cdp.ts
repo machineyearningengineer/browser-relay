@@ -972,26 +972,27 @@ async function password(
     const current=f=>(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).includes('current-password')
     const closed=${CLOSED}
     const usable=f=>!(confirm&&current(f))&&!closed(f)&&window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
-    const fields=[this]
-    // Only fields of the same form. Without a form nothing says which fields
+    // Only a field of the same form. Without a form nothing says which fields
     // belong together.
     const form=this.form
-    // One of them, the next: it confirms the first. A field marked for anything
-    // else, such as a one-time code, is not it.
-    const plain=f=>/^(|on|off|(.* )?new-password( webauthn)?)$/i.test((f.getAttribute('autocomplete')||'').trim())
-    if(confirm&&form){
-      const others=[...this.getRootNode().querySelectorAll('input')].filter(f=>f!==this&&f.form===form&&!f.value&&plain(f)&&usable(f))
-      const next=others.find(f=>this.compareDocumentPosition(f)&4)||others[0]
-      if(next)fields.push(next)
+    // A field marked for anything else, such as a one-time code, confirms nothing.
+    const plain=f=>{
+      const [last='',...rest]=(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).filter(t=>t&&t!=='webauthn').reverse()
+      return ['','on','off','new-password'].includes(last)&&rest.every(t=>t.startsWith('section-'))
     }
-    const done=[]
-    const fits=f=>usable(f)&&(f===this||this.form===form&&f.form===form&&plain(f))
+    // The very next one that could be it, or none: any other would be a guess.
+    const next=()=>confirm&&form?[...this.getRootNode().querySelectorAll('input')].find(f=>f.type==='password'&&f.form===form&&this.compareDocumentPosition(f)&4&&plain(f)):undefined
+    const fits=f=>usable(f)&&(f===this?!f.form||f.form===form:this.form===form&&f===next())
     const ready=f=>fits(f)&&(f===this||!f.value)
     const holds=f=>fits(f)&&f.value===value
-    for(const f of fields){
+    const done=[]
+    // Found once the first is filled, as the page may enable it in answer.
+    for(const find of [()=>this,next]){
+      const f=find()
+      if(!f)break
       // Focus may run the page's handlers, so before it and before the write.
       if(ready(f))f.focus()
-      if(!ready(f)){if(f===this)break;continue}
+      if(!ready(f))break
       set.call(f,value)
       f.dispatchEvent(new Event('input',{bubbles:true}))
       if(holds(f))f.dispatchEvent(new Event('change',{bubbles:true}))
@@ -1478,21 +1479,22 @@ async function fillField(
      if(matches.length!==1||match!==globalThis[Symbol.for('picked')])return false
      this.selectedIndex=match.index
      // The page may move or replace the field, or change the choices, in answer.
-     const holds=()=>this.isConnected&&this.ownerDocument===document&&this.options.item(this.selectedIndex)===match&&match.label===label&&!match.matches(':disabled')&&!this.matches(':disabled')
+     const form=this.form
+     const holds=()=>this.isConnected&&this.ownerDocument===document&&(!this.form||this.form===form)&&this.options.item(this.selectedIndex)===match&&match.label===label&&!match.matches(':disabled')&&!this.matches(':disabled')
      this.dispatchEvent(new Event('input',{bubbles:true}))
      if(!holds())return false
      this.dispatchEvent(new Event('change',{bubbles:true}))
      return holds()
    }`
       : `function(value){
+     const form=this.form
+     const here=()=>this.isConnected&&this.ownerDocument===document&&(!this.form||this.form===form)&&!this.matches(':disabled')
      this.focus()
      // Inside a component, the page itself sees only the component as focused.
-     if(this.ownerDocument!==document||this.getRootNode().activeElement!==this)return false
-     // Focus runs the page's handlers, which may lock it.
-     if(this.matches(':disabled')||this.readOnly)return false
+     // Focus runs the page's handlers, which may move or lock it.
+     if(!here()||this.getRootNode().activeElement!==this||this.readOnly)return false
      const proto=this.localName==='input'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
      Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
-     const here=()=>this.isConnected&&this.ownerDocument===document
      this.dispatchEvent(new Event('input',{bubbles:true,composed:true}))
      // The page may move it or put another field in its place.
      // One it cleared is not sent on. One it only reformats is.

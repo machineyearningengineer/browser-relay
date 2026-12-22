@@ -79,7 +79,7 @@ function site() {
       return html(`<div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<form><input type=password aria-label=Password><input type=password aria-label=Confirm></form>'</script>`)
     if (req.url === '/verify') verified.push(req.url)
     if (req.url === '/reset')
-      return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm autocomplete="section-a new-password"><input type=password aria-label=Code autocomplete=one-time-code oninput="fetch('/verify')"><input type=password aria-label=Pin oninput="fetch('/verify')"></form>`)
+      return html(`<form><input type=password aria-label=Old autocomplete=off oninput="fetch('/verify')"><input type=password aria-label=Password oninput="c.disabled=false"><input id=c disabled type=password aria-label=Confirm autocomplete="section-a\n new-password"><input type=password aria-label=Code autocomplete=one-time-code oninput="fetch('/verify')"><input type=password aria-label=Pin oninput="fetch('/verify')"></form>`)
     // The second moves to another form when it is filled.
     if (req.url === '/wizard')
       return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm oninput="other.append(this)"></form><form id=other onchange="fetch('/verify')"></form>`)
