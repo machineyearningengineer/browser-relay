@@ -1077,6 +1077,45 @@ test('the core lets in only an agent whose lease its grant still allows', async 
   await assert.rejects(client(path), /claude-code/)
 })
 
+test('a person sees status and running sessions without a grant', async (t) => {
+  const { base } = await core(t)
+  const root = dirname(base)
+  const local = mkdtempSync('/tmp/br-near-')
+  t.after(() => rmSync(local, { recursive: true, force: true }))
+  const bin = join(local, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'ssh'), fakeSsh(root))
+  chmodSync(join(bin, 'ssh'), 0o755)
+  const { BROWSER_RELAY_AGENT: _, ...env } = process.env
+  const cli = (home: string, ...args: string[]) =>
+    new Promise<any>((resolve, reject) =>
+      execFile(
+        process.execPath,
+        ['cli.js', ...args],
+        {
+          timeout: 20000,
+          env: { ...env, HOME: home, PATH: bin + ':' + env.PATH },
+        },
+        (error, out, err) =>
+          error
+            ? reject(Error(err || error.message))
+            : resolve(JSON.parse(out)),
+      ),
+    )
+  assert.equal(
+    (await cli(root, 'status', '--session', 'work')).identity,
+    'work',
+  )
+  assert.deepEqual(
+    (await cli(root, 'list')).map((s: { name: string }) => s.name),
+    ['work'],
+  )
+  const far = await cli(local, 'status', '--session', 'work', '--ssh', 'desk')
+  assert.equal(far.identity, 'work')
+  // Nor does it count as an agent that named itself nothing.
+  assert.deepEqual(grantStore(base).list().ungranted.unnamed, [])
+})
+
 test('an agent over SSH proves its lease to the browser host, and an old adapter there hears what to update', async (t) => {
   const { base, dir } = await core(t)
   grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })

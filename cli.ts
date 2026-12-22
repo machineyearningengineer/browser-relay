@@ -387,13 +387,18 @@ async function main() {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(base, 0o700)
   }
+  // Its browser is on another host, which shares only the agent socket.
+  const duplex = existsSync(join(dir, 'duplex'))
   const role = sharing
     ? v.role || 'viewer'
     : cmd === 'approve'
       ? 'approval'
       : cmd === 'view' || cmd === 'terminal'
         ? 'viewer'
-        : 'agent'
+        : // A person's status, naming no agent, needs no grant.
+          cmd === 'status' && !network && !agentName() && (v.ssh || !duplex)
+          ? 'approval'
+          : 'agent'
   let path = join(dir, role + '.sock')
   if (!network && !(cmd === 'luau' && v.ssh) && Buffer.byteLength(path) >= 103)
     throw Error('Socket path too long. Use a shorter session name.')
@@ -746,7 +751,7 @@ async function main() {
     c.close()
     // On the browser host, what needs a person's attention about grants. A
     // duplex session's socket leads to a browser on another host.
-    if (!network && !v.ssh && !existsSync(join(dir, 'duplex')))
+    if (!network && !v.ssh && !duplex)
       try {
         const { grantStore, notices } = await import('./grants.js')
         const base = join(homedir(), '.browser-relay')

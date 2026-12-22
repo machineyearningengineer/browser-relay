@@ -219,7 +219,11 @@ very next action, and one admitted but not yet dispatched; an action already
 `dispatching` finishes and is reported (SEAM C5), as does a read already
 under way. A heartbeat every 6 seconds closes such a connection when it is
 idle. A connection lasts no longer than its lease (an hour); the client asks
-for a new lease when it reconnects. A client from before the handshake, which
+for a new lease when it reconnects. `browser-relay status` without
+`BROWSER_RELAY_AGENT`, `list` and `doctor` are a person's: they ask
+`approval.sock`, which answers `status` and needs no grant. A duplex session
+shares only its agent socket, so on the agent host they see it only as an
+agent its route names. A client from before the handshake, which
 sends an operation instead of `auth`, gets an error asking to update
 Browser Relay on its machine, and the connection closes. The installer
 switches to the first version that enforces grants only when nothing it
