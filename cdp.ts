@@ -1149,8 +1149,9 @@ async function enter(
     const caret=getSelection()
     return own(caret.anchorNode)&&own(caret.focusNode)}
     if(!held())return false
-    // Deleting nothing could still turn an empty heading into a plain line.
-    if(!text&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector('img,picture,video,audio,canvas,svg,hr,table,iframe,object,embed,input,[contenteditable=false]'))return true
+    // Deleting nothing could still turn an empty heading into a plain line. Only
+    // plain markup is nothing: a text box or a picture has no text here either.
+    if(!text&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector(':not(p,div,br,span,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,pre,code,a,b,strong,i,em,u,s,font),[contenteditable=false]'))return true
     // execCommand skips beforeinput, which some editors rely on.
     const event=new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,bubbles:true,cancelable:true,composed:true})
     if(!document.activeElement.dispatchEvent(event))return true
