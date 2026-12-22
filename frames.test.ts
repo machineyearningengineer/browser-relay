@@ -98,7 +98,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/redraw': `<input id=passed aria-label=Code value=Before oninput="const i=cloneNode();i.oninput=null;i.value='Before';this.replaceWith(i)">`,
       // The page's handler takes the field out of the frame.
       '/departs': `<title>Top</title><iframe ${style} srcdoc="<input aria-label=Code oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><select aria-label=Size oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><option>S<option>M</select>"></iframe>`,
-      '/cart': `<title>Top</title><iframe ${style} srcdoc="<title>cart</title><input aria-label=Amount value=1 oninput='value=String()' onchange='document.title=String(1)'><input aria-label=Post oninput='disabled=true' onchange='document.title=String(1)'><form id=other onchange='document.title=String(1)'></form><form><input aria-label=Step oninput='other.append(this)'></form><input type=number aria-label=Count value=5 onchange='document.title=String(1)'><form><input aria-label=Trip oninput='loose.append(this)'></form><p id=loose onchange='document.title=String(1)'></p><input aria-label=Phone oninput='value=value.trim()' onchange='document.title=String(2)'>"></iframe>`,
+      '/cart': `<title>Top</title><iframe ${style} srcdoc="<title>cart</title><input aria-label=Amount value=1 oninput='value=String()' onchange='document.title=String(1)'><input aria-label=Post oninput='disabled=true' onchange='document.title=String(1)'><form id=other onchange='document.title=String(1)'></form><form><input aria-label=Step oninput='other.append(this)'></form><input type=number aria-label=Count value=5 onchange='document.title=String(1)'><input aria-label=Late value=5 onfocus='type=/number/.source'><input type=email aria-label=Mail value=a@b.test><form><input aria-label=Trip oninput='loose.append(this)'></form><p id=loose onchange='document.title=String(1)'></p><input aria-label=Phone oninput='value=value.trim()' onchange='document.title=String(2)'>"></iframe>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -436,6 +436,13 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       on('fill', 'spinbutton "Count"', { text: '1,200' }),
       /Refused before acting: A number field takes a value like 1200.5/,
     )
+    await assert.rejects(
+      on('fill', 'textbox "Mail"', { text: ' ' }),
+      /Refused before acting: That text would leave the field empty/,
+    )
+    // One that becomes a number field as it takes focus keeps what it had.
+    await assert.rejects(on('fill', 'textbox "Late"', { text: '1,200' }), /Outcome uncertain/)
+    await see(/spinbutton "Late" "5"/)
     for (const [name, title] of [['Amount', 'cart'], ['Post', 'cart'], ['Step', 'cart'], ['Trip', 'cart'], ['Phone', '2']]) {
       await assert.rejects(
         on('fill', `textbox "${name}"`, { text: ' 12 ' }),
