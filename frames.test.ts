@@ -102,7 +102,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/lends': `<title>Top</title><input id=filter aria-label=Filter value=keep><div contenteditable role=textbox aria-label=Note style="height:20px" onfocus="${url.search ? `setTimeout(()=>filter.select(),${url.search.slice(1)})` : 'queueMicrotask(()=>filter.select())'}">Same</div>`,
       '/hands-off': `<title>Top</title><input id=filter aria-label=Filter value=keep><div contenteditable role=textbox aria-label=Note style="height:20px" ${url.search ? '' : 'onbeforeinput="filter.select()"'}>Same</div><script>${url.search ? `${url.search === '?early' ? "addEventListener('beforeinput'" : "document.querySelector('div').addEventListener('textInput'"},e=>e.target===filter||filter.select(),true)` : ''}</script>`,
       '/empty': `<title>Top</title><div contenteditable role=textbox aria-label=Head onbeforeinput="this.dataset.sent=1;said.textContent='Sent'"><h1><br></h1></div><p id=said>Quiet</p>`,
-      '/drops': `<title>Top</title><div contenteditable role=textbox aria-label=Lines onpaste="event.preventDefault()">A B</div><div contenteditable role=textbox aria-label=Spaces>Old</div><div contenteditable role=textbox aria-label=Tidy oninput="textContent=textContent.replace(/\\s+/g,' ')">Old</div><div contenteditable role=textbox aria-label=Redrawn oninput="const n=this.cloneNode();n.textContent='Kept';this.replaceWith(n)">Kept</div>`,
+      '/drops': `<title>Top</title><div contenteditable role=textbox aria-label=Lines onpaste="event.preventDefault()">A B</div><div contenteditable role=textbox aria-label=Spaces>Old</div><div contenteditable role=textbox aria-label=Tidy oninput="textContent=textContent.replace(/\\s+/g,' ')">Old</div><div contenteditable role=textbox aria-label=Redrawn oninput="const n=this.cloneNode();n.textContent='Kept';this.replaceWith(n)">Kept</div>${['display:none', 'opacity:0', 'height:0;overflow:hidden'].map((css, i) => `<div contenteditable role=textbox aria-label=Hides${i} oninput="this.style.cssText='${css}'">Old</div>`).join('')}`,
       '/cart': `<title>Top</title><iframe ${style} srcdoc="<title>cart</title><input aria-label=Amount value=1 oninput='value=String()' onchange='document.title=String(1)'><input aria-label=Post oninput='disabled=true' onchange='document.title=String(1)'><form id=other onchange='document.title=String(1)'></form><form><input aria-label=Step oninput='other.append(this)'></form><input type=number aria-label=Count value=5 onchange='document.title=String(1)'><input aria-label=Late value=5 onfocus='type=/number/.source'><input aria-label=Volume value=75 onfocus='type=/range/.source'><input type=email aria-label=Mail value=a@b.test><form><input aria-label=Trip oninput='loose.append(this)'></form><p id=loose onchange='document.title=String(1)'></p><input aria-label=Phone oninput='value=value.trim()' onchange='document.title=String(2)'>"></iframe>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
@@ -371,6 +371,10 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
         await assert.rejects(on('fill', 'textbox "Note"', { text }), /Outcome uncertain/)
         await see(/textbox "Filter" "keep"/)
       }
+    // Nothing is left behind that stops the next text.
+    const next = await on('click', 'textbox "Filter"')
+    await a.act(next, 'text', { text: ' typed' })
+    await see(/textbox "Filter" "[^"]*typed/)
     // An empty editor has nothing to clear, so nothing is sent to it.
     await open('/empty')
     await on('fill', 'textbox "Head"', { text: '' })
@@ -383,9 +387,12 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       ['Lines', 'A\nB'],
       ['Tidy', 'A    B'],
       ['Redrawn', 'New'],
+      ['Hides0', 'New'],
+      ['Hides1', 'New'],
+      ['Hides2', 'New'],
     ])
       await assert.rejects(on('fill', `textbox "${name}"`, { text }), /Outcome uncertain/)
-    await on('fill', 'textbox "Spaces"', { text: 'A    B ' })
+    await on('fill', 'textbox "Spaces"', { text: '  A    B  ' })
     await see(/textbox "Redrawn" "Kept"/)
     await on('fill', 'textbox "Spaces"', { text: 'Last' })
     await see(/textbox "Spaces" "Last"/)

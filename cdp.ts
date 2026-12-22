@@ -1046,6 +1046,11 @@ const editable = (send: Send, backendNodeId: number, framed: boolean) =>
   )
 // The editor itself has focus, not a sibling or another field nested inside it.
 const FOCUSED = `if(document.activeElement!==this)return false`
+// Whether an editor can be seen. Some pages keep the old one around, hidden.
+const SEEABLE = `(e=>{
+  const {width,height}=e.getBoundingClientRect()
+  return width>0&&height>0&&e.checkVisibility({opacityProperty:true,visibilityProperty:true})
+})(this)`
 // Typed text goes to whatever has focus when it arrives: the browser sends
 // beforeinput, then textInput, and only then looks up the focus. So this holds the
 // editor's focus through both, and stops text bound for anything else. It lasts for
@@ -1063,22 +1068,26 @@ const GUARD = `function(){
     // A handler before this one may already have moved the focus.
     if(document.activeElement===this&&this.contains(e.target)){
       guard.landed=true
-      event=e
+      event=e.type==='textInput'?e:undefined
     }else{
       stop(e)
       e.stopImmediatePropagation()
     }
   }
+  // No check comes after textInput, so there any move of the focus is one too many.
+  // Heard as focus, since the browser holds focusin back until the text is in.
   const taken=e=>{if(e.target!==this&&event?.eventPhase)stop(event)}
-  const all={beforeinput:check,textInput:check,focusin:taken,input:()=>guard.stop()}
+  const done=e=>{if(guard.landed&&e.target===this)guard.stop()}
+  const all={beforeinput:check,textInput:check,focus:taken,input:done}
   guard.stop=()=>{for(const name in all)removeEventListener(name,all[name],true)}
   for(const name in all)addEventListener(name,all[name],true)
   setTimeout(guard.stop,10000)
   globalThis[Symbol.for('guard')]=guard
   return true
 }`
-// Whether the text reached the editor and nothing else. An editor with an
-// EditContext gets no such events, so there the text read back has to do.
+// Whether the text reached the editor and nothing else. Some versions of the browser
+// send no such events to an editor with an EditContext. There the text read back
+// has to do.
 const UNGUARD = `function(){
   const guard=globalThis[Symbol.for('guard')]
   guard?.stop()
@@ -1111,8 +1120,13 @@ async function enter(
   if (pasted === null) throw Error('Fill failed')
   // Typed input goes to whatever has focus when it arrives. In a frame, or after
   // a paste handler that may have moved focus, check and insert in one step. So
-  // too to clear an editor, as typing nothing sends no event to check.
-  if (!pasted && (framed || !text || text.includes('\n'))) {
+  // too to clear an editor, as typing nothing may send no event to check. One with an
+  // EditContext can only be typed in.
+  const step =
+    framed ||
+    text.includes('\n') ||
+    (!text && !(await onNode<boolean>(send, backendNodeId, `function(){return !!this.editContext}`)))
+  if (!pasted && step) {
     const done = await onNode<boolean>(
       send,
       backendNodeId,
@@ -1127,7 +1141,7 @@ async function enter(
     return own(caret.anchorNode)&&own(caret.focusNode)}
     if(!held())return false
     // Deleting nothing could still turn an empty heading into a plain line.
-    if(!text&&!this.innerText.trim()&&!this.querySelector('img,picture,video,audio,canvas,svg,hr,table,iframe,object,embed,input,[contenteditable=false]'))return true
+    if(!text&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector('img,picture,video,audio,canvas,svg,hr,table,iframe,object,embed,input,[contenteditable=false]'))return true
     // execCommand skips beforeinput, which some editors rely on.
     const event=new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,bubbles:true,cancelable:true,composed:true})
     if(!document.activeElement.dispatchEvent(event))return true
@@ -1154,7 +1168,7 @@ async function enter(
     send,
     backendNodeId,
     // One the page has replaced or hidden may still hold the text, but nobody sees it.
-    `function(){return this.isConnected&&this.ownerDocument===document&&this.getClientRects().length?[this.innerText,this.textContent]:null}`,
+    `function(){return this.isConnected&&this.ownerDocument===document&&this.getClientRects().length&&(${SEEABLE}||!globalThis[Symbol.for('seeable')])?[this.innerText,this.textContent]:null}`,
   )
 }
 async function fillEditor(
@@ -1188,6 +1202,7 @@ async function fillEditor(
     const sel=getSelection()
     sel.removeAllRanges()
     sel.addRange(range)
+    globalThis[Symbol.for('seeable')]=${SEEABLE}
     return true
   }`,
   )
@@ -1207,13 +1222,19 @@ async function fillEditor(
       .split(/\r\n|\r|\n/)
       .map((line) => line.trimEnd())
       .filter(Boolean)
-  const shown = (s: string) => lines(s).join('\n').replace(/[ \t]+/g, ' ')
+  const shown = (s: string) =>
+    lines(s)
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+      .join('\n')
   const held = (s: string) => lines(s).join('')
+  // With the spaces at the end of each line, which an editor may hold as well.
+  const whole = (s: string) => held(s.replace(/\r?\n|\r/g, ''))
   // Several spaces can show as one while the editor holds them all.
   const same =
     typed &&
     (lines(typed[0]).join('\n') === lines(text).join('\n') ||
-      (shown(typed[0]) === shown(text) && held(typed[1]) === held(text)))
+      (shown(typed[0]) === shown(text) &&
+        [held(text), whole(text)].includes(whole(typed[1]))))
   if (!same) throw Error('Fill failed')
 }
 // Watch the node's document so a click that changes nothing (a dead Submit)
@@ -1814,7 +1835,7 @@ async function operate(a: DriverAction, human: boolean) {
       // Finding the editor a cell opens would be a guess, and the text replaces
       // all that is in it. So the agent looks first and names it itself.
       throw new Refused(
-        'Expected a text field. If this is a cell that opens one, click it and inspect. Its editor should be marked focused. Check that it is the right one, then fill it. That replaces all its text. For several cells, a script can do these steps if you have run_workflow',
+        'Expected a text field. If this is a cell that opens one, inspect, click it and inspect again. Its editor should be marked focused. Check that it is the right one, then fill it. That replaces all its text. For several cells, a script can do these steps if you have run_workflow',
       )
     }
     return fillField(own, backendNodeId, a)
