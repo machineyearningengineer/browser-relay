@@ -152,46 +152,57 @@ async function main() {
     if (checks.some((c) => c.level === 'fail')) process.exitCode = 1
     return
   }
-  // Built-in grants (SEAM C0): which agents may ask this Identity's lease
-  // socket for a lease, with which scopes, until when.
+  // Built-in grants (SEAM C0): which agents may ask a lease socket on this
+  // host for a lease, with which scopes, on which Identities, until when.
   if (cmd === 'grant' || cmd === 'grants' || (cmd === 'revoke' && v.agent)) {
-    const allowed = {
+    const allowed: string[] = {
       grant: ['session', 'agent', 'observe', 'days'],
-      grants: ['session'],
-      revoke: ['session', 'agent'],
+      grants: [],
+      revoke: ['agent'],
     }[cmd]
     if (
-      Object.keys(v).some((k) => !allowed.includes(k)) ||
+      Object.keys(v).some((k) => k !== 'session' && !allowed.includes(k)) ||
+      (!allowed.includes('session') &&
+        process.argv.some((a) => a.startsWith('--session'))) ||
       (cmd !== 'grants' && !v.agent) ||
       (v.days !== undefined && !/^[1-9][0-9]{0,2}$/.test(v.days))
     )
       throw Error(
-        'Use grant --agent NAME [--observe] [--days N], revoke --agent NAME, or grants',
+        'Use grant --agent NAME [--observe] [--days N] [--session NAME], revoke --agent NAME, or grants',
       )
-    const dir = join(homedir(), '.browser-relay', v.session)
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const base = join(homedir(), '.browser-relay')
+    mkdirSync(base, { recursive: true, mode: 0o700 })
     const { grantStore } = await import('./grants.js')
-    const store = grantStore(dir)
+    const store = grantStore(base)
     const until = (ms: number) => new Date(ms).toISOString()
+    const where = (ids: string[] | null) =>
+      ids ? 'on ' + ids.join(', ') : 'on every browser on this host'
+    // A grant covers every Identity unless --session names one.
+    const named = process.argv.some(
+      (a) => a === '--session' || a.startsWith('--session='),
+    )
     if (cmd === 'grant') {
       const g = store.grant(
         v.agent!,
         v.observe ? ['observe'] : ['act', 'observe'],
-        v.days ? Number(v.days) : undefined,
+        {
+          days: v.days ? Number(v.days) : undefined,
+          identity: named ? v.session : undefined,
+        },
       )
       return console.log(
-        `Granted ${g.agent} ${g.scopes.join(' and ')} on ${v.session} until ${until(g.expires_at_ms)}.`,
+        `Granted ${g.agent} ${g.scopes.join(' and ')} ${where(g.identities)} until ${until(g.expires_at_ms)}.`,
       )
     }
     if (cmd === 'revoke')
       return console.log(
         store.revoke(v.agent!)
-          ? `Revoked ${v.agent} on ${v.session}. It gets no new lease; grant it again to let it back.`
-          : `${v.agent} has no grant on ${v.session}.`,
+          ? `Revoked ${v.agent}. It gets no new lease; grant it again to let it back.`
+          : `${v.agent} has no grant.`,
       )
     for (const g of store.list())
       console.log(
-        `${g.agent}  ${g.scopes.join(',')}  ${g.state}  until ${until(g.expires_at_ms)}`,
+        `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.state}  until ${until(g.expires_at_ms)}`,
       )
     return
   }

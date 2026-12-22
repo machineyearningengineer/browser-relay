@@ -94,25 +94,27 @@ The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so t
 ### Grants and leases (built-in)
 
 Relay alone is its own provider (latch `docs/SEAM.md` C0 and C1). A person
-grants an agent an Identity on the browser host:
+grants an agent on the browser host:
 
 ```sh
 browser-relay grant --agent claude-code [--observe] [--days N] [--session NAME]
-browser-relay revoke --agent claude-code [--session NAME]
-browser-relay grants [--session NAME]
+browser-relay revoke --agent claude-code
+browser-relay grants
 ```
 
-A grant names the agent, its scopes (`act` and `observe`, or `observe` only
+A grant covers every Identity (session) on the host, including sessions made
+later, such as the one Job Harness makes per application; `--session` limits
+it to one. It names the agent, its scopes (`act` and `observe`, or `observe` only
 with `--observe`) and an expiry, 90 days unless `--days` says 1 to 366. Granting
-the same agent the same scopes again extends it; different scopes replace it,
-and leases issued under the old grant stop counting. A revoke is written and
-synced before it is reported. Grants live in `grants.json` in the session
-directory, one per agent, with no secret in them. Only sessions named with
-lower-case letters, digits and `-` hold grants, as SEAM's Identity names
-require.
+the same agent the same scopes and sessions again extends it; anything
+different replaces it, and leases issued under the old grant stop counting. A
+revoke is written and synced before it is reported. Grants live in
+`~/.browser-relay/grants.json`, one per agent, with no secret in them. Only
+sessions named with lower-case letters, digits and `-` get leases, as SEAM's
+Identity names require.
 
 Each Identity has its own Ed25519 provider key, `provider.key` in the session
-directory (mode 0600, made at the first grant, never replaced). It signs
+directory (mode 0600, made at its first lease, never replaced). It signs
 session leases. `BROWSER_RELAY_AGENT` names the agent a client process speaks
 for, as granted; it is a name, not a credential.
 

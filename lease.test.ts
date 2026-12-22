@@ -52,7 +52,7 @@ process.stdin.on('end', () => process.exit(0)).resume()
   for (let i = 0; i < 200 && !existsSync(sock); i++) await sleep(25)
   assert.ok(existsSync(sock), 'no lease socket')
   assert.equal(statSync(sock).mode & 0o777, 0o600)
-  return { dir, sock }
+  return { base, dir, sock }
 }
 
 // The provider's public key, from the 0600 key file.
@@ -72,12 +72,12 @@ function providerKey(dir: string) {
 }
 
 test('a granted agent gets a lease for its own session key, over lease.sock', async (t) => {
-  const { dir, sock } = await core(t)
-  const store = grantStore(dir)
-  const g = store.grant('claude-code', ['act', 'observe'], 1)
+  const { base, dir, sock } = await core(t)
+  const store = grantStore(base)
+  const g = store.grant('claude-code', ['act', 'observe'], { days: 1 })
   assert.equal(g.state, 'live')
-  assert.equal(statSync(join(dir, 'provider.key')).mode & 0o777, 0o600)
-  assert.equal(statSync(join(dir, 'grants.json')).mode & 0o777, 0o600)
+  assert.equal(g.identities, null)
+  assert.equal(statSync(join(base, 'grants.json')).mode & 0o777, 0o600)
   const key = sessionKey()
   const lease = await leaseFromSocket(
     sock,
@@ -86,6 +86,7 @@ test('a granted agent gets a lease for its own session key, over lease.sock', as
     '0.0.0',
   )
   assert.ok(lease.capabilities.includes('seam.lease'))
+  assert.equal(statSync(join(dir, 'provider.key')).mode & 0o777, 0o600)
   assert.ok(lease.expiresAtMs <= Date.now() + 3600_000)
   const payload = JSON.parse(
     seam
@@ -117,8 +118,8 @@ test('a granted agent gets a lease for its own session key, over lease.sock', as
 })
 
 test('requestLease takes any connected stream, and refuses bad names before sending', async (t) => {
-  const { dir, sock } = await core(t)
-  grantStore(dir).grant('watcher', ['observe'])
+  const { base, sock } = await core(t)
+  grantStore(base).grant('watcher', ['observe'], { identity: 'work' })
   const stream = connect(sock)
   t.after(() => stream.destroy())
   await new Promise((r) => stream.once('connect', r))
@@ -153,17 +154,13 @@ test('requestLease takes any connected stream, and refuses bad names before send
 test('a person grants, lists and revokes with clear errors', async (t) => {
   const base = mkdtempSync('/tmp/br-grants-')
   t.after(() => rmSync(base, { recursive: true, force: true }))
-  const dir = join(base, 'work')
-  mkdirSync(dir, { mode: 0o700 })
-  const store = grantStore(dir)
+  const store = grantStore(base)
   assert.throws(() => store.grant('a b', ['act']), /Invalid agent name/)
-  assert.throws(() => store.grant('a', ['act'], 400), /1 to 366 days/)
+  assert.throws(() => store.grant('a', ['act'], { days: 400 }), /1 to 366 days/)
   assert.equal(store.revoke('nobody'), false)
-  const upper = join(base, 'Work')
-  mkdirSync(upper, { mode: 0o700 })
   assert.throws(
-    () => grantStore(upper).grant('a', ['act']),
-    /cannot hold grants/,
+    () => store.grant('a', ['act'], { identity: 'Work' }),
+    /can hold grants/,
   )
-  assert.equal(existsSync(join(upper, 'provider.key')), false)
+  assert.deepEqual(store.list(), [])
 })
