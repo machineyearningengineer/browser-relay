@@ -18,6 +18,8 @@ import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
 import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
+import { guard } from './fetch.js'
+import './fetch-handlers.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -122,6 +124,18 @@ let page!: ReturnType<typeof tab>, id: string
 
 type Send = ReturnType<typeof browser.session>
 let active: Send
+// The agent's goto in flight, by URL without its fragment (which never
+// reaches the network). Its first GET document request in the active tab's
+// main frame is the agent's; anything else, a POST, another tab, a redirect
+// or a viewer's goto, is the page's.
+let goto: string | undefined
+const bare = (url: string) => url.split('#')[0]
+function agentGoto(target: string, url: string, method: string) {
+  if (goto === undefined || target !== page?.targetId) return false
+  if (method !== 'GET' || bare(url) !== goto) return false
+  goto = undefined
+  return true
+}
 async function activate(targetId: string, notify = true) {
   const previous = id
   const next = await browser.attach(targetId)
@@ -190,6 +204,9 @@ async function fallback(tried: Set<string>) {
   tried.add(next)
   await activate(next).catch(() => fallback(tried))
 }
+// Every target's requests pause for the Fetch handlers (fetch.ts), from
+// before any page runs.
+await guard(browser, agentGoto, (line) => process.stderr.write(line))
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
   filter: [{ type: 'page' }],
@@ -952,7 +969,12 @@ async function operate(a: DriverAction, human: boolean) {
     throw new Refused('Invalid URL')
   if (a.op === 'goto') {
     await commit()
-    return navigate(events, send, id, a.url)
+    if (!human) goto = bare(new URL(a.url).href)
+    try {
+      return await navigate(events, send, id, a.url)
+    } finally {
+      goto = undefined
+    }
   }
   if (a.op === 'back') {
     const { currentIndex, entries } = await send('Page.getNavigationHistory')
