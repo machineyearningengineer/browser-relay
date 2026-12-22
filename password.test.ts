@@ -86,18 +86,9 @@ function site() {
     // Turned down only as focus leaves for the next field.
     if (req.url === '/blurs')
       return html(`<form><input type=password aria-label=Password onblur="value=String()"><input type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
-    if (req.url === '/coded')
-      return html(`<form><input type=password aria-label=Password><input type=password autocomplete="one-time-code new-password" aria-label=Code oninput="fetch('/verify')"><input type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
-    if (req.url === '/inert')
-      return html(`<form><input type=password aria-label=Password><div inert><input type=password aria-label=Pin oninput="fetch('/verify')"></div></form>`)
     if (req.url === '/pins')
-      return html(`<form><input type=password aria-label=Password><input type=password maxlength=4 autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
-    if (req.url === '/family')
-      return html(`<form><input type=password aria-label=Password autocomplete="section-owner new-password"><input type=password aria-label=Member autocomplete="section-member new-password" oninput="fetch('/verify')"></form>`)
-    // The second moves to another form when it is filled.
-    if (req.url === '/wizard')
-      return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm oninput="other.append(this)"></form><form id=other onchange="fetch('/verify')"></form>`)
-    // The first field's handler takes the form away and gives the second another use.
+      return html(`<form><input type=password aria-label=Password><input type=password pattern="[0-9]{6}" autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
+    // The field's handler takes its form away.
     if (req.url === '/loose')
       return html(`<form id=f></form><input type=password form=f aria-label=Password oninput="f.remove()"><input type=password form=f aria-label=Verify onfocus="fetch('/verify')">`)
     if (req.url === '/closed')
@@ -122,11 +113,6 @@ function site() {
     if (req.url === '/odd')
       return html(`<form><input id=hidden type=password style="visibility:hidden">
         <fieldset disabled><input id=locked type=password aria-label=Locked></fieldset></form>`)
-    // A confirm field that disables itself on focus, and one whose input
-    // handler clears the first field.
-    if (req.url === '/focus' || req.url === '/clear')
-      return html(`<form><input id=pw type=password aria-label=Password>
-        <input id=confirm type=password aria-label=Confirm ${req.url === '/focus' ? 'onfocus="this.disabled=true"' : `oninput="document.getElementById('pw').value=''"`}></form>`)
     if (req.url === '/login')
       return html(`<form method=post action=/login>
         <input name=email aria-label=Email>
@@ -303,8 +289,17 @@ test(
       origin,
       account: EMAIL,
       created: true,
-      filled: 2,
+      filled: 1,
     })
+    // The confirm field is left for a call of its own.
+    await tool('inspect_page')
+    assert.doesNotMatch(r.state().tree, /"Confirm password" "/)
+    await tool('fill_password', {
+      selector: ref('Confirm password'),
+      account: EMAIL,
+      new: false,
+    })
+    assert.equal(r.state().password.filled, 1)
     // A second new password for the same account never replaces the first.
     await tool('inspect_page')
     await tool(
@@ -377,23 +372,6 @@ test(
       )
     }
     await tool('inspect_page')
-    await tool('open_url', { url: origin + '/focus' })
-    await tool('inspect_page')
-    await tool('fill_password', {
-      selector: '#pw',
-      account: 'focus@example.test',
-      new: true,
-    })
-    assert.equal(r.state().password.filled, 1)
-    await tool('open_url', { url: origin + '/clear' })
-    await tool('inspect_page')
-    await tool(
-      'fill_password',
-      { selector: '#pw', account: 'clear@example.test', new: true },
-      true,
-    )
-    await tool('inspect_page')
-
     // Another origin (same server, another name) has no saved password.
     await tool('open_url', { url: `http://localhost:${port}/login` })
     await tool('inspect_page')
@@ -498,7 +476,7 @@ test(
     await tool('click_element', { selector: ref('Clear') })
     await see(/Empty/)
     await tool('capture_screenshot')
-    // Without a form, no other field is taken for its confirm field.
+    // Separate panels: only the named field, and never the current password's.
     await tool('open_url', { url: origin + '/panels' })
     await tool('inspect_page')
     const wrong = await tool(
@@ -514,7 +492,7 @@ test(
       new: true,
     })
     assert.equal(r.state().password.filled, 1)
-    // In a component each field is filled by itself.
+    // Inside a component too.
     await tool('open_url', { url: origin + '/component' })
     await tool('inspect_page')
     await tool('fill_password', {
@@ -531,20 +509,27 @@ test(
       account: 'reset@example.test',
       new: true,
     })
-    assert.equal(r.state().password.filled, 2)
+    assert.equal(r.state().password.filled, 1)
+    await tool('inspect_page')
+    assert.doesNotMatch(r.state().tree, /textbox "(Old|Confirm|Code|Pin)" "/)
+    await tool('fill_password', {
+      selector: ref('Confirm'),
+      account: 'reset@example.test',
+      new: false,
+    })
+    await tool('inspect_page')
+    assert.match(r.state().tree, /textbox "Confirm" "/)
+    // A PIN next to it looks just like a confirm field.
+    await tool('open_url', { url: origin + '/pins' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: 'pins@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 1)
     assert.deepEqual(web.verified, [])
-    for (const name of ['coded', 'inert', 'pins', 'family']) {
-      await tool('open_url', { url: `${origin}/${name}` })
-      await tool('inspect_page')
-      await tool('fill_password', {
-        selector: ref('Password'),
-        account: name + '@example.test',
-        new: true,
-      })
-      assert.equal(r.state().password.filled, 1)
-      assert.deepEqual(web.verified, [])
-    }
-    for (const name of ['loose', 'step', 'blurs', 'wizard']) {
+    for (const name of ['loose', 'step', 'blurs']) {
       await tool('open_url', { url: `${origin}/${name}` })
       await tool('inspect_page')
       const moved = await tool(

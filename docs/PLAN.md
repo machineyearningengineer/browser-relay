@@ -155,8 +155,9 @@ to a cloud browser instead of becoming one.
 
 ### R3. Generated passwords (#33, lane G)
 
-Generate in the driver, fill the password and its confirm field, store in the
-OS secret store (Keychain or libsecret), and refill later on sign-in. The
+Generate in the driver, fill the named password field, store in the
+OS secret store (Keychain or libsecret), and refill it in the confirm field
+and later on sign-in. The
 agent gets an opaque receipt, never the value. Tests assert the value is
 absent from context, tool arguments, logs, argv, screenshots and
 accessibility snapshots.
