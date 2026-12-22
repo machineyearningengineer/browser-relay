@@ -77,7 +77,11 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
       '/stall': `<button onclick="setTimeout(()=>{for(;;);},50)">Go</button>`,
       '/parts': `<title>Top</title><iframe ${style} src="${other}/part"></iframe>`,
-      '/part': `${report}<div id=h></div><article contenteditable aria-label=Article onfocus="say('focus')"><h2>Title</h2></article><script>h.attachShadow({mode:'open'}).innerHTML='<input aria-label=Card>'</script>`,
+      '/part': `${report}<div id=h></div><article contenteditable aria-label=Article onfocus="say('focus')"><h2>Title</h2></article><script>h.attachShadow({mode:'open'}).innerHTML='<input aria-label=Card><div contenteditable role=textbox aria-label=Rich>x</div>'</script>`,
+      // XHTML writes its element names in lower case.
+      '/strict': `<title>Top</title><iframe ${style} src="data:application/xhtml+xml,${encodeURIComponent('<html xmlns="http://www.w3.org/1999/xhtml"><body><div role="button" aria-label="Details" style="width:60px"><label for="c" style="display:block;width:60px">More</label></div><input id="c" type="checkbox" aria-label="Cancel"/><input aria-label="Name"/></body></html>')}"></iframe>`,
+      '/off': `<title>Top</title><iframe ${style} src="${other}/offs"></iframe>`,
+      '/offs': '<fieldset disabled><select aria-label=Ship><option>Standard<option>Express</select></fieldset><select aria-label=Speed><option>Standard<optgroup disabled label=Later><option>Express</optgroup></select>',
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -325,16 +329,38 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       }
   })
 
-  await t.test('a field in a component is filled, a line in an editor is not', async () => {
+  await t.test('a field in a component is filled, an editor there or a line in one is not', async () => {
     await open('/parts')
     await on('fill', 'textbox "Card"', { text: 'Typed' })
     await see(/textbox "Card" "Typed"/)
+    await assert.rejects(
+      on('fill', 'textbox "Rich"', { text: 'Secret' }),
+      /Refused before acting: Editors inside/,
+    )
     await assert.rejects(
       on('fill', 'heading "Title"', { text: 'Secret' }),
       /Refused before acting: In a frame/,
     )
     await wait(100)
     assert.deepEqual(said, [])
+  })
+
+  await t.test('XHTML keeps the same rules', async () => {
+    await open('/strict')
+    await assert.rejects(on('click', 'button "Details"'), /Refused before acting: Covered/)
+    await on('fill', 'textbox "Name"', { text: 'Ada' })
+    const { tree } = await see(/textbox "Name" "Ada"/)
+    assert.doesNotMatch(tree!, /checked=true/)
+  })
+
+  await t.test('disabled choices stay as they are', async () => {
+    await open('/off')
+    for (const name of ['Ship', 'Speed'])
+      await assert.rejects(
+        on('select', `combobox "${name}"`, { text: 'Express' }),
+        /Refused before acting/,
+      )
+    assert.doesNotMatch((await a.inspect()).tree!, /combobox "[^"]*" "Express"/)
   })
 
   await t.test('an editable list item is an editor', async () => {

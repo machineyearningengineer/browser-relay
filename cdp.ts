@@ -731,7 +731,7 @@ const HIT = `function (px, py, w, h0) {
     r.top + ky * (this.clientTop + t + fy * (this.clientHeight - t - n(s.paddingBottom)))]
   ${HOST}
   // A label acts through its field. Only labels are asked for one.
-  const field = (e) => e.tagName === 'LABEL' ? e.control : null
+  const field = (e) => e.localName === 'label' ? e.control : null
   const acts = (e) => (e.matches(${JSON.stringify(CONTROLS)}) || field(e)) && e !== field(this)
   // A control between the point and the target would take the click.
   // Goes by what is drawn inside what, so slotted text is inside its slot.
@@ -765,7 +765,7 @@ const HIT = `function (px, py, w, h0) {
     return true
   }
   // What a frame shows is named by its own references, not by its element.
-  if (!w && /^(I?FRAME|OBJECT|EMBED)$/.test(this.tagName)) return null
+  if (!w && /^(i?frame|object|embed)$/.test(this.localName)) return null
   const points = w ? [inside(px / w, py / h0)]
     : [inside(.5, .5), [r.left + r.width / 2, r.top + r.height / 2]].filter(([x, y]) => isFinite(x + y))
   const p = points.find(([x, y]) => on(x, y))
@@ -911,7 +911,7 @@ async function password(
     if(fresh&&current)return 'This field is for the current password, not a new one'
     if((${CLOSED})(this))return 'Fields in a closed shadow root cannot be checked before a screenshot'
     if(window!==window.top||this.ownerDocument!==document)return 'Expected a password field in the page itself, not a frame'
-    if(this.tagName!=='INPUT'||this.type!=='password')return 'Expected a password field'
+    if(this.localName!=='input'||this.type!=='password')return 'Expected a password field'
     if(!this.isConnected||this.matches(':disabled')||this.readOnly||!this.checkVisibility({visibilityProperty:true}))return 'Field is disabled, read-only or hidden'
     return ''
   }`,
@@ -1097,6 +1097,17 @@ async function fillEditor(
   text: string,
   framed: boolean,
 ) {
+  // Its caret cannot be placed or checked there, so nothing is tried.
+  if (
+    !(await before(
+      onNode<boolean>(
+        send,
+        backendNodeId,
+        `function(){return this.getRootNode()===this.ownerDocument}`,
+      ),
+    ))
+  )
+    throw new Refused('Editors inside a web component cannot be filled')
   await commit()
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   // Focus and select the editor's own contents so typing replaces only this field.
@@ -1383,13 +1394,13 @@ async function fillField(
     backendNodeId,
     a.op === 'select'
       ? `function(label){
-     if(!this.isConnected||this.disabled)return 'Field is disabled'
-     const matches=Array.from(this.options).filter(o=>o.label===label&&!o.disabled)
+     if(!this.isConnected||this.matches(':disabled'))return 'Field is disabled'
+     const matches=Array.from(this.options).filter(o=>o.label===label&&!o.matches(':disabled'))
      if(matches.length!==1)return 'No single option labelled '+JSON.stringify(label)+'. Options: '+JSON.stringify(Array.from(this.options,o=>o.label).slice(0,50))
      return ''
    }`
       : `function(){
-     if(!this.isConnected||this.disabled||this.readOnly)return 'Field is disabled or read-only'
+     if(!this.isConnected||this.matches(':disabled')||this.readOnly)return 'Field is disabled or read-only'
      if(!['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local'].includes(this.type))return 'Unsupported field type '+this.type
      if(!this.getClientRects().length)return 'Field is not visible'
      return ''
@@ -1406,8 +1417,8 @@ async function fillField(
     backendNodeId,
     a.op === 'select'
       ? `function(label){
-     if(this.ownerDocument!==document)return false
-     const match=Array.from(this.options).find(o=>o.label===label&&!o.disabled)
+     if(this.ownerDocument!==document||this.matches(':disabled'))return false
+     const match=Array.from(this.options).find(o=>o.label===label&&!o.matches(':disabled'))
      this.selectedIndex=match.index
      this.dispatchEvent(new Event('input',{bubbles:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
@@ -1417,7 +1428,7 @@ async function fillField(
      this.focus()
      // Inside a component, the page itself sees only the component as focused.
      if(this.ownerDocument!==document||this.getRootNode().activeElement!==this)return false
-     const proto=this.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
+     const proto=this.localName==='input'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype
      Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value)
      this.dispatchEvent(new Event('input',{bubbles:true,composed:true}))
      this.dispatchEvent(new Event('change',{bubbles:true}))
@@ -1679,7 +1690,7 @@ async function operate(a: DriverAction, human: boolean) {
       !(await onNode<boolean>(
         own,
         backendNodeId,
-        `function(){return this.isConnected&&this.ownerDocument===document&&this.type==='file'&&!this.disabled}`,
+        `function(){return this.isConnected&&this.ownerDocument===document&&this.type==='file'&&!this.matches(':disabled')}`,
       ))
     )
       throw new Refused('Expected a file input')
@@ -1693,8 +1704,8 @@ async function operate(a: DriverAction, human: boolean) {
       own('DOM.describeNode', { backendNodeId }),
     )
     const rich =
-      a.op === 'fill' && !['INPUT', 'TEXTAREA'].includes(node.nodeName)
-    if (a.op === 'select' && node.nodeName !== 'SELECT')
+      a.op === 'fill' && !['input', 'textarea'].includes(node.localName)
+    if (a.op === 'select' && node.localName !== 'select')
       throw new Refused('Expected a select')
     if (rich) {
       if (await before(editable(own, backendNodeId, !!frame)))
