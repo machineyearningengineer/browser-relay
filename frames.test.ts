@@ -100,7 +100,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/departs': `<title>Top</title><iframe ${style} srcdoc="<input aria-label=Code oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><select aria-label=Size oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><option>S<option>M</select>"></iframe>`,
       // An editor of the page itself that gives its focus away, after a while.
       '/lends': `<title>Top</title><input id=filter aria-label=Filter value=keep><div contenteditable role=textbox aria-label=Note style="height:20px" onfocus="${url.search ? `setTimeout(()=>filter.select(),${url.search.slice(1)})` : 'queueMicrotask(()=>filter.select())'}">Same</div>`,
-      '/hands-off': `<title>Top</title><input id=filter aria-label=Filter value=keep><div contenteditable role=textbox aria-label=Note style="height:20px" onbeforeinput="filter.select()">Same</div>`,
+      '/hands-off': `<title>Top</title><input id=filter aria-label=Filter value=keep><div contenteditable role=textbox aria-label=Note style="height:20px" ${url.search ? '' : 'onbeforeinput="filter.select()"'}>Same</div><script>${url.search ? `${url.search === '?early' ? "addEventListener('beforeinput'" : "document.querySelector('div').addEventListener('textInput'"},e=>e.target===filter||filter.select(),true)` : ''}</script>`,
+      '/empty': `<title>Top</title><div contenteditable role=textbox aria-label=Head onbeforeinput="this.dataset.sent=1;said.textContent='Sent'"><h1><br></h1></div><p id=said>Quiet</p>`,
       '/drops': `<title>Top</title><div contenteditable role=textbox aria-label=Lines onpaste="event.preventDefault()">A B</div><div contenteditable role=textbox aria-label=Spaces>Old</div><div contenteditable role=textbox aria-label=Tidy oninput="textContent=textContent.replace(/\\s+/g,' ')">Old</div><div contenteditable role=textbox aria-label=Redrawn oninput="const n=this.cloneNode();n.textContent='Kept';this.replaceWith(n)">Kept</div>`,
       // One editor for two empty cells. Enter moves it on, or it goes by itself.
       '/shared': `<title>Top</title><div style="position:relative;height:90px"><div role=textbox aria-label=E1 style="height:30px" onclick="put(0);${url.search ? 'setTimeout(put,1500,1)' : ''}"></div><div role=textbox aria-label=E2 style="height:30px"></div><input id=e aria-label=Editor hidden style="position:absolute;left:0;height:20px" onkeydown="if(event.key==='Enter')put(1)"></div><p id=p>None</p><script>function put(i){e.hidden=false;e.style.top=i*30+'px';e.focus();p.textContent='On E'+(i+1)}</script>`,
@@ -364,11 +365,21 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor when the editor gives focus away as it is typed in', async () => {
-    await open('/hands-off')
-    for (const text of ['Same', '', 'Two\nlines']) {
-      await assert.rejects(on('fill', 'textbox "Note"', { text }), /Outcome uncertain/)
-      await see(/textbox "Filter" "keep"/)
-    }
+    // From its own handler, one of the window that runs first, and the older event.
+    for (const [path, texts] of [
+      ['/hands-off', ['Same', '', 'Two\nlines']],
+      ['/hands-off?early', ['Same', '']],
+      ['/hands-off?older', ['Same']],
+    ] as const)
+      for (const text of texts) {
+        await open(path)
+        await assert.rejects(on('fill', 'textbox "Note"', { text }), /Outcome uncertain/)
+        await see(/textbox "Filter" "keep"/)
+      }
+    // An empty editor has nothing to clear, so nothing is sent to it.
+    await open('/empty')
+    await on('fill', 'textbox "Head"', { text: '' })
+    await see(/Quiet/)
   })
 
   await t.test('an editor that loses the text is not reported as filled', async () => {

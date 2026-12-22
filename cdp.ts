@@ -1059,45 +1059,43 @@ const ACTIVE = `(root)=>{
 }`
 // The editor itself has focus, not a sibling or another field nested inside it.
 const FOCUSED = `if(document.activeElement!==this)return false`
-// Typed text goes to whatever has focus when it arrives. Until it has, text bound
-// for anything but this editor is stopped. Gives up by itself, so that a lost
-// connection cannot leave a person unable to type.
+// Typed text goes to whatever has focus when it arrives: the browser sends
+// beforeinput, then textInput, and only then looks up the focus. So this holds the
+// editor's focus through both, and stops text bound for anything else. It lasts for
+// one insertion, or a while if none comes, so that nobody else's typing is stopped.
 const GUARD = `function(){
   ${FOCUSED}
   const guard={landed:false,stray:false}
   let event
+  const stop=e=>{
+    guard.stray=true
+    e.preventDefault()
+    guard.stop()
+  }
   const check=e=>{
-    if(e.target===this){
+    // A handler before this one may already have moved the focus.
+    if(document.activeElement===this&&this.contains(e.target)){
       guard.landed=true
       event=e
     }else{
-      guard.stray=true
-      e.preventDefault()
+      stop(e)
       e.stopImmediatePropagation()
     }
   }
-  // The page's own handler of that event can still give the focus away, and the
-  // browser would then type there.
-  const taken=e=>{
-    if(e.target===this||!event?.eventPhase)return
-    guard.stray=true
-    event.preventDefault()
-  }
-  addEventListener('beforeinput',check,true)
-  addEventListener('focusin',taken,true)
-  guard.stop=()=>{
-    removeEventListener('beforeinput',check,true)
-    removeEventListener('focusin',taken,true)
-  }
+  const taken=e=>{if(e.target!==this&&event?.eventPhase)stop(event)}
+  const all={beforeinput:check,textInput:check,focusin:taken,input:()=>guard.stop()}
+  guard.stop=()=>{for(const name in all)removeEventListener(name,all[name],true)}
+  for(const name in all)addEventListener(name,all[name],true)
   setTimeout(guard.stop,10000)
   globalThis[Symbol.for('guard')]=guard
   return true
 }`
-// Whether the text reached the editor and nothing else.
+// Whether the text reached the editor and nothing else. An editor with an
+// EditContext gets no such events, so there the text read back has to do.
 const UNGUARD = `function(){
   const guard=globalThis[Symbol.for('guard')]
   guard?.stop()
-  return !!guard?.landed&&!guard.stray
+  return !!guard&&(guard.landed||!!this.editContext)&&!guard.stray
 }`
 async function enter(
   send: Send,
@@ -1141,6 +1139,8 @@ async function enter(
     const caret=getSelection()
     return own(caret.anchorNode)&&own(caret.focusNode)}
     if(!held())return false
+    // Deleting nothing could still turn an empty heading into a plain line.
+    if(!text&&!this.innerText.trim()&&!this.querySelector('img,picture,video,audio,canvas,svg,hr,table,iframe,object,embed,input,[contenteditable=false]'))return true
     // execCommand skips beforeinput, which some editors rely on.
     const event=new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,bubbles:true,cancelable:true,composed:true})
     if(!document.activeElement.dispatchEvent(event))return true
@@ -1163,11 +1163,11 @@ async function enter(
     }
     if (!landed) throw Error('Fill failed')
   }
-  return onNode<string | null>(
+  return onNode<[string, string] | null>(
     send,
     backendNodeId,
-    // One the page has replaced may still hold the text, but nobody sees it.
-    `function(){return this.isConnected&&this.ownerDocument===document?this.innerText:null}`,
+    // One the page has replaced or hidden may still hold the text, but nobody sees it.
+    `function(){return this.isConnected&&this.ownerDocument===document&&this.getClientRects().length?[this.innerText,this.textContent]:null}`,
   )
 }
 async function fillEditor(
@@ -1213,15 +1213,21 @@ async function fillEditor(
   // Line by line, as a lost break or space changes the text. Editors differ in how
   // many blank lines they show between two lines, and keep some spaces as
   // non-breaking ones.
-  const plain = (s: string) =>
+  const lines = (s: string) =>
     s
       .replace(/[\u200b\ufeff]/g, '')
       .replace(/\u00a0/g, ' ')
       .split(/\r\n|\r|\n/)
       .map((line) => line.trimEnd())
       .filter(Boolean)
-      .join('\n')
-  if (typed === null || plain(typed) !== plain(text)) throw Error('Fill failed')
+  const shown = (s: string) => lines(s).join('\n').replace(/[ \t]+/g, ' ')
+  const held = (s: string) => lines(s).join('')
+  // Several spaces can show as one while the editor holds them all.
+  const same =
+    typed &&
+    (lines(typed[0]).join('\n') === lines(text).join('\n') ||
+      (shown(typed[0]) === shown(text) && held(typed[1]) === held(text)))
+  if (!same) throw Error('Fill failed')
 }
 // Watch the node's document so a click that changes nothing (a dead Submit)
 // is told apart from one that worked. Focus moving onto the clicked element
