@@ -423,7 +423,8 @@ async function* trees(send: Send) {
   // process is not asked again.
   const turns = new Map<Send, Promise<unknown>>()
   const stuck = new Set<Send>()
-  const end = start + 4500
+  // Counted from the page's own answer, which is never cut short.
+  let end = Infinity
   let done = false
   function read(frame: Frame): Promise<Read> {
     const answer = (turns.get(frame.send) ?? Promise.resolve()).then(
@@ -433,7 +434,11 @@ async function* trees(send: Send) {
           .send('Accessibility.getFullAXTree', { frameId: frame.id })
           .then((r) => r.nodes)
         // Only the page itself is worth failing for.
-        if (!frame.owner) return asked
+        if (!frame.owner) {
+          const nodes = await asked
+          end = Date.now() + patience
+          return nodes
+        }
         return within(Math.min(patience, end - Date.now()), asked).catch(
           (e: Error) => {
             if (e.message === LATE) stuck.add(frame.send)
@@ -655,7 +660,7 @@ const HOST = `const hostOf = (n) => {
 }`
 // Things that act by themselves when clicked.
 const CONTROLS = [
-  'a[href],button,input,select,textarea,label,summary,iframe,frame,object,embed',
+  'a[href],button,input,select,textarea,summary,iframe,frame,object,embed',
   '[onclick],[contenteditable]:not([contenteditable=false])',
   ...'button link checkbox radio switch option tab menuitem textbox combobox'
     .split(' ')
@@ -673,25 +678,13 @@ const HIT = `function (px, py, w, h0) {
     r.left + kx * (this.clientLeft + l + fx * (this.clientWidth - l - n(s.paddingRight))),
     r.top + ky * (this.clientTop + t + fy * (this.clientHeight - t - n(s.paddingBottom)))]
   ${HOST}
-  // How much of the target something covers.
-  const share = (e) => {
-    const b = e.getBoundingClientRect()
-    const across = Math.min(b.right, r.right) - Math.max(b.left, r.left)
-    const down = Math.min(b.bottom, r.bottom) - Math.max(b.top, r.top)
-    return Math.max(0, across) * Math.max(0, down) / (r.width * r.height)
-  }
-  // A label's field, and the button that a component is made of, are the target.
-  // A label without a field does nothing.
-  const own = (e) => {
-    if (e === this.control || e.tagName === 'LABEL' && !e.control) return true
-    let h = e
-    while (h && h !== this && !this.contains(h)) h = hostOf(h)
-    return h === this && share(e) >= .5
-  }
+  // A label acts through its field. Only labels are asked for one.
+  const field = (e) => e.tagName === 'LABEL' ? e.control : null
+  const acts = (e) => (e.matches(${JSON.stringify(CONTROLS)}) || field(e)) && e !== field(this)
   // A control between the point and the target would take the click.
   const free = (at, top, x, y) => {
     for (let e = at; e && e !== top; e = e.parentElement)
-      if (e.matches(${JSON.stringify(CONTROLS)}) && !own(e) || !deep(e, x, y)) return false
+      if (acts(e) || !deep(e, x, y)) return false
     return true
   }
   const deep = (e, x, y) => {
@@ -1148,11 +1141,41 @@ async function documentOf(send: Send, backendNodeId: number) {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
 }
+// Page script cannot see into a closed shadow root, so a control there would take
+// the click unnoticed. Its own reference is the way to it.
+async function refuseSealed(send: Send, backendNodeId: number) {
+  const { node } = await send('DOM.describeNode', {
+    backendNodeId,
+    depth: -1,
+    pierce: true,
+  })
+  const names = /^(A|BUTTON|INPUT|SELECT|TEXTAREA|LABEL|SUMMARY|I?FRAME|OBJECT|EMBED)$/i
+  const ahead = [{ node, closed: false }]
+  for (let n = ahead.pop(); n; n = ahead.pop()) {
+    const { node, closed } = n
+    const has = (name: string) =>
+      node.attributes?.some((a, i) => i % 2 === 0 && a === name)
+    if (
+      closed &&
+      (names.test(node.nodeName) ||
+        ['role', 'onclick', 'contenteditable'].some(has))
+    )
+      throw new Refused(COVERED)
+    for (const child of node.children ?? []) ahead.push({ node: child, closed })
+    for (const root of node.shadowRoots ?? [])
+      if (root.shadowRootType !== 'user-agent')
+        ahead.push({
+          node: root,
+          closed: closed || root.shadowRootType === 'closed',
+        })
+  }
+}
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
 async function locate(send: Send, backendNodeId: number, frame: Frame) {
   let at = found(await onNode(send, backendNodeId, HIT))
   const own = { x: at[0], y: at[1] }
+  await refuseSealed(send, backendNodeId)
   // Its place counts only from the frame it was listed in.
   if ((await documentOf(send, backendNodeId)) !== frame.doc)
     throw new Refused('Inspect again')
@@ -1213,6 +1236,7 @@ async function place(send: Send, backendNodeId: number) {
   )
   if (hit === false) throw new Refused('Inspect again')
   const [x, y] = found(hit)
+  await before(refuseSealed(send, backendNodeId), 'Could not check what is under it')
   return { x, y, own: { x, y } }
 }
 // Click the centre of a node, refusing before input if something else covers it.
@@ -1409,15 +1433,17 @@ async function press(
 // Set up before the click, which may replace the cell. The field that takes focus
 // is the cell's own editor only if it is the cell itself, or if it is new and in
 // the cell's place: on top of what was its middle, wherever the cell is now, or of
-// the point clicked if the cell is gone. The cell may have grown around more. A field that was there before is something else, even inside the cell or
-// over it. So is an editor around the cell or with more in it than plain text of
-// the cell's: filling it would replace that.
+// the point clicked if the cell is gone. The cell may have grown around more, or
+// shrunk away from it. A field that was there before is something else, even inside the cell or
+// over it. So is an editor around the cell, or one with more in it than the cell
+// showed: filling it would replace that.
 async function focusedField(send: Send, backendNodeId: number) {
   const objectGroup = 'cell'
   const release = () => {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
-  const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff]/g,'')`
+  // Spaces and number formatting can differ between a cell and its editor.
+  const plain = `const plain=(s)=>s.replace(/[\\s\\u200b\\ufeff,$€£¥%]/g,'')`
   const setUp = async () => {
     const { object } = await send('DOM.resolveNode', {
       backendNodeId,
@@ -1447,13 +1473,12 @@ async function focusedField(send: Send, backendNodeId: number) {
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
       if(a===c)return a
       if(this.old.has(a))return null
-      if(!c.contains(a)&&a.isContentEditable){
-        if(a.contains(c)||!this.text.includes(plain(a.textContent)))return null
-        if(a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
-      }
+      if(a.contains(c)||!this.text.includes(plain(a.isContentEditable?a.textContent:a.value)))return null
+      if(a.isContentEditable&&a.querySelector(':not(br,p,div,span,b,i,u,s,strong,em,code,a,font,sub,sup,ul,ol,li,mark)'))return null
       if(c.isConnected&&c.getClientRects().length){
         const r=c.getBoundingClientRect()
         x=r.left+this.dx;y=r.top+this.dy
+        if(x>=r.right||y>=r.bottom)return null
       }
       return a.contains(this.d.elementFromPoint(x,y))?a:null}`,
       })
