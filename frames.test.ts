@@ -76,9 +76,6 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/lowers': `<title>Top</title>${report}<button id=go>Go</button><input id=extra aria-label=Extra><input aria-label=Name onchange="frames[0].document.body.prepend(go,extra)"><iframe ${style} src=/fine></iframe>`,
       '/stalls': `<title>Top</title><iframe ${style} src="http://stall.localhost:${port}/stall"></iframe>`,
       '/stall': `<button onclick="setTimeout(()=>{for(;;);},50)">Go</button>`,
-      // A cell that opens its editor on a click.
-      '/celled': `<title>Top</title><iframe ${style} src="${other}/cell"></iframe>`,
-      '/cell': `${report}<div role=textbox aria-label=Cell style="width:90px;height:24px" onclick="say('cell');const i=document.createElement('input');i.setAttribute('aria-label','Editor');this.replaceWith(i);i.focus()">cell</div>`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -168,8 +165,17 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       await see(/combobox "Size" "M"/)
       await on('fill', 'textbox "Note"', { text: 'Typed' })
       await see(/textbox "Note" "Typed"/)
-      // A cell that becomes an editor when clicked, found in its own frame.
-      await on('fill', 'textbox "Grid"', { text: 'Edited' })
+      // A cell that opens an editor on a click is refused untouched. The way the
+      // refusal names works.
+      await assert.rejects(
+        on('fill', 'textbox "Grid"', { text: 'Secret' }),
+        /Refused before acting: In a frame/,
+      )
+      await wait(100)
+      assert.deepEqual(said, [])
+      await on('click', 'textbox "Grid"')
+      await heard(title + ':cell')
+      await on('fill', 'textbox "Cell"', { text: 'Edited' })
       await see(/textbox "Cell" "Edited"/)
       await on('upload', 'button "File', { file: 'sample.txt' })
       await see(/sample\.txt/)
@@ -290,21 +296,6 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       const s = await a.inspect()
       assert.doesNotMatch(s.tree!, /"Mine" "Secret/)
     }
-  })
-
-  await t.test('a cell in a frame is refused untouched', async () => {
-    await open('/celled')
-    await assert.rejects(
-      on('fill', 'textbox "Cell"', { text: 'Secret' }),
-      /Refused before acting: In a frame/,
-    )
-    await wait(100)
-    assert.deepEqual(said, [])
-    // The way the refusal names works.
-    await on('click', 'textbox "Cell"')
-    await heard('cell')
-    await on('fill', 'textbox "Editor"', { text: 'Edited' })
-    await see(/textbox "Editor" "Edited"/)
   })
 
   await t.test('nor one that takes focus on a paste', async () => {
