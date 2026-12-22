@@ -83,6 +83,11 @@ function site() {
     // The first is turned down, and a field for something else takes its place.
     if (req.url === '/step')
       return html(`<form><input type=password aria-label=Password oninput="value=String();disabled=true;pin.disabled=false"><input id=pin disabled type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
+    // Turned down only as focus leaves for the next field.
+    if (req.url === '/blurs')
+      return html(`<form><input type=password aria-label=Password oninput="pin.disabled=false" onblur="value=String()"><input id=pin disabled type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
+    if (req.url === '/coded')
+      return html(`<form><input type=password aria-label=Password><input type=password autocomplete=one-time-code aria-label=Code oninput="fetch('/verify')"><input type=password autocomplete=off aria-label=Pin oninput="fetch('/verify')"></form>`)
     // The second moves to another form when it is filled.
     if (req.url === '/wizard')
       return html(`<form><input type=password aria-label=Password><input type=password aria-label=Confirm oninput="other.append(this)"></form><form id=other onchange="fetch('/verify')"></form>`)
@@ -532,7 +537,16 @@ test(
     })
     assert.equal(r.state().password.filled, 2)
     assert.deepEqual(web.verified, [])
-    for (const name of ['step', 'wizard']) {
+    await tool('open_url', { url: origin + '/coded' })
+    await tool('inspect_page')
+    await tool('fill_password', {
+      selector: ref('Password'),
+      account: 'coded@example.test',
+      new: true,
+    })
+    assert.equal(r.state().password.filled, 1)
+    assert.deepEqual(web.verified, [])
+    for (const name of ['step', 'blurs', 'wizard']) {
       await tool('open_url', { url: `${origin}/${name}` })
       await tool('inspect_page')
       const moved = await tool(

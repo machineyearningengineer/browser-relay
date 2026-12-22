@@ -981,9 +981,9 @@ async function password(
       const [last='',...rest]=(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).filter(t=>t&&t!=='webauthn').reverse()
       return ['','on','off','new-password'].includes(last)&&rest.every(t=>t.startsWith('section-'))
     }
-    // The very next one that could be it, or none: any other would be a guess.
-    const next=()=>confirm&&form?[...this.getRootNode().querySelectorAll('input')].find(f=>f.type==='password'&&f.form===form&&this.compareDocumentPosition(f)&4&&plain(f)):undefined
-    const fits=f=>usable(f)&&(f===this?!f.form||f.form===form:this.form===form&&f===next())
+    // The very next one, or none: any other would be a guess.
+    const next=()=>confirm&&form?[...this.getRootNode().querySelectorAll('input')].find(f=>f.type==='password'&&f.form===form&&this.compareDocumentPosition(f)&4):undefined
+    const fits=f=>usable(f)&&(f===this?!f.form||f.form===form:this.form===form&&holds(this)&&f===next()&&plain(f))
     const ready=f=>fits(f)&&(f===this||!f.value)
     const holds=f=>fits(f)&&f.value===value
     const done=[]
