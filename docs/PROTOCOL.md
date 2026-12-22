@@ -118,6 +118,27 @@ directory (mode 0600, made at its first lease, never replaced). It signs
 session leases. `BROWSER_RELAY_AGENT` names the agent a client process speaks
 for, as granted; it is a name, not a credential.
 
+Until the handshake enforces grants, a client sends that name in the
+`x-browser-relay-agent` header when it opens `agent.sock`: the MCP adapter,
+the SDK, `status`, the Luau runner (also when run over `--ssh`) and anything
+else built on `client()`. The core records, in
+`~/.browser-relay/agents-seen.json` (mode 0600, at most hourly per agent and
+session), which agents connected to which session and which connections named
+none. It is a label, never authority. `browser-relay grants`, and `status` on
+the browser host, list what enforcing grants would cut off: each agent seen in
+the last 30 days on a session no live grant of its own covers, and each
+session with a connection that named no agent. They also list grants that
+expire within 14 days, or have expired, with the command that renews them. A
+lease refused for an expired grant is logged on the host with that command;
+the agent sees only `not_granted`. `browser-relay grant` without `--session`
+says the grant covers every current and future session.
+
+A new session needs a name grants can cover: lower-case letters, digits and
+`-`, starting with a letter or digit. `serve`, `up` and every other command
+refuse to make one otherwise. A session that already exists under another
+name keeps working, and `grants` and `status` list it, because no grant can
+cover it once grants are enforced. Relay never renames or deletes a profile.
+
 `lease.sock` in the session directory is the built-in lease channel, SEAM's
 Direct topology: JSON lines, one `lease_request` and one reply per connection,
 from the session directory's owner only (peer credentials). The request names

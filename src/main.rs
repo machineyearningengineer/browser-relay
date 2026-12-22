@@ -19,8 +19,12 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    accept_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
+    accept_hdr_async_with_config,
+    tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+        protocol::WebSocketConfig,
+    },
 };
 use uuid::Uuid;
 // Wired into admission and the provider channel by the next lane G change.
@@ -53,15 +57,36 @@ enum Event {
     Request(Id, V),
     Gone(Id),
 }
-async fn connection(stream: UnixStream, id: Id, role: Role, events: Sender<Event>) -> Result<()> {
+/// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`. A
+/// label until the handshake enforces grants: it is only recorded.
+const AGENT_HEADER: &str = "x-browser-relay-agent";
+async fn connection(
+    stream: UnixStream,
+    id: Id,
+    role: Role,
+    events: Sender<Event>,
+    dir: PathBuf,
+) -> Result<()> {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(131072))
         .max_frame_size(Some(131072));
+    let mut agent = None;
+    let named = |request: &Request, response: Response| {
+        agent = request
+            .headers()
+            .get(AGENT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        Ok(response)
+    };
     let mut socket = timeout(
         Duration::from_secs(5),
-        accept_async_with_config(stream, Some(cfg)),
+        accept_hdr_async_with_config(stream, named, Some(cfg)),
     )
     .await??;
+    if role == Role::Agent {
+        record_agent(dir, agent);
+    }
     let (tx, mut rx) = mpsc::channel(32);
     events
         .send(Event::Join(
@@ -847,8 +872,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         next += 1;
         let id = next;
         let events = events.clone();
+        let session_dir = session_dir.clone();
         tokio::spawn(async move {
-            let _ = connection(stream, id, role, events.clone()).await;
+            let _ = connection(stream, id, role, events.clone(), session_dir).await;
             let _ = events.send(Event::Gone(id)).await;
         });
     }
@@ -862,6 +888,25 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     Ok(())
 }
+
+/// Records which agent connected, off the connection's path (src/grants.rs).
+#[cfg(not(fuzzing))]
+fn record_agent(dir: PathBuf, agent: Option<String>) {
+    tokio::task::spawn_blocking(move || {
+        // Only sessions in an account directory; a session elsewhere has no
+        // account to record in.
+        let account = dir.parent().filter(|a| a.ends_with(".browser-relay"));
+        let (Some(account), Some(session)) = (account, dir.file_name()) else {
+            return;
+        };
+        let session = session.to_string_lossy();
+        if let Err(e) = grants::saw(account, &session, agent.as_deref(), grants::now_ms()) {
+            eprintln!("Browser Relay: could not record a connecting agent: {e}");
+        }
+    });
+}
+#[cfg(fuzzing)]
+fn record_agent(_: PathBuf, _: Option<String>) {}
 
 /// The built-in lease channel (src/grants.rs). Not in the fuzz build, which
 /// drives the actor alone.

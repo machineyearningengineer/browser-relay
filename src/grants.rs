@@ -13,6 +13,11 @@
 //!   signs that Identity's session leases; the agent handshake verifies them
 //!   against its public half. SECURITY.md says why it is a file and not in
 //!   the OS secret store.
+//! - `agents-seen.json` in the account directory: which agents connected to
+//!   which session's agent socket, by the name their client sent
+//!   (`x-browser-relay-agent`, from `BROWSER_RELAY_AGENT`), and which
+//!   connections sent none. A label, never authority: it tells a person,
+//!   and an upgrade to a build that enforces grants, who still needs one.
 //! - `lease.sock`: the built-in lease channel, the Direct topology of C1. One
 //!   `lease_request` and one reply per connection, from this OS user only. A
 //!   lease is delegated to the session key the request names, for the scopes
@@ -32,6 +37,7 @@ use latch_seam::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{ErrorKind, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -50,6 +56,15 @@ pub const LEASE_MS: u64 = 60 * 60 * 1000;
 const MAX_DAYS: u64 = 366;
 const DEFAULT_DAYS: u64 = 90;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Grants this close to expiry are flagged, so a person renews in time.
+pub const EXPIRING_MS: u64 = 14 * DAY_MS;
+pub const SEEN: &str = "agents-seen.json";
+/// How recently a connection must have been seen to count.
+pub const RECENT_MS: u64 = 30 * DAY_MS;
+/// A sighting younger than this is not written again.
+const SEEN_REFRESH_MS: u64 = 60 * 60 * 1000;
+/// Names are the client's to choose: keep the newest few.
+const SEEN_MAX: usize = 256;
 /// What the built-in lease channel offers.
 const CAPABILITIES: [&str; 2] = ["seam.core", "seam.lease"];
 
@@ -94,6 +109,23 @@ impl Grants {
     pub fn of(&self, agent: &str) -> Option<&Grant> {
         self.grants.iter().rev().find(|g| g.agent == agent)
     }
+}
+
+/// Sessions in the account directory whose names grants cannot cover
+/// (SEAM's Identity names are narrower than session names). They keep
+/// working until grants are enforced; nothing renames or deletes them.
+pub fn ineligible(account: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(account) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.') && !valid_identity(n))
+        .collect();
+    names.sort();
+    names
 }
 
 /// SEAM's `IdentityName`: `^[a-z0-9][a-z0-9-]{0,62}$`, narrower than a
@@ -223,6 +255,107 @@ fn open_lock(dir: &Path) -> Result<fs::File> {
         .open(dir.join(LOCK))?)
 }
 
+/// When each agent last connected to each session, and when each session
+/// last had a connection that named no agent.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+pub struct Seen {
+    #[serde(default)]
+    pub agents: BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub unnamed: BTreeMap<String, u64>,
+}
+
+pub fn load_seen(account: &Path) -> Result<Seen> {
+    match fs::read(account.join(SEEN)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("agents-seen.json is damaged"),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Seen::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Drops the oldest entries past `SEEN_MAX`.
+fn trim<V>(map: &mut BTreeMap<String, V>, last: impl Fn(&V) -> u64) {
+    while map.len() > SEEN_MAX {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, v)| last(v))
+            .map(|(k, _)| k.clone());
+        map.remove(&oldest.unwrap_or_default());
+    }
+}
+
+/// Records a connection to `session`'s agent socket. A name that is not a
+/// valid agent name counts as none.
+pub fn saw(account: &Path, session: &str, agent: Option<&str>, now: u64) -> Result<()> {
+    let agent = agent.filter(|a| valid_agent(a));
+    let last = |seen: &Seen| match agent {
+        Some(a) => seen.agents.get(a).and_then(|s| s.get(session)).copied(),
+        None => seen.unnamed.get(session).copied(),
+    };
+    let fresh = |seen: &Seen| last(seen).is_some_and(|t| now.saturating_sub(t) < SEEN_REFRESH_MS);
+    if fresh(&load_seen(account)?) {
+        return Ok(());
+    }
+    let _held = lock(account)?;
+    let mut seen = load_seen(account)?;
+    if fresh(&seen) {
+        return Ok(());
+    }
+    match agent {
+        Some(a) => {
+            let sessions = seen.agents.entry(a.into()).or_default();
+            sessions.insert(session.into(), now);
+            trim(sessions, |t| *t);
+            trim(&mut seen.agents, |s| s.values().copied().max().unwrap_or(0));
+        }
+        None => {
+            seen.unnamed.insert(session.into(), now);
+            trim(&mut seen.unnamed, |t| *t);
+        }
+    }
+    durable_write(account, SEEN, &serde_json::to_vec_pretty(&seen)?)
+}
+
+/// Agents seen lately on a session no live grant of theirs covers, and
+/// sessions with connections that named no agent: what enforcing grants
+/// would cut off.
+pub fn ungranted(grants: &Grants, seen: &Seen, now: u64) -> V {
+    let recent = |t: u64| now.saturating_sub(t) < RECENT_MS;
+    let agents: Vec<V> = seen
+        .agents
+        .iter()
+        .filter_map(|(agent, sessions)| {
+            let grant = grants.of(agent);
+            let missing: Vec<&String> = sessions
+                .iter()
+                .filter(|(s, t)| recent(**t) && !grant.is_some_and(|g| g.live(now) && g.covers(s)))
+                .map(|(s, _)| s)
+                .collect();
+            let state = match grant {
+                None => "none",
+                Some(g) if g.revoked_at_ms.is_some() => "revoked",
+                Some(g) if now >= g.expires_at_ms => "expired",
+                Some(_) => "other_sessions",
+            };
+            (!missing.is_empty()).then(|| {
+                json!({
+                    "agent": agent,
+                    "sessions": missing,
+                    "last_seen_ms": sessions.values().max(),
+                    "grant": state,
+                })
+            })
+        })
+        .collect();
+    let unnamed: Vec<V> = seen
+        .unnamed
+        .iter()
+        .filter(|(_, t)| recent(**t))
+        .map(|(s, t)| json!({"session": s, "last_seen_ms": t}))
+        .collect();
+    json!({"agents": agents, "unnamed": unnamed})
+}
+
 fn scopes(request: &V) -> Result<Vec<Scope>> {
     let Some(list) = request.get("scopes") else {
         return Ok(vec![Scope::Act, Scope::Observe]);
@@ -318,7 +451,12 @@ pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
                     None => latest.push(g),
                 }
             }
-            Ok(json!({"grants": latest.iter().map(|g| summary(g, now)).collect::<Vec<_>>()}))
+            let seen = load_seen(dir)?;
+            Ok(json!({
+                "grants": latest.iter().map(|g| summary(g, now)).collect::<Vec<_>>(),
+                "ungranted": ungranted(&grants, &seen, now),
+                "ineligible": ineligible(dir),
+            }))
         }
         _ => bail!("Unknown request"),
     }
@@ -330,6 +468,7 @@ fn summary(g: &Grant, now: u64) -> V {
         "scopes": g.scopes,
         "identities": g.identities,
         "expires_at_ms": g.expires_at_ms,
+        "expiring": g.live(now) && g.expires_at_ms - now < EXPIRING_MS,
         "state": if g.revoked_at_ms.is_some() { "revoked" } else if now >= g.expires_at_ms { "expired" } else { "live" },
     })
 }
@@ -414,6 +553,14 @@ fn answer(dir: &Path, line: &[u8], clock: impl FnOnce() -> u64) -> V {
         unavailable: false,
     };
     if let Some(reason) = lease_refusal(&request, &state) {
+        // The agent learns only `not_granted`; the person reading the
+        // service's log learns why, and how to fix it.
+        if let Some(g) = grant.filter(|g| g.revoked_at_ms.is_none() && now >= g.expires_at_ms) {
+            eprintln!(
+                "Browser Relay: {}'s grant expired; renew it on this host with browser-relay grant --agent {}",
+                g.agent, g.agent
+            );
+        }
         return json!({"type": "refused", "request_id": request.request_id, "reason": reason});
     }
     let Some(grant) = grant else {
@@ -891,5 +1038,90 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sightings_say_who_enforcing_grants_would_cut_off() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        let now = 1_800_000_000_000;
+        handle(account, &json!({"op":"grant","agent":"all","days":1}), now).unwrap();
+        handle(
+            account,
+            &json!({"op":"grant","agent":"one","identity":"work","days":1}),
+            now,
+        )
+        .unwrap();
+        for (session, agent) in [
+            ("work", Some("all")),
+            ("jobs-a1", Some("all")),
+            ("work", Some("one")),
+            ("jobs-a1", Some("one")),
+            ("work", Some("new")),
+            ("work", None),
+            ("work", Some("bad name")),
+        ] {
+            saw(account, session, agent, now).unwrap();
+        }
+        let seen = load_seen(account).unwrap();
+        assert_eq!(
+            seen.agents.keys().collect::<Vec<_>>(),
+            ["all", "new", "one"]
+        );
+        assert_eq!(seen.unnamed.keys().collect::<Vec<_>>(), ["work"]);
+        let gaps = ungranted(&load(account).unwrap(), &seen, now);
+        assert_eq!(
+            gaps["agents"],
+            json!([
+                {"agent":"new","sessions":["work"],"last_seen_ms":now,"grant":"none"},
+                {"agent":"one","sessions":["jobs-a1"],"last_seen_ms":now,"grant":"other_sessions"},
+            ])
+        );
+        assert_eq!(
+            gaps["unnamed"],
+            json!([{"session":"work","last_seen_ms":now}])
+        );
+        // A sighting within the hour is not written again; an old one ages out.
+        let before = fs::metadata(account.join(SEEN))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        saw(account, "work", Some("new"), now + 1000).unwrap();
+        assert_eq!(
+            fs::metadata(account.join(SEEN))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
+        let later = now + RECENT_MS;
+        handle(
+            account,
+            &json!({"op":"grant","agent":"all","days":366}),
+            later,
+        )
+        .unwrap();
+        let gaps = ungranted(&load(account).unwrap(), &load_seen(account).unwrap(), later);
+        assert_eq!(gaps, json!({"agents": [], "unnamed": []}));
+        // Expiring grants are flagged in the listing.
+        let listed = handle(account, &json!({"op":"list"}), later - DAY_MS).unwrap();
+        assert_eq!(listed["grants"][0]["expiring"], false);
+        let listed = handle(account, &json!({"op":"list"}), now + DAY_MS - 1).unwrap();
+        assert_eq!(listed["grants"][1]["expiring"], true);
+    }
+
+    #[test]
+    fn sessions_grants_cannot_cover_are_listed_and_left_alone() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        for name in ["Batch_1", "jobs-ok", ".hidden"] {
+            fs::create_dir(account.join(name)).unwrap();
+        }
+        fs::write(account.join("Not_a_dir"), "").unwrap();
+        assert_eq!(ineligible(account), ["Batch_1"]);
+        let listed = handle(account, &json!({"op":"list"}), 1).unwrap();
+        assert_eq!(listed["ineligible"], json!(["Batch_1"]));
+        assert!(account.join("Batch_1").is_dir());
     }
 }

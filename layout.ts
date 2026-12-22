@@ -14,6 +14,24 @@ import { fileURLToPath } from 'node:url'
 export function validName(name: string) {
   return /^[A-Za-z0-9_-]{1,48}$/.test(name) && !name.includes('__')
 }
+/** SEAM's Identity names: the sessions Relay's grants can cover. */
+export function grantable(name: string) {
+  return /^[a-z0-9][a-z0-9-]{0,62}$/.test(name)
+}
+/**
+ * A new session must be one grants can cover. One that already exists keeps
+ * working, and its profile is never renamed or deleted.
+ */
+export function checkNewSession(dir: string, name: string) {
+  if (!grantable(name) && !existsSync(dir)) {
+    const fit = name.toLowerCase().replaceAll('_', '-').replace(/^-+/, '')
+    throw Error(
+      'Name new sessions with lower-case letters, digits and -, starting with a letter or digit, so grants can cover them' +
+        (grantable(fit) ? ', such as ' + fit : '') +
+        '.',
+    )
+  }
+}
 export function checkName(name: string) {
   if (!validName(name))
     throw Error(
@@ -62,7 +80,9 @@ export function profile(dir: string, chrome: boolean) {
   const name = basename(dir)
   const saved = owner(dir)
   const chromium = () =>
-    Error(`Session ${name} belongs to Chromium. Choose a new session name for --passkeys.`)
+    Error(
+      `Session ${name} belongs to Chromium. Choose a new session name for --passkeys.`,
+    )
   const installed = () =>
     Error(
       `Session ${name} belongs to installed Chrome. Start it with --passkeys, or choose a new session name.`,
@@ -82,7 +102,8 @@ export function profile(dir: string, chrome: boolean) {
   if (chrome) {
     // A profile without an owner predates the engine marker: Chromium made it.
     // A Chromium owner without a profile still owns the session.
-    if ((saved && saved !== 'chrome') || (!saved && exists(one))) throw chromium()
+    if ((saved && saved !== 'chrome') || (!saved && exists(one)))
+      throw chromium()
     if (!saved) setOwner(dir, 'chrome')
   } else if (saved === 'chrome') throw installed()
   return one
@@ -96,7 +117,10 @@ export function inspect(dir: string) {
     problems.push(
       `name ${name} is not allowed: rename ~/.browser-relay/${name} without __ while it is stopped`,
     )
-  if (existsSync(join(dir, 'native-profile')) && existsSync(join(dir, 'profile')))
+  if (
+    existsSync(join(dir, 'native-profile')) &&
+    existsSync(join(dir, 'profile'))
+  )
     problems.push(
       `two profiles: keep one. To keep both, stop the session and move native-profile to a new session's profile, with "chrome" in its engine file`,
     )

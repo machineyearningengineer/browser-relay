@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createPrivateKey, createPublicKey } from 'node:crypto'
 import {
   chmodSync,
@@ -17,7 +17,9 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Duplex } from 'node:stream'
 import { executable } from './relay.js'
-import { grantStore } from './grants.js'
+import { grantStore, notices } from './grants.js'
+import { client } from './client.js'
+import { checkNewSession } from './layout.js'
 import {
   LeaseRefused,
   leaseFromSocket,
@@ -31,8 +33,10 @@ const seam: typeof import('./seam/v1/ts/decode.mjs') = await import(
 
 // A core with a driver that only says hello, in a session directory "work".
 async function core(t: import('node:test').TestContext) {
-  const base = mkdtempSync('/tmp/br-lease-')
-  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const root = mkdtempSync('/tmp/br-lease-')
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const base = join(root, '.browser-relay')
+  mkdirSync(base, { mode: 0o700 })
   const dir = join(base, 'work')
   mkdirSync(dir, { mode: 0o700 })
   const driver = join(base, 'driver.mjs')
@@ -113,7 +117,7 @@ test('a granted agent gets a lease for its own session key, over lease.sock', as
     )
   }
   assert.deepEqual(
-    store.list().map((g) => [g.agent, g.state]),
+    store.list().grants.map((g) => [g.agent, g.state]),
     [['claude-code', 'revoked']],
   )
 })
@@ -171,7 +175,11 @@ test('a person grants, lists and revokes with clear errors', async (t) => {
     () => store.grant('a', ['act'], { identity: 'Work' }),
     /can hold grants/,
   )
-  assert.deepEqual(store.list(), [])
+  assert.deepEqual(store.list(), {
+    grants: [],
+    ungranted: { agents: [], unnamed: [] },
+    ineligible: [],
+  })
 })
 
 test('a reply that is not a valid answer closes the channel; a refusal does not', async () => {
@@ -210,4 +218,110 @@ test('a reply that is not a valid answer closes the channel; a refusal does not'
   await assert.rejects(ask(open), LeaseRefused)
   assert.equal(open.destroyed, false)
   open.destroy()
+})
+
+test('the core records which agents connect, and grants lists who still needs one', async (t) => {
+  const { base, dir } = await core(t)
+  const store = grantStore(base)
+  store.grant('granted', ['act', 'observe'], { days: 1 })
+  const before = process.env.BROWSER_RELAY_AGENT
+  t.after(() => {
+    if (before === undefined) delete process.env.BROWSER_RELAY_AGENT
+    else process.env.BROWSER_RELAY_AGENT = before
+  })
+  for (const name of ['granted', 'stranger', undefined, 'not a name']) {
+    if (name === undefined) delete process.env.BROWSER_RELAY_AGENT
+    else process.env.BROWSER_RELAY_AGENT = name
+    const c = await client(join(dir, 'agent.sock'))
+    c.close()
+  }
+  // The workflow runner names the agent its adapter speaks for.
+  const run = spawnSync(
+    executable('browser-relay-luau'),
+    [join(dir, 'agent.sock')],
+    {
+      input: 'return 1',
+      encoding: 'utf8',
+      env: { ...process.env, BROWSER_RELAY_AGENT: 'runner' },
+    },
+  )
+  assert.equal(run.status, 0, run.stderr)
+  let listing = store.list()
+  for (let i = 0; i < 100; i++) {
+    listing = store.list()
+    if (
+      listing.ungranted.unnamed.length &&
+      listing.ungranted.agents.length === 2
+    )
+      break
+    await sleep(25)
+  }
+  assert.deepEqual(
+    listing.ungranted.agents.map((a) => [a.agent, a.sessions, a.grant]),
+    [
+      ['runner', ['work'], 'none'],
+      ['stranger', ['work'], 'none'],
+    ],
+  )
+  assert.deepEqual(
+    listing.ungranted.unnamed.map((u) => u.session),
+    ['work'],
+  )
+  const seen = JSON.parse(readFileSync(join(base, 'agents-seen.json'), 'utf8'))
+  assert.deepEqual(Object.keys(seen.agents).sort(), [
+    'granted',
+    'runner',
+    'stranger',
+  ])
+  assert.equal(statSync(join(base, 'agents-seen.json')).mode & 0o777, 0o600)
+  const lines = notices(listing)
+  assert.ok(
+    lines.some((l) => l.includes('browser-relay grant --agent stranger')),
+  )
+  assert.ok(lines.some((l) => l.includes('BROWSER_RELAY_AGENT')))
+})
+
+test('notices name expiring and expired grants with the command that renews them', () => {
+  const g = (
+    agent: string,
+    state: string,
+    expiring: boolean,
+    scopes = ['observe'],
+  ) => ({
+    agent,
+    scopes,
+    identities: null,
+    expires_at_ms: Date.UTC(2027, 0, 2),
+    expiring,
+    state: state as 'live',
+  })
+  const lines = notices({
+    grants: [
+      g('soon', 'live', true),
+      g('gone', 'expired', false, ['act', 'observe']),
+      g('fine', 'live', false),
+    ],
+    ungranted: { agents: [], unnamed: [] },
+    ineligible: ['Batch_1'],
+  })
+  assert.equal(lines.pop()?.startsWith('Session Batch_1 has capitals'), true)
+  assert.deepEqual(lines, [
+    "soon's grant expires on 2027-01-02. Renew it: browser-relay grant --agent soon --observe",
+    "gone's grant expired on 2027-01-02. Renew it: browser-relay grant --agent gone",
+  ])
+})
+
+test('a new session must be one grants can cover; an existing one keeps working', () => {
+  const base = mkdtempSync('/tmp/br-names-')
+  try {
+    assert.throws(
+      () => checkNewSession(join(base, 'Batch_1'), 'Batch_1'),
+      /lower-case letters, digits and -.*such as batch-1/,
+    )
+    checkNewSession(join(base, 'batch-1'), 'batch-1')
+    mkdirSync(join(base, 'Old_one'))
+    checkNewSession(join(base, 'Old_one'), 'Old_one')
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
 })

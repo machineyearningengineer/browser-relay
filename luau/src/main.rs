@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use mlua::{ChunkMode, Lua, LuaOptions, StdLib, Value, VmState};
 use serde_json::{Value as Json, json};
 use std::{cell::Cell, io::Read, os::unix::net::UnixStream, sync::mpsc, time::Duration};
-use tungstenite::{Message, WebSocket};
+use tungstenite::{Message, WebSocket, client::IntoClientRequest};
 
 struct Agent {
     socket: WebSocket<UnixStream>,
@@ -137,6 +137,14 @@ fn execute(mut agent: Agent, source: &str) -> mlua::Result<String> {
         .eval()
 }
 
+/// SEAM's `AgentName`: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+fn valid_agent(agent: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    (1..=64).contains(&agent.len())
+        && agent.as_bytes()[0].is_ascii_alphanumeric()
+        && agent.bytes().all(ok)
+}
+
 fn main() -> Result<()> {
     let path = std::env::args_os().nth(1).context("Missing agent socket")?;
     // Independent of VM interrupts, including time spent inside library functions.
@@ -157,7 +165,17 @@ fn main() -> Result<()> {
     let mut source = String::new();
     std::io::stdin().take(65537).read_to_string(&mut source)?;
     ensure!(source.len() <= 65536, "Workflow exceeds 64 KiB");
-    let (socket, _) = tungstenite::client("ws://localhost/", UnixStream::connect(path)?)
+    let mut request = "ws://localhost/".into_client_request()?;
+    // The agent this run speaks for, as the adapter that started it does.
+    if let Some(agent) = std::env::var("BROWSER_RELAY_AGENT")
+        .ok()
+        .filter(|a| valid_agent(a))
+    {
+        request
+            .headers_mut()
+            .insert("x-browser-relay-agent", agent.parse()?);
+    }
+    let (socket, _) = tungstenite::client(request, UnixStream::connect(path)?)
         .map_err(|_| anyhow::anyhow!("Agent connection failed"))?;
     let mut agent = Agent {
         socket,

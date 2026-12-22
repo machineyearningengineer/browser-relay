@@ -23,7 +23,7 @@ import {
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { browsers, inspect, validName } from './layout.js'
+import { browsers, checkNewSession, inspect, validName } from './layout.js'
 import { pairOrigin } from './devices.js'
 
 export type Host = {
@@ -133,14 +133,20 @@ function ensurePasswordKey(host: Host, session: string) {
     } catch (e: any) {
       if (e.code !== 'EEXIST') throw e
       // A lock left by an up that was killed: provisioning takes seconds.
-      if (Date.now() - statSync(lock, { throwIfNoEntry: false })!.mtimeMs > 60000)
+      if (
+        Date.now() - statSync(lock, { throwIfNoEntry: false })!.mtimeMs >
+        60000
+      )
         rmSync(lock, { force: true })
       else if (waited > 30000)
         throw Error(`Another browser-relay up holds ${lock}`)
       else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
     }
   }
-  const tmp = join(dir, `.${session}-passwords.${randomBytes(6).toString('hex')}.tmp`)
+  const tmp = join(
+    dir,
+    `.${session}-passwords.${randomBytes(6).toString('hex')}.tmp`,
+  )
   try {
     for (const [path, plain] of [
       [key.encrypted, false],
@@ -389,6 +395,7 @@ function foreignDirs(host: Host, shown: string) {
 
 export function up(host: Host, session: string) {
   if (!validName(session)) throw Error('Invalid session name')
+  checkNewSession(join(host.home, '.browser-relay', session), session)
   if (/\/versions\/[^/]+\/(bin|dist)\/|\/Cellar\//.test(host.command))
     throw Error(
       'Run up through the installed browser-relay command, so the service follows upgrades',
@@ -727,6 +734,7 @@ function takeBack(host: Host, dns: string, port: number): 'gone' | 'kept' {
 
 export function down(host: Host, session: string) {
   if (!validName(session)) throw Error('Invalid session name')
+  checkNewSession(join(host.home, '.browser-relay', session), session)
   const unit = service(host, session)
   const text = ours(unit.path)
   if (unit.kind === 'systemd') {

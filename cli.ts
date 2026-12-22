@@ -12,10 +12,10 @@ import {
   readFileSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
-import { client, mcp } from './client.js'
+import { agentName, client, mcp } from './client.js'
 import { viewer } from './view.js'
 import { serve, executable } from './relay.js'
-import { checkName } from './layout.js'
+import { checkName, checkNewSession } from './layout.js'
 import { doctor, down, localHost, up } from './up.js'
 
 process.umask(0o077)
@@ -172,7 +172,7 @@ async function main() {
       )
     const base = join(homedir(), '.browser-relay')
     mkdirSync(base, { recursive: true, mode: 0o700 })
-    const { grantStore } = await import('./grants.js')
+    const { grantStore, notices } = await import('./grants.js')
     const store = grantStore(base)
     const until = (ms: number) => new Date(ms).toISOString()
     const where = (ids: string[] | null) =>
@@ -190,9 +190,14 @@ async function main() {
           identity: named ? v.session : undefined,
         },
       )
-      return console.log(
+      console.log(
         `Granted ${g.agent} ${g.scopes.join(' and ')} ${where(g.identities)} until ${until(g.expires_at_ms)}.`,
       )
+      if (!g.identities)
+        console.log(
+          'It covers every current and future session here. To limit it to one, run grant again with --session NAME.',
+        )
+      return
     }
     if (cmd === 'revoke')
       return console.log(
@@ -200,10 +205,12 @@ async function main() {
           ? `Revoked ${v.agent}. It gets no new lease; grant it again to let it back.`
           : `${v.agent} has no grant.`,
       )
-    for (const g of store.list())
+    const listing = store.list()
+    for (const g of listing.grants)
       console.log(
-        `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.state}  until ${until(g.expires_at_ms)}`,
+        `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.expiring ? 'expiring' : g.state}  until ${until(g.expires_at_ms)}`,
       )
+    for (const line of notices(listing)) console.log(line)
     return
   }
   if (cmd === 'pair' || cmd === 'devices' || cmd === 'revoke') {
@@ -298,6 +305,7 @@ async function main() {
   const base = join(homedir(), '.browser-relay')
   const dir = join(base, v.session)
   if (!network && cmd !== 'luau' && !sharing) {
+    checkNewSession(dir, v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(base, 0o700)
   }
@@ -463,7 +471,15 @@ async function main() {
     if (cmd === 'luau') {
       const result = spawnSync(
         'ssh',
-        [...opts, '-T', v.ssh, 'browser-relay luau --session ' + v.session],
+        [
+          ...opts,
+          '-T',
+          v.ssh,
+          // A checked name, so it is safe in the remote shell command.
+          (agentName() ? 'BROWSER_RELAY_AGENT=' + agentName() + ' ' : '') +
+            'browser-relay luau --session ' +
+            v.session,
+        ],
         { stdio: 'inherit' },
       )
       process.exitCode = result.status ?? 1
@@ -588,6 +604,13 @@ async function main() {
     const c = await client(path)
     console.log(JSON.stringify(await c.call({ op: 'status' })))
     c.close()
+    // On the browser host, what needs a person's attention about grants.
+    if (!network && !v.ssh)
+      try {
+        const { grantStore, notices } = await import('./grants.js')
+        const base = join(homedir(), '.browser-relay')
+        for (const line of notices(grantStore(base).list())) console.error(line)
+      } catch {}
     await stop()
   }
 }
