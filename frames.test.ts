@@ -100,6 +100,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/departs': `<title>Top</title><iframe ${style} srcdoc="<input aria-label=Code oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><select aria-label=Size oninput='parent.document.body.append(this)' onchange='parent.document.title=String(1)'><option>S<option>M</select>"></iframe>`,
       // An editor of the page itself that gives its focus away, after a while.
       '/lends': `<title>Top</title><input id=filter aria-label=Filter value=keep><div contenteditable role=textbox aria-label=Note style="height:20px" onfocus="${url.search ? `setTimeout(()=>filter.select(),${url.search.slice(1)})` : 'queueMicrotask(()=>filter.select())'}">Same</div>`,
+      '/hands-off': `<title>Top</title><input id=filter aria-label=Filter value=keep><div contenteditable role=textbox aria-label=Note style="height:20px" onbeforeinput="filter.select()">Same</div>`,
       '/drops': `<title>Top</title><div contenteditable role=textbox aria-label=Lines onpaste="event.preventDefault()">A B</div><div contenteditable role=textbox aria-label=Spaces>Old</div><div contenteditable role=textbox aria-label=Tidy oninput="textContent=textContent.replace(/\\s+/g,' ')">Old</div><div contenteditable role=textbox aria-label=Redrawn oninput="const n=this.cloneNode();n.textContent='Kept';this.replaceWith(n)">Kept</div>`,
       '/cart': `<title>Top</title><iframe ${style} srcdoc="<title>cart</title><input aria-label=Amount value=1 oninput='value=String()' onchange='document.title=String(1)'><input aria-label=Post oninput='disabled=true' onchange='document.title=String(1)'><form id=other onchange='document.title=String(1)'></form><form><input aria-label=Step oninput='other.append(this)'></form><input type=number aria-label=Count value=5 onchange='document.title=String(1)'><input aria-label=Late value=5 onfocus='type=/number/.source'><input aria-label=Volume value=75 onfocus='type=/range/.source'><input type=email aria-label=Mail value=a@b.test><form><input aria-label=Trip oninput='loose.append(this)'></form><p id=loose onchange='document.title=String(1)'></p><input aria-label=Phone oninput='value=value.trim()' onchange='document.title=String(2)'>"></iframe>`,
       '/fine': '<button>Healthy</button>',
@@ -360,6 +361,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     }
   })
 
+  await t.test('nor when the editor gives focus away as it is typed in', async () => {
+    await open('/hands-off')
+    for (const text of ['Same', '', 'Two\nlines']) {
+      await assert.rejects(on('fill', 'textbox "Note"', { text }), /Outcome uncertain/)
+      await see(/textbox "Filter" "keep"/)
+    }
+  })
+
   await t.test('an editor that loses the text is not reported as filled', async () => {
     await open('/drops')
     for (const [name, text] of [
@@ -372,6 +381,8 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     await see(/textbox "Redrawn" "Kept"/)
     await on('fill', 'textbox "Spaces"', { text: 'Last' })
     await see(/textbox "Spaces" "Last"/)
+    await on('fill', 'textbox "Spaces"', { text: '' })
+    assert.doesNotMatch((await a.inspect()).tree!, /Last/)
   })
 
   await t.test('nor a neighbour or a field inside the editor', async () => {

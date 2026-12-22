@@ -1064,25 +1064,39 @@ const FOCUSED = `if(document.activeElement!==this)return false`
 const GUARD = `function(){
   ${FOCUSED}
   const guard={landed:false,stray:false}
+  let event
   const check=e=>{
-    if(e.target===this)guard.landed=true
-    else{
+    if(e.target===this){
+      guard.landed=true
+      event=e
+    }else{
       guard.stray=true
       e.preventDefault()
       e.stopImmediatePropagation()
     }
   }
+  // The page's own handler of that event can still give the focus away, and the
+  // browser would then type there.
+  const taken=e=>{
+    if(e.target===this||!event?.eventPhase)return
+    guard.stray=true
+    event.preventDefault()
+  }
   addEventListener('beforeinput',check,true)
-  guard.stop=()=>removeEventListener('beforeinput',check,true)
+  addEventListener('focusin',taken,true)
+  guard.stop=()=>{
+    removeEventListener('beforeinput',check,true)
+    removeEventListener('focusin',taken,true)
+  }
   setTimeout(guard.stop,10000)
   globalThis[Symbol.for('guard')]=guard
   return true
 }`
-// Whether the text reached the editor and nothing else. No text may send no event.
-const UNGUARD = `function(empty){
+// Whether the text reached the editor and nothing else.
+const UNGUARD = `function(){
   const guard=globalThis[Symbol.for('guard')]
   guard?.stop()
-  return !!guard&&(guard.landed||empty)&&!guard.stray
+  return !!guard?.landed&&!guard.stray
 }`
 async function enter(
   send: Send,
@@ -1110,8 +1124,9 @@ async function enter(
     ))
   if (pasted === null) throw Error('Fill failed')
   // Typed input goes to whatever has focus when it arrives. In a frame, or after
-  // a paste handler that may have moved focus, check and insert in one step.
-  if (!pasted && (framed || text.includes('\n'))) {
+  // a paste handler that may have moved focus, check and insert in one step. So
+  // too to clear an editor, as typing nothing sends no event to check.
+  if (!pasted && (framed || !text || text.includes('\n'))) {
     const done = await onNode<boolean>(
       send,
       backendNodeId,
@@ -1126,9 +1141,13 @@ async function enter(
     return own(caret.anchorNode)&&own(caret.focusNode)}
     if(!held())return false
     // execCommand skips beforeinput, which some editors rely on.
-    const event=new InputEvent('beforeinput',{inputType:'insertText',data:text,bubbles:true,cancelable:true,composed:true})
+    const event=new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,bubbles:true,cancelable:true,composed:true})
     if(!document.activeElement.dispatchEvent(event))return true
-    return held()&&document.execCommand('insertText',false,text)
+    if(!held())return false
+    if(text)return document.execCommand('insertText',false,text)
+    // False if there was nothing to delete. The text is read back either way.
+    document.execCommand('delete')
+    return true
   }`,
       [text],
     )
@@ -1139,7 +1158,7 @@ async function enter(
     try {
       await send('Input.insertText', { text })
     } finally {
-      landed = await onNode<boolean>(send, backendNodeId, UNGUARD, [!text])
+      landed = await onNode<boolean>(send, backendNodeId, UNGUARD)
     }
     if (!landed) throw Error('Fill failed')
   }
