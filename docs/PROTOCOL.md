@@ -93,6 +93,45 @@ On Linux the first saved password records its store in the session directory's `
 
 The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so tests never reach an OS store. A person can still read a saved password in Keychain Access or the keyring. Relay has no operation that returns one.
 
+### Grants and leases (built-in)
+
+Relay alone is its own provider (latch `docs/SEAM.md` C0 and C1). A person
+grants an agent on the browser host:
+
+```sh
+browser-relay grant --agent claude-code [--observe] [--days N] [--session NAME]
+browser-relay revoke --agent claude-code
+browser-relay grants
+```
+
+A grant covers every Identity (session) on the host, including sessions made
+later, such as the one Job Harness makes per application; `--session` limits
+it to one. It names the agent, its scopes (`act` and `observe`, or `observe` only
+with `--observe`) and an expiry, 90 days unless `--days` says 1 to 366. Granting
+the same agent the same scopes and sessions again extends it; anything
+different replaces it, and leases issued under the old grant stop counting. A
+revoke is written and synced before it is reported. Grants live in
+`~/.browser-relay/grants.json`, one per agent, with no secret in them. Only
+sessions named with lower-case letters, digits and `-` get leases, as SEAM's
+Identity names require.
+
+Each Identity has its own Ed25519 provider key, `provider.key` in the session
+directory (mode 0600, made at its first lease, never replaced). It signs
+session leases. `BROWSER_RELAY_AGENT` names the agent a client process speaks
+for, as granted; it is a name, not a credential.
+
+`lease.sock` in the session directory is the built-in lease channel, SEAM's
+Direct topology: JSON lines, one `lease_request` and one reply per connection,
+from the session directory's owner only (peer credentials). The request names
+the agent and carries the client's own session public key; the key never
+leaves the client. The reply is a `session_lease` envelope delegated to that
+key, for the scopes asked, lasting an hour at most and never past the grant.
+Every refusal about authority is `not_granted`: an unknown agent, a revoked or
+expired grant, or a scope or Identity the grant does not cover, so a caller
+learns nothing about which agents exist. A provider key that cannot be read is
+`unavailable`. The agent handshake that checks the lease on each agent-socket
+connection comes next (PLAN R4).
+
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A tab switch or close rotates the epoch, so inspect again for fresh indexes. If the service restarts, the MCP adapter reconnects on the next tool call; the call that was in flight still reports a disconnect and is never replayed. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the protocol number, the identity (the session name, which a duplex keeps on the agent host), the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. A viewer `key` carries `key`, `code`, CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) and `mac`, the viewer's platform. The driver swaps Ctrl and Meta when that differs from its own, and copy or cut returns `{ copied }`. An agent names a key such as `Enter` or `PageDown`. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. References survive fill, select, upload, text, key and scroll. Other actions invalidate them. Alternate drivers can expose a subset. Read their selector semantics before use.
 
 ## MCP Events
