@@ -121,8 +121,8 @@ for, as granted; it is a name, not a credential.
 Until the handshake enforces grants, a client sends that name, when it is a
 valid agent name, in the `x-browser-relay-agent` header when it opens
 `agent.sock`: everything built on `client()` (the MCP adapter, the SDK,
-`status`) and the Luau runner, run by `run_workflow` or by `browser-relay
-luau` locally, over `--direct` or over `--ssh`. The core records, in
+`status`, and `browser-relay luau` locally, over `--direct` or over
+`--ssh`, whose runner calls through that connection). The core records, in
 `~/.browser-relay/agents-seen.json` (mode 0600), which agents connected to
 which session and which connections named none: at connect, then hourly while
 connected, at most once an hour per agent and session. It keeps the newest 256
@@ -168,8 +168,27 @@ key, for the scopes asked, lasting an hour at most and never past the grant.
 Every refusal about authority is `not_granted`: an unknown agent, a revoked or
 expired grant, or a scope or Identity the grant does not cover, so a caller
 learns nothing about which agents exist. A provider key that cannot be read is
-`unavailable`. The agent handshake that checks the lease on each agent-socket
-connection comes next (PLAN R4).
+`unavailable`.
+
+The agent handshake checks a lease on each agent-socket connection (SEAM C1,
+`Handshake`). A host that runs it answers the WebSocket upgrade with an
+`x-browser-relay-seam` header naming its generation, then sends `hello`.
+The client, `client()` and so every caller above, asks `lease.sock` beside
+the agent socket for a lease for `BROWSER_RELAY_AGENT`, delegated to a session
+key it makes once per process and keeps in memory: `act` and `observe`
+first, `observe` alone if only that is granted. It reuses the lease for
+later connections until a minute before it expires, and drops one the host
+refuses. It answers `auth` with the lease and the key's proof over the
+transcript (`unix` binding) and waits for `welcome`. A host on another
+generation gets an `error` naming the client's (`supported`), and the client
+says to update Browser Relay on both machines. Without
+`BROWSER_RELAY_AGENT`, or without a grant, the client says which command
+fixes it. A host without the header predates grants and gets no handshake.
+`--ssh` forwards the remote `lease.sock` beside the local end of the agent
+socket, `duplex` forwards the browser host's into the agent host's session,
+and a `--direct` route for the agent role carries both over its one mTLS
+route (a lease request starts with `{`, an agent connection with its HTTP
+upgrade). The host side comes next (PLAN R4).
 
 Use the epoch on all calls except status. Inspect, screenshot and handoff do not consume an action ticket. A tab switch or close rotates the epoch, so inspect again for fresh indexes. If the service restarts, the MCP adapter reconnects on the next tool call; the call that was in flight still reports a disconnect and is never replayed. A viewer can claim and return control. A distinct `approval.sock` accepts status, one device approval while an inspected agent waits in handoff, and explicit release by the same controller. Only that endpoint or the controlling viewer can request the invitation. The endpoint receives no screenshots. An agent can wait by passing `wait: true` to handoff. Disconnect cancels the wait. Status includes the protocol number, the identity (the session name, which a duplex keeps on the agent host), the selected engine and a one-based slot, or null outside the standard session pool. The optional viewer operation `check_resume` asks the driver whether the approved read-only document is still eligible. Return `{ "canResume": true, "final": false }` only after checking eligibility and echo the boolean final flag. The viewer checks again with final set before requesting release. This operation itself never changes ownership. A viewer `key` carries `key`, `code`, CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8) and `mac`, the viewer's platform. The driver swaps Ctrl and Meta when that differs from its own, and copy or cut returns `{ copied }`. An agent names a key such as `Enter` or `PageDown`. The default driver accepts a unique CSS selector or an `@eN` reference from the latest inspection. References survive fill, select, upload, text, key and scroll. Other actions invalidate them. Alternate drivers can expose a subset. Read their selector semantics before use.
 
@@ -193,7 +212,7 @@ ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass the UUID in `pa
 
 `browser-relay luau --session NAME` reads UTF-8 Luau source from stdin and writes one JSON object with a string `result`. Return a string. Install the same version on both ends.
 
-The MCP adapter offers the same runner as `run_workflow` with a `source` argument when `browser-relay-luau` is installed. It returns only the string the script returns, so a workflow can read several trees and send the model one line. The runner's calls travel over the adapter's own connection through a private per-call socket, so the run keeps the adapter's claim, epoch and events. While a run is in progress the adapter answers only `get_status`; other browser tools are refused until the run returns. If a run's handoff wait times out, the page stays paused and the adapter keeps the agent slot. Inspect again after the person returns control. A run can consume the adapter's ticket. Inspect again before the next tool action. The Rust runner uses only the agent socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.
+The MCP adapter offers the same runner as `run_workflow` with a `source` argument when `browser-relay-luau` is installed. It returns only the string the script returns, so a workflow can read several trees and send the model one line. The runner's calls travel over the adapter's own connection through a private per-call socket, so the run keeps the adapter's claim, epoch and events. While a run is in progress the adapter answers only `get_status`; other browser tools are refused until the run returns. If a run's handoff wait times out, the page stays paused and the adapter keeps the agent slot. Inspect again after the person returns control. A run can consume the adapter's ticket. Inspect again before the next tool action. `browser-relay luau` runs the same way, through the command's own connection, so a standalone workflow holds its agent's lease like the adapter does. The Rust runner opens no other socket. A separate process holds one Luau VM per invocation. Building only `cargo build --release --locked -p browser-relay-core` omits code mode.
 
 | Call | Result |
 |---|---|

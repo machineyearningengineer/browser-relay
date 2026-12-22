@@ -12,10 +12,10 @@ import {
   readFileSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
-import { agentName, client, mcp } from './client.js'
+import { agentName, client, mcp, run } from './client.js'
 import { viewer } from './view.js'
 import { serve, executable } from './relay.js'
-import { checkName, checkNewSession } from './layout.js'
+import { checkName, checkNewSession, leaseSocket } from './layout.js'
 import { doctor, down, localHost, up } from './up.js'
 
 process.umask(0o077)
@@ -71,14 +71,6 @@ function stop() {
   })()
 }
 let stopping = false
-/**
- * The Luau runner's environment: empty, except the agent it speaks for, so a
- * standalone workflow is attributed like its adapter's calls.
- */
-function runnerEnv(): Record<string, string> {
-  const agent = agentName()
-  return agent ? { BROWSER_RELAY_AGENT: agent } : {}
-}
 async function main() {
   if (v.version && !cmd && process.argv.length === 3) {
     const pkg = new URL('../package.json', import.meta.url)
@@ -378,6 +370,7 @@ async function main() {
         host: (v.listen || v.direct)!,
         inbound: !!v.listen,
         path,
+        ...(role === 'agent' ? { lease: leaseSocket(path) } : {}),
       }),
     )
   }
@@ -436,27 +429,22 @@ async function main() {
     if (v['no-open']) console.log(ui.file)
     else await ui.open()
   }
-  if (cmd === 'luau' && network) {
-    const child = spawn(executable('browser-relay-luau'), [path], {
-      stdio: 'inherit',
-      env: runnerEnv(),
-    })
-    clean.push(() => {
-      if (child.exitCode === null) child.kill()
-    })
-    process.exitCode = await new Promise((resolve, reject) => {
-      child.once('error', reject)
-      child.once('exit', (code) => resolve(code ?? 1))
-    })
-    return stop()
-  }
+  // A workflow runs through this process's connection, which holds the
+  // agent's lease (handshake.ts): the runner never reaches the agent socket.
   if (cmd === 'luau' && !v.ssh) {
-    const program = executable('browser-relay-luau')
-    const env = runnerEnv()
-    if (process.execve) process.execve(program, [program, path], env)
-    const result = spawnSync(program, [path], { stdio: 'inherit', env })
-    process.exitCode = result.status ?? 1
-    return
+    const chunks: Buffer[] = []
+    let size = 0
+    for await (const chunk of process.stdin) {
+      chunks.push(chunk)
+      size += chunk.length
+      if (size > 65536) throw Error('Workflow exceeds 64 KiB')
+    }
+    const runner = executable('browser-relay-luau')
+    const c = await client(path)
+    clean.push(c.close)
+    const result = await run(c.call, runner, Buffer.concat(chunks).toString())
+    console.log(JSON.stringify({ result }))
+    return stop()
   }
   if (v.ssh) {
     const tmp = mkdtempSync(
@@ -509,7 +497,7 @@ async function main() {
         remoteDir +
         '" && cd "$HOME/' +
         remoteDir +
-        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock && pwd'
+        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock lease.sock && pwd'
       : ' && printf %s "$HOME/' + remoteDir + '"'
 
     const setup = spawnSync(
@@ -531,6 +519,17 @@ async function main() {
     const forward = reverse
       ? ['-R', remote + ':' + path]
       : ['-L', path + ':' + remote]
+    // An agent asks the browser host for its lease beside the agent socket
+    // (handshake.ts), so that socket travels with it.
+    if (role === 'agent') {
+      const [there, here] = [
+        join(setup.stdout, 'lease.sock'),
+        leaseSocket(path),
+      ]
+      forward.push(
+        ...(reverse ? ['-R', there + ':' + here] : ['-L', here + ':' + there]),
+      )
+    }
     const tunnel = spawn('ssh', [...opts, '-M', '-NT', ...forward, v.ssh], {
       stdio: ['ignore', 'ignore', 'inherit'],
     })
@@ -557,7 +556,7 @@ async function main() {
             v.ssh!,
             'cd "$HOME/' +
               remoteDir +
-              '" && rm -f agent.sock duplex && cd .. && rmdir ' +
+              '" && rm -f agent.sock lease.sock duplex && cd .. && rmdir ' +
               name,
           ],
           { timeout: 5000 },

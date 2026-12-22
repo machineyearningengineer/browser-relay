@@ -2,6 +2,7 @@ import { catalog, scope, content, invalid, limit } from './tools.js'
 import { eventChannel } from './events.js'
 import type { Action, Result } from './protocol.js'
 import { executable } from './relay.js'
+import { SEAM_HEADER, frames, handshake, type Welcome } from './handshake.js'
 import { WebSocket, WebSocketServer } from 'ws'
 import { createInterface } from 'node:readline'
 import { setTimeout } from 'node:timers/promises'
@@ -32,17 +33,31 @@ export async function client(
 ) {
   signal?.throwIfAborted()
   // The agent this process speaks for, as granted on the browser host.
-  const ws = socket(path, agentName())
+  const agent = agentName()
+  const ws = socket(path, agent)
   const abort = () => ws.terminate()
   signal?.addEventListener('abort', abort, { once: true })
   ws.once('close', () => signal?.removeEventListener('abort', abort))
-  await once(ws, 'open')
+  // A host that runs the handshake says so before it opens.
+  let seam = false
+  ws.once('upgrade', (res) => (seam = !!res.headers[SEAM_HEADER]))
+  // Collected from the start: hello may arrive with the upgrade response.
+  const read = frames(ws)
+  let welcome: Welcome | undefined
+  try {
+    await once(ws, 'open')
+    if (seam) welcome = await handshake(ws, read, path, agent)
+  } catch (e) {
+    // A refusal already closing sends its error frame first.
+    if (ws.readyState !== WebSocket.CLOSING) ws.terminate()
+    throw e
+  }
   let id = 0
   const calls = new Map<
     number,
     { resolve: (r: Result) => void; reject: (e: Error) => void }
   >()
-  ws.on('message', (raw) => {
+  const receive = (raw: Buffer) => {
     const msg = JSON.parse(raw.toString())
     if (msg.transition) return events?.transition(msg.transition)
     if (msg.result?.history) events?.seed(msg.result.history)
@@ -51,7 +66,9 @@ export async function client(
     calls.delete(msg.id)
     if (msg.error) call.reject(Error(msg.error))
     else call.resolve(msg.result)
-  })
+  }
+  ws.on('message', receive)
+  for (const raw of read.stop()) receive(raw)
   ws.on('error', () => ws.terminate())
   ws.on('close', () => {
     events?.close()
@@ -60,6 +77,8 @@ export async function client(
     calls.clear()
   })
   return {
+    /** The host's welcome; absent from a host that predates grants. */
+    welcome,
     open: () => ws.readyState === WebSocket.OPEN,
     close: () => ws.close(),
     call: (args: Action) =>

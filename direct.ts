@@ -10,7 +10,7 @@ import { once } from 'node:events'
 
 import type { Socket, Server, ListenOptions } from 'node:net'
 import { TLSSocket } from 'node:tls'
-import { validName } from './layout.js'
+import { leaseSocket, validName } from './layout.js'
 interface Route {
   dir: string
   host: string
@@ -206,6 +206,19 @@ function attach(path: string, s: Socket, respond: boolean) {
     bridge(s, local)
   })
 }
+// An agent route also carries the lease socket beside the agent socket
+// (handshake.ts): a lease request starts with `{`, an agent connection with
+// its HTTP upgrade.
+function attachAgent(path: string, s: Socket, respond: boolean) {
+  if (respond) s.write(established)
+  s.setTimeout(10000, () => s.destroy())
+  s.once('data', (chunk: Buffer) => {
+    s.pause()
+    s.unshift(chunk)
+    attach(chunk[0] === 0x7b ? leaseSocket(path) : path, s, false)
+  })
+  s.resume()
+}
 export async function share({
   dir,
   host,
@@ -216,9 +229,10 @@ export async function share({
   outbound = false,
 }: Route & { outbound?: boolean }) {
   const cfg = settings(dir, host, port, session, role)
+  const reach = role === 'agent' ? attachAgent : attach
   if (!outbound)
     return listen(
-      listener(cfg, (s) => attach(path, s, true)),
+      listener(cfg, (s) => reach(path, s, true)),
       { host, port },
     )
   // Keep one idle authenticated request. A new viewer always gets a new
@@ -246,7 +260,7 @@ export async function share({
           active.delete(s)
           offer()
         })
-        attach(path, s, false)
+        reach(path, s, false)
         offer()
       },
       () => {
@@ -275,11 +289,28 @@ export async function direct({
   session,
   role,
   path,
+  lease,
   inbound = false,
-}: Route & { inbound?: boolean }) {
+}: Route & { inbound?: boolean; lease?: string }) {
   const cfg = settings(dir, host, port, session, role)
+  if (lease && role !== 'agent')
+    throw Error('Only an agent route has a lease socket')
+  // An agent's lease socket rides the same route (attachAgent).
+  const paths = lease ? [path, lease] : [path]
+  const each = async (server: () => Server) => {
+    const ends: (() => void)[] = []
+    try {
+      for (const p of paths) ends.push(await listen(server(), p))
+    } catch (e) {
+      for (const end of ends) end()
+      throw e
+    }
+    return () => {
+      for (const end of ends) end()
+    }
+  }
   if (!inbound)
-    return listen(
+    return each(() =>
       localServer({ pauseOnConnect: true }, (local) => {
         local.on('error', () => local.destroy())
         const req = dial(
@@ -292,7 +323,6 @@ export async function direct({
         )
         local.once('close', () => req.destroy())
       }),
-      path,
     )
   cfg.route = 'reverse.' + cfg.route
   const devices = new Set<import('node:net').Socket>(),
@@ -315,9 +345,8 @@ export async function direct({
     { host, port },
   )
   try {
-    const end = await listen(
+    const end = await each(() =>
       localServer({ pauseOnConnect: true }, (s) => wait(devices, s, 12000)),
-      path,
     )
     return () => {
       end()

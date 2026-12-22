@@ -1,18 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
-import { createPrivateKey, createPublicKey } from 'node:crypto'
+import { execFile, spawn, spawnSync } from 'node:child_process'
+import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { connect } from 'node:net'
+import { connect, createServer as createNetServer } from 'node:net'
+import { createServer } from 'node:http'
+import { WebSocketServer } from 'ws'
 import { once } from 'node:events'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -20,7 +24,9 @@ import { Duplex } from 'node:stream'
 import { executable } from './relay.js'
 import { grantStore, notices } from './grants.js'
 import { client, socket } from './client.js'
-import { checkNewSession } from './layout.js'
+import { checkNewSession, leaseSocket } from './layout.js'
+import { SEAM_HEADER } from './handshake.js'
+import { direct, identity as createIdentity, share } from './direct.js'
 import {
   LeaseRefused,
   leaseFromSocket,
@@ -445,4 +451,279 @@ test('an agent with both kinds of gap gets one command that closes both', () => 
   assert.equal(lines.length, 2)
   for (const line of lines)
     assert.ok(line.includes('run browser-relay grant --agent jh;'), line)
+})
+
+// A host that runs SEAM's agent handshake, checked with the shared decoder
+// alone: it trusts the provider key of `session` and answers each operation with what it knows
+// of the connection. `seen` collects the frames clients send it.
+async function seamHost(
+  t: import('node:test').TestContext,
+  path: string,
+  session: string,
+  { generation = seam.GENERATION as string, refuse = '' } = {},
+) {
+  const http = createServer().listen(path)
+  const wss = new WebSocketServer({ server: http })
+  wss.on('headers', (headers) => headers.push(SEAM_HEADER + ': ' + generation))
+  const seen: any[] = []
+  wss.on('connection', (ws) => {
+    const nonce = randomBytes(32)
+    const hello = {
+      type: 'hello',
+      generation,
+      tool: { name: 'browser-relay', version: '0.0.0' },
+      capabilities: ['seam.core'],
+      nonce: seam.b64urlEncode(nonce),
+      binding: 'unix',
+    }
+    ws.send(JSON.stringify(hello))
+    let bound: { scope: string; agent: string } | undefined
+    ws.on('message', (raw: Buffer) => {
+      if (bound) {
+        const { id, op } = JSON.parse(raw.toString())
+        return ws.send(
+          JSON.stringify(
+            op === 'status' || bound.scope === 'act'
+              ? { id, result: { protocol: 1, op, ...bound } }
+              : { id, error: 'This agent may only observe' },
+          ),
+        )
+      }
+      const auth = seam.decodeBytes('Handshake', raw) as any
+      seen.push(auth)
+      if (auth.type !== 'auth') return ws.close()
+      try {
+        if (refuse) throw new seam.SeamError(refuse as never)
+        const lease = seam.verifyAuth(
+          {
+            providerKeys: [providerKey(session)],
+            nonce,
+            binding: 'unix',
+            bindingValue: Buffer.alloc(0),
+            helloCapabilities: hello.capabilities as never,
+            nowMs: Date.now(),
+          },
+          auth,
+        ) as any
+        const capabilities = seam.negotiate(
+          generation,
+          hello.capabilities as never,
+          auth.generation,
+          auth.capabilities,
+        )
+        bound = { scope: auth.scope, agent: lease.agent }
+        ws.send(
+          JSON.stringify({
+            type: 'welcome',
+            connection_id: 'c' + seen.length,
+            agent: lease.agent,
+            lease_id: lease.lease_id,
+            scope: auth.scope,
+            capabilities,
+            epoch: 1,
+          }),
+        )
+      } catch (e) {
+        ws.send(
+          JSON.stringify({
+            type: 'error',
+            tag: (e as { tag?: string }).tag ?? 'schema.invalid',
+            ...(refuse ? { message: 'Refused by the test host' } : {}),
+          }),
+        )
+        ws.close()
+      }
+    })
+  })
+  t.after(() => {
+    wss.close()
+    http.close()
+  })
+  await once(http, 'listening')
+  return seen
+}
+function asAgent(t: import('node:test').TestContext) {
+  const before = process.env.BROWSER_RELAY_AGENT
+  t.after(() => {
+    if (before === undefined) delete process.env.BROWSER_RELAY_AGENT
+    else process.env.BROWSER_RELAY_AGENT = before
+  })
+  return (name?: string) => {
+    if (name === undefined) delete process.env.BROWSER_RELAY_AGENT
+    else process.env.BROWSER_RELAY_AGENT = name
+  }
+}
+
+test('a client proves the lease from beside the agent socket to a host that asks', async (t) => {
+  const { base, dir } = await core(t)
+  const store = grantStore(base)
+  store.grant('claude-code', ['act', 'observe'], { days: 1 })
+  store.grant('watcher', ['observe'], { days: 1 })
+  const as = asAgent(t)
+  // The host shares the session's lease socket (layout.ts leaseSocket).
+  const path = join(dir, 'seam.sock')
+  const seen = await seamHost(t, path, dir)
+
+  as('claude-code')
+  const c = await client(path)
+  assert.equal(c.welcome?.scope, 'act')
+  assert.equal(c.welcome?.agent, 'claude-code')
+  assert.equal(((await c.call({ op: 'click' } as never)) as any).scope, 'act')
+  c.close()
+  // A second connection in the process proves the same lease afresh.
+  const again = await client(path)
+  again.close()
+  assert.deepEqual(seen[1].lease, seen[0].lease)
+  assert.notEqual(seen[1].proof, seen[0].proof)
+
+  // A grant to observe gives an observing connection.
+  as('watcher')
+  const w = await client(path)
+  assert.equal(w.welcome?.scope, 'observe')
+  assert.equal(((await w.call({ op: 'status' })) as any).scope, 'observe')
+  await assert.rejects(w.call({ op: 'click' } as never), /only observe/)
+  w.close()
+
+  as('stranger')
+  await assert.rejects(
+    client(path),
+    /stranger has no grant for this browser\. On the browser host, run: browser-relay grant --agent stranger$/,
+  )
+  as(undefined)
+  await assert.rejects(client(path), /^Error: Set BROWSER_RELAY_AGENT/)
+
+  // A host that predates grants gets no handshake.
+  as('claude-code')
+  const old = await client(join(dir, 'agent.sock'))
+  assert.equal(old.welcome, undefined)
+  assert.equal((await old.call({ op: 'status' })).protocol, 1)
+  old.close()
+})
+
+test('a client on another generation, or refused, says what to do and asks again', async (t) => {
+  const { base, dir } = await core(t)
+  grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })
+  asAgent(t)('claude-code')
+  const newer = join(dir, 'v2.sock')
+  const heard = await seamHost(t, newer, dir, {
+    generation: 'seam/v2',
+  })
+  await assert.rejects(
+    client(newer),
+    /speaks seam\/v2 and this machine seam\/v1\. Update Browser Relay on both machines/,
+  )
+  for (let i = 0; i < 100 && !heard.length; i++) await sleep(10)
+  assert.deepEqual(heard[0], {
+    type: 'error',
+    tag: 'meaning.version_mismatch',
+    message: heard[0].message,
+    supported: ['seam/v1'],
+  })
+
+  const refusing = join(dir, 'no.sock')
+  const seen = await seamHost(t, refusing, dir, {
+    refuse: 'auth.expired',
+  })
+  await assert.rejects(client(refusing), /Refused by the test host/)
+  await assert.rejects(client(refusing), /Refused by the test host/)
+  // A refused lease is not offered again.
+  assert.notDeepEqual(seen[1].lease, seen[0].lease)
+})
+
+test('an agent reaches its lease over SSH and over a direct route', async (t) => {
+  const { base, dir } = await core(t)
+  grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })
+  asAgent(t)('claude-code')
+  const root = dirname(base)
+  // A session on the remote host whose agent socket runs the handshake,
+  // beside that host's lease socket.
+  const remote = join(base, 'far')
+  mkdirSync(remote, { mode: 0o700 })
+  symlinkSync(join(dir, 'lease.sock'), join(remote, 'lease.sock'))
+  const seen = await seamHost(t, join(remote, 'agent.sock'), dir)
+
+  const local = mkdtempSync('/tmp/br-near-')
+  t.after(() => rmSync(local, { recursive: true, force: true }))
+  const bin = join(local, 'bin')
+  mkdirSync(bin)
+  // Stands in for ssh: runs commands with HOME at the remote root, and
+  // serves each -L forward.
+  writeFileSync(
+    join(bin, 'ssh'),
+    `#!${process.execPath}
+import { spawnSync } from 'node:child_process'
+import { connect, createServer } from 'node:net'
+import { writeFileSync } from 'node:fs'
+const args = process.argv.slice(2), rest = [], forwards = []
+let control
+for (let i = 0; i < args.length; i++) {
+  if (['-o', '-i'].includes(args[i])) i++
+  else if (args[i] === '-S') control = args[++i]
+  else if (args[i] === '-L') forwards.push(args[++i].split(':'))
+  else if (!args[i].startsWith('-')) rest.push(args[i])
+}
+if (forwards.length) {
+  let left = forwards.length
+  for (const [listen, to] of forwards)
+    createServer((s) => s.pipe(connect(to)).pipe(s)).listen(listen, () => --left || writeFileSync(control, ''))
+  process.on('SIGTERM', () => process.exit())
+} else {
+  const r = spawnSync('sh', ['-c', rest[1]], { env: { ...process.env, HOME: ${JSON.stringify(root)} }, stdio: 'inherit' })
+  process.exit(r.status ?? 1)
+}
+`,
+  )
+  chmodSync(join(bin, 'ssh'), 0o755)
+  // Not spawnSync: the host above answers from this process.
+  const stdout = await new Promise<string>((resolve, reject) =>
+    execFile(
+      process.execPath,
+      ['cli.js', 'status', '--session', 'far', '--ssh', 'desk'],
+      {
+        timeout: 20000,
+        env: {
+          ...process.env,
+          HOME: local,
+          PATH: bin + ':' + process.env.PATH,
+        },
+      },
+      (error, out, err) =>
+        error ? reject(Error(err || error.message)) : resolve(out),
+    ),
+  )
+  assert.equal(JSON.parse(stdout).agent, 'claude-code')
+  assert.equal(seen.length, 1)
+
+  // A direct route for the agent role carries the lease socket too.
+  const ids = mkdtempSync('/tmp/br-ids-')
+  t.after(() => rmSync(ids, { recursive: true, force: true }))
+  const [server, device] = ['server', 'device'].map((n) => {
+    createIdentity(join(ids, n), '127.0.0.1')
+    return join(ids, n)
+  })
+  copyFileSync(join(device, 'cert.pem'), join(server, 'peer.pem'))
+  copyFileSync(join(server, 'cert.pem'), join(device, 'peer.pem'))
+  const probe = createNetServer().listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const port = (probe.address() as import('node:net').AddressInfo).port
+  await new Promise((r) => probe.close(r))
+  const route = { host: '127.0.0.1', port, role: 'agent', session: 'far' }
+  const stopShare = await share({
+    ...route,
+    dir: server,
+    path: join(remote, 'agent.sock'),
+  })
+  t.after(stopShare)
+  const near = join(local, 'peer.sock')
+  const stopDirect = await direct({
+    ...route,
+    dir: device,
+    path: near,
+    lease: leaseSocket(near),
+  })
+  t.after(stopDirect)
+  const c = await client(near)
+  assert.equal(c.welcome?.agent, 'claude-code')
+  c.close()
+  assert.equal(seen.length, 2)
 })

@@ -164,3 +164,10 @@ export function browsers(env: NodeJS.ProcessEnv = process.env) {
       ].find(existsSync),
   }
 }
+
+/**
+ * The lease socket for an agent socket: beside it, where the core binds it
+ * and where SSH and direct routes forward it (handshake.ts).
+ */
+export const leaseSocket = (agentSocket: string) =>
+  join(dirname(agentSocket), 'lease.sock')
