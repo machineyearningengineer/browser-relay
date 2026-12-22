@@ -976,24 +976,28 @@ async function password(
     // Only a field of the same form, the one it was checked in. Without a form
     // nothing says which fields belong together.
     const form=globalThis[Symbol.for('form')]
-    // A field marked for anything else, such as a one-time code, confirms nothing.
-    const plain=f=>{
-      const [last='',...rest]=(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).filter(t=>t&&t!=='webauthn').reverse()
-      return ['','on','off','new-password'].includes(last)&&rest.every(t=>t.startsWith('section-'))
+    // What a field is marked for, and the group it is marked as part of.
+    const marked=f=>{
+      const [use='',...group]=(f.getAttribute('autocomplete')||'').toLowerCase().split(/\\s+/).filter(t=>t&&t!=='webauthn').reverse()
+      return{use,group:group.join(),odd:group.some(t=>!t.startsWith('section-'))}
     }
-    // The very next one, or none: any other would be a guess.
-    const next=()=>confirm&&form?[...this.getRootNode().querySelectorAll('input')].find(f=>f.type==='password'&&f.form===form&&this.compareDocumentPosition(f)&4):undefined
-    const fits=f=>usable(f)&&(f===this?!f.form||f.form===form:this.form===form&&holds(this)&&f===next()&&plain(f))
+    const pairs=f=>{
+      const a=marked(this),b=marked(f)
+      return ['','on','off','new-password'].includes(b.use)&&!b.odd&&(!a.use||!b.use||a.group===b.group)
+    }
+    // The very next one, or none: any other would be a guess. Fields in a
+    // component are filled one by one.
+    const next=()=>confirm&&form?[...document.querySelectorAll('input')].find(f=>f.type==='password'&&f.form===form&&this.compareDocumentPosition(f)&4):undefined
+    const fits=f=>usable(f)&&(f===this?!f.form||f.form===form:this.form===form&&holds(this)&&f===next()&&pairs(f))
     const ready=f=>fits(f)&&(f===this||!f.value)
     const holds=f=>fits(f)&&f.value===value
     const done=[]
-    // Found once the first is filled, as the page may enable it in answer.
-    for(const find of [()=>this,next]){
-      const f=find()
-      if(!f)break
+    // One that the page opens up only in answer to the first may be another step.
+    const second=next()
+    for(const f of second&&usable(second)&&!second.value?[this,second]:[this]){
       // Focus may run the page's handlers, so before it and before the write.
       if(ready(f))f.focus()
-      if(!ready(f))break
+      if(!ready(f)||f.getRootNode().activeElement!==f)break
       set.call(f,value)
       f.dispatchEvent(new Event('input',{bubbles:true}))
       if(holds(f))f.dispatchEvent(new Event('change',{bubbles:true}))
