@@ -80,7 +80,7 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 3000
   await a.act(await a.inspect(), 'goto', { url })
   const click = async (name: string) => {
     const s = await a.inspect()
-    const selector = s.tree!.match(new RegExp(`(@e\\d+) button "${name}"`))![1]
+    const selector = s.tree!.match(new RegExp(`(@e\\d+) (?:button|textbox) "${name}"`))![1]
     return a.act(s, 'click', { selector })
   }
   const title = async () => (await a.inspect()).tree!.match(/RootWebArea "([^"]*)"/)![1]
