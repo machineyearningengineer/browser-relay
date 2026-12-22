@@ -23,8 +23,12 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use uuid::Uuid;
+// Wired into admission and the provider channel by the next lane G change.
+#[cfg_attr(not(test), allow(dead_code))]
+mod policy;
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
+mod oplog;
 #[cfg(not(fuzzing))]
 mod secret;
 type Id = u64;
@@ -127,7 +131,12 @@ struct Session {
     frame: Option<(V, Message)>,
     number: u64,
     pipe: Sender<V>,
+    // The latest operation's receipt, as status reports it.
     last: V,
+    log: oplog::Log,
+    // The driver asks before an agent action's first input (`dispatch`), so
+    // `dispatching` is recorded at that moment, not when the action is sent.
+    dispatch: bool,
     ops: Vec<String>,
     engine: String,
     supported_keys: Option<Vec<String>>,
@@ -146,13 +155,22 @@ fn text(msg: V) -> Message {
 }
 impl Session {
     fn new(dir: PathBuf, pipe: Sender<V>, ops: Vec<String>) -> Result<Self> {
-        let record = dir.join("last.json");
-        let last = if record.exists() {
-            serde_json::from_slice(&fs::read(record)?)?
-        } else {
-            V::Null
-        };
-        let control = if dir.join("paused").exists() || last["state"] == "pending" {
+        // An action cut off in `dispatching` is now `unknown`, and the agent
+        // stays out until a person has looked: the marker keeps that across
+        // another restart.
+        let marker = dir.join("paused");
+        let (log, _) = oplog::Log::open(&dir, || {
+            // Durable before the outcome is written, so a crash in between
+            // still finds the operation cut off, or the marker.
+            fs::File::create(&marker)?.sync_all()?;
+            fs::File::open(&dir)?.sync_all()?;
+            Ok(())
+        })?;
+        let last = log.last().map_or(V::Null, |v| {
+            json!({"ticket":v["ticket"],"state":oplog::legacy(v["state"].as_str().unwrap_or("")),
+                "operation_id":v["operation_id"]})
+        });
+        let control = if dir.join("paused").exists() {
             Control::Paused
         } else {
             Control::Agent
@@ -171,6 +189,8 @@ impl Session {
             number: 0,
             pipe,
             last,
+            log,
+            dispatch: false,
             ops,
             engine: "custom".into(),
             supported_keys: None,
@@ -200,7 +220,15 @@ impl Session {
         // The session name is the browser identity a remote agent sees through duplex.
         // Bump protocol only for a change older peers cannot read.
         let identity = self.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.last,"operations":self.ops})
+        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops})
+    }
+    /// The receipt as clients read it: an action not yet dispatched is pending.
+    fn reported(&self) -> V {
+        let mut last = self.last.clone();
+        if last["state"] == "admitted" {
+            last["state"] = json!("pending");
+        }
+        last
     }
     fn send(&mut self, id: Id, msg: Message) {
         if let Some(peer) = self.peers.get_mut(&id)
@@ -315,14 +343,27 @@ impl Session {
     fn reject(&mut self, id: Id, key: &V, error: &str) {
         self.send(id, text(json!({"id":key,"error":error})))
     }
+    /// Records the agent's operation in the log before the change takes
+    /// effect. `admitted` starts an operation; `pending` is `dispatching`, on
+    /// disk before any input reaches the page, and starts one too for a
+    /// driver that does not ask first.
     fn record(&mut self, state: &str) -> Result<()> {
         // No page contents, selectors, text, credentials or screenshots on disk.
-        let file = self.dir.join("last.tmp");
-        self.last = json!({"ticket":self.last["ticket"],"state":state});
-        let mut f = fs::File::create(&file)?;
-        std::io::Write::write_all(&mut f, self.last.to_string().as_bytes())?;
-        f.sync_all()?;
-        fs::rename(file, self.dir.join("last.json"))?;
+        let ticket = self.last["ticket"].clone();
+        let admitted = self.last["state"] == "admitted";
+        let new = state == "admitted" || (state == "pending" && !admitted);
+        let operation = match self.last["operation_id"].as_str() {
+            Some(id) if !new => id.to_owned(),
+            _ => fresh(),
+        };
+        let states: &[&str] = match state {
+            "pending" if new => &["admitted", "dispatching"],
+            "pending" => &["dispatching"],
+            "completed" => &["done"],
+            other => &[other],
+        };
+        self.log.record(&operation, &ticket, states)?;
+        self.last = json!({"ticket":ticket,"state":state,"operation_id":operation});
         Ok(())
     }
     fn request(&mut self, id: Id, a: V) -> Result<()> {
@@ -483,7 +524,7 @@ impl Session {
                     return Ok(());
                 }
                 self.last = json!({"ticket":a["ticket"]});
-                self.record("pending")?;
+                self.record(if self.dispatch { "admitted" } else { "pending" })?;
             }
         }
         self.pending = Some(Pending {
@@ -496,7 +537,11 @@ impl Session {
         if !human {
             self.notify()
         }
-        self.pipe.try_send(json!({"action":a,"human":human}))?;
+        let mut message = json!({"action":a,"human":human});
+        if !human && self.last["state"] == "admitted" {
+            message["operation"] = self.last["operation_id"].clone();
+        }
+        self.pipe.try_send(message)?;
         Ok(())
     }
     fn driver_event(&mut self, v: V) -> Result<()> {
@@ -514,24 +559,52 @@ impl Session {
             }
         } else if v["changed"] == true {
             self.rotate()?
+        } else if let Some(op) = v.get("dispatch") {
+            // Any `dispatch` line is a request, never an action's reply.
+            // Moving to `dispatching` needs the freshness admission had: the
+            // agent still in control under the action's epoch (SEAM, P6).
+            let ok = self
+                .pending
+                .as_ref()
+                .is_some_and(|p| !p.human && p.epoch == self.epoch)
+                && self.control == Control::Agent
+                && self.last["state"] == "admitted"
+                && op.is_string()
+                && self.last["operation_id"] == *op;
+            if ok {
+                self.record("pending")?;
+            }
+            self.pipe.try_send(json!({"dispatch":op,"ok":ok}))?;
         } else {
             let pending = self.pending.take().context("Unexpected driver event")?;
             let id = pending.peer;
             let human = pending.human;
-            let failed = v.get("error").is_some();
+            let mut failed = v.get("error").is_some();
             // The driver refuses only before any input reaches the page.
-            let refused = v["refused"]
+            let mut refused = v["refused"]
                 .as_str()
                 .filter(|_| self.epoch == pending.epoch);
-            if self.last["state"] == "pending"
+            let state = self.last["state"].as_str().unwrap_or("");
+            if matches!(state, "admitted" | "pending")
                 && !human
                 && !matches!(pending.op.as_str(), "inspect" | "screenshot")
             {
-                self.record(match (failed, refused) {
-                    (_, Some(_)) => "refused",
-                    (true, None) => "unknown",
-                    (false, None) => "completed",
-                })?;
+                // Refused only before `dispatching`; after it, only done or
+                // unknown (SEAM Action lifecycle). A driver that finishes
+                // without asking to dispatch broke protocol: unknown.
+                let outcome = match (state, failed, refused) {
+                    ("admitted", true, _) => "refused",
+                    ("admitted", false, _) => "unknown",
+                    (_, false, None) => "completed",
+                    _ => "unknown",
+                };
+                self.record(outcome)?;
+                // The caller hears what the log says: a refusal only if
+                // nothing was dispatched, and never success for `unknown`.
+                if outcome != "refused" {
+                    refused = None;
+                }
+                failed |= outcome == "unknown";
             }
             if let Some(reason) = refused {
                 self.observed = false;
@@ -541,7 +614,17 @@ impl Session {
                 self.reject(id, &pending.request, &reason)
             } else if failed || self.epoch != pending.epoch {
                 self.observed = false;
-                self.reject(id,&pending.request,"Outcome uncertain or page changed. Inspect before continuing. Never retry a submission.")
+                // A driver may say why it stopped after dispatching, such as
+                // an element found covered once scrolled to.
+                let why = v["reason"]
+                    .as_str()
+                    .or(v["refused"].as_str())
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                let reason = format!(
+                    "Outcome uncertain or page changed{why}. Inspect before continuing. Never retry a submission."
+                );
+                self.reject(id, &pending.request, &reason)
             } else {
                 if !human {
                     if pending.op == "inspect" {
@@ -706,6 +789,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     });
     let mut state = Session::new(dir, tx, ops)?;
     state.supported_keys = serde_json::from_value(hello["keys"].clone())?;
+    state.dispatch = hello["dispatch"] == true;
     state.engine = hello["engine"].as_str().unwrap_or("custom").into();
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
     let (events, mut queue) = mpsc::channel(128);
@@ -784,6 +868,10 @@ mod tests {
         assert_ne!(first.0, second.0);
         assert!(reserve(&dir).is_err());
         let slot = first.0;
+        // Unlock before closing: a process another test forks in the meantime
+        // shares the open file until it execs, and closing alone would leave
+        // the lock held through it (#57).
+        first.1.unlock()?;
         drop(first);
         assert_eq!(reserve(&dir)?.0, slot);
         fs::write(dir.join("max-sessions"), "0")?;
@@ -933,11 +1021,129 @@ mod tests {
         assert!(s.pending.as_ref().is_some_and(|p| p.human));
         s.event(Event::Gone(2))?;
         s.driver_event(json!({"result":{}}))?;
-        let held = json!({"ticket":"unique","state":"pending"});
-        assert_eq!(s.last, held);
-        let disk: V = serde_json::from_slice(&fs::read(dir.join("last.json"))?)?;
-        assert_eq!(disk, held);
+        // The restart already made it unknown; the viewer's reply leaves it so.
+        let held = json!({"ticket":"unique","state":"unknown"});
+        assert_eq!(
+            (&s.last["ticket"], &s.last["state"]),
+            (&held["ticket"], &held["state"])
+        );
+        let disk = oplog::receipt(&dir)?;
+        assert_eq!(
+            (&disk["ticket"], &disk["state"]),
+            (&held["ticket"], &held["state"])
+        );
+        assert_eq!(disk["operation_id"], s.last["operation_id"]);
         assert!(!s.observed);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn dispatching_is_recorded_when_the_driver_asks_and_only_while_fresh() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        let (tx, mut driver) = mpsc::channel(64);
+        let mut s = Session::new(dir.clone(), tx, vec!["inspect".into(), "click".into()])?;
+        s.dispatch = true;
+        let (send, mut screen) = mpsc::channel(64);
+        // What the agent was told about its click (request 2).
+        let mut told = || {
+            let mut last = V::Null;
+            while let Ok(m) = screen.try_recv() {
+                if let Message::Text(t) = m {
+                    let v: V = serde_json::from_str(&t).unwrap();
+                    if v["id"] == 2 {
+                        last = v
+                    }
+                }
+            }
+            last
+        };
+        let peer = |role| Peer {
+            role,
+            tx: send.clone(),
+            sent: 0,
+            waiting: false,
+            watch: false,
+        };
+        s.event(Event::Join(1, peer(Role::Agent)))?;
+        s.event(Event::Join(2, peer(Role::Viewer)))?;
+        let states = |dir: &Path| -> Result<Vec<String>> {
+            Ok(fs::read_to_string(dir.join(oplog::FILE))?
+                .lines()
+                .map(|l| {
+                    serde_json::from_str::<V>(l).unwrap()["state"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect())
+        };
+        let inspect = |s: &mut Session| -> Result<()> {
+            let epoch = s.epoch.clone();
+            s.request(1, json!({"id":1,"op":"inspect","epoch":epoch}))?;
+            s.driver_event(json!({"result":{}}))
+        };
+        let click = |s: &mut Session| -> Result<V> {
+            let (epoch, ticket) = (s.epoch.clone(), s.last["next"].clone());
+            s.request(
+                1,
+                json!({"id":2,"op":"click","epoch":epoch,"ticket":ticket}),
+            )?;
+            Ok(s.last["operation_id"].clone())
+        };
+        let drain = |driver: &mut tokio::sync::mpsc::Receiver<V>| {
+            let mut out = vec![];
+            while let Ok(v) = driver.try_recv() {
+                out.push(v)
+            }
+            out
+        };
+        // Asked while fresh: dispatching, then done.
+        inspect(&mut s)?;
+        let op = click(&mut s)?;
+        assert!(drain(&mut driver).iter().any(|v| v["operation"] == op));
+        assert_eq!(
+            s.status()["last"]["state"],
+            "pending",
+            "clients still see pending"
+        );
+        s.driver_event(json!({"dispatch":op}))?;
+        assert!(drain(&mut driver).contains(&json!({"dispatch":op,"ok":true})));
+        s.driver_event(json!({"result":{}}))?;
+        assert_eq!(states(&dir)?, ["admitted", "dispatching", "done"]);
+        assert!(told().get("result").is_some());
+        // A takeover first: dispatching is refused, and so is the action.
+        let op = click(&mut s)?;
+        let epoch = s.epoch.clone();
+        s.request(2, json!({"id":3,"op":"take","epoch":epoch}))?;
+        s.driver_event(json!({"dispatch":op}))?;
+        assert!(drain(&mut driver).contains(&json!({"dispatch":op,"ok":false})));
+        s.driver_event(json!({"error":true,"refused":"Control changed"}))?;
+        assert_eq!(states(&dir)?[3..], ["admitted", "refused"]);
+        // Under a new epoch the agent hears the page may have changed.
+        assert!(told()["error"].as_str().unwrap().contains("page changed"));
+        let epoch = s.epoch.clone();
+        s.request(2, json!({"id":4,"op":"release","epoch":epoch}))?;
+        // A refusal after dispatching is not a refusal: unknown.
+        inspect(&mut s)?;
+        let op = click(&mut s)?;
+        s.driver_event(json!({"dispatch":op}))?;
+        s.driver_event(json!({"error":true,"refused":"Late"}))?;
+        assert_eq!(states(&dir)?[5..], ["admitted", "dispatching", "unknown"]);
+        // The agent hears what the log says: uncertain, not refused, and why.
+        let error = told()["error"].as_str().unwrap().to_owned();
+        assert!(error.starts_with("Outcome uncertain or page changed (Late)"));
+        // Finishing without asking broke protocol: unknown.
+        inspect(&mut s)?;
+        click(&mut s)?;
+        s.driver_event(json!({"result":{}}))?;
+        assert_eq!(states(&dir)?[8..], ["admitted", "unknown"]);
+        assert!(
+            told()["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Outcome uncertain")
+        );
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -949,11 +1155,29 @@ mod tests {
         let mut s = Session::new(dir.clone(), tx.clone(), vec![])?;
         s.last = json!({"ticket":"unique","text":"sensitive"});
         s.record("pending")?;
+        let restarted = Session::new(dir.clone(), tx.clone(), vec![])?;
+        // On restart the cut-off action is unknown at once, and the agent stays
+        // out until a person reviews, even across another restart.
+        assert_eq!(restarted.control, Control::Paused);
+        assert_eq!(restarted.last["state"], "unknown");
+        drop(restarted);
         let mut restarted = Session::new(dir.clone(), tx, vec![])?;
         assert_eq!(restarted.control, Control::Paused);
         restarted.change(Control::Human(2), "takeover")?;
         restarted.change(Control::Agent, "handback")?;
-        assert_eq!(restarted.last, json!({"ticket":"unique","state":"unknown"}));
+        assert_eq!(restarted.control, Control::Agent);
+        let disk = oplog::receipt(&dir)?;
+        assert_eq!(
+            (&disk["ticket"], &disk["state"]),
+            (&json!("unique"), &json!("unknown"))
+        );
+        let log = fs::read_to_string(dir.join(oplog::FILE))?;
+        assert!(!log.contains("sensitive"));
+        assert_eq!(
+            log.lines().count(),
+            3,
+            "admitted, dispatching, unknown: {log}"
+        );
         fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -25,7 +25,8 @@ endpoint, disconnects and crashes. It is P4 in latch's `docs/SEAM.md`.
 | `takeoverWaits` | Takeover changes ownership at once; an agent action admitted before it finishes under a stale epoch and cannot report success. |
 | `parkedNotUnderAgent` | A waiting agent is parked only while a person holds the browser. |
 | `approverHoldsOnlyForWaiter` | The approval endpoint holds control only for a waiting agent. |
-| `crashPauses` | A mutation cut off by a crash keeps the agent out until a person reviews. |
+| `crashPauses` | After a restart cut off a dispatched action, the agent stays out until a person hands back. A restart turns a dispatched action `Unknown` and sets the paused marker before writing it, and an admitted one never dispatched `Refused`. |
+| `unfinishedInFlight` | A receipt is `Admitted` or `Pending` only while its action is with the driver. `Admitted` becomes `Pending` only when the driver asks to dispatch under the action's epoch with the agent in control. |
 | `markerOnlyWhenNotAgent` | The paused marker is never left behind under agent control. |
 | `receiptDurable` | Memory and disk agree on the receipt. |
 | `receiptAttributed` | A receipt is written only from an agent's own action, even when a person with an input in flight disconnects before the reply. |
@@ -35,7 +36,9 @@ disconnected with an input in flight was treated as an agent, and their outcome
 overwrote a crashed agent action's receipt. The actor now keeps the sender's role from
 admission. Scenario `departedViewerReceiptTest` and the saved trace
 [traces/departedViewerReceiptTest.itf.json](traces/departedViewerReceiptTest.itf.json)
-pin the fix against Rust: the receipt stays `Pending`.
+pin the fix against Rust: the receipt stays as the restart left it, `Unknown`. Since the
+operation log (lane G), a restart turns a cut-off action `Unknown` at once, so a pending
+receipt can no longer meet a person's input; the trace still guards the attribution.
 
 Liveness: the actor has no timeout, so "the agent eventually regains control" holds
 only under weak fairness of a person's release or disconnect. The model states this
@@ -45,7 +48,7 @@ and does not check it.
 
 | Check | Where | Bound |
 |---|---|---|
-| Scenarios | `quint test` | 8 named runs, including two successful mutations with a spent ticket resubmitted before and after a restart, and queued inputs draining |
+| Scenarios | `quint test` | 10 named runs, including a crash and a takeover before dispatch, including two successful mutations with a spent ticket resubmitted before and after a restart, and queued inputs draining |
 | Safety by simulation | `quint run --invariant SAFETY` | 10000 random traces of 30 steps, new seed each run |
 | Trace replay against Rust | `cargo test --features p4` (Quint Connect) | 100 random traces of 20 steps, every scenario, every saved trace |
 | Actor properties | `cargo test --features p4` (proptest) | 1000 random scripts of up to 60 lines, plus caps, tickets, purposes and backpressure |
@@ -74,12 +77,12 @@ Each model action is one call in [src/p4.rs](../../src/p4.rs): `connect` and
 `Session::request` from that socket; `driverReply`, `driverChanged` and `driverFrame`
 are `Session::driver_event`; `restart` drops the session and calls `Session::new` on
 the same directory. After every step the adapter drains the driver pipe and each
-peer's channel, reads `last.json` and the paused marker, and compares them with the
+peer's channel, reads the operation log's latest receipt and the paused marker, and compares them with the
 model state. Epochs and tickets are UUIDs in Rust and counters in the model; the
 adapter numbers them in order of first appearance. An agent request with a stale
 ticket resubmits the last ticket actually spent, so an actor that accepted a spent
 ticket would fail replay. A saved trace must start with `Init` and hold at least one
-action, and the pinned regression must end with ticket 1's receipt `Pending`. Driver errors, refusals,
+action, and the pinned regression must end with ticket 1's receipt `Unknown`. Driver errors, refusals,
 disconnects and restarts are the fault-injection points.
 
 ## Limits

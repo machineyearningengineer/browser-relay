@@ -50,6 +50,7 @@ enum Act {
     DriverReply {
         outcome: String,
     },
+    DriverDispatch,
     DriverChanged,
     DriverFrame {
         current: bool,
@@ -69,6 +70,7 @@ enum Ctl {
 #[serde(tag = "tag", content = "value")]
 enum Receipt {
     NoReceipt,
+    Admitted,
     Pending,
     Completed,
     Refused,
@@ -118,10 +120,15 @@ struct StreamMsg {
     epoch: i64,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+struct DispatchMsg {
+    ok: bool,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "tag", content = "value")]
 enum DriverMsg {
     Action(ActionMsg),
     Stream(StreamMsg),
+    Dispatch(DispatchMsg),
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Pend {
@@ -226,6 +233,7 @@ fn error_kind(text: &str) -> Result<Fault> {
 fn receipt(v: &V) -> Result<Receipt> {
     Ok(match v["state"].as_str() {
         None => Receipt::NoReceipt,
+        Some("admitted") => Receipt::Admitted,
         Some("pending") => Receipt::Pending,
         Some("completed") => Receipt::Completed,
         Some("refused") => Receipt::Refused,
@@ -259,6 +267,9 @@ struct P4 {
     dir: Option<PathBuf>,
     session: Option<Session>,
     pipe: Option<Receiver<V>>,
+    /// The operation ID on the last action the driver received, as cdp.ts
+    /// reads it, so replay checks the ID the core sends, not its memory.
+    delivered: V,
     peers: BTreeMap<Id, Receiver<Message>>,
     slots: HashMap<String, Id>,
     conns: Id,
@@ -283,11 +294,10 @@ impl P4 {
     fn open(&mut self) -> Result<()> {
         let (tx, rx) = mpsc::channel(1024);
         let dir = self.dir.clone().context("No directory")?;
-        self.session = Some(Session::new(
-            dir,
-            tx,
-            OPS.iter().map(|s| s.to_string()).collect(),
-        )?);
+        let mut session = Session::new(dir, tx, OPS.iter().map(|s| s.to_string()).collect())?;
+        // The adapter's driver asks before an action's first input, as cdp.ts does.
+        session.dispatch = true;
+        self.session = Some(session);
         self.pipe = Some(rx);
         self.peers.clear();
         self.slots.clear();
@@ -380,6 +390,11 @@ impl P4 {
         };
         self.session()?.driver_event(v)
     }
+    /// The driver asks to dispatch the action in flight, by its operation ID.
+    fn dispatch(&mut self) -> Result<()> {
+        let op = self.delivered.clone();
+        self.session()?.driver_event(json!({"dispatch":op}))
+    }
     fn frame(&mut self, current: bool) -> Result<()> {
         let epoch = self.epoch(current)?;
         self.session()?
@@ -402,6 +417,7 @@ impl P4 {
             ApproverRequest(who: String, op: String, current: bool) =>
                 self.run(Act::ApproverRequest { who, op, current })?,
             DriverReply(outcome: String) => self.run(Act::DriverReply { outcome })?,
+            DriverDispatch => self.run(Act::DriverDispatch)?,
             DriverChanged => self.run(Act::DriverChanged)?,
             DriverFrame(current: bool) => self.run(Act::DriverFrame { current })?,
             Restart => self.run(Act::Restart)?,
@@ -424,6 +440,7 @@ impl P4 {
                 self.human(&who, &op, current)
             }
             Act::DriverReply { outcome } => self.reply(&outcome),
+            Act::DriverDispatch => self.dispatch(),
             Act::DriverChanged => self.session()?.driver_event(json!({"changed":true})),
             Act::DriverFrame { current } => self.frame(current),
             Act::Restart => self.restart(),
@@ -434,12 +451,15 @@ impl P4 {
         let mut to_driver = Vec::new();
         let pipe = self.pipe.as_mut().context("No pipe")?;
         while let Ok(v) = pipe.try_recv() {
-            to_driver.push(if let Some(on) = v["stream"].as_bool() {
+            to_driver.push(if let Some(ok) = v["ok"].as_bool() {
+                DriverMsg::Dispatch(DispatchMsg { ok })
+            } else if let Some(on) = v["stream"].as_bool() {
                 DriverMsg::Stream(StreamMsg {
                     on,
                     epoch: self.epochs.number(&v["epoch"]),
                 })
             } else {
+                self.delivered = v["operation"].clone();
                 DriverMsg::Action(ActionMsg {
                     op: v["action"]["op"].as_str().context("No op")?.into(),
                     human: v["human"].as_bool().context("No human flag")?,
@@ -466,11 +486,7 @@ impl P4 {
             }
         }
         let dir = self.dir.clone().context("No directory")?;
-        let disk = match fs::read(dir.join("last.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => V::Null,
-            Err(e) => return Err(e.into()),
-        };
+        let disk = crate::oplog::receipt(&dir)?;
         let s = self.session.as_ref().context("No session")?;
         let id = |c: Option<Id>| c.map_or(0, |c| c as i64);
         let slot = |who: &str| self.slots.get(who).map_or(0, |&c| c as i64);
@@ -654,6 +670,7 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
                 Act::ViewerRequest { op, .. } => format!("viewer {op}"),
                 Act::Disconnect { who } => format!("gone {who}"),
                 Act::DriverReply { outcome } => format!("reply {outcome}"),
+                Act::DriverDispatch => "dispatch".into(),
                 Act::Restart => "restart".into(),
                 _ => String::new(),
             });
@@ -667,10 +684,11 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
             actual = Some(snap);
         }
         // The pinned regression (issue #46): a person's point whose sender left before
-        // the reply must leave the crashed agent click's receipt pending.
+        // the reply must leave the crashed agent click's receipt as the restart left it,
+        // unknown.
         if path.ends_with("departedViewerReceiptTest.itf.json") {
             let end = actual.context("Nothing replayed")?;
-            // A truncated trace would end Pending without ever replaying the late reply.
+            // A truncated trace would end without ever replaying the late reply.
             let click = steps.iter().position(|s| s == "agent click");
             let restart = steps.iter().position(|s| s == "restart");
             anyhow::ensure!(
@@ -685,7 +703,7 @@ fn committed_traces_replay_against_the_actor() -> Result<()> {
                 path.display()
             );
             anyhow::ensure!(
-                (end.last_state, end.last_ticket) == (Receipt::Pending, 1),
+                (end.last_state, end.last_ticket) == (Receipt::Unknown, 1),
                 "{}: ends with {:?} for ticket {}",
                 path.display(),
                 end.last_state,
@@ -819,6 +837,7 @@ mod props {
         );
         let driver = prop_oneof![
             4 => Just(r#"{"result":{}}"#.to_owned()),
+            3 => Just(r#"{"dispatch":"$O"}"#.to_owned()),
             1 => Just(r#"{"error":"Driver failed"}"#.to_owned()),
             1 => Just(r#"{"error":true,"refused":"Target moved"}"#.to_owned()),
             1 => Just(r#"{"changed":true}"#.to_owned()),
