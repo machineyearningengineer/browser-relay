@@ -71,6 +71,9 @@ function site() {
       return html(`<input id=pw type=password aria-label=Password oninput="frames[0].postMessage(this.value,'*');setTimeout(()=>{this.remove();document.body.append('Copied')},500)">${frame('/keeps')}`)
     if (req.url === '/keeps')
       return html(`<p id=p>Empty</p><button onclick="p.textContent='Empty'">Clear</button><script>onmessage=e=>p.textContent=e.data</script>`)
+    // A field that moves into a frame when it takes focus.
+    if (req.url === '/flees')
+      return html(`<iframe></iframe><input id=pw type=password aria-label=Password onfocus="frames[0].document.body.append(this)">`)
     // A dropdown that shows the password as an option.
     if (req.url === '/label')
       return html(`<input id=pw type=password aria-label=Password oninput="pick.options[0].label=this.value"><select id=pick aria-label=Pick><option>One</option></select>`)
@@ -463,6 +466,17 @@ test(
     await tool('inspect_page')
     await tool('click_element', { selector: ref('Clear') })
     await see(/Empty/)
+    await tool('capture_screenshot')
+    // Nothing is typed once the field has moved into a frame.
+    await tool('open_url', { url: origin + '/flees' })
+    await tool('inspect_page')
+    await tool(
+      'fill_password',
+      { selector: ref('Password'), account: EMAIL, new: false },
+      true,
+    )
+    await tool('inspect_page')
+    assert.doesNotMatch(r.state().tree, /textbox "Password" "/)
     await tool('capture_screenshot')
     // The refusal that lists a dropdown's options masks the password too.
     await tool('open_url', { url: origin + '/label' })

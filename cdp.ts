@@ -127,7 +127,7 @@ let active: Send
 // session, found through the session of the document that holds it.
 const remote = new Map<
   string,
-  { session: string; parent: string; holder?: string; ready: Promise<unknown> }
+  { session: string; parent: string; holder?: string; ready: Promise<boolean> }
 >()
 const follow = (send: Send) =>
   send('Target.setAutoAttach', {
@@ -136,13 +136,19 @@ const follow = (send: Send) =>
     flatten: true,
     filter: [{ type: 'iframe' }],
   })
+// Whether frames inside this one will be reported.
+const follows = (send: Send) =>
+  follow(send).then(
+    () => true,
+    () => false,
+  )
 events.on('Target.attachedToTarget', ({ sessionId, targetInfo: t }, parent) => {
   if (t.type !== 'iframe' || !parent) return
   remote.set(t.targetId, {
     session: sessionId,
     parent,
     holder: t.parentFrameId,
-    ready: follow(browser.session(sessionId)).catch(() => {}),
+    ready: follows(browser.session(sessionId)),
   })
 })
 events.on('Target.detachedFromTarget', ({ sessionId }) => {
@@ -335,88 +341,118 @@ async function frames(top: Send, session: string) {
       if (frame.owner && kept.has(frame.owner.frame)) kept.add(frame)
     return { own: [...kept], whole: kept.size === all.length }
   }
+  const end = Date.now() + 5000
+  const soon = <T>(work: Promise<T>) =>
+    within(Math.min(1500, end - Date.now()), work)
   // Everything asked of a frame's process shares one short wait. An answer
   // that comes later is dropped whole, so no frame is left half read.
-  async function ask(r: { session: string; ready: Promise<unknown> }) {
+  type Held = { session: string; ready: Promise<boolean> }
+  async function ask(r: Held) {
     if (silent.has(r.session)) return
     silent.add(r.session)
+    const send = browser.session(r.session)
+    // Frames inside it stay unknown until it agrees to report them.
+    r.ready = r.ready.then((ok) => ok || follows(send))
     const answer = r.ready
-      .then(() => local(browser.session(r.session)))
+      .then(async (ok) => {
+        const read = await local(send)
+        return { own: read.own, whole: read.whole && ok }
+      })
       .finally(() => silent.delete(r.session))
-    return within(1500, answer).catch(() => undefined)
+    return soon(answer).catch(() => undefined)
   }
+  // Every branch goes on by itself, so hung frames cost one short wait however
+  // many there are and however deep they sit.
   async function visit(session: string, read: Awaited<ReturnType<typeof local>>) {
     for (const frame of read.own) found.set(frame.id, frame)
     whole &&= read.whole
-    const held = [...remote].filter(([, r]) => r.parent === session)
-    // All at once, so many hung frames cost one short wait.
-    const answers = await Promise.all(
-      held.map(async ([id, r]) => ({ id, r, inner: await ask(r) })),
-    )
+    const lanes = Array.from({ length: 32 }, () => Promise.resolve())
+    let turn = 0
     // A process that stops answering is not asked to place the rest.
     let stuck = false
-    const placed = await batches(answers, async ({ id, r, inner }) => {
-      const holder = found.get(r.holder ?? '')
-      if (!holder || !inner || stuck) return
-      const owner = hold(holder, id)
-      // The page itself gets as long as any other request to it.
-      const answer = holder.send === top ? owner : within(1500, owner)
-      inner.own[0].owner = await answer.catch((e: Error) => {
-        stuck ||= e.message === LATE
-        return undefined
-      })
-      if (inner.own[0].owner) return { session: r.session, inner }
-    })
-    whole &&= placed.every(Boolean)
-    await Promise.all(placed.map((p) => p && visit(p.session, p.inner)))
+    const place = (holder: Frame, root: Frame) => {
+      turn = (turn + 1) % 32
+      return (lanes[turn] = lanes[turn].then(async () => {
+        if (stuck) return
+        const owner = hold(holder, root.id)
+        // The page itself gets as long as any other request to it.
+        const answer = holder.send === top ? owner : soon(owner)
+        root.owner = await answer.catch((e: Error) => {
+          stuck ||= e.message === LATE
+          return undefined
+        })
+      }))
+    }
+    const held = [...remote.values()].filter((r) => r.parent === session)
+    await Promise.all(
+      held.map(async (r) => {
+        const inner = await ask(r)
+        const holder = found.get(r.holder ?? '')
+        if (inner && holder) await place(holder, inner.own[0])
+        if (inner?.own[0].owner) await visit(r.session, inner)
+        else whole = false
+      }),
+    )
   }
   await visit(session, await local(top))
   return { all: [...found.values()], whole }
 }
 // The accessibility nodes of the page, then of each frame it shows.
 async function* trees(send: Send) {
+  type Nodes = Protocol.Accessibility.AXNode[]
+  type Read = { frame: Frame; nodes: Nodes; inside: Promise<Read>[] }
   const { all } = await frames(send, id)
-  // One read at a time in each process, all processes side by side, so hung
-  // ones cost one wait between them. After one, a process is not asked again.
-  const turns = new Map<Send, Promise<Protocol.Accessibility.AXNode[]>>()
+  // One read at a time in each process, all processes side by side and each
+  // branch by itself, so hung ones cost one wait between them. After one, a
+  // process is not asked again.
+  const turns = new Map<Send, Promise<unknown>>()
   const stuck = new Set<Send>()
+  const end = Date.now() + 8000
   let done = false
-  function read(frame: Frame) {
-    const before = turns.get(frame.send) ?? Promise.resolve([])
-    const turn = before.then(async () => {
-      if (done || stuck.has(frame.send)) return []
-      const answer = frame.send('Accessibility.getFullAXTree', {
-        frameId: frame.id,
-      })
-      return within(3000, answer).then(
-        (r) => r.nodes,
-        (e: Error) => {
-          if (e.message === LATE) stuck.add(frame.send)
-          return []
-        },
-      )
-    })
-    turns.set(frame.send, turn)
-    return turn
-  }
-  const page = send('Accessibility.getFullAXTree', { frameId: all[0].id })
-  const queue = [{ frame: all[0], read: page.then((r) => r.nodes) }]
-  try {
-    for (const { frame, read: reading } of queue) {
-      const nodes = await reading
+  function read(frame: Frame): Promise<Read> {
+    const answer = (turns.get(frame.send) ?? Promise.resolve()).then(
+      async (): Promise<Nodes> => {
+        if (done || stuck.has(frame.send)) return []
+        const asked = frame
+          .send('Accessibility.getFullAXTree', { frameId: frame.id })
+          .then((r) => r.nodes)
+        // Only the page itself is worth failing for.
+        if (!frame.owner) return asked
+        return within(Math.min(3000, end - Date.now()), asked).catch(
+          (e: Error) => {
+            if (e.message === LATE) stuck.add(frame.send)
+            return []
+          },
+        )
+      },
+    )
+    turns.set(
+      frame.send,
+      answer.catch(() => {}),
+    )
+    return answer.then((nodes) => {
       const held = new Map(
         all
           .filter((f) => f.owner?.frame === frame)
           .map((f) => [f.owner!.node, f]),
       )
+      const inside: Promise<Read>[] = []
       // In the order the page holds them, not the order they answered, so a
       // later offset continues where the last read stopped.
       for (const n of nodes) {
         const node = n.backendDOMNodeId ?? 0
         const f = !n.ignored && held.get(node)
-        if (f) queue.push({ frame: f, read: read(f) })
+        if (f) inside.push(read(f))
         if (f) held.delete(node)
       }
+      return { frame, nodes, inside }
+    })
+  }
+  const queue = [read(all[0])]
+  try {
+    for (const next of queue) {
+      const { frame, nodes, inside } = await next
+      queue.push(...inside)
       yield { frame, nodes }
     }
   } finally {
@@ -696,7 +732,8 @@ async function password(
     const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set
     // Checked again right before each write: the page's own handlers may
     // hide or disable a field after the one before it is filled.
-    const usable=f=>f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
+    // They may also move it into a frame, which may be another site's.
+    const usable=f=>f.isConnected&&f.ownerDocument===document&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
     const fields=[this]
     // Only fields with the same form owner: a formless field pairs only with
     // other formless fields, never with another form's.
@@ -1154,33 +1191,44 @@ async function press(
   if (copied) return { copied }
 }
 // Set up before the click, which may replace the cell: the document and the
-// cell's place in it are kept, both in the cell's own frame.
+// cell's middle are kept, both in the cell's own frame. The field that takes
+// focus is the cell's own editor only if it is inside the cell, or is now on top
+// at the middle where the cell itself was on top before.
 async function focusedField(send: Send, backendNodeId: number) {
-  const { object } = await send('DOM.resolveNode', { backendNodeId })
+  const objectGroup = 'cell'
+  const release = () =>
+    send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+  const { object } = await send('DOM.resolveNode', {
+    backendNodeId,
+    objectGroup,
+  })
   const { result: cell } = await send('Runtime.callFunctionOn', {
     objectId: object.objectId,
-    functionDeclaration:
-      'function(){return{d:this.ownerDocument,r:this.getBoundingClientRect()}}',
+    objectGroup,
+    functionDeclaration: `function(){
+      const d=this.ownerDocument,r=this.getBoundingClientRect()
+      const x=(r.left+r.right)/2,y=(r.top+r.bottom)/2
+      return{d,x,y,cell:this,clear:this.contains(d.elementFromPoint(x,y))}}`,
   })
-  return async () => {
+  async function find() {
     for (let i = 0; i < 20; i++) {
       const { result } = await send('Runtime.callFunctionOn', {
         objectId: cell.objectId,
-        functionDeclaration: `function(){const a=this.d.activeElement,r=this.r
+        objectGroup,
+        functionDeclaration: `function(){const a=this.d.activeElement
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
-      const b=a.getBoundingClientRect()
-      return b.left<r.right&&r.left<b.right&&b.top<r.bottom&&r.top<b.bottom?a:null}`,
+      return this.cell.contains(a)||this.clear&&a.contains(this.d.elementFromPoint(this.x,this.y))?a:null}`,
       })
       if (result.objectId) {
         const { node } = await send('DOM.describeNode', {
           objectId: result.objectId,
         })
-        await send('Runtime.releaseObject', { objectId: result.objectId })
         return node.backendNodeId
       }
       await new Promise((resolve) => setTimeout(resolve, 75))
     }
   }
+  return { find, release }
 }
 async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
@@ -1308,10 +1356,15 @@ async function operate(a: DriverAction, human: boolean) {
         throw new Refused('Expected a text field')
       // Grid and form-builder cells (Coda, Airtable) mount an editor on click.
       // After the click, input has reached the page: any failure is uncertain.
-      const focused = await before(focusedField(own, backendNodeId))
-      await click(own, backendNodeId, send, frame)
+      const editor = await before(focusedField(own, backendNodeId))
       try {
-        const field = await focused()
+        await click(own, backendNodeId, send, frame)
+      } catch (e) {
+        await editor.release()
+        throw e
+      }
+      try {
+        const field = await editor.find()
         if (!field) throw Error('No editor took focus')
         const { node: f } = await own('DOM.describeNode', {
           backendNodeId: field,
@@ -1321,6 +1374,8 @@ async function operate(a: DriverAction, human: boolean) {
           : await fillEditor(own, field, a.text, !!frame)
       } catch {
         throw Error('Fill failed')
+      } finally {
+        await editor.release()
       }
     }
     return fillField(own, backendNodeId, a)

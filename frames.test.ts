@@ -59,11 +59,14 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/modelled': `${report}<div id=e contenteditable role=textbox aria-label=Note style="height:20px"></div><script>e.onbeforeinput=(v)=>{say('model '+v.data)}</script>`,
       '/list': `<title>Top</title><iframe ${style} src=/item></iframe>`,
       '/item': '<ul><li contenteditable role=textbox aria-label=Note>x</li></ul>',
-      '/inside': `<title>Top</title><iframe ${style} src=/nest></iframe>`,
+      '/inside': `<title>Top</title><iframe ${style} src="/nest${url.search}"></iframe>`,
       '/nest': `<div contenteditable role=textbox aria-label=Note style="height:40px" onfocus="setTimeout(()=>(${url.search ? 'n' : 'm'}).focus())">x<input id=n aria-label=Inner></div><div id=m contenteditable role=textbox aria-label=Other style="height:20px"></div>`,
       '/gone': `<title>Top</title><iframe id=f ${style} src="${other}/goes"></iframe><script>onmessage=()=>f.remove()</script>`,
       '/goes': `${report}<div contenteditable role=textbox aria-label=Note style="height:20px" oninput="say('typed');parent.postMessage(1,'*')"></div>`,
       '/hung': `<title>Top</title>${report}<button id=top>Page</button>${`<iframe ${style} src="${other}/busy"></iframe>`.repeat(70)}<iframe ${style} src="http://fine.localhost:${port}/fine"></iframe>`,
+      // Clicking the cell focuses a neighbour that touches its border, or opens
+      // an editor over it.
+      '/cells': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:20px;border:1px solid" onclick="${url.search ? "over.style.display='block';over" : 'near'}.focus()">cell</div><input id=near aria-label=Near style="display:block;margin-top:-1px"><input id=over aria-label=Over style="display:none;position:absolute;left:0;top:0;width:200px;height:40px">`,
       '/fine': '<button>Healthy</button>',
       // Either frame can be kept busy, so that it answers after the other.
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
@@ -247,6 +250,18 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       const s = await a.inspect()
       assert.doesNotMatch(s.tree!, /"Mine" "Secret/)
     }
+  })
+
+  await t.test('nor a neighbour of a cell that opens an editor', async () => {
+    await open('/cells')
+    await assert.rejects(
+      on('fill', 'textbox "Grid"', { text: 'Secret' }),
+      /Outcome uncertain/,
+    )
+    assert.doesNotMatch((await a.inspect()).tree!, /Secret/)
+    await open('/cells?over')
+    await on('fill', 'textbox "Grid"', { text: 'Edited' })
+    await see(/textbox "Over" "Edited"/)
   })
 
   await t.test('nor one that takes focus on a paste', async () => {
