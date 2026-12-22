@@ -2,9 +2,12 @@
 # Live check: sign in once on a real site through the viewer; the agent then
 # uses the session, also after the service restarts. TEXT is something the
 # page shows only when signed in, such as your account name.
-#   sh scripts/live/sign-in.sh https://example.com/account "Your account"
+# The agent needs a grant first: browser-relay grant --agent NAME
+#   BROWSER_RELAY_AGENT=NAME sh scripts/live/sign-in.sh https://example.com/account "Your account"
 set -eu
 url=$1 text=$2
+: "${BROWSER_RELAY_AGENT:?Set it to the name of a granted agent}"
+export BROWSER_RELAY_AGENT
 pkg=$HOME/.local/share/browser-relay/current
 check() {
   "$pkg/bin/node" --input-type=module -e '

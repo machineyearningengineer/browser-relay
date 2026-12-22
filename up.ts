@@ -761,22 +761,36 @@ export function down(host: Host, session: string) {
 }
 
 // MCP settings for the agents found here. An existing entry is never replaced.
+// Each entry names its agent, but only a person grants one: up prints how.
+const letIn = (agent: string) =>
+  `it can connect once you run: browser-relay grant --agent ${agent}`
+const UNNAMED =
+  '; it names no agent, so set BROWSER_RELAY_AGENT in it to a name you grant with browser-relay grant --agent NAME'
 export function agents(host: Host, session: string) {
   const name = session === 'default' ? 'browser' : 'browser-' + session
   const args = session === 'default' ? ['mcp'] : ['mcp', '--session=' + session]
-  const entry = { command: host.command, args }
+  const entry = (agent: string) => ({
+    command: host.command,
+    args,
+    env: { BROWSER_RELAY_AGENT: agent },
+  })
   let found = 0
   for (const cli of ['claude', 'codex']) {
     if (!host.which(cli)) continue
     found++
     const label = cli === 'claude' ? 'Claude Code' : 'Codex'
+    const agent = cli === 'claude' ? 'claude-code' : 'codex'
     const got = host.run(cli, ['mcp', 'get', name])
+    const said = (got.stdout + (got.stderr ?? '')).toLowerCase()
     if (got.status === 0) {
-      host.log(`${label}: kept its existing ${name} server`)
+      // Both print the names of the entry's variables, if not their values.
+      const named = said.includes('browser_relay_agent')
+      host.log(
+        `${label}: kept its existing ${name} server` + (named ? '' : UNNAMED),
+      )
       continue
     }
     // Add only when the agent says the entry is missing: `add` may replace one.
-    const said = (got.stdout + (got.stderr ?? '')).toLowerCase()
     if (got.status !== 1 || !said.includes(`no mcp server named`)) {
       host.log(
         `${label}: could not tell whether ${name} is set up; add it yourself`,
@@ -788,26 +802,33 @@ export function agents(host: Host, session: string) {
       'mcp',
       'add',
       ...scope,
+      // After the name: claude's --env takes every word up to the next option.
       name,
+      '--env',
+      'BROWSER_RELAY_AGENT=' + agent,
       '--',
       host.command,
       ...args,
     ])
     host.log(
       result.status === 0
-        ? `${label}: added the ${name} server`
+        ? `${label}: added the ${name} server; ${letIn(agent)}`
         : `${label}: could not add the ${name} server`,
     )
   }
   const cursor = join(host.home, '.cursor')
   if (existsSync(cursor)) {
     found++
-    host.log('Cursor: ' + cursorEntry(join(cursor, 'mcp.json'), name, entry))
+    host.log(
+      'Cursor: ' + cursorEntry(join(cursor, 'mcp.json'), name, entry('cursor')),
+    )
   }
   if (!found)
     host.log(
       'No agent found. Add this MCP server to yours: ' +
-        JSON.stringify({ mcpServers: { [name]: entry } }),
+        JSON.stringify({ mcpServers: { [name]: entry('my-agent') } }) +
+        '; ' +
+        letIn('my-agent'),
     )
 }
 
@@ -843,15 +864,17 @@ function cursorEntry(path: string, name: string, entry: object) {
       Array.isArray(servers)
     )
       return `${path} is not an MCP settings file, left as is`
-    if (Object.hasOwn(servers, name))
-      return JSON.stringify((servers as Record<string, unknown>)[name]) ===
-        JSON.stringify(entry)
+    if (Object.hasOwn(servers, name)) {
+      const had = JSON.stringify((servers as Record<string, unknown>)[name])
+      return had === JSON.stringify(entry)
         ? `${name} server unchanged`
-        : `kept its existing ${name} server`
+        : `kept its existing ${name} server` +
+            (had.includes('"BROWSER_RELAY_AGENT"') ? '' : UNNAMED)
+    }
     config.mcpServers = { ...servers, [name]: entry }
     const mode = text === undefined ? 0o600 : statSync(path).mode & 0o777
     return writeAtomic(path, JSON.stringify(config, null, 2) + '\n', mode, text)
-      ? `added the ${name} server`
+      ? `added the ${name} server; ${letIn('cursor')}`
       : `${path} changed meanwhile, left as is; run up again`
   } finally {
     rmdirSync(lock)

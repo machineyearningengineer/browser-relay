@@ -53,7 +53,7 @@ Homebrew owns that copy. The install script refuses to replace a `browser-relay`
 
 `browser-relay up` runs the `default` session as a user service and adds it to your agents. On macOS it is a launchd agent; on Linux, a systemd user unit. The service runs the `browser-relay` link on your PATH, so it follows updates. It restarts if it stops with an error, which includes the idle switch to a newer install described under [From a checkout](#from-a-checkout). Run `up` again at any time. It changes nothing that is already set up, and it does not restart a running service. Add `--session NAME` for another Identity. Names use letters, digits, `-` and `_`, and never `__`.
 
-`up` adds an MCP server called `browser` (or `browser-NAME`) to Claude Code and Codex when their commands are on PATH, and to Cursor when `~/.cursor` exists. It never replaces an entry that already exists. If it finds no agent, it prints the entry to add yourself.
+`up` adds an MCP server called `browser` (or `browser-NAME`) to Claude Code and Codex when their commands are on PATH, and to Cursor when `~/.cursor` exists. Each entry names its agent (`claude-code`, `codex` or `cursor`) in `BROWSER_RELAY_AGENT`. An agent can connect only after you run the command `up` prints for it, such as `browser-relay grant --agent claude-code`. It never replaces an entry that already exists. If it finds no agent, it prints the entry to add yourself.
 
 `browser-relay down` stops the service and removes it. Session data in `~/.browser-relay/NAME` and agent settings stay.
 
@@ -74,12 +74,12 @@ For a coding agent, give it the [agent setup guide](AGENT-SETUP.md). For an appl
 ### MCP
 
 ```json
-{"mcpServers":{"browser":{"command":"browser-relay","args":["mcp","--session","demo"]}}}
+{"mcpServers":{"browser":{"command":"browser-relay","args":["mcp","--session","demo"],"env":{"BROWSER_RELAY_AGENT":"my-agent"}}}}
 ```
 
 ### Agent SDK
 
-Run from the checkout with Node in module mode. The SDK never retries an action.
+Run from the checkout with Node in module mode, with `BROWSER_RELAY_AGENT` set to a name granted with `browser-relay grant --agent NAME`. The SDK never retries an action.
 
 ```js
 import { connect } from './dist/sdk.js'

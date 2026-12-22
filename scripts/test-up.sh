@@ -122,7 +122,7 @@ dev=$home/devices
 as mkdir -m 700 "$dev"
 device() {
   as env PKG="$home/.local/share/browser-relay/current" ORIGIN=https://relay.test PORT="$port" \
-    "$node" "$work/fresh-device.mjs" "$@"
+    BROWSER_RELAY_AGENT=fresh-agent "$node" "$work/fresh-device.mjs" "$@"
 }
 bg() { # OUT ARGS...: run a fresh-device command in the background, output to OUT
   out=$1
@@ -174,6 +174,11 @@ c=$(pair c)
 # also after the service restarts.
 device signin "$dev/key-c" "http://127.0.0.1:$site_port/" fresh
 grep -q '^signed in fresh$' "$dev/site.log" || fail "The site never saw the sign-in"
+# A new account enforces grants from the start: no agent gets in until the
+# person grants it, and a refused one is told how.
+if out=$(device signed "http://127.0.0.1:$site_port/" fresh 2>&1); then fail "An agent without a grant got in"; fi
+case $out in *'browser-relay grant --agent'*) ;; *) echo "$out"; fail "An agent without a grant was not told how to get one" ;; esac
+as browser-relay grant --agent fresh-agent
 device signed "http://127.0.0.1:$site_port/" fresh
 as systemctl --user restart browser-relay-default.service
 for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && break; sleep 0.5; done

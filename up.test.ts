@@ -115,7 +115,7 @@ test('up installs and starts the unit once, then leaves a running service alone'
     assert.ok(existsSync(unit.path))
     assert.ok(calls.includes('systemctl --user daemon-reload'))
     assert.ok(calls.includes('systemctl --user enable --now browser-relay-default.service'))
-    assert.ok(calls.includes('claude mcp add --scope user browser -- /home/u/.local/bin/browser-relay mcp'))
+    assert.ok(calls.includes('claude mcp add --scope user browser --env BROWSER_RELAY_AGENT=claude-code -- /home/u/.local/bin/browser-relay mcp'))
     active = true
     calls.length = 0
     up(host, 'default')
@@ -310,7 +310,11 @@ test('agents are added once and existing entries are kept', () => {
     assert.deepEqual(config.mcpServers['browser-jobs'], {
       command: '/home/u/.local/bin/browser-relay',
       args: ['mcp', '--session=jobs'],
+      env: { BROWSER_RELAY_AGENT: 'cursor' },
     })
+    // up never grants: it says what the person runs.
+    assert.match(lines.find((l) => l.startsWith('Cursor: added'))!, /browser-relay grant --agent cursor$/)
+    assert.match(lines.find((l) => l.startsWith('Codex: kept'))!, /names no agent, so set BROWSER_RELAY_AGENT/)
     assert.deepEqual(config.mcpServers.other, { command: 'x' })
     agents(host, 'jobs')
     assert.ok(lines.includes('Cursor: browser-jobs server unchanged'))
@@ -327,7 +331,7 @@ test('with no agent found, up prints the server entry to add', () => {
   const { host, lines, cleanup } = fake('linux', () => 0, [])
   try {
     agents(host, 'default')
-    assert.match(lines.at(-1)!, /"browser":\{"command":"\/home\/u\/.local\/bin\/browser-relay","args":\["mcp"\]\}/)
+    assert.match(lines.at(-1)!, /"browser":\{"command":"\/home\/u\/.local\/bin\/browser-relay","args":\["mcp"\],"env":\{"BROWSER_RELAY_AGENT":"my-agent"\}\}.*grant --agent my-agent$/)
   } finally {
     cleanup()
   }
