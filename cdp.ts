@@ -109,7 +109,8 @@ const pages = new Map<string, string>()
 // A tab the agent asked to close: its destruction is expected, not a page change.
 let closing: string | undefined
 let ref = 0
-const refs = new Map<string, { frame: Frame; node: number }>()
+// doc is the document the node was in when it was listed.
+const refs = new Map<string, { frame: Frame; node: number; doc?: number }>()
 const list = () =>
   [...pages].map(([key, url]) => ({
     host: URL.parse(url)?.hostname || 'New tab',
@@ -153,7 +154,16 @@ events.on('Target.attachedToTarget', ({ sessionId, targetInfo: t }, parent) => {
 })
 events.on('Target.detachedFromTarget', ({ sessionId }) => {
   for (const [key, r] of remote) if (r.session === sessionId) remote.delete(key)
+  forget(sessionId)
 })
+// The frames inside a session that is gone. Not every one is reported.
+function forget(session: string) {
+  for (const [key, r] of remote)
+    if (r.parent === session) {
+      remote.delete(key)
+      forget(r.session)
+    }
+}
 async function activate(targetId: string, notify = true) {
   const previous = id
   const next = await browser.attach(targetId)
@@ -182,6 +192,7 @@ async function activate(targetId: string, notify = true) {
     await browser
       .root('Target.detachFromTarget', { sessionId: previous })
       .catch(() => {})
+    forget(previous)
   }
 }
 events.on('Target.targetInfoChanged', ({ targetInfo: t }) => {
@@ -302,6 +313,7 @@ type Frame = {
   host: string
   send: Send
   owner?: { frame: Frame; node: number }
+  doc?: number
 }
 // Frame processes that have yet to answer. They are not asked again until they do.
 const silent = new Set<string>()
@@ -518,7 +530,11 @@ async function inspect(send: Send, offset = 0) {
         role !== 'RootWebArea'
       ) {
         key = '@e' + ++ref
-        refs.set(key, { frame, node: n.backendDOMNodeId })
+        refs.set(key, {
+          frame,
+          node: n.backendDOMNodeId,
+          doc: nodes[0].backendDOMNodeId,
+        })
       }
       tree +=
         [
@@ -558,7 +574,8 @@ async function target(send: Send, selector: string) {
       (f) => f.id === ref.frame.id && f.loader === ref.frame.loader,
     )
     if (!frame) throw new Refused('Inspect again')
-    return { own: frame.send, backendNodeId: ref.node, frame }
+    const at = { ...frame, doc: ref.doc }
+    return { own: frame.send, backendNodeId: ref.node, frame: at }
   }
   const { root } = await send('DOM.getDocument', { depth: 0 })
   const { nodeIds } = await send('DOM.querySelectorAll', {
@@ -732,8 +749,8 @@ async function password(
     const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set
     // Checked again right before each write: the page's own handlers may
     // hide or disable a field after the one before it is filled.
-    // They may also move it into a frame, which may be another site's.
-    const usable=f=>f.isConnected&&f.ownerDocument===document&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
+    // They may also move it into a frame, before or after this code starts.
+    const usable=f=>window===window.top&&f.ownerDocument===document&&f.isConnected&&f.type==='password'&&!f.matches(':disabled')&&!f.readOnly&&f.checkVisibility({visibilityProperty:true})
     const fields=[this]
     // Only fields with the same form owner: a formless field pairs only with
     // other formless fields, never with another form's.
@@ -924,14 +941,21 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
         objectId,
         functionDeclaration: 'function(){this.m.disconnect()}',
       })
-        .then(() => send('Runtime.releaseObject', { objectId }))
         .catch(() => {})
+    for (const { send } of nodes)
+      await send('Runtime.releaseObjectGroup', { objectGroup: 'watch' }).catch(
+        () => {},
+      )
   }
   for (const { send, backendNodeId } of nodes) {
-    const objectId = await send('DOM.resolveNode', { backendNodeId })
+    const objectId = await send('DOM.resolveNode', {
+      backendNodeId,
+      objectGroup: 'watch',
+    })
       .then(({ object }) =>
         send('Runtime.callFunctionOn', {
           objectId: object.objectId,
+          objectGroup: 'watch',
           functionDeclaration: WATCH,
         }),
       )
@@ -964,10 +988,34 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
     }
   }
 }
+// The document a node is in now. A page can move a node between its frames.
+async function documentOf(send: Send, backendNodeId: number) {
+  const objectGroup = 'document'
+  try {
+    const { object } = await send('DOM.resolveNode', {
+      backendNodeId,
+      objectGroup,
+    })
+    const { result } = await send('Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      objectGroup,
+      functionDeclaration: 'function(){return this.ownerDocument}',
+    })
+    const { node } = await send('DOM.describeNode', {
+      objectId: result.objectId,
+    })
+    return node.backendNodeId
+  } finally {
+    await send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+  }
+}
 // Where a frame's node shows on the page. Each document proves its own step, so
 // even a frame that lies about itself is only ever clicked inside its element.
 async function locate(send: Send, backendNodeId: number, frame: Frame) {
   let at = await onNode<number[] | null>(send, backendNodeId, HIT)
+  // Its place counts only from the frame it was listed in.
+  if ((await documentOf(send, backendNodeId)) !== frame.doc)
+    throw new Refused('Inspect again')
   for (let o = frame.owner; at && o; o = o.frame.owner) {
     const { model } = await o.frame.send('DOM.getBoxModel', {
       backendNodeId: o.node,
@@ -1020,9 +1068,15 @@ async function click(
   // very point tested. A label or icon inside a button is a valid hit. An
   // overlapping sibling isn't.
   const hit = await before(
-    onNode<number[] | null>(send, backendNodeId, HIT),
+    // Moved into a frame, its place would no longer be the page's.
+    onNode<number[] | null | false>(
+      send,
+      backendNodeId,
+      `function(){return window===window.top&&(${HIT}).call(this)}`,
+    ),
     'Could not check what is under it',
   )
+  if (hit === false) throw new Refused('Inspect again')
   if (!hit) throw new Refused('Covered by another element; close it or scroll')
   await point(input, hit[0], hit[1])
 }
@@ -1193,22 +1247,30 @@ async function press(
 // Set up before the click, which may replace the cell: the document and the
 // cell's middle are kept, both in the cell's own frame. The field that takes
 // focus is the cell's own editor only if it is inside the cell, or is now on top
-// at the middle where the cell itself was on top before.
+// at the middle where the cell itself was on top before. An editor the cell sits
+// in is never it: filling that would replace everything around the cell.
 async function focusedField(send: Send, backendNodeId: number) {
   const objectGroup = 'cell'
   const release = () =>
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
-  const { object } = await send('DOM.resolveNode', {
-    backendNodeId,
-    objectGroup,
-  })
-  const { result: cell } = await send('Runtime.callFunctionOn', {
-    objectId: object.objectId,
-    objectGroup,
-    functionDeclaration: `function(){
-      const d=this.ownerDocument,r=this.getBoundingClientRect()
-      const x=(r.left+r.right)/2,y=(r.top+r.bottom)/2
-      return{d,x,y,cell:this,clear:this.contains(d.elementFromPoint(x,y))}}`,
+  const setUp = async () => {
+    const { object } = await send('DOM.resolveNode', {
+      backendNodeId,
+      objectGroup,
+    })
+    return send('Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      objectGroup,
+      functionDeclaration: `function(){
+        const d=this.ownerDocument,r=this.getBoundingClientRect()
+        const x=(r.left+r.right)/2,y=(r.top+r.bottom)/2
+        const around=[];for(let n=this.parentNode;n;n=n.parentNode)around.push(n)
+        return{d,x,y,around,cell:this,clear:this.contains(d.elementFromPoint(x,y))}}`,
+    })
+  }
+  const { result: cell } = await setUp().catch(async (e) => {
+    await release()
+    throw e
   })
   async function find() {
     for (let i = 0; i < 20; i++) {
@@ -1217,6 +1279,7 @@ async function focusedField(send: Send, backendNodeId: number) {
         objectGroup,
         functionDeclaration: `function(){const a=this.d.activeElement
       if(!a||!(a.isContentEditable||a.tagName==='TEXTAREA'||(a.tagName==='INPUT'&&['text','email','tel','search','url','number'].includes(a.type))))return null
+      if(this.around.includes(a))return null
       return this.cell.contains(a)||this.clear&&a.contains(this.d.elementFromPoint(this.x,this.y))?a:null}`,
       })
       if (result.objectId) {

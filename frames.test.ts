@@ -64,6 +64,12 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/gone': `<title>Top</title><iframe id=f ${style} src="${other}/goes"></iframe><script>onmessage=()=>f.remove()</script>`,
       '/goes': `${report}<div contenteditable role=textbox aria-label=Note style="height:20px" oninput="say('typed');parent.postMessage(1,'*')"></div>`,
       '/hung': `<title>Top</title>${report}<button id=top>Page</button>${`<iframe ${style} src="${other}/busy"></iframe>`.repeat(70)}<iframe ${style} src="http://fine.localhost:${port}/fine"></iframe>`,
+      // A same-origin frame that hands its button to the page.
+      '/hoists': `<title>Top</title>${report}<iframe ${style} src=/hoist></iframe>`,
+      '/hoist': `${report}<button id=go>Go</button><input aria-label=Name onchange="parent.document.body.prepend(go)">`,
+      '/lowers': `<title>Top</title>${report}<button id=go>Go</button><input aria-label=Name onchange="frames[0].document.body.prepend(go)"><iframe ${style} src=/fine></iframe>`,
+      // A placeholder that gives focus back to the letter around it.
+      '/letter': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Letter><p>Keep one</p><p><span contenteditable=false role=textbox aria-label=Slot onclick="e.focus()">name</span></p><p>Keep two</p></div>`,
       // Clicking the cell focuses a neighbour that touches its border, or opens
       // an editor over it.
       '/cells': `<title>Top</title><div role=textbox aria-label=Grid style="width:90px;height:20px;border:1px solid" onclick="${url.search ? "over.style.display='block';over" : 'near'}.focus()">cell</div><input id=near aria-label=Near style="display:block;margin-top:-1px"><input id=over aria-label=Over style="display:none;position:absolute;left:0;top:0;width:200px;height:40px">`,
@@ -206,6 +212,26 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     }
   })
 
+  await t.test('a button that changes document is refused', async () => {
+    for (const path of ['/hoists', '/lowers']) {
+      await open(path)
+      const s = await see(/button "Go"[^]*textbox "Name"/)
+      const go = ref(s.tree!, 'button "Go"')
+      const after = await a.act(s, 'fill', {
+        selector: ref(s.tree!, 'textbox "Name"'),
+        text: 'x',
+      })
+      await assert.rejects(
+        a.act(after, 'click', { selector: go }),
+        /Inspect again. Nothing reached/,
+      )
+      await wait(100)
+      assert.deepEqual(said, [])
+      await on('click', 'button "Go"')
+      await wait(100)
+    }
+  })
+
   await t.test('long framed pages are read whole, page first', async () => {
     await open('/dense')
     const first = await see(/Outer/)
@@ -262,6 +288,17 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
     await open('/cells?over')
     await on('fill', 'textbox "Grid"', { text: 'Edited' })
     await see(/textbox "Over" "Edited"/)
+  })
+
+  await t.test('nor the letter around a placeholder', async () => {
+    await open('/letter')
+    await assert.rejects(
+      on('fill', 'textbox "Slot"', { text: 'Ada' }),
+      /Outcome uncertain/,
+    )
+    const { tree } = await a.inspect()
+    assert.match(tree!, /Keep one[^]*Keep two/)
+    assert.doesNotMatch(tree!, /Ada/)
   })
 
   await t.test('nor one that takes focus on a paste', async () => {
