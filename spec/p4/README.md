@@ -94,8 +94,9 @@ request, a tab change and a restart).
 CI checks 2 steps from `initAdmitted` (about 4 minutes) and 3 from `initCut`
 (about 4 minutes). 3 steps from `initAdmitted` found no violation once, locally,
 in 2 hours 20 minutes; it is not run in CI. Two steps from `initAdmitted` cover
-any one of a takeover, tab change, disconnect or restart followed by the
-dispatch request or a reply, and a dispatch followed by any reply.
+a takeover, tab change or disconnect followed by the dispatch request or a
+reply; a dispatch followed by any reply, a restart or a tab change; and a
+restart before dispatch, after which no dispatch or reply is possible.
 
 The window states are written out as records, since Apalache runs out of memory
 inlining the chain of actions that builds them; each scenario checks that it
@@ -105,8 +106,9 @@ reaches its state exactly. From `init`, Apalache cannot finish even one step
 `mutants.mjs` removes one guard at a time and requires a catch by a scenario,
 by random runs, or by a window counterexample to `SAFETY`. A mutant that does not
 typecheck, or any other tool failure, fails the script. All 6 are caught by a
-scenario. Dispatch without the epoch check is also caught by the `initAdmitted`
-window on its own, in 2 steps: a tab change, then the driver's dispatch request. Two
+scenario. Dispatch without the epoch check must also be caught by the `initAdmitted`
+window on its own, in 2 steps (a tab change, then the driver's dispatch
+request), so CI shows the window and `dispatchFresh` bite. Two
 guards are not in it: the control check at dispatch alone (takeover always moves
 the epoch, so removing it changes no reachable state), and #46's fix (since the
 operation log, a restart finishes a pending receipt at once, so a person's input
