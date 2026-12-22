@@ -69,7 +69,7 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
       '/order': `<title>Top</title>${[0, 1].map((i) => `<button onclick="frames[${i}].postMessage(1,'*');this.textContent='Slowed ${i}'">Slow ${i}</button>`).join('')}<iframe ${style} src="http://one.localhost:${port}/busied?One"></iframe><iframe ${style} src="http://two.localhost:${port}/busied?Two"></iframe>`,
       '/busied': `<p>${url.search.slice(1)}</p><script>onmessage=()=>{const end=Date.now()+900;while(Date.now()<end);}</script>`,
       // Moves focus on a paste, without handling it.
-      '/moves': `<title>Top</title><div contenteditable role=textbox aria-label=Note style="height:20px" onpaste="mine.focus()"></div>${url.search ? '<div id=mine contenteditable role=textbox aria-label=Mine style="height:20px"></div>' : '<textarea id=mine aria-label=Mine></textarea>'}<div contenteditable role=textbox aria-label=Plain style="height:40px"></div>`,
+      '/moves': `<title>Top</title><div contenteditable role=textbox aria-label=Note style="height:40px" onpaste="mine.focus()">${url.search === '?nested' ? '<span contenteditable=false><b id=mine contenteditable role=textbox aria-label=Mine style="display:block;height:20px"></b></span>' : ''}</div>${url.search === '?nested' ? '' : url.search ? '<div id=mine contenteditable role=textbox aria-label=Mine style="height:20px"></div>' : '<textarea id=mine aria-label=Mine></textarea>'}<div contenteditable role=textbox aria-label=Plain style="height:40px"></div>`,
       '/busy': `<button>Stuck</button><script>onload=()=>setTimeout(()=>{for(;;);},300)</script>`,
       '/shadow': `<title>Top</title>${report}<div id=open></div><div id=closed></div><script>for(const mode of ['open','closed']){document.getElementById(mode).attachShadow({mode}).innerHTML='<iframe ${style} src="${other}/inner?'+mode+'"></iframe>'}</script>`,
       '/tabs': `<title>Top</title><a target=_blank href=/next>Other</a><iframe ${style} src="${other}/inner"></iframe>`,
@@ -250,11 +250,11 @@ test('frames are read and acted on', { timeout: 120000 }, async (t) => {
   })
 
   await t.test('nor one that takes focus on a paste', async () => {
-    for (const path of ['/moves', '/moves?editor']) {
+    for (const path of ['/moves', '/moves?editor', '/moves?nested']) {
       await open(path)
       await assert.rejects(
         on('fill', 'textbox "Note"', { text: 'Secret\nlines' }),
-        /Fill failed/,
+        /Outcome uncertain/,
       )
       const { tree } = await a.inspect()
       assert.doesNotMatch(tree!, /Secret/)
