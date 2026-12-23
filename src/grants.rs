@@ -170,7 +170,7 @@ pub fn load(dir: &Path) -> Result<Grants> {
 }
 
 /// Writes a file and syncs it and its directory before returning.
-fn durable_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub fn durable_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     let mut file = fs::OpenOptions::new()
         .create(true)

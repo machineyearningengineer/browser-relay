@@ -658,47 +658,117 @@ let operation: string | undefined
 let committed = false
 // Set when stdin closes: no answer can come, so every ask is a no.
 let closed = false
-const answers = new Map<string, (ok: boolean) => void>()
+type Answer = { ok?: boolean; wait?: true; again?: true; why?: string | null }
+const answers = new Map<string, (answer: Answer) => void>()
+// While the policy is enforced, the core judges each action from what is said
+// of it here, and may hold it while a person is asked.
+let judged = false
+// Stream changes that wait for the action before them. One held while a person
+// is asked has touched nothing yet, so they need not wait for that.
+const changes = new Set<() => void>()
+let waiting = false
 async function commit() {
   if (!operation || committed) return
   const asked = operation
-  const ok =
-    !closed &&
-    (await new Promise<boolean>((resolve) => {
+  const next = (send?: object) =>
+    new Promise<Answer>((resolve) => {
+      if (closed) return resolve({})
       answers.set(asked, resolve)
-      emit({ dispatch: asked })
-    }))
-  answers.delete(asked)
-  if (!ok) throw new Refused('Control changed before acting')
+      if (send) emit(send)
+    })
+  try {
+    const said = judged ? await describe() : undefined
+    let answer = await next({ dispatch: asked, policy: said })
+    if (answer.wait) {
+      const page = await seen()
+      waiting = true
+      for (const change of [...changes]) change()
+      answer = await next()
+      waiting = false
+      if (answer.again) {
+        // Minutes may have passed. It must be the same page and control.
+        about?.again?.()
+        const now = await describe()
+        const same = page !== undefined && page === (await seen())
+        answer = same
+          ? await next({ dispatch: asked, policy: now })
+          : { why: 'the page changed while a person was asked' }
+      }
+    }
+    if (!answer.ok)
+      throw new Refused(answer.why || 'Control changed before acting')
+  } finally {
+    waiting = false
+    answers.delete(asked)
+  }
   committed = true
   tell(asked)
+}
+// The document the active tab shows, and what was read about the control the
+// action is for; undefined if either could not be read.
+async function seen() {
+  try {
+    const { frameTree } = await active('Page.getFrameTree')
+    const { reading, facts } = about ?? {}
+    if (reading && !facts) return
+    return JSON.stringify([page.targetId, frameTree.frame.loaderId, facts])
+  } catch {}
 }
 // How the policy would class the agent's action, for the core to count
 // (src/record.rs). Nothing waits for it and nothing depends on it: facts not
 // read by the time the action goes ahead are left out, as the page may change
 // from then on, and the action counts as unreadable.
-let about: { action: DriverAction; facts?: Facts } | undefined
+let about:
+  | {
+      action: DriverAction
+      facts?: Facts
+      // Settles once the facts are read, or cannot be.
+      reading?: Promise<void>
+      again?: () => void
+      // Where `back`, `tab` or `close` goes, or which tab it is about.
+      url?: string
+    }
+  | undefined
+function said() {
+  if (!about) return
+  const { action, facts } = about
+  const url =
+    action.op === 'goto'
+      ? action.url
+      : (about.url ?? pages.get(page.targetId) ?? '')
+  // A control in another site's frame acts on that site.
+  const frame = /^https?:/.test(facts?.origin ?? '') ? facts!.origin : undefined
+  return {
+    ...classify(action, facts),
+    site: frame ?? URL.parse(url)?.origin,
+  }
+}
 function tell(operation: string) {
   try {
-    if (!about) return
-    const { action, facts } = about
-    const url = action.op === 'goto' ? action.url : pages.get(page.targetId)
-    emit({
-      policy: {
-        operation,
-        ...classify(action, facts),
-        site: URL.parse(url ?? '')?.origin,
-      },
-    })
+    const policy = said()
+    if (policy) emit({ policy: { operation, ...policy } })
   } catch {}
+}
+// The same, once the facts are in. A page that does not answer is unreadable.
+async function describe() {
+  let timer: NodeJS.Timeout | undefined
+  await Promise.race([
+    about?.reading,
+    new Promise((resolve) => (timer = setTimeout(resolve, 2000))),
+  ])
+  clearTimeout(timer)
+  return said()
 }
 // Starts reading the facts about a node, or about whatever has the focus, in a
 // world the page's own script cannot reach.
 function look(send: Send, frameId: string, backendNodeId?: number) {
   const mine = about
   if (!mine) return
+  mine.again = () => look(send, frameId, backendNodeId)
+  mine.facts = undefined
   const objectGroup = 'facts' + ++asked
-  void (async () => {
+  let reading: Promise<void> | undefined
+  reading = (async () => {
     const { executionContextId } = await send('Page.createIsolatedWorld', {
       frameId,
       worldName: 'browser-relay-policy',
@@ -721,11 +791,13 @@ function look(send: Send, frameId: string, backendNodeId?: number) {
             expression: `{let e=document.activeElement;while(e?.shadowRoot?.activeElement)e=e.shadowRoot.activeElement;(${FACTS}).call(e??document.documentElement)}`,
             returnByValue: true,
           })
-      if (!exceptionDetails && result.value) mine.facts = result.value
+      if (!exceptionDetails && result.value && mine.reading === reading)
+        mine.facts = result.value
     } finally {
       send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
     }
   })().catch(() => {})
+  mine.reading = reading
 }
 async function target(send: Send, selector: string) {
   if (selector.startsWith('@')) {
@@ -1795,6 +1867,7 @@ async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
     const key = [...pages.keys()][a.index]
     if (!key) throw new Refused('Unknown tab')
+    if (about) about.url = pages.get(key)
     await commit()
     if (key !== page.targetId) await activate(key, false)
     return
@@ -1804,6 +1877,7 @@ async function operate(a: DriverAction, human: boolean) {
     const key = keys[a.index]
     if (!key) throw new Refused('Unknown tab')
     if (keys.length === 1) throw new Refused('Keep one tab')
+    if (about) about.url = pages.get(key)
     await commit()
     if (key === page.targetId)
       await activate(keys.findLast((k) => k !== key)!, false)
@@ -1852,6 +1926,7 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (a.op === 'back') {
     const { currentIndex, entries } = await send('Page.getNavigationHistory')
+    if (about && currentIndex > 0) about.url = entries[currentIndex - 1].url
     await commit()
     if (currentIndex > 0)
       await send('Page.navigateToHistoryEntry', {
@@ -1980,17 +2055,18 @@ const input = createInterface({ input: process.stdin })
 input.on('line', (line) => {
   const msg = JSON.parse(line)
   if (msg.dispatch !== undefined) {
-    answers.get(msg.dispatch)?.(msg.ok === true)
+    answers.get(msg.dispatch)?.(msg)
     return
   }
   // A stream change waits for the action before it, so a takeover never
   // streams a tab the action is about to leave (and `page` is read then).
   if (msg.stream !== undefined) {
-    queue = queue
-      .then(() => {
-        void stream(msg.stream ? page : null, msg.epoch)
-      })
-      .catch(fail)
+    const change = () => {
+      if (changes.delete(change)) void stream(msg.stream ? page : null, msg.epoch)
+    }
+    changes.add(change)
+    if (waiting) change()
+    else queue = queue.then(change).catch(fail)
     return
   }
   queue = queue.then(() => act(msg)).catch(fail)
@@ -2005,8 +2081,10 @@ async function act(msg: {
   action: DriverAction
   human: boolean
   operation?: string
+  judged?: boolean
 }) {
   operation = typeof msg.operation === 'string' ? msg.operation : undefined
+  judged = msg.judged === true
   committed = false
   about = operation ? { action: msg.action } : undefined
   try {
@@ -2048,6 +2126,6 @@ async function act(msg: {
 }
 await new Promise((resolve) => input.once('close', resolve))
 closed = true
-for (const answer of answers.values()) answer(false)
+for (const answer of answers.values()) answer({})
 await queue
 await browser.close()

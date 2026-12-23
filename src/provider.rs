@@ -187,6 +187,11 @@ impl Provider {
         self.standing.push(grant);
     }
 
+    /// What stands now, for whoever keeps it across restarts.
+    pub fn standing(&self) -> &[Standing] {
+        &self.standing
+    }
+
     /// A relay host connected: greets it.
     pub fn open(&mut self, channel: u64) -> Result<Vec<Out>, getrandom::Error> {
         let mut nonce = [0u8; 32];
