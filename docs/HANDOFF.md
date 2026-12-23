@@ -88,6 +88,34 @@ This opens a dedicated, sandboxed Chrome profile and the viewer. The terminal pr
 
 Use a fresh session name. The site's cookies persist in that session's `native-profile` on the local machine. No existing remote tab is migrated. Chrome can offer system providers enabled on this device. Extensions installed in a personal profile do not carry over. Automatic handback and driver overrides are disabled in this mode. Never approve a request you did not initiate.
 
+### A password manager in the profile
+
+An Identity can also keep its passkeys in Bitwarden or 1Password, installed in its own profile. The extension answers the site itself and no key is exported. Relay profiles start with no extensions, so this is a step you take for each Identity. It needs a Chrome window on the browser host: Relay streams only pages, not the toolbar where the extension is unlocked.
+
+**Limit it to one vault first.** What the extension can open, a page the agent drives may be able to use.
+
+- **1Password:** sign in as an account that can open only that vault. A [guest](https://support.1password.com/guests/) has access to a single vault; on a team plan, [share only that vault](https://support.1password.com/create-share-vaults-teams/) with the account. The extension's **Filter list** only hides vaults, so do not rely on it.
+- **Bitwarden:** make a separate account for this Identity and create its passkeys there. Do not add your own account with [account switching](https://bitwarden.com/help/account-switching/).
+
+**Set it up**
+
+1. On the machine with the screen, run `browser-relay serve --passkeys --session work`, using a new session name. Always start this session with `--passkeys`.
+2. Take control in the viewer, then use the Chrome window. Install the extension from the Chrome Web Store and sign in with the limited account.
+3. Turn off filling on page load. Set it to lock after a short time and when the browser restarts. Do not choose Bitwarden's **Never**, which [stores the encryption key unencrypted](https://bitwarden.com/help/vault-timeout/).
+4. Run `browser-relay doctor`. It lists the sessions with Bitwarden or 1Password installed. It reads only the names of installed extensions, so it cannot say whether one is turned on or unlocked.
+
+**Sign in**
+
+1. Have the agent stop before the passkey step, and take control.
+2. Unlock the extension from the toolbar. Check the site, then confirm the passkey in the extension's own prompt.
+3. **Lock the extension and close any window it opened** before you choose **Return control**. An agent can read and click an extension's window that is open as a tab, including a confirm button.
+
+**User verification.** Do not treat this as proof that a person approved each sign-in. Bitwarden's developer docs say its extension [does not yet fully support user verification](https://contributing.bitwarden.com/architecture/deep-dives/passkeys/implementations/provider/browser-extension/), and 1Password's [passkey page](https://support.1password.com/save-use-passkeys/) describes only a **Use passkey** button. While the extension is unlocked, assume one click is enough. For Bitwarden, turn on **Master password re-prompt** for the login to be [asked for it before the passkey is used](https://bitwarden.com/help/storing-passkeys/).
+
+These steps come from the vendors' documentation and a test with a synthetic extension. They have not been run with a real vault; [LIVE-CHECKS](LIVE-CHECKS.md) has that check.
+
+### Sites with their own device flow
+
 If a site offers its own QR or device-code flow, follow its instructions. Standard [FIDO cross-device authentication](https://fidoalliance.org/passkeys-2/) can require physical proximity to the browser host.
 
 ### Remote passkey support

@@ -141,6 +141,30 @@ export function inspect(dir: string) {
   return problems
 }
 
+// Password managers by Chrome Web Store ID.
+const MANAGERS: Record<string, string> = {
+  nngceckbapebfimnlniiiahkandclblb: 'Bitwarden',
+  aeblfdkhhhdcdjpifhhbdiojplfjncoa: '1Password',
+  khgocmkkpikpnmmkgmdnfckapcdkgfaf: '1Password Beta',
+}
+
+/**
+ * The password managers installed in a session's profile. Only the names in
+ * the directory of installed extensions are read: never a vault, an
+ * extension's files or settings, or the browser's preferences, so this
+ * cannot say whether one is turned on or unlocked.
+ */
+export function passwordManagers(dir: string) {
+  for (const name of ['profile', 'native-profile'])
+    try {
+      return readdirSync(join(dir, name, 'Default', 'Extensions'))
+        .filter((id) => Object.hasOwn(MANAGERS, id))
+        .map((id) => MANAGERS[id])
+        .sort()
+    } catch {}
+  return []
+}
+
 // The browsers a session may start, in order of preference. bin/ beside the
 // package holds pinned test browsers (scripts/browsers.sh).
 export function browsers(env: NodeJS.ProcessEnv = process.env) {
