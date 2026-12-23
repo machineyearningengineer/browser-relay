@@ -1,0 +1,9 @@
+a0
+r0{"id":1,"op":"inspect","epoch":"$E"}
+d0{"policy":{}}
+d0{"requests":[{"class":"read","count":2}],"missed":1}
+d0{"result":{}}
+r0{"id":2,"op":"click","epoch":"$E","ticket":"$T"}
+d0{"dispatch":"$O"}
+d0{"policy":{"operation":"$O","class":"input"}}
+d0{"result":{}}

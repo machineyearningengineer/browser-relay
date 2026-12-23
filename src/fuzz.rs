@@ -131,8 +131,12 @@ impl Harness {
                 let Ok(v) = serde_json::from_slice::<V>(&self.fill(payload)) else {
                     return false;
                 };
-                let answers =
-                    !v["frame"].is_string() && v["changed"] != true && v.get("dispatch").is_none();
+                // The lines the driver sends unasked, beside an action's answer.
+                let answers = !v["frame"].is_string()
+                    && v["changed"] != true
+                    && ["dispatch", "policy", "requests"]
+                        .iter()
+                        .all(|k| v.get(k).is_none());
                 if answers && self.session.pending.is_none() {
                     // The driver answers only an action it was sent.
                     return true;
