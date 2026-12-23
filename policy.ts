@@ -43,8 +43,8 @@ export function policyReport(base: string): string[] {
     'Counts are of actions agents sent to a page, and requests the page made by itself, judged as at the default level with nothing granted yet.',
     'ask: a person would be asked. covered: approving the earlier questions would have covered it. human_step: a person would have to do it.',
     "with_action: the page asked it of the action's own site within 10 seconds and before the next action, so the action's decision covers it. It needs none of its own.",
-    "Page requests go by who drove last. Once an agent's lease or grant ends they would be refused. cannot_tell: made before anyone drove since Relay started, so they may be an agent's from before.",
-    'Not counted: any after a person drove, which would be let through, and requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
+    "Page requests go by who drove last. Once an agent's lease or grant ends they would be refused. cannot_tell: no record says who drove last, so they may be an agent's from before.",
+    'Not counted: any after a person drove or before anyone has, which would be let through, and requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
   ]
   const off = statSync(join(base, PAGE_REQUESTS_OFF), {
     throwIfNoEntry: false,

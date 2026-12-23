@@ -41,6 +41,8 @@ mod policy;
 mod provider;
 // Counts what the policy would decide. Nothing is enforced yet.
 #[cfg(not(fuzzing))]
+mod drove;
+#[cfg(not(fuzzing))]
 mod record;
 // Built-in grants and the lease channel (SEAM C0, C1). Not part of the fuzzed actor.
 #[cfg(not(fuzzing))]
@@ -269,9 +271,9 @@ struct Session {
     #[cfg(not(fuzzing))]
     record: Option<record::Recorder>,
     // Who drove last, connected or not: whose the page's requests are.
-    // Only the recorder uses it.
+    // Saved, so a restart keeps it. Only the recorder uses it.
     #[cfg(not(fuzzing))]
-    drove: record::Drove,
+    drove: drove::Drove,
     // Whether the driver has classified the action now in flight.
     classed: bool,
 }
@@ -431,9 +433,13 @@ impl Session {
         self.preview = reason == "handoff";
         #[cfg(not(fuzzing))]
         if matches!(control, Control::Human(_)) {
-            self.drove = record::Drove::Person;
-        } else if let record::Drove::Agent { handoff, .. } = &mut self.drove {
-            *handoff = reason == "handoff";
+            self.drove(drove::Drove::Person);
+        } else if let drove::Drove::Agent { bound, .. } = &self.drove {
+            let bound = bound.clone();
+            self.drove(drove::Drove::Agent {
+                bound,
+                handoff: reason == "handoff",
+            });
         }
         self.driver = None;
         self.rotate()?;
@@ -869,12 +875,12 @@ impl Session {
         let _ = said;
     }
     /// Counts the requests a page made by itself, by who drove it last. After
-    /// a person, none: they would be let through without asking.
+    /// a person, or when nobody has, none: they would be let through without asking.
     /// Never fails and never waits: the recorder checks the agent's lease.
     fn saw(&self, requests: &V, missed: u64) {
         #[cfg(not(fuzzing))]
         if let Some(record) = &self.record
-            && !matches!(self.drove, record::Drove::Person)
+            && !matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody)
         {
             for said in requests.as_array().into_iter().flatten() {
                 record.see(record::Action::page(self.drove.clone(), said));
@@ -891,10 +897,18 @@ impl Session {
         self.driver = Some(id);
         #[cfg(not(fuzzing))]
         if let Some(bound) = self.peers.get(&id).and_then(|p| p.bound.clone()) {
-            self.drove = record::Drove::Agent {
+            self.drove(drove::Drove::Agent {
                 bound,
                 handoff: false,
-            };
+            });
+        }
+    }
+    /// Changes who drove last, on disk before anything they do is sent.
+    #[cfg(not(fuzzing))]
+    fn drove(&mut self, now: drove::Drove) {
+        if self.drove != now {
+            drove::save(&self.dir, &now);
+            self.drove = now;
         }
     }
     fn event(&mut self, e: Event) -> Result<()> {
@@ -1017,6 +1031,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .filter(|base| base.ends_with(".browser-relay"))
         .map(reserve)
         .transpose()?;
+    #[cfg(not(fuzzing))]
+    let used = drove::used(&dir);
     let mut child = Command::new(&args[1])
         .args([&args[0], &args[2], &args[3]])
         .stdin(Stdio::piped())
@@ -1051,6 +1067,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     state.dispatch = hello["dispatch"] == true;
     state.engine = hello["engine"].as_str().unwrap_or("custom").into();
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
+    #[cfg(not(fuzzing))]
+    {
+        state.drove = drove::load(&session_dir, used);
+    }
     // Only sessions in an account directory have named agents to count.
     #[cfg(not(fuzzing))]
     if lease.is_some() {
@@ -1393,10 +1413,10 @@ mod tests {
         let (account, mut s, _driver, _replies) = admitted()?;
         fn drove(s: &Session) -> &'static str {
             match &s.drove {
-                record::Drove::Nobody => "nobody",
-                record::Drove::Agent { handoff: false, .. } => "agent",
-                record::Drove::Agent { handoff: true, .. } => "handoff",
-                record::Drove::Person => "person",
+                drove::Drove::Unknown | drove::Drove::Nobody => "nobody",
+                drove::Drove::Agent { handoff: false, .. } => "agent",
+                drove::Drove::Agent { handoff: true, .. } => "handoff",
+                drove::Drove::Person => "person",
             }
         }
         fn ask(s: &mut Session, id: Id, op: &str) -> Result<()> {
@@ -1432,6 +1452,7 @@ mod tests {
         ask(&mut s, 2, "take")?;
         s.event(Event::Gone(2))?;
         assert_eq!(drove(&s), "person", "their viewer gone too");
+        assert_eq!(drove::load(&s.dir, true), s.drove, "saved");
         fs::remove_dir_all(account)?;
         Ok(())
     }
