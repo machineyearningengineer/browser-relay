@@ -108,7 +108,7 @@ An Identity can also keep its passkeys in Bitwarden or 1Password, installed in i
 
 1. Have the agent stop before the passkey step, and take control.
 2. Unlock the extension from the toolbar. Check the site, then confirm the passkey in the extension's own prompt.
-3. **Lock the extension and close any window it opened** before you choose **Return control**. An agent can read and click an extension's window that is open as a tab, including a confirm button.
+3. **Lock the extension and close any window it opened** before you choose **Return control**. An agent cannot use the extension's own window, but it can use web pages the unlocked extension fills or signs for.
 
 **User verification.** Do not treat this as proof that a person approved each sign-in. Bitwarden's developer docs say its extension [does not yet fully support user verification](https://contributing.bitwarden.com/architecture/deep-dives/passkeys/implementations/provider/browser-extension/), and 1Password's [passkey page](https://support.1password.com/save-use-passkeys/) describes only a **Use passkey** button. While the extension is unlocked, assume one click is enough. For Bitwarden, turn on **Master password re-prompt** for the login to be [asked for it before the passkey is used](https://bitwarden.com/help/storing-passkeys/).
 

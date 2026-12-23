@@ -118,6 +118,30 @@ const list = () =>
     host: URL.parse(url)?.hostname || 'New tab',
     active: key === page.targetId,
   }))
+// What an agent may see and use: web pages and tabs with nothing in them yet.
+// Not an extension's window (a password manager's, say) or the browser's own
+// pages. Only a person uses those.
+function web(url: string) {
+  const u = URL.parse(url.replace(/^blob:/, ''))
+  return (
+    !url ||
+    /^(https?|data):$/.test(u?.protocol ?? '') ||
+    /^(about:blank|chrome:\/\/(newtab|new-tab-page)\/?$|chrome-error:)/.test(url)
+  )
+}
+// An agent counts every tab, but learns nothing of one it may not use.
+const named = () => {
+  const urls = [...pages.values()]
+  return list().map((t, i) => (web(urls[i]) ? t : { ...t, host: 'Not a web page' }))
+}
+const NOT_WEB =
+  'This tab is not a web page, so only a person can use it. Switch to another tab, or hand off'
+// Asked of the browser itself: what a tab shows in its address can differ from
+// the document it holds, and the page's own process may be busy.
+async function webOnly(send: Send) {
+  const { currentIndex, entries } = await send('Page.getNavigationHistory')
+  if (!web(entries[currentIndex]?.url ?? '')) throw new Refused(NOT_WEB)
+}
 function tab(targetId: string) {
   return { targetId, isClosed: () => !pages.has(targetId) }
 }
@@ -618,7 +642,7 @@ async function inspect(send: Send, offset = 0) {
   // Cut between lines: half of @e123 is a different element.
   if (tree.length > 30000)
     tree = tree.slice(0, tree.lastIndexOf('\n', 29999) + 1 || 30000)
-  return { tree, tabs: list(), truncated, offset }
+  return { tree, truncated, offset }
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
 class Refused extends Error {}
@@ -632,11 +656,15 @@ const before = <T>(step: Promise<T>, message = 'Inspect again') =>
 // action was admitted (SEAM, P6). Human actions and reads have no operation.
 let operation: string | undefined
 let committed = false
+// The tab an agent's action works in.
+let using: Send | undefined
 // Set when stdin closes: no answer can come, so every ask is a no.
 let closed = false
 const answers = new Map<string, (ok: boolean) => void>()
 async function commit() {
   if (!operation || committed) return
+  // The tab may have moved on since the action began.
+  if (using) await webOnly(using)
   const asked = operation
   const ok =
     !closed &&
@@ -1716,6 +1744,7 @@ async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
     const key = [...pages.keys()][a.index]
     if (!key) throw new Refused('Unknown tab')
+    if (!human && !web(pages.get(key)!)) throw new Refused(NOT_WEB)
     await commit()
     if (key !== page.targetId) await activate(key, false)
     return
@@ -1725,6 +1754,7 @@ async function operate(a: DriverAction, human: boolean) {
     const key = keys[a.index]
     if (!key) throw new Refused('Unknown tab')
     if (keys.length === 1) throw new Refused('Keep one tab')
+    if (!human && !web(pages.get(key)!)) throw new Refused(NOT_WEB)
     await commit()
     if (key === page.targetId)
       await activate(keys.findLast((k) => k !== key)!, false)
@@ -1736,6 +1766,7 @@ async function operate(a: DriverAction, human: boolean) {
   }
   // Pin every step to the same CDP session even if a tab closes mid-action.
   const send = active
+  if (!human && a.op !== 'inspect') await webOnly((using = send))
   if (human && a.op === 'device_approval') return documentCheck(send, a.op)
   if (human && a.op === 'check_resume' && autoURL)
     return documentCheck(send, a.op, a.final === true)
@@ -1744,7 +1775,19 @@ async function operate(a: DriverAction, human: boolean) {
     !['point', 'key', 'text', 'scroll', 'goto', 'back'].includes(a.op)
   )
     throw Error('Viewer operation')
-  if (a.op === 'inspect') return inspect(send, a.offset)
+  if (a.op === 'inspect')
+    try {
+      await webOnly(send)
+      const seen = await inspect(send, a.offset)
+      // It may have moved to another kind of page while it was read.
+      await webOnly(send)
+      return { ...seen, tabs: named() }
+    } catch (e) {
+      if (!(e instanceof Refused) || e.message !== NOT_WEB) throw e
+      // The tabs alone, so the agent can switch to one it may use.
+      refs.clear()
+      return { tree: NOT_WEB + '\n', tabs: named(), truncated: false, offset: a.offset }
+    }
   if (a.op === 'screenshot') {
     // Checked before and after the capture, so the frame falls between two
     // clean reads; only the site's own script could show the password in
@@ -1758,6 +1801,7 @@ async function operate(a: DriverAction, human: boolean) {
       quality: 72,
     })
     if (await exposed(send)) throw visible
+    await webOnly(send)
     return { image: data }
   }
   if (a.op === 'goto' && !/^https?:$/.test(URL.parse(a.url)?.protocol ?? ''))
@@ -1943,6 +1987,7 @@ async function act(msg: {
     )
   } finally {
     operation = undefined
+    using = undefined
     // Field edits keep node identity, so refs survive them; anything that can
     // open, close or navigate needs a fresh look. Navigation also clears refs.
     if (
