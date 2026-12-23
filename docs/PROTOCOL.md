@@ -333,8 +333,14 @@ who drives now:
   through, until an agent inspects again. A person using a visible browser window
   directly is not seen, so what they do in a tab an agent drove last counts as
   the agent's. The report says on how many days the window was visible.
-- Nobody since the service started: `cannot_tell`. Who drove before is not
-  saved, and a worker an agent left in the profile outlives a restart.
+- Nobody, in a profile no one has driven: not counted, as they are let through.
+- Not known, in a profile used before Relay kept the record, or one whose
+  record cannot be read: `cannot_tell`, until someone drives.
+
+Who drove last is saved in `drove.json` in the session directory (mode 0600),
+so a restart keeps it: a worker an agent left in the profile outlives one. It
+holds the agent's name, its grant's ID and when its lease ends, or that a
+person drove.
 
 To stop watching page requests, `touch ~/.browser-relay/page-requests-off` on
 the browser host. Every session stops within about 5 seconds, with no restart,

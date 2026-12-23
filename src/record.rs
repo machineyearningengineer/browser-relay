@@ -12,7 +12,7 @@
 //! class, reason and verdict, for 30 days. No URL, site, selector, name or
 //! page text is written: sites are only told apart in memory.
 use crate::{
-    handshake::Bound,
+    drove::Drove,
     policy::{self, Facts, Level, Rule},
 };
 use anyhow::Result;
@@ -50,22 +50,6 @@ const WRITE: Duration = Duration::from_secs(5);
 /// How long an action covers what the page asks of the action's own site,
 /// unless the agent acts again first.
 const COVERS: Duration = Duration::from_secs(10);
-
-/// Whose a page's requests are: whoever drove last, not whoever drives now.
-#[derive(Clone, Default)]
-pub enum Drove {
-    /// No one since the service started, and who drove before is not saved.
-    /// A worker an agent left in the profile can outlive a restart.
-    #[default]
-    Nobody,
-    /// An agent, connected or not, and whether it handed off to a person
-    /// who has not taken over yet.
-    Agent {
-        bound: Bound,
-        handoff: bool,
-    },
-    Person,
-}
 
 /// What a record is of.
 pub enum By {
@@ -306,7 +290,7 @@ impl Book {
             By::Page(drove) => drove,
         }) else {
             // The parentheses keep this apart from any agent's name.
-            return ("(nobody yet)".into(), "page ", Some("cannot_tell"));
+            return ("(not known)".into(), "page ", Some("cannot_tell"));
         };
         let agent = bound.agent.clone();
         if *handoff && bound.grant_live(&self.dir) {
@@ -432,7 +416,7 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handshake;
+    use crate::handshake::{self, Bound};
     use serde_json::json;
 
     fn dir() -> PathBuf {
@@ -524,7 +508,7 @@ mod tests {
         // The lease ran out: refused, unless its handoff waits for a person.
         r.see(Action::page(by(&a.clone().lapsed(), false), &of("read", 5)));
         r.see(Action::page(by(&a.clone().lapsed(), true), &of("read", 6)));
-        r.see(Action::page(Drove::Nobody, &of("read", 8)));
+        r.see(Action::page(Drove::Unknown, &of("read", 8)));
         drop(r);
         // Without its grant a handoff keeps nothing.
         let mut book = Book::open(dir.clone());
@@ -553,7 +537,7 @@ mod tests {
                     "ended read": {"deny": 5},
                     "handoff read": {"allow": 6},
                 }},
-                "(nobody yet)": {"sites": 0, "kinds": {"page read": {"cannot_tell": 8}}},
+                "(not known)": {"sites": 0, "kinds": {"page read": {"cannot_tell": 8}}},
                 "gone": {"sites": 0, "kinds": {"ended read": {"deny": 9}}},
             })
         );

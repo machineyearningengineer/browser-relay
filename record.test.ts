@@ -75,6 +75,8 @@ test('counts what agents do, by class', { skip: !chrome, timeout: 60000 }, async
   const raw = readFileSync(join(dir, 'policy-seen.json'), 'utf8')
   for (const secret of ['127.0.0.1', 'socks', 'hunter2', 'private', 'Mystery', 'Shop', 'Framed'])
     assert.ok(!raw.includes(secret), secret)
+  const drove = JSON.parse(readFileSync(join(dir, 'drove.json'), 'utf8'))
+  assert.deepEqual([drove.by, drove.lease.agent, drove.handoff], ['agent', TEST_AGENT, false])
   const seen = JSON.parse(raw)
   const day = Object.values(seen.days)[0] as any
   assert.deepEqual([seen.open, day.dropped, day.cut], [false, 0, 0])
@@ -228,6 +230,7 @@ setInterval(() => document.title === 'Went' && post('/planted'), 200)</script>`)
   // Not the ones after the person took over; a few either side are in flight.
   assert.ok(ended.deny >= 2 && ended.deny <= held - revoked + 4, `${ended.deny} of ${held - revoked}, ${planted()} in all`)
   assert.deepEqual(Object.keys(day.agents), [TEST_AGENT], 'nothing is counted once a person has driven')
+  assert.equal(readFileSync(join(dir, 'drove.json'), 'utf8'), '{"by":"person"}')
   const report = policyReport(base).join('\n')
   assert.match(report, /\d+ page requests its actions caused: \d+ with_action\n/)
   assert.match(report, /\d+ other page requests: /)
