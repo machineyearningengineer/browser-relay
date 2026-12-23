@@ -142,7 +142,16 @@ const NOT_WEB =
 // Asked of the browser itself: what a tab shows in its address can differ from
 // the document it holds, and the page's own process may be busy.
 async function webOnly(send: Send) {
-  const { currentIndex, entries } = await send('Page.getNavigationHistory')
+  // Not answered for a moment while one document takes the place of another, as
+  // just after going back.
+  const ask = async (tries: number): ReturnType<typeof get> =>
+    get().catch(async (e: Error) => {
+      if (!tries || e.message !== 'CDP command failed') throw e
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      return ask(tries - 1)
+    })
+  const get = () => send('Page.getNavigationHistory')
+  const { currentIndex, entries } = await ask(80)
   if (!web(entries[currentIndex]?.url ?? '')) throw new Refused(NOT_WEB)
 }
 function tab(targetId: string) {
