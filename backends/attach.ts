@@ -1,0 +1,496 @@
+// Attaches Relay to a browser it did not launch (PLAN R6), over a browser-level
+// CDP WebSocket. It returns the same shape as launch() in pipe.ts, so the driver
+// works on either, with three differences:
+//
+// - Relay works in a browser context of its own. `root` and `events` show only
+//   that context, and refuse the commands that would reach beyond it. The
+//   browser itself is never closed here.
+// - A lost connection is not the end: Relay connects again to the same context.
+//   Sessions do not survive that, and nothing sent before is sent again.
+// - What the browser cannot do is reported in `supports`. One that cannot
+//   intercept requests, or whose tabs another client controls, is refused.
+//
+// While the connection is down nothing holds the page's requests. The tabs stay
+// and run on, except at `strict`, and the caller hears how long the gap was.
+//
+// The connection URL is a bearer secret. It never appears in an error or a log.
+import { EventEmitter } from 'node:events'
+import { connect, webSocketTransport } from '../transport.js'
+
+// Where the connection comes from, and what ends with it. A borrowed browser
+// has a fixed URL and nothing to release; a provider's session has both.
+export interface Source {
+  // The URL to connect to, asked again for each reconnect.
+  url(): Promise<string>
+  // Called once, when Relay is done or could not attach.
+  release(): Promise<void>
+}
+
+// The context's ID, kept so that a restart after a crash finds its tabs again.
+// It is not a secret: without the URL it opens nothing.
+export interface Memory {
+  read(): string | undefined
+  write(context: string | undefined): void
+}
+
+export interface Supports {
+  // Live frames for a viewer. Without them a person can still take control, blind.
+  viewer: boolean
+  // Uploads name files on this machine, which a remote browser cannot read.
+  files: false
+  // Credentials Relay holds stay out of a browser someone else runs (SEAM C2).
+  passwords: false
+  jars: false
+  passkeys: false
+  proxy: false
+  standby: false
+}
+
+// A browser that must not be used as it is; trying again will not help.
+export class Refusal extends Error {}
+
+type Client = ReturnType<typeof connect>
+type Root = ReturnType<Client['session']>
+type Info = { targetId: string; type: string; url: string; browserContextId?: string }
+type Link = {
+  cdp: Client
+  // Set once the browser is ready for use; a loss before that fails the setup.
+  live: boolean
+  close(): void
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+function within<T>(ms: number, work: Promise<T>) {
+  let timer: NodeJS.Timeout
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Error('timed out')), ms)
+  })
+  return Promise.race([work, late]).finally(() => clearTimeout(timer))
+}
+
+export async function attachBrowser(
+  source: Source,
+  memory: Memory,
+  {
+    // How long to keep trying after a loss before giving up.
+    patience = 60000,
+    // How often to check that a quiet connection still answers.
+    heartbeat = 15000,
+    // The policy level `strict`: the browser drops Relay's tabs, with their
+    // logins, as soon as the connection goes, so none runs unchecked.
+    strict = false,
+    log = (_: string) => {},
+  } = {},
+) {
+  const events = new EventEmitter()
+  let link: Link | undefined
+  let context = ''
+  // Whether this start made the context, rather than finding it again.
+  let made = false
+  let limit = 25000
+  let closing = false
+  let onLost: (back: Promise<number>) => void = () => {}
+  // The last Target.setDiscoverTargets, repeated on each new connection.
+  let discover: object | undefined
+  // Targets of Relay's context, and those discovery reported to the driver.
+  const own = new Set<string>()
+  const known = new Set<string>()
+  let seen = new Set<string>()
+  // Sessions on the current connection. An ID from an earlier one is in here
+  // no longer, so nothing meant for it can go out.
+  const sessions = new Set<string>()
+
+  function report(l: Link, method: string, params: any, source?: string) {
+    if (source) {
+      if (!sessions.has(source)) return
+      if (method === 'Target.attachedToTarget') sessions.add(params.sessionId)
+      if (method === 'Target.detachedFromTarget')
+        sessions.delete(params.sessionId)
+      events.emit(method, params, source)
+      return
+    }
+    const info: Info | undefined = params?.targetInfo
+    const mine = info?.browserContextId === context
+    if (method === 'Target.attachedToTarget') {
+      if (mine) {
+        own.add(info!.targetId)
+        sessions.add(params.sessionId)
+        events.emit(method, params)
+      } else void leave(l, params)
+    } else if (method === 'Target.detachedFromTarget') {
+      if (sessions.delete(params.sessionId)) events.emit(method, params)
+    } else if (method === 'Target.targetCreated') {
+      if (!mine) return
+      own.add(info!.targetId)
+      seen.add(info!.targetId)
+      // After a reconnect the browser lists every target again.
+      const again = known.has(info!.targetId)
+      known.add(info!.targetId)
+      events.emit(again ? 'Target.targetInfoChanged' : method, params)
+    } else if (method === 'Target.targetInfoChanged') {
+      if (mine) events.emit(method, params)
+    } else if (method === 'Target.targetDestroyed') {
+      own.delete(params.targetId)
+      if (known.delete(params.targetId)) events.emit(method, params)
+    }
+  }
+  // Auto-attach covers the whole browser, and only it stops a popup before its
+  // first request. Someone else's target is let go at once, untouched.
+  async function leave(
+    { cdp }: Link,
+    event: { sessionId: string; waitingForDebugger: boolean },
+  ) {
+    const { sessionId } = event
+    if (event.waitingForDebugger)
+      await cdp
+        .session(sessionId)('Runtime.runIfWaitingForDebugger')
+        .catch(() => {})
+    await cdp
+      .session()('Target.detachFromTarget', { sessionId })
+      .catch(() => {})
+  }
+
+  // A channel to the browser, not yet in use.
+  async function dial(): Promise<Link> {
+    const transport = await webSocketTransport(await source.url())
+    const l: Link = { cdp: undefined!, live: false, close: transport.close }
+    l.cdp = connect(transport, () => lost(l))
+    l.cdp.timeout(limit)
+    // Everything the browser says passes through report(), in order.
+    l.cdp.events.emit = (method, params, sessionId) => {
+      report(l, String(method), params, sessionId)
+      return true
+    }
+    return l
+  }
+  const deny = (cdp: Client) =>
+    cdp.session()('Browser.setDownloadBehavior', {
+      behavior: 'deny',
+      browserContextId: context,
+    })
+
+  // The remembered context if this browser still has it, else a new one.
+  async function enter({ cdp }: Link) {
+    const root = cdp.session()
+    const saved = memory.read()
+    if (saved) {
+      const { browserContextIds } = await root('Target.getBrowserContexts')
+      const found = browserContextIds.includes(saved)
+      if (found && !strict) context = saved
+      // Made at another level, it would outlive the connection.
+      else if (found)
+        await root('Target.disposeBrowserContext', { browserContextId: saved })
+      memory.write(context || undefined)
+    }
+    if (!context) {
+      const { browserContextId } = await root('Target.createBrowserContext', {
+        disposeOnDetach: strict,
+      })
+      context = browserContextId
+      made = true
+      if (!strict) memory.write(context)
+    }
+    await deny(cdp)
+    const { targetInfos } = await root('Target.getTargets')
+    if (
+      !targetInfos.some(
+        (t) => t.browserContextId === context && t.type === 'page',
+      )
+    )
+      await root('Target.createTarget', {
+        url: 'about:blank',
+        browserContextId: context,
+      })
+  }
+
+  // Finds out what this browser allows, on a blank tab of its own. Nothing here
+  // reaches the network.
+  async function probe({ cdp }: Link): Promise<Supports> {
+    const root = cdp.session()
+    const { targetId } = await root('Target.createTarget', {
+      url: 'about:blank',
+      browserContextId: context,
+    })
+    try {
+      // Relay has not attached to this tab. If someone has, a client that
+      // attaches to every tab could type into Relay's too.
+      const { targetInfo } = await root('Target.getTargetInfo', { targetId })
+      if (targetInfo.attached)
+        throw new Refusal(
+          'Another program controls the tabs of this browser. Give Relay one that nothing else drives.',
+        )
+      const { sessionId } = await root('Target.attachToTarget', {
+        targetId,
+        flatten: true,
+      })
+      const send = cdp.session(sessionId)
+      const run = (expression: string) =>
+        send('Runtime.evaluate', {
+          expression,
+          awaitPromise: true,
+          returnByValue: true,
+        })
+      try {
+        // Policy needs both: hold a request, and hold a new tab before it runs.
+        await root('Target.setAutoAttach', {
+          autoAttach: false,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        })
+        await send('Fetch.enable', {
+          patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+        })
+        const held = new Promise<string>((resolve) =>
+          events.on('Fetch.requestPaused', function paused(event, source) {
+            if (source !== sessionId) return
+            events.off('Fetch.requestPaused', paused)
+            resolve(event.requestId)
+          }),
+        )
+        const fetched = run(
+          `fetch('http://relay.invalid/').then(()=>true,()=>false)`,
+        )
+        fetched.catch(() => {})
+        await send('Fetch.failRequest', {
+          requestId: await within(5000, held),
+          errorReason: 'BlockedByClient',
+        })
+        if ((await within(5000, fetched)).result.value !== false) throw Error()
+        await send('Fetch.disable')
+      } catch {
+        throw new Refusal(
+          'This browser cannot hold requests for Relay to check, so its policy could not be enforced.',
+        )
+      }
+      try {
+        await send('Page.bringToFront')
+        await run(
+          `globalThis.pressed=new Promise(r=>addEventListener('mousedown',e=>r(e.isTrusted)));0`,
+        )
+        for (const type of ['mousePressed', 'mouseReleased'] as const)
+          await within(
+            5000,
+            send('Input.dispatchMouseEvent', {
+              type,
+              x: 5,
+              y: 5,
+              button: 'left',
+              clickCount: 1,
+            }),
+          )
+        const { result } = await within(5000, run('pressed'))
+        if (result.value !== true) throw Error()
+      } catch {
+        throw new Refusal('This browser does not accept input from Relay.')
+      }
+      const viewer = await within(
+        5000,
+        send('Page.startScreencast', { format: 'jpeg', quality: 1 }),
+      ).then(
+        () => true,
+        () => false,
+      )
+      return {
+        viewer,
+        files: false,
+        passwords: false,
+        jars: false,
+        passkeys: false,
+        proxy: false,
+        standby: false,
+      }
+    } finally {
+      await root('Target.closeTarget', { targetId }).catch(() => {})
+      // Gone before the driver lists its tabs.
+      for (let i = 0; i < 80; i++) {
+        const listed = await root('Target.getTargets').catch(() => undefined)
+        if (!listed?.targetInfos.some((t) => t.targetId === targetId)) break
+        await pause(25)
+      }
+    }
+  }
+
+  function lost(l: Link) {
+    if (closing || !l.live || l !== link) return
+    link = undefined
+    l.close()
+    // The driver and interception drop what they knew about each session.
+    for (const sessionId of [...sessions]) {
+      sessions.delete(sessionId)
+      events.emit('Target.detachedFromTarget', { sessionId })
+    }
+    log('backend: connection lost\n')
+    const back = restore()
+    back.catch(() => {})
+    onLost(back)
+  }
+  // Resolves with how long requests went unchecked, in milliseconds.
+  async function restore(): Promise<number> {
+    const start = Date.now()
+    const deadline = start + patience
+    for (let wait = 250; !closing; wait = Math.min(wait * 2, 5000)) {
+      let next: Link | undefined
+      try {
+        next = await dial()
+        const root = next.cdp.session()
+        const { browserContextIds } = await root('Target.getBrowserContexts')
+        if (!browserContextIds.includes(context)) {
+          memory.write(undefined)
+          throw new Refusal('The browser no longer has the tabs Relay used.')
+        }
+        await deny(next.cdp)
+        if (discover) {
+          seen = new Set()
+          await root('Target.setDiscoverTargets', discover as any)
+          for (const targetId of [...known])
+            if (!seen.has(targetId))
+              report(next, 'Target.targetDestroyed', { targetId })
+        }
+        if (closing) throw Error('Closing')
+        use(next)
+        const gap = Date.now() - start
+        log(`backend: connected again; requests were not checked for ${gap} ms\n`)
+        return gap
+      } catch (error) {
+        next?.close()
+        if (closing || error instanceof Refusal) throw error
+        if (Date.now() + wait > deadline)
+          throw Error('The browser did not come back')
+        await pause(wait)
+      }
+    }
+    throw Error('Closing')
+  }
+  let beat: NodeJS.Timeout | undefined
+  function use(l: Link) {
+    l.live = true
+    link = l
+    clearInterval(beat)
+    // A network that goes away says nothing; without this a dead connection
+    // would look like a slow page.
+    let asked = false
+    beat = setInterval(() => {
+      if (asked) return
+      asked = true
+      l.cdp
+        .session()('Browser.getVersion')
+        .then(
+          () => (asked = false),
+          (error) => {
+            // A full queue is still a connection.
+            if (error.message === 'Unavailable') asked = false
+            else lost(l)
+          },
+        )
+    }, heartbeat)
+    beat.unref()
+  }
+
+  let finished: Promise<void> | undefined
+  const finish = (l: Link | undefined, dispose: boolean) =>
+    (finished ??= end(l, dispose))
+  async function end(l: Link | undefined, dispose: boolean) {
+    closing = true
+    clearInterval(beat)
+    try {
+      if (l && context && dispose) {
+        await within(
+          3000,
+          l.cdp.session()('Target.disposeBrowserContext', {
+            browserContextId: context,
+          }),
+        )
+        memory.write(undefined)
+      }
+    } catch {
+      // Its ID stays saved, so the next start finds the context.
+    } finally {
+      l?.cdp.close()
+      l?.close()
+      await source.release()
+    }
+  }
+
+  // From here on a failure releases what was made.
+  let first: Link | undefined
+  let supports: Supports
+  try {
+    first = await dial()
+    await enter(first)
+    supports = await probe(first)
+    use(first)
+  } catch (error) {
+    // Tabs from an earlier run stay, for a start that does succeed.
+    await finish(first, made).catch(() => {})
+    throw error
+  }
+
+  const current = () => {
+    if (!link) throw Error('Chromium disconnected')
+    return link.cdp.session()
+  }
+  // The driver's view of the browser: this context and nothing else.
+  const root = (async (method: string, params: any = {}) => {
+    const send = current() as (method: string, params: object) => Promise<any>
+    switch (method) {
+      case 'Browser.getVersion':
+      case 'Target.setAutoAttach':
+        return send(method, params)
+      case 'Target.setDiscoverTargets':
+        discover = params
+        return send(method, params)
+      case 'Browser.setDownloadBehavior':
+        return send(method, { ...params, browserContextId: context })
+      case 'Target.getTargets': {
+        const { targetInfos } = await send(method, params)
+        const mine = (targetInfos as Info[]).filter(
+          (t) => t.browserContextId === context,
+        )
+        for (const t of mine) own.add(t.targetId)
+        return { targetInfos: mine }
+      }
+      case 'Target.attachToTarget':
+      case 'Target.closeTarget':
+        if (own.has(params.targetId)) return send(method, params)
+        break
+      case 'Target.detachFromTarget':
+        if (sessions.has(params.sessionId)) return send(method, params)
+        break
+    }
+    throw Error('Not available on this browser: ' + method)
+  }) as Root
+  const session = (sessionId?: string) =>
+    sessionId === undefined
+      ? root
+      : ((async (method: any, ...params: any[]) => {
+          if (!link || !sessions.has(sessionId)) throw Error('Target detached')
+          return (link.cdp.session(sessionId) as any)(method, ...params)
+        }) as Root)
+  const attach = async (targetId: string) =>
+    (await root('Target.attachToTarget', { targetId, flatten: true })).sessionId
+
+  return {
+    root,
+    session,
+    events,
+    supports,
+    attach,
+    // For a session that ended without its own event, as in transport.ts.
+    gone(sessionId: string) {
+      sessions.delete(sessionId)
+      link?.cdp.gone(sessionId)
+    },
+    ready() {
+      limit = 8000
+      link?.cdp.timeout(limit)
+    },
+    // Called when the connection is lost, with a promise for its return that
+    // gives how long requests went unchecked, in milliseconds. By
+    // then every session is gone and what was in flight has failed.
+    onLost(handler: typeof onLost) {
+      onLost = handler
+    },
+    // Closes Relay's own tabs and leaves the browser running.
+    close: () => finish(link, true),
+  }
+}

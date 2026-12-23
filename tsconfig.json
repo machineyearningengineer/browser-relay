@@ -12,6 +12,6 @@
     "erasableSyntaxOnly": true,
     "declaration": true
   },
-  "include": ["*.ts", "auth/*.ts", "examples/*.ts"],
-  "exclude": ["test.ts", "*.test.ts", "bench*.ts"]
+  "include": ["*.ts", "auth/*.ts", "backends/*.ts", "examples/*.ts"],
+  "exclude": ["test.ts", "**/*.test.ts", "bench*.ts"]
 }
