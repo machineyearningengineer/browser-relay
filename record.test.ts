@@ -2,10 +2,11 @@
 // page data, and no action waits for it or is changed by it.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { WebSocketServer } from 'ws'
 import { chrome } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
@@ -266,4 +267,66 @@ test('the report says when it is incomplete or unreadable', (t) => {
   assert.match(report, /The browser window was visible on 1 of these days/)
   assert.match(report, /New WebSockets enforcing would have stopped: 9 to https:\/\/b\.example, 3 to https:\/\/a\.example\./)
   assert.match(report, /Session b: its record cannot be read/)
+})
+
+test('with no action-policy.json no request is paused and no socket rule is set', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const site = createServer((_, res) =>
+    res.setHeader('content-type', 'text/html').end(`<button>Waiting</button><script>
+      const ws=new WebSocket('ws://'+location.host)
+      ws.onopen=async()=>{await fetch('/data');document.querySelector('button').textContent='Connected'}</script>`),
+  ).listen(0, '127.0.0.1')
+  await once(site, 'listening')
+  const sockets = new WebSocketServer({ server: site })
+  const url = 'http://127.0.0.1:' + (site.address() as import('node:net').AddressInfo).port
+  const old = process.env.HOME
+  t.after(() => {
+    for (const s of sockets.clients) s.terminate()
+    sockets.close()
+    site.close()
+    site.closeAllConnections()
+  })
+  // Every command the browser was sent while an agent opened the site.
+  const commands = async (enforced: boolean) => {
+    const home = mkdtempSync('/tmp/br-off-'),
+      base = join(home, '.browser-relay'),
+      dir = join(base, 'off'),
+      log = join(home, 'commands'),
+      tap = join(home, 'chrome')
+    mkdirSync(dir, { recursive: true })
+    const setting = join(dir, 'action-policy.json')
+    if (enforced) writeFileSync(setting, '{"enforced":true,"level":"default"}')
+    // The browser itself, with a copy kept of what arrives on its pipe.
+    writeFileSync(tap, `#!/bin/bash\nexec 3< <(exec tee '${log}' <&3)\nexec '${chrome}' "$@"\n`, { mode: 0o755 })
+    grantTestAgent(base)
+    let stop: (() => Promise<unknown>) | undefined
+    let a: Awaited<ReturnType<typeof connect>> | undefined
+    try {
+      stop = await serve(dir, { executablePath: tap })
+      process.env.HOME = home
+      a = await connect('off')
+      if (!enforced) {
+        await a.act(await a.inspect(), 'goto', { url })
+        for (let i = 0; !(await a.inspect()).tree!.includes('Connected'); i++) {
+          assert.ok(i < 200, 'the page never connected')
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        await a.act(await a.inspect(), 'scroll', { dy: 10 })
+        assert.ok(!existsSync(setting))
+      }
+      return readFileSync(log, 'utf8').split('\0').filter(Boolean).map((line) => JSON.parse(line).method as string)
+    } finally {
+      a?.close()
+      await stop?.()
+      if (old === undefined) delete process.env.HOME
+      else process.env.HOME = old
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+  const held = (methods: string[]) =>
+    [...new Set(methods)].filter((m) => /^Fetch\.|^Network\.(emulate|setBlocked|setRequestInterception)/.test(m)).sort()
+  const off = await commands(false)
+  assert.ok(off.includes('Page.navigate'), 'the tap saw the browser driven')
+  assert.deepEqual(held(off), [])
+  // The same tap does see both where the policy is on.
+  assert.deepEqual(held(await commands(true)), ['Fetch.enable', 'Network.emulateNetworkConditionsByRule'])
 })
