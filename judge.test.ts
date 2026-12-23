@@ -339,8 +339,10 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   await going
 
   // What the page does at once on the site of an allowed action is part of it.
-  await plant('post()')
+  await plant('post(); socket()')
   await says(/posted/)
+  const sockets = () => hits.filter((h) => h === 'socket /socket').length
+  await until(() => sockets() === 1)
   // The agent's next action ends that; a scroll covers nothing.
   await a.act(await inspect(), 'scroll', { dy: 1 })
   const sent = hits.filter((h) => h.startsWith('POST')).length
@@ -363,18 +365,19 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   await plant(`location = '${other}/away'`)
   await until(() => hits.includes('GET localhost/away'))
 
-  // No WebSocket connects, from the page or from a worker of any kind.
+  // Nor does a WebSocket no action covers, from the page or from a worker.
   await says(/Plain/)
   await plant('socket(); new Worker("/worker.js"); new SharedWorker("/worker.js")')
   await says(/barred/)
   await until(() => hits.filter((h) => h.includes('worker-barred')).length === 2)
+  assert.equal(sockets(), 1)
 
   // Once a person drives, the page is theirs, until an agent drives again.
   send('take')
   await until(() => now().mode !== 'agent')
   await plant('post(); socket()')
   await until(() => hits.filter((h) => h.startsWith('POST')).length > sent)
-  await until(() => hits.includes('socket /socket'))
+  await until(() => sockets() === 2)
   assert.ok(!hits.includes('socket /worker-socket'))
   send('release')
   await until(() => now().mode === 'agent')
@@ -433,7 +436,7 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   const person = { ask: async () => reply, say: (line: string) => void (said += line + '\n'), status }
   assert.equal(await setPolicy(dir, 'judge', 'default', person), false)
   assert.equal(enforced(dir), undefined)
-  assert.match(said, /One already open, WebRTC and WebTransport are not/)
+  assert.match(said, /One already open, WebRTC and WebTransport are not stopped/)
   reply = 'y'
   assert.equal(await setPolicy(dir, 'judge', 'default', person), true)
   assert.equal((await a.status()).policy, 'enforced')
@@ -444,8 +447,9 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   assert.equal(now().asks ?? null, null)
   await setPolicy(dir, 'judge', undefined, person)
   await until(async () => (await a.status()).policy === 'recording')
-  await setPolicy(dir, 'judge', 'strict', person)
-  assert.equal(enforced(dir), 'strict')
+  // Nobody could use `strict` before a person can grant a site.
+  await assert.rejects(setPolicy(dir, 'judge', 'strict', person), /no way to grant one/)
+  assert.equal(enforced(dir), undefined)
 
   // Where it could not be kept to, it is refused, and says why.
   enforce(false)
@@ -460,10 +464,21 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
     )
   await assert.rejects(setPolicy(join(dir, 'none'), 'none', 'default', { ...person, status: async () => undefined }), /No session none/)
   assert.equal(enforced(dir), undefined)
-  // Damaged, it is the strictest, in the core and here.
-  writeFileSync(join(dir, 'action-policy.json'), '{')
-  assert.equal(enforced(dir), 'strict')
-  assert.equal((await a.status()).policy, 'enforced')
+
+  // Once on, damage never means off: nothing is allowed, and both hear why.
+  await setPolicy(dir, 'judge', 'default', person)
+  for (const text of ['', '{', '{}', '{"enforced":"no","level":"default"}', '{"enforced":true,"level":"lax"}']) {
+    writeFileSync(join(dir, 'action-policy.json'), text)
+    assert.equal(enforced(dir), 'damaged', text)
+    await assert.rejects(a.inspect(), /action policy setting cannot be read, so nothing is allowed/, text)
+    const seen = await status()
+    assert.deepEqual([seen.policy, seen.policy_damaged], ['enforced', true])
+  }
+  assert.match(policyReport(join(dir, '..'))[0], /^Session judge: its action policy setting cannot be read/)
+  // Switching it again mends it.
+  await setPolicy(dir, 'judge', 'default', person)
+  await a.inspect()
+  assert.equal((await status()).policy_damaged, undefined)
 })
 
 test('a visible window does not start while the policy is on', { timeout: 30000 }, async (t) => {

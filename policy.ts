@@ -16,24 +16,30 @@ export const RECORDING =
   'browser action policy: recording only, nothing is blocked'
 
 // What a person set for a session; src/host.rs reads it. Without the file
-// nothing is enforced, and one that cannot be read enforces `strict`.
+// nothing is enforced, and while one cannot be read nothing is allowed.
 const FILE = 'action-policy.json'
 export type Level = 'default' | 'strict'
 
-/** The level a session enforces, or none where it only records. */
-export function enforced(dir: string): Level | undefined {
+/** What a session enforces, or none where it only records. */
+export function enforced(dir: string): Level | 'damaged' | undefined {
   const path = join(dir, FILE)
   try {
     const set = JSON.parse(readFileSync(path, 'utf8'))
     if (set?.enforced === false) return
-    return set?.level === 'default' ? 'default' : 'strict'
+    if (set?.enforced === true && /^(default|strict)$/.test(set.level))
+      return set.level
+    return 'damaged'
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'strict'
+    return (e as NodeJS.ErrnoException).code === 'ENOENT'
+      ? undefined
+      : 'damaged'
   }
 }
 
 const SOCKETS =
-  'New WebSockets are stopped in tabs an agent used. One already open, WebRTC and WebTransport are not.'
+  'In tabs an agent used, a new WebSocket connects only to the site of an action it was just allowed. One already open, WebRTC and WebTransport are not stopped.'
+export const DAMAGED =
+  'its action policy setting cannot be read, so agents are allowed nothing. Run browser-relay policy on, or policy off, for it'
 
 export const enforcing = (level?: Level) =>
   `browser action policy: enforced${level ? ` (${level})` : ''}. ${SOCKETS}`
@@ -66,6 +72,10 @@ export async function setPolicy(
     throw Error(
       `The browser of ${name} is on another host. Switch its policy there`,
     )
+  if (level === 'strict')
+    throw Error(
+      'strict cannot be switched on yet. It allows agents only on sites a person granted, and there is no way to grant one, so they could hardly open a page. Use policy on without --strict',
+    )
   if (!existsSync(dir)) throw Error(`No session ${name} on this host`)
   const before = await status()
   if (level && before?.cannot_enforce)
@@ -77,11 +87,9 @@ export async function setPolicy(
   if (level && before && !before.policy)
     throw Error(`${name} runs an older Browser Relay. Restart it first`)
   say(
-    level === 'strict'
-      ? `In ${name}, agents will need your yes in the viewer for each page they read or open and each thing they do. Pages will get only what an allowed action covers, so many will not work fully.`
-      : level
-        ? `In ${name}, agents will need your yes in the viewer to open or type on a new site, or to submit a form there. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same.`
-        : `In ${name}, the policy will only count what agents do and stop none of it. Grants and the password rules still hold.`,
+    level
+      ? `In ${name}, agents will need your yes in the viewer to open or type on a new site, or to submit a form there. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same.`
+      : `In ${name}, the policy will only count what agents do and stop none of it. Grants and the password rules still hold.`,
   )
   if (level) say(SOCKETS)
   const answer = await ask(
@@ -118,7 +126,11 @@ export const PAGE_REQUESTS_OFF = 'page-requests-off'
 type Day = {
   agents: Record<
     string,
-    { kinds: Record<string, Record<string, number>>; sites: number }
+    {
+      kinds: Record<string, Record<string, number>>
+      sites: number
+      sockets?: Record<string, number>
+    }
   >
   dropped: number
   cut: number
@@ -152,6 +164,7 @@ export function policyReport(base: string): string[] {
     : []
   const held = names.flatMap((name) => {
     const level = enforced(join(base, name))
+    if (level === 'damaged') return [`Session ${name}: ${DAMAGED}.`]
     return level ? [`Session ${name}: ${enforcing(level)}`] : []
   })
   const out = [
@@ -213,9 +226,12 @@ function session(name: string, seen: Seen): string[] {
     )
   const sites = new Map<string, number>()
   const classes = new Map<string, Map<string, number[]>>()
+  const sockets = new Map<string, number>()
   for (const [, day] of days)
     for (const [agent, counted] of Object.entries(day.agents)) {
       sites.set(agent, (sites.get(agent) ?? 0) + counted.sites)
+      for (const [site, n] of Object.entries(counted.sockets ?? {}))
+        sockets.set(site, (sockets.get(site) ?? 0) + n)
       const rows = classes.get(agent) ?? new Map<string, number[]>()
       classes.set(agent, rows)
       for (const [kind, verdicts] of Object.entries(counted.kinds)) {
@@ -224,6 +240,13 @@ function session(name: string, seen: Seen): string[] {
         VERDICTS.forEach((v, i) => (row[i] += verdicts[v] ?? 0))
       }
     }
+  if (sockets.size)
+    out.push(
+      `  New WebSockets enforcing would have stopped: ${[...sockets]
+        .sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1))
+        .map(([site, n]) => `${n} to ${site}`)
+        .join(', ')}.`,
+    )
   if (!classes.size) out.push('  No agent has acted.')
   for (const [agent, rows] of [...classes].sort()) {
     out.push(

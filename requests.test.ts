@@ -4,6 +4,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { decide, wanted, type PausedRequest } from './fetch.js'
 import { requests } from './requests.js'
+import { EventEmitter } from 'node:events'
+import { watch } from './watch.js'
 
 const request = (more: Partial<PausedRequest> = {}): PausedRequest => ({
   url: 'https://shop.example/reset/TOKEN',
@@ -33,7 +35,7 @@ test('only what an agent could have caused is asked about', async () => {
   }
   assert.equal(wanted(), false)
   assert.equal(await held(), false)
-  requests.set({ on: true, judge: true })
+  requests.set({ on: true, judge: true, live: true })
   assert.equal(wanted(), true)
   // There before the host watched, so it may be an agent's.
   requests.open({ targetId: 'old' })
@@ -80,7 +82,16 @@ test('only what an agent could have caused is asked about', async () => {
   assert.equal(await covered(), true)
   assert.equal(await covered({ page: 'old' }), false)
   assert.equal(await covered({ url: 'https://other.example/' }), false)
+  // Its WebSockets go by the same rule, set before one is tried.
+  assert.deepEqual(requests.sockets({ page: 'agent-tab' }), { except: ['https://shop.example'] })
+  assert.deepEqual(requests.sockets({ page: 'old' }), { except: [] })
+  assert.deepEqual(requests.sockets({}), { except: [] })
   requests.cover('agent-tab')
+  assert.equal(await covered(), false)
+  assert.deepEqual(requests.sockets({ page: 'agent-tab' }), { except: [] })
+  // Nor does one outlast the agent's lease.
+  requests.cover('agent-tab', 'https://shop.example')
+  requests.set({ on: true, judge: true, live: false })
   assert.equal(await covered(), false)
   // A refusal blocks, and is told once unless it was only a read.
   ok = false
@@ -94,8 +105,32 @@ test('only what an agent could have caused is asked about', async () => {
   const all = await Promise.all(Array.from({ length: 200 }, () => decide(request())))
   assert.ok(all.every((v) => 'continue' in v) && asked.length === 200)
   // A person drives.
-  requests.set({ on: true, judge: false })
+  requests.set({ on: true, judge: false, live: false })
   assert.equal(await held(), false)
   assert.deepEqual(await decide(request({ method: 'POST' })), go)
-  assert.equal(requests.stopsSockets({ page: 'old' }), false)
+  assert.equal(requests.sockets({ page: 'old' }), undefined)
+})
+
+test('a WebSocket open before the agent used the tab is counted then, once', async () => {
+  const events = new EventEmitter()
+  const counted: any[] = []
+  const watching = watch(
+    events,
+    (session) => ({ page: session }),
+    () => false,
+    (seen) => counted.push(...seen),
+    '/nowhere/off',
+  )
+  const open = (requestId: string, url: string, tab: string) =>
+    events.emit('Network.webSocketCreated', { requestId, url }, tab)
+  open('1', 'wss://chat.example/x?token=1', 'tab')
+  open('2', 'wss://gone.example/', 'tab')
+  open('3', 'wss://else.example/', 'other')
+  events.emit('Network.webSocketClosed', { requestId: '2' })
+  watching.used('tab')
+  watching.used('tab')
+  await new Promise((r) => setTimeout(r, 200))
+  const of = (why: string) => counted.filter((c) => c.why === why).map((c) => [c.site, c.count])
+  assert.equal(of('page_socket').length, 3)
+  assert.deepEqual(of('open_socket'), [['https://chat.example', 1]])
 })

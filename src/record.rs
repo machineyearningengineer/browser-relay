@@ -40,6 +40,8 @@ const DAYS: u64 = 30;
 const AGENTS: usize = 64;
 /// Kinds of record kept per agent and day.
 const KINDS: usize = 256;
+/// Sites with a WebSocket, kept for one agent and day.
+const SOCKETS: usize = 50;
 /// Questions told apart in memory, per service start.
 const QUESTIONS: usize = 10_000;
 const QUEUE: usize = 256;
@@ -101,6 +103,10 @@ struct Agent {
     /// Sites with a question. A restart counts a site again.
     #[serde(default)]
     sites: u64,
+    /// New WebSockets that enforcing would have stopped, by site. The only
+    /// place a site is kept: which sites would lose one decides whether to.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sockets: BTreeMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -347,6 +353,16 @@ impl Book {
             *verdicts.entry("covered".into()).or_default() += a.count - first;
         }
         agent.sites += u64::from(new);
+        if a.why == "page_socket" && matches!(verdict, "human_step" | "deny" | "cannot_tell") {
+            // Past the limit they are counted together.
+            let full = agent.sockets.len() >= SOCKETS && !agent.sockets.contains_key(&a.site);
+            let site = if full || a.site.len() > 255 {
+                "(others)"
+            } else {
+                &a.site
+            };
+            *agent.sockets.entry(site.into()).or_default() += a.count;
+        }
     }
 
     /// What `default` would decide with nothing granted, and whether it is
@@ -509,6 +525,12 @@ mod tests {
         r.see(Action::page(by(&a.clone().lapsed(), false), &of("read", 5)));
         r.see(Action::page(by(&a.clone().lapsed(), true), &of("read", 6)));
         r.see(Action::page(Drove::Unknown, &of("read", 8)));
+        // WebSockets keep the site, unless the action covers it.
+        let socket =
+            |site: &str| json!({"class":"unknown","why":"page_socket","site":site,"count":2});
+        r.see(Action::page(by(&a, false), &socket("https://chat")));
+        r.see(action(json!({"class":"submit","site":"https://s"})));
+        r.see(Action::page(by(&a, false), &socket("https://s")));
         drop(r);
         // Without its grant a handoff keeps nothing.
         let mut book = Book::open(dir.clone());
@@ -526,13 +548,15 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&today(&book.seen).agents).unwrap(),
             json!({
-                "a": {"sites": 1, "kinds": {
+                "a": {"sites": 1, "sockets": {"https://chat": 2}, "kinds": {
+                    "page unknown page_socket": {"human_step": 2},
+                    "caused unknown page_socket": {"with_action": 2},
                     "page read": {"allow": 44},
                     "read": {"allow": 1},
                     "caused submit": {"with_action": 7},
                     "page navigate": {"ask": 1, "covered": 2},
                     "input": {"covered": 1},
-                    "submit": {"ask": 1},
+                    "submit": {"ask": 1, "covered": 1},
                     "page unknown page_write": {"human_step": 2},
                     "ended read": {"deny": 5},
                     "handoff read": {"allow": 6},

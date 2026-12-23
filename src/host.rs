@@ -55,10 +55,13 @@ const USED: usize = 1024;
 /// How long a decision counts, as the provider signs it.
 const ALLOW_MS: u64 = 5 * 60 * 1000;
 
+/// What everything an agent tries meets while its setting is damaged.
+pub const DAMAGED: &str = "this session's action policy setting cannot be read, so nothing is allowed. Ask the person at the browser host to run browser-relay policy on, or policy off, for it";
+
 /// The level to enforce, or `None` where the policy only records. The one
-/// place the default is set. A file that cannot be read enforces the
-/// strictest level: damage must never switch enforcement off.
-pub fn enforced(dir: &Path) -> Option<Level> {
+/// place the default is set. A setting that cannot be read is never taken for
+/// off: it is an error, which allows nothing.
+pub fn enforced(dir: &Path) -> Option<Result<Level, &'static str>> {
     let v: V = match fs::read(dir.join(FILE)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return None,
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -67,12 +70,8 @@ pub fn enforced(dir: &Path) -> Option<Level> {
     if v["enforced"] == false {
         return None;
     }
-    Some(
-        v["level"]
-            .as_str()
-            .and_then(Level::parse)
-            .unwrap_or(Level::Strict),
-    )
+    let level = v["level"].as_str().and_then(Level::parse);
+    Some(level.filter(|_| v["enforced"] == true).ok_or(DAMAGED))
 }
 
 /// The action the driver is ready to dispatch.
@@ -957,14 +956,20 @@ mod tests {
             (r#"{"enforced":false}"#, None),
             (
                 r#"{"enforced":true,"level":"default"}"#,
-                Some(Level::Default),
+                Some(Ok(Level::Default)),
             ),
-            (r#"{"enforced":true}"#, Some(Level::Strict)),
-            (r#"{"enforced":true,"level":"lax"}"#, Some(Level::Strict)),
-            ("{", Some(Level::Strict)),
+            (r#"{"enforced":true}"#, Some(Err(DAMAGED))),
+            (r#"{"enforced":true,"level":"lax"}"#, Some(Err(DAMAGED))),
+            (r#"{"enforced":"no","level":"default"}"#, Some(Err(DAMAGED))),
+            ("", Some(Err(DAMAGED))),
+            ("{", Some(Err(DAMAGED))),
         ] {
             fs::write(b.dir.join(FILE), text).unwrap();
             assert_eq!(enforced(&b.dir), level, "{text}");
         }
+        // Nor does one that cannot be opened.
+        fs::remove_file(b.dir.join(FILE)).unwrap();
+        fs::create_dir(b.dir.join(FILE)).unwrap();
+        assert_eq!(enforced(&b.dir), Some(Err(DAMAGED)));
     }
 }

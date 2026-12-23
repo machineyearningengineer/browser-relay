@@ -24,7 +24,7 @@ import { FACTS, classify, type Facts } from './classify.js'
 import { watch as overhear } from './watch.js'
 import { PAGE_REQUESTS_OFF } from './policy.js'
 import './fetch-handlers.js'
-import { requests } from './requests.js'
+import { COVERS, requests } from './requests.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -350,7 +350,7 @@ async function intercept() {
       browser,
       agentGoto,
       (line) => process.stderr.write(line),
-      requests.stopsSockets,
+      requests.sockets,
     )
 }
 // One change at a time. The agent's next action waits for it.
@@ -361,9 +361,22 @@ let agents = false
 // The agent has this tab: what it asks for from now on may be the agent's doing.
 async function touch(targetId: string) {
   if (!requests.touch(targetId)) return
+  watching.used(targetId)
+  await sync()
+}
+function sync() {
   intercepting = intercepting.then(intercept)
   intercepting.catch(fail)
-  await intercepting
+  return intercepting
+}
+// An allowed action covers its site for a while, WebSockets included.
+let lapse: NodeJS.Timeout | undefined
+async function cover(site?: string) {
+  requests.cover(page.targetId, site)
+  if (!requests.on()) return
+  clearTimeout(lapse)
+  if (site) lapse = setTimeout(sync, COVERS + 50)
+  await sync()
 }
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
@@ -942,8 +955,7 @@ async function commit() {
   if (judged) {
     const done = said()
     // Looking around asks for nothing.
-    if (done && done.class !== 'read')
-      requests.cover(page.targetId, done.site)
+    await cover(done?.class === 'read' ? undefined : done?.site)
   }
   tell(asked)
 }
@@ -2340,8 +2352,7 @@ input.on('line', (line) => {
   }
   if (msg.guard !== undefined) {
     requests.set(msg.guard)
-    intercepting = intercepting.then(intercept)
-    intercepting.catch(fail)
+    void sync()
     return
   }
   if (msg.dispatch !== undefined) {
@@ -2382,12 +2393,15 @@ async function act(msg: {
   judged = msg.judged === true
   committed = false
   about = operation ? { action: msg.action } : undefined
+  const before = agents
   agents = !msg.human
   // An agent's next action ends what its last one covered.
   if (operation) requests.cover(page.targetId)
   try {
     await intercepting
     if (agents) await touch(page.targetId)
+    // A person had it, and what they left open is still there.
+    if (agents && !before) watching.used(page.targetId)
     const result = await operate(msg.action, msg.human)
     // An action that touched nothing still asks, so its success is recorded
     // only while the agent holds control.

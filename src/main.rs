@@ -70,15 +70,17 @@ mod host {
         pub site: Option<&'a str>,
         pub needed: bool,
     }
+    #[derive(Clone, Copy)]
+    pub struct Level;
     pub struct Judge;
-    pub fn enforced(_: &Path) -> Option<()> {
-        Some(())
+    pub fn enforced(_: &Path) -> Option<Result<Level, &'static str>> {
+        Some(Ok(Level))
     }
     impl Judge {
         pub fn open(_: &Path) -> anyhow::Result<Self> {
             Ok(Self)
         }
-        pub fn ask(&mut self, o: &Operation<'_>, _: &Bound, _: (), _: u64) -> Ruling {
+        pub fn ask(&mut self, o: &Operation<'_>, _: &Bound, _: Level, _: u64) -> Ruling {
             let _ = (o.ticket, o.epoch, o.op);
             match o.said["class"].as_str() {
                 None | Some("read") => Ruling::Allow,
@@ -99,7 +101,7 @@ mod host {
             _: &str,
             _: u64,
             captured: &[Captured<'_>],
-            _: (&Bound, ()),
+            _: (&Bound, Level),
             _: u64,
         ) -> Result<Vec<bool>, &'static str> {
             Ok(captured
@@ -347,7 +349,10 @@ struct Session {
     visible: bool,
     // What it was last told: whether to, and whether an agent drove last.
     #[cfg(not(fuzzing))]
-    guarded: Option<bool>,
+    guarded: Option<(bool, bool)>,
+    // The setting could not be read when last looked at.
+    #[cfg(not(fuzzing))]
+    damaged: bool,
     ops: Vec<String>,
     engine: String,
     supported_keys: Option<Vec<String>>,
@@ -441,6 +446,8 @@ impl Session {
             visible: false,
             #[cfg(not(fuzzing))]
             guarded: None,
+            #[cfg(not(fuzzing))]
+            damaged: false,
             ops,
             engine: "custom".into(),
             supported_keys: None,
@@ -660,8 +667,10 @@ impl Session {
     /// caller has checked that its agent is granted and in control.
     fn judge(&mut self, said: &V) -> Result<Judged> {
         let asked = self.asked.take();
-        let Some(level) = host::enforced(&self.dir) else {
-            return Ok(Judged::Yes);
+        let level = match host::enforced(&self.dir) {
+            None => return Ok(Judged::Yes),
+            Some(Err(why)) => return Ok(Judged::No(Some(why))),
+            Some(Ok(level)) => level,
         };
         if let Some(asked) = asked {
             // The approval is for what was described then, and is used up here.
@@ -732,6 +741,7 @@ impl Session {
         let Some(level) = host::enforced(&self.dir) else {
             return Ok(vec![true; sites.len()]);
         };
+        let level = level?;
         let Some((bound, op)) = self
             .pending
             .as_ref()
@@ -928,6 +938,10 @@ impl Session {
                 status["asks"] = self.question();
                 if let Some(why) = self.unsuited() {
                     status["cannot_enforce"] = json!(why);
+                }
+                #[cfg(not(fuzzing))]
+                if self.damaged {
+                    status["policy_damaged"] = json!(true);
                 }
             }
             if subscribe {
@@ -1365,11 +1379,19 @@ impl Session {
     /// and whether to ask about it: not after a person, or before anyone.
     #[cfg(not(fuzzing))]
     fn guard(&mut self) -> Result<()> {
+        let set = host::enforced(&self.dir);
+        let damaged = matches!(set, Some(Err(_)));
+        if damaged && !self.damaged {
+            eprintln!("Browser Relay: {}", host::DAMAGED);
+        }
+        self.damaged = damaged;
         let judge = !matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody);
-        let now = host::enforced(&self.dir).map(|_| judge);
+        // Whether that agent's lease still covers what its pages do.
+        let live = set.is_some() && judge && self.drove.asks(&self.dir, now_ms()).is_some();
+        let now = set.map(|_| (judge, live));
         if self.guards && now != self.guarded {
             self.pipe
-                .try_send(json!({"guard":{"on":now.is_some(),"judge":judge}}))?;
+                .try_send(json!({"guard":{"on":now.is_some(),"judge":judge,"live":live}}))?;
             self.guarded = now;
         }
         Ok(())
@@ -1385,6 +1407,7 @@ impl Session {
         if matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody) {
             return Ok(());
         }
+        let level = level?;
         let now = now_ms();
         // A revoke waits until this has been answered.
         let (bound, _hold) = self
@@ -1531,9 +1554,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(not(fuzzing))]
     let used = drove::used(&dir);
     #[cfg(not(fuzzing))]
-    let guarded = host::enforced(&dir).map(|_| true);
+    let guarded = host::enforced(&dir).map(|_| (true, false));
     #[cfg(fuzzing)]
-    let guarded = None::<bool>;
+    let guarded = None::<(bool, bool)>;
     let mut child = Command::new(&args[1])
         .args([&args[0], &args[2], &args[3]])
         // So nothing a page asks for as the browser starts goes unseen.

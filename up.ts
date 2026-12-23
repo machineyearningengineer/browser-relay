@@ -30,7 +30,7 @@ import {
   passwordManagers,
   validName,
 } from './layout.js'
-import { RECORDING, enforced, enforcing } from './policy.js'
+import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -1002,7 +1002,8 @@ export function doctor(host: Host, live: Set<string>) {
     return level ? [{ name, level }] : []
   })
   for (const { name, level } of held)
-    add('ok', `Session ${name}: ${enforcing(level)}`)
+    if (level === 'damaged') add('fail', `Session ${name}: ${DAMAGED}`)
+    else add('ok', `Session ${name}: ${enforcing(level)}`)
   if (!held.length || held.length < sessions.length)
     add(
       'ok',

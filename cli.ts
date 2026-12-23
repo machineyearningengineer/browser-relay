@@ -28,7 +28,13 @@ import {
   validAgent,
 } from './layout.js'
 import { admit, doctor, down, localHost, up } from './up.js'
-import { RECORDING, enforcing, policyReport, setPolicy } from './policy.js'
+import {
+  DAMAGED,
+  RECORDING,
+  enforcing,
+  policyReport,
+  setPolicy,
+} from './policy.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -822,7 +828,10 @@ async function main() {
     console.log(JSON.stringify(status))
     c.close()
     if (status.policy === 'recording') console.error(RECORDING)
-    if (status.policy === 'enforced') console.error(enforcing())
+    if (status.policy === 'enforced')
+      console.error(
+        status.policy_damaged ? `This session: ${DAMAGED}` : enforcing(),
+      )
     // On the browser host, what needs a person's attention about grants. A
     // duplex session's socket leads to a browser on another host.
     if (!network && !v.ssh && !duplex)

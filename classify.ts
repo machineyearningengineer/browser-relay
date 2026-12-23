@@ -31,6 +31,7 @@ export type Why =
   | 'key' // a key with no field focused: the page's own shortcut, perhaps
   | 'other_control' // a role, or an element with no meaning of its own
   | 'page_socket' // a WebSocket a page opens, which can carry anything
+  | 'open_socket' // one that was open before the agent used the tab
   | 'page_write' // a page's request that can change something
   | 'password_form' // a form with a password that is not plainly a sign-in
   | 'point' // a place on the screen, not an element

@@ -7,6 +7,7 @@ import {
   register,
   type Owner,
   type PausedRequest,
+  type Sockets,
   type Verdict,
 } from './fetch.js'
 
@@ -14,7 +15,7 @@ type Answer = { request: string; ok: boolean; why?: string }
 
 // How long an action the agent was allowed also covers what its tab then asks
 // of the action's site.
-const COVERS = 10_000
+export const COVERS = 10_000
 // Questions at the core at once. More wait their turn.
 const ASKING = 32
 
@@ -81,9 +82,12 @@ export const requests = {
   watching() {
     started = true
   },
-  set(guard: { on: boolean; judge: boolean }) {
+  on: () => on,
+  set(guard: { on: boolean; judge: boolean; live: boolean }) {
     on = guard.on
     judging = guard.judge
+    // Its lease over, nothing is part of an agent's action.
+    if (!guard.live) cover = undefined
   },
   answer(answer: Answer) {
     asking.get(answer.request)?.(answer)
@@ -105,7 +109,15 @@ export const requests = {
   cover(page: string, site?: string) {
     cover = site ? { page, site, until: Date.now() + COVERS } : undefined
   },
-  stopsSockets: applies,
+  // A page cannot be asked to wait for a socket, so which may connect is set
+  // before one is tried. One can carry anything, as a POST can, and like a POST
+  // it may go only where an allowed action covers it.
+  sockets(owner: Owner): Sockets {
+    if (!applies(owner)) return
+    const covers =
+      cover && cover.page === owner.page && Date.now() < cover.until
+    return { except: covers ? [cover!.site] : [] }
+  },
   // Why a page was last kept from doing something, told once.
   stopped() {
     const why = stopped

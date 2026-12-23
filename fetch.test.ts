@@ -547,7 +547,7 @@ test(
         return { block: 'test' }
       },
     })
-    const start = () => guard(browser, () => false, () => {}, () => true)
+    const start = () => guard(browser, () => false, () => {}, () => ({ except: [] }))
     const until = async (ok: () => boolean) => {
       for (let i = 0; !ok(); i++) {
         assert.ok(i < 400, 'timed out: ' + ok + JSON.stringify({ held, hits }))

@@ -112,21 +112,33 @@ export async function decide(request: PausedRequest): Promise<Verdict> {
 
 // A target of the browser's, and what is known of whose it is.
 export type Owner = Pick<PausedRequest, 'page' | 'extension'>
+// Which of its WebSockets to stop: all but those to these sites, or none.
+export type Sockets = { except: string[] } | undefined
 
-// Fetch does not see WebSockets. This rule takes every one offline before it
-// connects. It works only with the Network domain on, and it leaves a socket
-// that is already open alone.
-const sockets = (stop: boolean) => ({
-  matchedNetworkConditions: (stop ? ['ws://*:*/*', 'wss://*:*/*'] : []).map(
-    (urlPattern) => ({
-      urlPattern,
-      latency: 0,
-      downloadThroughput: -1,
-      uploadThroughput: -1,
-      offline: true,
-    }),
-  ),
-})
+// Fetch does not see WebSockets. This rule takes them offline before they
+// connect, all but those to the sites given. It works only with the Network
+// domain on, and it leaves a socket that is already open alone.
+function sockets(stop: Sockets) {
+  const rule = (urlPattern: string, offline: boolean) => ({
+    urlPattern,
+    latency: 0,
+    downloadThroughput: -1,
+    uploadThroughput: -1,
+    offline,
+  })
+  if (!stop) return { matchedNetworkConditions: [] }
+  return {
+    // The first that matches decides.
+    matchedNetworkConditions: [
+      ...stop.except
+        // A pattern cannot name an IPv6 address, so sockets there stay stopped.
+        .filter((site) => !site.includes('['))
+        .map((site) => rule(site.replace(/^http/, 'ws') + '/*', false)),
+      rule('ws://*:*/*', true),
+      rule('wss://*:*/*', true),
+    ],
+  }
+}
 
 // The site a request says made it. The browser writes both headers.
 function maker(headers: Record<string, string> = {}) {
@@ -142,14 +154,14 @@ const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 // Starts interception for every target, present and future. `agent` reports,
 // once, whether a main-frame GET document is the agent's own goto in that
-// target; anything uncertain is the page's. `stops` says whether a target's
-// WebSockets are to be stopped. Returns a function that ends interception,
+// target; anything uncertain is the page's. `stops` says which of a
+// target's WebSockets are to be stopped. Returns a function that ends interception,
 // with `refresh`, which asks `stops` again for every target.
 export async function guard(
   browser: Browser,
   agent: (target: string, url: string, method: string) => boolean = () => false,
   log: (line: string) => void = () => {},
-  stops?: (owner: Owner) => boolean,
+  stops?: (owner: Owner) => Sockets,
 ) {
   if (!handlers.length)
     return Object.assign(async () => {}, { refresh: async () => {} })
@@ -165,7 +177,7 @@ export async function guard(
   // Our sessions, by session ID, with their target.
   const sessions = new Map<
     string,
-    { target: string; type: string; send: Send; owner: Owner; stopped: boolean }
+    { target: string; type: string; send: Send; owner: Owner; stopped: string }
   >()
   const targets = new Set<string>()
   // Answers one paused request. A full transport is retried until the session
@@ -236,9 +248,10 @@ export async function guard(
   // Stops one target's WebSockets, or lets them connect again.
   async function apply(sessionId: string, starting = false) {
     const own = sessions.get(sessionId)
-    const stop = !!own && !!stops?.(own.owner)
-    if (!own || own.stopped === stop) return
-    own.stopped = stop
+    const stop = own && stops?.(own.owner)
+    const key = stop ? JSON.stringify(stop) : ''
+    if (!own || own.stopped === key) return
+    own.stopped = key
     const rule = () =>
       own.send('Network.emulateNetworkConditionsByRule', sockets(stop))
     // Nothing is kept for reading back.
@@ -278,7 +291,7 @@ export async function guard(
         target: info.targetId,
         type: info.type,
         send,
-        stopped: false,
+        stopped: '',
         owner: {
           page:
             info.type === 'page'
@@ -387,7 +400,7 @@ export async function guard(
         if (own.stopped)
           await own.send(
             'Network.emulateNetworkConditionsByRule',
-            sockets(false),
+            sockets(undefined),
           )
         await browser.root('Target.detachFromTarget', { sessionId })
       }),

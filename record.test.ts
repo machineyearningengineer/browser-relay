@@ -249,7 +249,14 @@ test('the report says when it is incomplete or unreadable', (t) => {
     JSON.stringify({
       since_ms: 1,
       open: true,
-      days: { 20000: { agents: {}, dropped: 3, cut: 1, visible: true }, 20001: { agents: {}, dropped: 0, cut: 0 } },
+      days: {
+        20000: { agents: { x: { kinds: {}, sites: 0, sockets: { 'https://a.example': 2 } } }, dropped: 3, cut: 1, visible: true },
+        20001: {
+          agents: { y: { kinds: {}, sites: 0, sockets: { 'https://a.example': 1, 'https://b.example': 9 } } },
+          dropped: 0,
+          cut: 0,
+        },
+      },
     }),
   )
   writeFileSync(join(base, 'b', 'policy-seen.json'), '{')
@@ -257,5 +264,6 @@ test('the report says when it is incomplete or unreadable', (t) => {
   assert.match(report, /INCOMPLETE: 3 actions or page requests happened but could not be recorded/)
   assert.match(report, /INCOMPLETE: .* 1 time\./)
   assert.match(report, /The browser window was visible on 1 of these days/)
+  assert.match(report, /New WebSockets enforcing would have stopped: 9 to https:\/\/b\.example, 3 to https:\/\/a\.example\./)
   assert.match(report, /Session b: its record cannot be read/)
 })

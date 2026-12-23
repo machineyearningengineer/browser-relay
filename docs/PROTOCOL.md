@@ -323,8 +323,10 @@ says `unknown`. `unreadable` means the control could not be read before the
 action went ahead, because nothing waits for the recorder.
 
 The counts are in `policy-seen.json` in the session directory (mode 0600), by
-day, for 30 days. They hold no URL, site, selector, name or page text; sites
-are only counted, and one is counted again after the service restarts. If an
+day, for 30 days. They hold no URL, selector, name or page text. Sites are only
+counted, except those of new WebSockets that enforcing would have stopped: these
+are listed, so you can see what would lose one. A site is
+counted again after the service restarts. If an
 action could not be recorded, or the service stopped without closing the
 record, the report says INCOMPLETE and how often. A record that cannot be read
 is reported and left alone. A session outside `~/.browser-relay` has no named
@@ -375,8 +377,9 @@ Some requests are not counted, and the report says so:
 ### Switching it on
 
 `browser-relay policy on --session NAME`, in a terminal on the browser host, says
-what will and won't be stopped and asks. `--strict` picks the stricter level;
-`policy off` switches back to counting. It is off for every session, new ones
+what will and won't be stopped and asks. `policy off` switches back to counting.
+`--strict` is refused for now: that level allows an agent only on sites a person
+granted, and nothing can grant one yet (#130). It is off for every session, new ones
 too, until someone does this. No socket, tool or API offers it, so an agent
 cannot do it through Relay, and the command refuses without a terminal or where
 `BROWSER_RELAY_AGENT` is set. A process that already runs as your user on the
@@ -395,8 +398,10 @@ It is refused where it could not be kept to, and a person's `status` says why in
 - `driver`: a custom driver that does not ask first (below).
 
 The setting is `action-policy.json` in the session directory,
-`{"enforced":true,"level":"default"}`. One that cannot be read counts as
-`strict`.
+`{"enforced":true,"level":"default"}`. While one is there that cannot be read, or
+says anything else, agents are allowed nothing and are told why. `status` shows a
+person `"policy_damaged":true`, `doctor` fails, and switching it on or off again
+mends it.
 
 ### When it is enforced
 
@@ -464,14 +469,21 @@ person's to do, except on the site of the action the agent was just allowed:
 for 10 seconds, or until its next action, that is part of the action. The browser
 cannot hold a request for as long as a person takes, so one that needs a person
 fails at once and is never sent later. A yes lets the next one through. The agent
-is told in the next snapshot. At `strict` there is no site an agent may use
+is told in the next snapshot.
+
+A new WebSocket can carry anything, so it goes by the same rule as a POST: it
+connects only to the site of the action the agent was just allowed, from the tab
+it acted in, and never from a worker no single tab owns. That is set before the
+page tries, so none connects first and is cut after. A page that reconnects
+later than that is refused until the agent acts on its site again.
+
+At `strict` there is no site an agent may use
 without asking, so a page gets only what an allowed action covers.
 
 What this does not stop:
 
-- A WebSocket that was open before the agent drove stays open. No new one
-  connects in a tab or worker that counts as the agent's, whatever the site,
-  until a person drives.
+- A WebSocket that was open before the agent drove stays open. It is counted, as
+  `open_socket`, where Relay saw it open.
 - Once a person takes over, a script the agent left cannot be told from the page,
   and its requests go through. Close the tab and open the site again if in
   doubt. A service worker can outlast even that.
@@ -492,7 +504,7 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
 5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. If the action came with `"judged":true`, the policy is enforced: the driver adds `"policy":{"class":"submit","site":"https://shop.example"}` (as in 6, without `operation`) to its `dispatch` line, and without it the action is refused as a person's to do. The host may first answer `{"dispatch":"ID","wait":true}` while a person is asked. Then `"ok":false` with a `why` refuses, and `{"dispatch":"ID","again":true}` tells the driver to check that the page and the control are unchanged and send its `dispatch` line once more. An inspect or screenshot can also come with `"judged":true`. The driver then captures the content and, before returning any, sends `{"read":[{"site":"https://shop.example","needed":true}]}` with every site in it, and gets `{"read":[true]}` in the same order. It leaves out what is `false`. `{"read":null,"why":"..."}` means a needed site is not allowed: it returns nothing and refuses. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
 6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy)) and gets no answer; an action without one counts as not recorded. At any time it can send `{"requests":[{"class":"read","site":"https://shop.example","count":3}],"missed":0}` for requests a page made by itself, with `missed` for how many it could not classify.
-7. A driver that sets `"guard":true` in its greeting holds what pages request by themselves while the policy is enforced. It starts out holding if `BROWSER_RELAY_GUARD` is `1`, and `{"guard":{"on":true,"judge":true}}` changes it: `on` is whether the policy is enforced, `judge` whether an agent drove last, or nobody knows who. With both, it sends `{"request":"ID","class":"read","site":"https://shop.example","from":"https://news.example","method":"GET","navigation":false,"covered":false}` for each request an agent could have caused, and blocks it unless the answer is `{"request":"ID","ok":true}`. `covered` marks one that belongs to an action the host allowed. It keeps at most 32 unanswered. No answer within seconds blocks the request.
+7. A driver that sets `"guard":true` in its greeting holds what pages request by themselves while the policy is enforced. It starts out holding if `BROWSER_RELAY_GUARD` is `1`, and `{"guard":{"on":true,"judge":true,"live":true}}` changes it: `on` is whether the policy is enforced, `judge` whether an agent drove last, or nobody knows who, and `live` whether that agent's lease still holds. It also stops new WebSockets, all but those `covered` as below, and none once `live` is false. With both, it sends `{"request":"ID","class":"read","site":"https://shop.example","from":"https://news.example","method":"GET","navigation":false,"covered":false}` for each request an agent could have caused, and blocks it unless the answer is `{"request":"ID","ok":true}`. `covered` marks one that belongs to an action the host allowed. It keeps at most 32 unanswered. No answer within seconds blocks the request.
 8. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
 
 The [reader example](../examples/reader.ts) exposes only inspect and goto to agents. Set BROWSER_RELAY_CHROMIUM to a Chromium executable and BROWSER_RELAY_DRIVER to the absolute path of dist/examples/reader.js in a development build.
