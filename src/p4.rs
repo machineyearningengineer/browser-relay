@@ -891,6 +891,8 @@ mod props {
             1 => Just(r#"{"error":"Driver failed"}"#.to_owned()),
             1 => Just(r#"{"error":true,"refused":"Target moved"}"#.to_owned()),
             1 => Just(r#"{"changed":true}"#.to_owned()),
+            1 => Just(r#"{"policy":{"operation":"$O","class":"input"}}"#.to_owned()),
+            1 => Just(r#"{"requests":[{"class":"read","count":2}],"missed":1}"#.to_owned()),
             1 => Just(r#"{"frame":"AA==","epoch":"$E","tabs":[]}"#.to_owned()),
             1 => json().prop_map(|v| v.to_string()),
         ];
