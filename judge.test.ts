@@ -6,10 +6,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { chrome } from './probes.js'
+import { chrome, launchViewer, visible } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
 import { socket } from './client.js'
+import { viewer } from './view.js'
 import { grantTestAgent, TEST_AGENT } from './testing.js'
 
 const page = `<title>Shop</title><form onsubmit="hit('saved');return false"><button id=save>Save</button></form>
@@ -37,7 +38,11 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   let stop: (() => Promise<unknown>) | undefined
   let a!: Awaited<ReturnType<typeof connect>>
   let ws: ReturnType<typeof socket> | undefined
+  let ui: Awaited<ReturnType<typeof viewer>> | undefined
+  let browser: Awaited<ReturnType<typeof launchViewer>> | undefined
   t.after(async () => {
+    await browser?.close()
+    ui?.close()
     a?.close()
     ws?.terminate()
     await stop?.()
@@ -85,7 +90,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   const going = a.act(await a.inspect(), 'goto', { url })
   await asked()
   const { until: end, step, ...shown } = now().asks
-  assert.deepEqual(shown, { agent: TEST_AGENT, op: 'goto', class: 'navigate', site: url })
+  assert.deepEqual(shown, { agent: TEST_AGENT, op: 'goto', class: 'navigate', site: url, stands: true })
   assert.ok(end > Date.now() && step)
   assert.equal(now().busy, false)
   assert.ok(!('asks' in (await a.status())), 'the agent does not see the question')
@@ -94,9 +99,14 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   assert.deepEqual((await answer(true)).result, { approved: true })
   await going
   const click = async (name: string) => {
-    const s = await a.inspect()
-    const selector = s.tree!.match(new RegExp(`(@e\\d+) \\w+ "${name}"`))![1]
-    return a.act(s, 'click', { selector })
+    // A page just loaded renames its button a moment later.
+    for (let i = 0; ; i++) {
+      const s = await a.inspect()
+      const selector = s.tree!.match(new RegExp(`(@e\\d+) \\w+ "${name}"`))?.[1]
+      if (selector) return a.act(s, 'click', { selector })
+      if (i === 40) throw Error('No ' + name)
+      await new Promise((r) => setTimeout(r, 50))
+    }
   }
 
   // A no reaches the agent as a refusal, and nothing reaches the page. A
@@ -130,6 +140,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   enforce(true, 'strict')
   act = assert.rejects(click('Save draft'), /Outcome uncertain|Refused before acting/)
   await asked()
+  assert.equal(now().asks.stands, false)
   send('take')
   await act
   await until(() => now().mode === 'human' && !now().asks)
@@ -137,10 +148,37 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   await until(() => now().mode === 'agent')
   assert.deepEqual(hits, ['saved'])
 
+  // The same from the viewer's page: what is asked, and the answer.
+  ui = await viewer(join(dir, 'viewer.sock'))
+  browser = await launchViewer()
+  const person = await browser.newPage()
+  person.setDefaultTimeout(6000)
+  await person.goto('file://' + ui.file)
+  await visible(person, 'Agent has control')
+  for (const [button, outcome] of [
+    ['#refuse', /a person said no/],
+    ['#allow', undefined],
+  ] as const) {
+    const acted = click('Save draft').then(
+      () => undefined,
+      (e) => e as Error,
+    )
+    await visible(person, `${TEST_AGENT} wants to submit a form on ${url}`)
+    await visible(person, 'Agent is waiting for you')
+    if (process.env.JUDGE_SHOT) await person.screenshot({ path: process.env.JUDGE_SHOT })
+    await person.waitForSelector(button + ':enabled', { visible: true })
+    await person.click(button)
+    const e = await acted
+    if (outcome) assert.match(String(e), outcome)
+    else assert.equal(e, undefined)
+  }
+  await until(() => hits.length === 2)
+  await person.waitForSelector('#asks', { hidden: true })
+
   // Switched off, it takes effect at once.
   enforce(false)
   await click('Mystery')
-  await until(() => hits.length === 2)
+  await until(() => hits.length === 3)
 
   const log = readFileSync(join(dir, 'operations.jsonl'), 'utf8')
   assert.match(log, /"awaiting"/)

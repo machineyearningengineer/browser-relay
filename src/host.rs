@@ -81,6 +81,8 @@ pub struct Question {
     pub request_id: String,
     decision_id: String,
     pub until_ms: u64,
+    /// Approving it also covers later ones of its class by this agent there.
+    pub stands: bool,
 }
 
 pub enum Ruling {
@@ -320,6 +322,7 @@ impl Judge {
                 request_id: verdict["request_id"].as_str().context("No request")?.into(),
                 decision_id,
                 until_ms: *decision.expires_at_ms,
+                stands: level != Level::Strict,
             }),
             (Some("gate"), _) => Ruling::Refuse(PERSON),
             _ => Ruling::Refuse(NOT_ALLOWED),

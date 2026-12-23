@@ -59,6 +59,7 @@ mod host {
     pub struct Question {
         pub request_id: String,
         pub until_ms: u64,
+        pub stands: bool,
     }
     pub enum Ruling {
         Allow,
@@ -80,6 +81,7 @@ mod host {
                 Some("submit") => Ruling::Ask(Question {
                     request_id: format!("rq-{}", o.id),
                     until_ms: u64::MAX,
+                    stands: false,
                 }),
                 _ => Ruling::Refuse("no"),
             }
@@ -449,7 +451,8 @@ impl Session {
         };
         json!({"step":asked.question.request_id,"until":asked.question.until_ms,
             "agent":self.peers.get(&p.peer).and_then(|p| p.bound.as_ref()).map(|b| &b.agent),
-            "op":p.op,"class":asked.said["class"],"site":asked.said["site"]})
+            "op":p.op,"class":asked.said["class"],"site":asked.said["site"],
+            "stands":asked.question.stands})
     }
     /// The receipt as clients read it: an action not yet dispatched is pending.
     fn reported(&self) -> V {
@@ -936,8 +939,14 @@ impl Session {
                 self.reject(id, key, "Only a human may hand back");
                 return Ok(());
             }
+            let reads = matches!(op, "inspect" | "screenshot");
+            if !reads && !self.dispatch && host::enforced(&self.dir).is_some() {
+                // It would act without asking, so nothing could stop it.
+                self.reject(id, key, "This browser driver cannot be held to the action policy, which is on. It can only be read from");
+                return Ok(());
+            }
             self.drive(id);
-            if !matches!(op, "inspect" | "screenshot") {
+            if !reads {
                 // A one-use ticket makes a stale command unrepeatable even if its reply was lost.
                 if a["ticket"] != self.last["next"] || !a["ticket"].is_string() {
                     self.reject(
@@ -1668,6 +1677,29 @@ mod tests {
         )?;
         assert_eq!(s.last["state"], "admitted");
         Ok((account, s, driver, replies))
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_driver_that_does_not_ask_acts_only_while_nothing_is_enforced() -> Result<()> {
+        let (account, mut s, mut driver, _replies) = admitted()?;
+        s.driver_event(json!({"error":true,"refused":"x"}))?;
+        s.dispatch = false;
+        let dir = account.join("work");
+        for (enforced, sent) in [(true, false), (false, true)] {
+            let policy = json!({"enforced":enforced,"level":"default"});
+            fs::write(dir.join(host::FILE), policy.to_string())?;
+            let epoch = s.epoch.clone();
+            s.request(1, json!({"op":"inspect","epoch":epoch,"id":3}))?;
+            s.driver_event(json!({"result":{}}))?;
+            while driver.try_recv().is_ok() {}
+            let ticket = s.last["next"].clone();
+            let click = json!({"op":"click","epoch":epoch,"ticket":ticket,"id":4});
+            s.request(1, click)?;
+            assert_eq!(driver.try_recv().is_ok(), sent);
+        }
+        fs::remove_dir_all(account)?;
+        Ok(())
     }
 
     #[test]
