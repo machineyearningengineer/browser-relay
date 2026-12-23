@@ -346,6 +346,14 @@ enum Judged {
     Wait,
     No(Option<&'static str>),
 }
+/// Tells the driver not to act, with a reason for the agent if there is one.
+fn refusal(op: &V, why: Option<&str>) -> V {
+    let mut v = json!({"dispatch":op,"ok":false});
+    if let Some(why) = why {
+        v["why"] = json!(why);
+    }
+    v
+}
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -517,8 +525,7 @@ impl Session {
     fn unask(&mut self, why: Option<&'static str>) -> Result<()> {
         if self.asked.take().is_some() {
             let op = &self.last["operation_id"];
-            self.pipe
-                .try_send(json!({"dispatch":op,"ok":false,"why":why}))?;
+            self.pipe.try_send(refusal(op, why))?;
         }
         Ok(())
     }
@@ -1032,8 +1039,7 @@ impl Session {
                     self.notify();
                 }
                 Judged::No(why) => {
-                    self.pipe
-                        .try_send(json!({"dispatch":op,"ok":false,"why":why}))?;
+                    self.pipe.try_send(refusal(op, why))?;
                 }
             }
         } else if let Some(said) = v.get("policy") {
