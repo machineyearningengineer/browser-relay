@@ -157,6 +157,9 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   await click('Next page')
   await a.act(await a.inspect(), 'scroll', { dy: 5 })
 
+  // At `strict` the new page could no longer ask for its button's name.
+  await until(async () => /Save draft/.test((await a.inspect()).tree!))
+
   // Asked every time at the strictest level; a takeover ends the question.
   enforce(true, 'strict')
   act = assert.rejects(click('Save draft'), /Outcome uncertain|Refused before acting/)
