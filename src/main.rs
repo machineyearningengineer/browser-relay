@@ -343,6 +343,8 @@ struct Session {
     dispatch: bool,
     // It holds what pages ask for by themselves until this answers.
     guards: bool,
+    // A person can use the browser's own window.
+    visible: bool,
     // What it was last told: whether to, and whether an agent drove last.
     #[cfg(not(fuzzing))]
     guarded: Option<bool>,
@@ -436,6 +438,7 @@ impl Session {
             log,
             dispatch: false,
             guards: false,
+            visible: false,
             #[cfg(not(fuzzing))]
             guarded: None,
             ops,
@@ -483,6 +486,18 @@ impl Session {
             "enforced"
         } else {
             "recording"
+        }
+    }
+    /// Why the policy cannot be enforced here: a person can use the browser's
+    /// own window, unseen, so their requests would be judged as an agent's; or
+    /// the driver does not ask about all it would have to.
+    fn unsuited(&self) -> Option<&'static str> {
+        if self.visible {
+            Some("window")
+        } else if !self.guards || !self.dispatch {
+            Some("driver")
+        } else {
+            None
         }
     }
     /// The question that waits for a person, as a viewer or an approval
@@ -903,9 +918,17 @@ impl Session {
             if subscribe {
                 p.watch = true;
             }
+            // A person who just switched the policy sees it in effect.
+            #[cfg(not(fuzzing))]
+            if human {
+                self.guard()?;
+            }
             let mut status = self.status();
             if human {
                 status["asks"] = self.question();
+                if let Some(why) = self.unsuited() {
+                    status["cannot_enforce"] = json!(why);
+                }
             }
             if subscribe {
                 status["history"] = json!(self.history);
@@ -1493,6 +1516,9 @@ fn main() -> Result<()> {
         .block_on(serve(args))
 }
 
+#[cfg(not(fuzzing))]
+const WINDOW: &str = "This session's action policy is on, and a visible browser window cannot be held to it: a person can use the window directly, and Relay would take what they do for an agent's. Start it without a visible window, or run browser-relay policy off first";
+
 async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     let dir = PathBuf::from(&args[0]);
     let lock = fs::File::create(dir.join("service.lock"))?;
@@ -1526,6 +1552,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     if hello["protocol"] != 1 || !ops.iter().any(|x| x == "inspect") {
         bail!("Unsupported driver protocol")
     }
+    #[cfg(not(fuzzing))]
+    if guarded.is_some() && hello["visible"] == true {
+        bail!("{WINDOW}")
+    }
     // The service lock covers every driver, including drivers without a profile lock.
     let agent = bind(&dir, "agent.sock")?;
     let viewer = bind(&dir, "viewer.sock")?;
@@ -1542,6 +1572,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     let mut state = Session::new(dir, tx, ops)?;
     state.supported_keys = serde_json::from_value(hello["keys"].clone())?;
     state.dispatch = hello["dispatch"] == true;
+    state.visible = hello["visible"] == true;
     state.engine = hello["engine"].as_str().unwrap_or("custom").into();
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
     #[cfg(not(fuzzing))]

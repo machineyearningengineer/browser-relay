@@ -1,10 +1,116 @@
 // The report on what the browser action policy would have stopped. The core
 // counts it (src/record.rs); nothing is blocked while the policy is recording.
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
+import type { Status } from './protocol.js'
 
 export const RECORDING =
   'browser action policy: recording only, nothing is blocked'
+
+// What a person set for a session; src/host.rs reads it. Without the file
+// nothing is enforced, and one that cannot be read enforces `strict`.
+const FILE = 'action-policy.json'
+export type Level = 'default' | 'strict'
+
+/** The level a session enforces, or none where it only records. */
+export function enforced(dir: string): Level | undefined {
+  const path = join(dir, FILE)
+  try {
+    const set = JSON.parse(readFileSync(path, 'utf8'))
+    if (set?.enforced === false) return
+    return set?.level === 'default' ? 'default' : 'strict'
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'strict'
+  }
+}
+
+const SOCKETS =
+  'New WebSockets are stopped in tabs an agent used. One already open, WebRTC and WebTransport are not.'
+
+export const enforcing = (level?: Level) =>
+  `browser action policy: enforced${level ? ` (${level})` : ''}. ${SOCKETS}`
+
+/** The person at the browser host's side of the switch. */
+export type Person = {
+  /** Asks them a question; missing when no person is at a terminal. */
+  ask?: (question: string) => Promise<string>
+  say: (line: string) => void
+  /** The running session's status, or none if it is not running. */
+  status: () => Promise<Status | undefined>
+}
+
+/**
+ * Switches enforcement on or off for one session. No socket offers this: it
+ * takes someone at a terminal on the browser host. What was approved before
+ * stays approved.
+ */
+export async function setPolicy(
+  dir: string,
+  name: string,
+  level: Level | undefined,
+  { ask, say, status }: Person,
+) {
+  if (!ask)
+    throw Error(
+      'Only a person can switch the action policy. Run this in a terminal on the browser host',
+    )
+  if (existsSync(join(dir, 'duplex')))
+    throw Error(
+      `The browser of ${name} is on another host. Switch its policy there`,
+    )
+  if (!existsSync(dir)) throw Error(`No session ${name} on this host`)
+  const before = await status()
+  if (level && before?.cannot_enforce)
+    throw Error(
+      before.cannot_enforce === 'window'
+        ? `${name} has a visible browser window. A person can use it directly, and Relay cannot tell that from an agent, so it would stop or allow the wrong requests. Start the session without --headed or --passkeys, then switch the policy on`
+        : `The browser driver of ${name} does not ask before it acts, so the policy cannot be enforced there`,
+    )
+  if (level && before && !before.policy)
+    throw Error(`${name} runs an older Browser Relay. Restart it first`)
+  say(
+    level === 'strict'
+      ? `In ${name}, agents will need your yes in the viewer for each page they read or open and each thing they do. Pages will get only what an allowed action covers, so many will not work fully.`
+      : level
+        ? `In ${name}, agents will need your yes in the viewer to open or type on a new site, or to submit a form there. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same.`
+        : `In ${name}, the policy will only count what agents do and stop none of it. Grants and the password rules still hold.`,
+  )
+  if (level) say(SOCKETS)
+  const answer = await ask(
+    `Switch it ${level ? 'on' : 'off'} for ${name}? [y/N] `,
+  )
+  if (!/^y(es)?$/i.test(answer.trim())) {
+    say('Nothing changed.')
+    return false
+  }
+  const path = join(dir, FILE)
+  if (level) {
+    const tmp = path + '.tmp'
+    writeFileSync(tmp, JSON.stringify({ enforced: true, level }) + '\n', {
+      mode: 0o600,
+    })
+    renameSync(tmp, path)
+  } else rmSync(path, { force: true })
+  const after = await status()
+  if (after && after.policy !== (level ? 'enforced' : 'recording'))
+    throw Error(
+      `Saved, but the running ${name} did not take it. Restart the session`,
+    )
+  say(
+    level
+      ? `On (${level})${after ? '' : ', from when the session starts'}. Switch it off with: browser-relay policy off --session ${name}`
+      : 'Off.',
+  )
+  return true
+}
 
 // While this file is in the account directory, page requests are not watched.
 export const PAGE_REQUESTS_OFF = 'page-requests-off'
@@ -38,8 +144,19 @@ const some = (n: number, one: string, many = one + 's') =>
 
 /** The report on every session in `base`, as lines to print. */
 export function policyReport(base: string): string[] {
+  const names = existsSync(base)
+    ? readdirSync(base, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort()
+    : []
+  const held = names.flatMap((name) => {
+    const level = enforced(join(base, name))
+    return level ? [`Session ${name}: ${enforcing(level)}`] : []
+  })
   const out = [
-    RECORDING,
+    ...held,
+    (held.length ? 'Other sessions: ' : '') + RECORDING,
     'Counts are of actions agents sent to a page, and requests the page made by itself, judged as at the default level with nothing granted yet.',
     'ask: a person would be asked. covered: approving the earlier questions would have covered it. human_step: a person would have to do it.',
     "with_action: the page asked it of the action's own site within 10 seconds and before the next action, so the action's decision covers it. It needs none of its own.",
@@ -53,12 +170,6 @@ export function policyReport(base: string): string[] {
     out.push(
       `Page requests are switched off, since ${date(off.mtimeMs)}. To count them again, remove ${join(base, PAGE_REQUESTS_OFF)}.`,
     )
-  const names = existsSync(base)
-    ? readdirSync(base, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => d.name)
-        .sort()
-    : []
   let any = false
   for (const name of names) {
     const path = join(base, name, 'policy-seen.json')

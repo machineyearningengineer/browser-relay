@@ -304,14 +304,12 @@ end
 return "done"
 ```
 
-## Browser action policy (recording only)
+## Browser action policy
 
-**Nothing is blocked unless a session's `action-policy.json` says so**, and no
-command writes that file yet: agents' actions and reads, and what pages do by
-themselves, are judged under it. By default SEAM C3's
-consequence policy is not enforced: Relay
-only counts what it would have decided about each action an agent sends to a
-page, including each step of a workflow, and each request the page makes by
+**Nothing is blocked until a person [switches it on](#switching-it-on) for a
+session.** Until then SEAM C3's consequence policy only counts what it would have
+decided about each action an agent sends to a page, including each step of a
+workflow, and each request the page makes by
 itself. Grants, leases, tickets and the
 password guards are enforced as before. `status` carries `"policy":"recording"`,
 and on the command line `status` (on stderr) and `doctor` say so.
@@ -374,11 +372,33 @@ Some requests are not counted, and the report says so:
 - Around a change of control, up to a tenth of a second of them can be counted
   on the wrong side of it.
 
-### When it is enforced
+### Switching it on
 
-`action-policy.json` in the session directory holds `{"enforced":true,"level":"default"}`
-(or `strict`). It is read for every action, so a change counts at once. A file
-that cannot be read enforces `strict`. `status` then carries `"policy":"enforced"`.
+`browser-relay policy on --session NAME`, in a terminal on the browser host, says
+what will and won't be stopped and asks. `--strict` picks the stricter level;
+`policy off` switches back to counting. It is off for every session, new ones
+too, until someone does this. No socket, tool or API offers it, so an agent
+cannot do it through Relay, and the command refuses without a terminal or where
+`BROWSER_RELAY_AGENT` is set. A process that already runs as your user on the
+browser host could still write the file.
+
+It counts within a second, with no restart, and what was approved before stays
+approved. `status` then carries `"policy":"enforced"`, and `status`, `doctor` and
+`browser-relay policy` say so and what is not covered.
+
+It is refused where it could not be kept to, and a person's `status` says why in
+`cannot_enforce`:
+
+- `window`: the session has a visible window (`--headed` or `--passkeys`). A
+  person can use it directly and Relay cannot see that, so what they do would be
+  judged as the agent's. Such a session does not start while the policy is on.
+- `driver`: a custom driver that does not ask first (below).
+
+The setting is `action-policy.json` in the session directory,
+`{"enforced":true,"level":"default"}`. One that cannot be read counts as
+`strict`.
+
+### When it is enforced
 
 Before an agent's action reaches the page, the host asks the built-in provider
 (`src/provider.rs`) about it, in SEAM's own signed messages, and does one of three
@@ -471,7 +491,7 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 3. Emit `{"changed":true}` for an unsolicited tab change. An explicit tab action rotates the epoch on success. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
 5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. If the action came with `"judged":true`, the policy is enforced: the driver adds `"policy":{"class":"submit","site":"https://shop.example"}` (as in 6, without `operation`) to its `dispatch` line, and without it the action is refused as a person's to do. The host may first answer `{"dispatch":"ID","wait":true}` while a person is asked. Then `"ok":false` with a `why` refuses, and `{"dispatch":"ID","again":true}` tells the driver to check that the page and the control are unchanged and send its `dispatch` line once more. An inspect or screenshot can also come with `"judged":true`. The driver then captures the content and, before returning any, sends `{"read":[{"site":"https://shop.example","needed":true}]}` with every site in it, and gets `{"read":[true]}` in the same order. It leaves out what is `false`. `{"read":null,"why":"..."}` means a needed site is not allowed: it returns nothing and refuses. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
-6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy-recording-only)) and gets no answer; an action without one counts as not recorded. At any time it can send `{"requests":[{"class":"read","site":"https://shop.example","count":3}],"missed":0}` for requests a page made by itself, with `missed` for how many it could not classify.
+6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy)) and gets no answer; an action without one counts as not recorded. At any time it can send `{"requests":[{"class":"read","site":"https://shop.example","count":3}],"missed":0}` for requests a page made by itself, with `missed` for how many it could not classify.
 7. A driver that sets `"guard":true` in its greeting holds what pages request by themselves while the policy is enforced. It starts out holding if `BROWSER_RELAY_GUARD` is `1`, and `{"guard":{"on":true,"judge":true}}` changes it: `on` is whether the policy is enforced, `judge` whether an agent drove last, or nobody knows who. With both, it sends `{"request":"ID","class":"read","site":"https://shop.example","from":"https://news.example","method":"GET","navigation":false,"covered":false}` for each request an agent could have caused, and blocks it unless the answer is `{"request":"ID","ok":true}`. `covered` marks one that belongs to an action the host allowed. It keeps at most 32 unanswered. No answer within seconds blocks the request.
 8. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
 

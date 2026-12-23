@@ -6,10 +6,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path'
 import { createServer, type IncomingMessage } from 'node:http'
 import { once } from 'node:events'
+import { spawnSync } from 'node:child_process'
 import { chrome, launchViewer, visible } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
-import { socket } from './client.js'
+import { client, socket } from './client.js'
+import { enforced, enforcing, policyReport, setPolicy } from './policy.js'
 import { viewer } from './view.js'
 import { grantTestAgent, TEST_AGENT } from './testing.js'
 
@@ -385,4 +387,106 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   await plant('post()')
   await until(() => hits.filter((h) => h.startsWith('POST')).length > before)
   assert.equal((await a.status()).policy, 'recording')
+})
+
+test('only a person at the browser host switches the policy', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const { a, dir, port, enforce, until, now, asked, answer, inspect } = await bench(t, 'default', () => '<p>Shop</p>')
+  const url = `http://127.0.0.1:${port}`
+  const going = a.act(await inspect(), 'goto', { url })
+  await asked()
+  await answer(true)
+  await going
+  rmSync(join(dir, 'action-policy.json'))
+  const status = async () => {
+    const c = await client(join(dir, 'approval.sock'))
+    try {
+      return await c.call({ op: 'status' })
+    } finally {
+      c.close()
+    }
+  }
+  assert.equal((await status()).policy, 'recording')
+
+  // Nothing an agent, a viewer or an approving device can send does it.
+  for (const name of ['agent', 'viewer', 'approval']) {
+    const c = await client(join(dir, name + '.sock')).catch(() => undefined)
+    if (!c) continue
+    const { epoch } = await c.call({ op: 'status' })
+    for (const op of ['policy', 'enforce', 'guard'])
+      await assert.rejects(c.call({ op, epoch, on: true, enforced: true, level: 'default' } as any), name)
+    c.close()
+  }
+  // Nor the command, for an agent's shell or for any without a terminal.
+  for (const [agent, on] of [['', 'on'], ['', 'off'], [TEST_AGENT, 'on']]) {
+    const ran = spawnSync(process.execPath, ['cli.js', 'policy', on, '--session', 'judge'], {
+      env: { ...process.env, BROWSER_RELAY_AGENT: agent },
+      encoding: 'utf8',
+    })
+    assert.equal(ran.status, 1)
+    assert.match(ran.stderr, /Only a person can switch the action policy/)
+  }
+  assert.equal(enforced(dir), undefined)
+
+  // A person: told what it does and does not stop, then asked.
+  let said = ''
+  let reply = 'n'
+  const person = { ask: async () => reply, say: (line: string) => void (said += line + '\n'), status }
+  assert.equal(await setPolicy(dir, 'judge', 'default', person), false)
+  assert.equal(enforced(dir), undefined)
+  assert.match(said, /One already open, WebRTC and WebTransport are not/)
+  reply = 'y'
+  assert.equal(await setPolicy(dir, 'judge', 'default', person), true)
+  assert.equal((await a.status()).policy, 'enforced')
+  assert.ok(!('cannot_enforce' in (await a.status())))
+  assert.ok(policyReport(join(dir, '..'))[0].startsWith('Session judge: ' + enforcing('default')))
+  // What was approved before stays approved.
+  await a.act(await a.inspect(), 'goto', { url })
+  assert.equal(now().asks ?? null, null)
+  await setPolicy(dir, 'judge', undefined, person)
+  await until(async () => (await a.status()).policy === 'recording')
+  await setPolicy(dir, 'judge', 'strict', person)
+  assert.equal(enforced(dir), 'strict')
+
+  // Where it could not be kept to, it is refused, and says why.
+  enforce(false)
+  const base = await status()
+  for (const [why, says] of [
+    ['window', /visible browser window/],
+    ['driver', /does not ask before it acts/],
+  ] as const)
+    await assert.rejects(
+      setPolicy(dir, 'judge', 'default', { ...person, status: async () => ({ ...base, cannot_enforce: why }) as any }),
+      says,
+    )
+  await assert.rejects(setPolicy(join(dir, 'none'), 'none', 'default', { ...person, status: async () => undefined }), /No session none/)
+  assert.equal(enforced(dir), undefined)
+  // Damaged, it is the strictest, in the core and here.
+  writeFileSync(join(dir, 'action-policy.json'), '{')
+  assert.equal(enforced(dir), 'strict')
+  assert.equal((await a.status()).policy, 'enforced')
+})
+
+test('a visible window does not start while the policy is on', { timeout: 30000 }, async (t) => {
+  const dir = mkdtempSync('/tmp/br-window-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const driver = join(dir, 'driver')
+  writeFileSync(
+    driver,
+    `#!/usr/bin/env node
+process.stdin.on('end', () => process.exit()).resume()
+console.log('{"protocol":1,"dispatch":true,"guard":true,"visible":true,"operations":["inspect"]}')`,
+    { mode: 0o700 },
+  )
+  const start = () => serve(dir, { driver })
+  const status = async () => {
+    const c = await client(join(dir, 'approval.sock'))
+    const s = await c.call({ op: 'status' })
+    c.close()
+    return s
+  }
+  const stop = await start()
+  assert.equal((await status()).cannot_enforce, 'window')
+  await stop()
+  writeFileSync(join(dir, 'action-policy.json'), '{"enforced":true,"level":"default"}')
+  await assert.rejects(start(), /failed to start/)
 })
