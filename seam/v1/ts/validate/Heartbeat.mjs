@@ -1,7 +1,7 @@
 // Generated from seam/v1/seam.schema.json by scripts/seam/gen-ts.mjs. Do not edit.
 "use strict";
-export const validate = validate316;
-export default validate316;
+export const validate = validate317;
+export default validate317;
 const schema90 = {"type":"object","additionalProperties":false,"required":["type","channel_id","seq","revocation_seq","issued_at_ms"],"properties":{"type":{"const":"heartbeat"},"channel_id":{"$ref":"#/$defs/Id"},"seq":{"$ref":"#/$defs/Uint53"},"revocation_seq":{"$ref":"#/$defs/Uint53"},"issued_at_ms":{"$ref":"#/$defs/Uint53"}}};
 const schema35 = {"type":"string","maxLength":64,"pattern":"^[A-Za-z0-9_-]{1,64}$"};
 const func1 = (s) => { let n = 0; for (const _c of s) n++; return n; };
@@ -76,10 +76,10 @@ return errors === 0;
 validate93.evaluated = {"dynamicProps":false,"dynamicItems":false};
 
 
-function validate316(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+function validate317(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
 let errors = 0;
-const evaluated0 = validate316.evaluated;
+const evaluated0 = validate317.evaluated;
 if(evaluated0.dynamicProps){
 evaluated0.props = undefined;
 }
@@ -90,14 +90,14 @@ if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
 if((((((data.type === undefined) && (missing0 = "type")) || ((data.channel_id === undefined) && (missing0 = "channel_id"))) || ((data.seq === undefined) && (missing0 = "seq"))) || ((data.revocation_seq === undefined) && (missing0 = "revocation_seq"))) || ((data.issued_at_ms === undefined) && (missing0 = "issued_at_ms"))){
-validate316.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0}}];
+validate317.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0}}];
 return false;
 }
 else {
 const _errs1 = errors;
 for(const key0 in data){
 if(!(((((key0 === "type") || (key0 === "channel_id")) || (key0 === "seq")) || (key0 === "revocation_seq")) || (key0 === "issued_at_ms"))){
-validate316.errors = [{instancePath,schemaPath:"#/additionalProperties",keyword:"additionalProperties",params:{additionalProperty: key0}}];
+validate317.errors = [{instancePath,schemaPath:"#/additionalProperties",keyword:"additionalProperties",params:{additionalProperty: key0}}];
 return false;
 break;
 }
@@ -106,7 +106,7 @@ if(_errs1 === errors){
 if(data.type !== undefined){
 const _errs2 = errors;
 if("heartbeat" !== data.type){
-validate316.errors = [{instancePath:instancePath+"/type",schemaPath:"#/properties/type/const",keyword:"const",params:{allowedValue: "heartbeat"}}];
+validate317.errors = [{instancePath:instancePath+"/type",schemaPath:"#/properties/type/const",keyword:"const",params:{allowedValue: "heartbeat"}}];
 return false;
 }
 var valid0 = _errs2 === errors;
@@ -170,12 +170,12 @@ var valid0 = true;
 }
 }
 else {
-validate316.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "object"}}];
+validate317.errors = [{instancePath,schemaPath:"#/type",keyword:"type",params:{type: "object"}}];
 return false;
 }
 }
-validate316.errors = vErrors;
+validate317.errors = vErrors;
 return errors === 0;
 }
-validate316.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
+validate317.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
 

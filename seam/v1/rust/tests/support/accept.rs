@@ -40,11 +40,29 @@ fn at(origin: &str) -> serde_json::Value {
     action
 }
 
+/// An action with no target, fields or money.
+fn input_op(op: &str, class: &str) -> serde_json::Value {
+    json!({
+        "type": "action", "operation_id": "op-9", "identity": "work", "lease_id": "lease-1",
+        "op": op, "class": class, "origin": build::ORIGIN, "url": "https://shop.example/",
+        "epoch": build::EPOCH, "ticket": build::TICKET, "at_ms": NOW_MS,
+    })
+}
+
 pub fn cases() -> Vec<Case> {
     let unix = Auth::new("unix");
     let mut tls = Auth::new("tls-exporter");
     tls.scope = Scope::Observe;
     tls.lease = build::lease(&["observe"], "session");
+    let mut snapshot = build::action();
+    snapshot["op"] = json!("snapshot");
+    snapshot["class"] = json!("read");
+    if let Some(m) = snapshot.as_object_mut() {
+        m.retain(|k, _| !matches!(k.as_str(), "target" | "field_names" | "evidence"));
+    }
+    let hour = NOW_MS + 3_600_000;
+    let mut parented = Auth::new("unix");
+    parented.lease = build::lease_with_parent_expiry(hour + 1);
     let gate = json!({ "type": "gate", "request_id": "req-1", "kind": "ask" });
     let mut long_name = build::action();
     long_name["target"]["name"] = json!("\u{1F600}".repeat(256));
@@ -87,6 +105,14 @@ pub fn cases() -> Vec<Case> {
             context: Some(tls.context()),
             reject: None,
         },
+        Case {
+            name: "handshake-auth-parent-expiry",
+            message: Target::Handshake,
+            description: "A signed lease that says its parent outlives it, so a waiting handoff and an observing connection may stay open until then.",
+            input: Input::json(&parented.message()),
+            context: Some(parented.context()),
+            reject: None,
+        },
         ok(
             "handshake-welcome",
             Target::Handshake,
@@ -108,8 +134,20 @@ pub fn cases() -> Vec<Case> {
         ok(
             "session-lease",
             Target::SessionLease,
-            "A lease narrowed from a parent lease.",
+            "A lease narrowed from a parent lease. It does not say when the parent expires, so nothing outlasts it.",
             build::lease(&["act"], "session"),
+        ),
+        ok(
+            "session-lease-parent-expires-later",
+            Target::SessionLease,
+            "The parent outlives the lease, here by the smallest step.",
+            build::lease_with_parent_expiry(hour + 1),
+        ),
+        ok(
+            "session-lease-parent-expires-with-it",
+            Target::SessionLease,
+            "A lease may last exactly as long as its parent.",
+            build::lease_with_parent_expiry(hour),
         ),
         ok(
             "decision-allow",
@@ -197,6 +235,38 @@ pub fn cases() -> Vec<Case> {
             context: Some(build::envelope_context("approval", build::page_held(), &[])),
             reject: None,
         },
+        Case {
+            name: "envelope-decision-page-after-disconnect",
+            message: Target::Envelope,
+            description: "The agent only disconnected since, so a decision for the page-initiated request still counts.",
+            input: Input::json(&build::signed(
+                "provider",
+                PayloadType::Decision,
+                &build::page_decision(),
+            )),
+            context: Some(build::envelope_context(
+                "decision",
+                build::page_held_later(build::EPOCH),
+                &[],
+            )),
+            reject: None,
+        },
+        Case {
+            name: "envelope-approval-page-after-disconnect",
+            message: Target::Envelope,
+            description: "The agent only disconnected since, so an approval for the page-initiated request still counts.",
+            input: Input::json(&build::signed(
+                "provider",
+                PayloadType::Approval,
+                &build::page_approval(),
+            )),
+            context: Some(build::envelope_context(
+                "approval",
+                build::page_held_later(build::EPOCH),
+                &[],
+            )),
+            reject: None,
+        },
         ok(
             "descriptor-action",
             Target::Descriptor,
@@ -224,9 +294,33 @@ pub fn cases() -> Vec<Case> {
             }),
         ),
         ok(
+            "descriptor-action-snapshot",
+            Target::Descriptor,
+            "A read that returns page content is an action of class read, decided before the content is returned.",
+            snapshot,
+        ),
+        ok(
+            "descriptor-action-scroll",
+            Target::Descriptor,
+            "Scrolling: input of class read, not a read.",
+            input_op("scroll", "read"),
+        ),
+        ok(
+            "descriptor-action-tab",
+            Target::Descriptor,
+            "Switching to a tab.",
+            input_op("tab", "read"),
+        ),
+        ok(
+            "descriptor-action-close",
+            Target::Descriptor,
+            "Closing a tab.",
+            input_op("close", "input"),
+        ),
+        ok(
             "descriptor-page",
             Target::Descriptor,
-            "A page-initiated request, carrying the ticket of the epoch's current driver.",
+            "A page-initiated request, carrying the ticket the relay host last issued or is now running.",
             build::page(),
         ),
         ok(

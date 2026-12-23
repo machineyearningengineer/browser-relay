@@ -206,12 +206,17 @@ export function decodeBytes(message, bytes) {
   if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked))) {
     fail('schema.invalid')
   }
+  if (message === 'SessionLease' && !parentOutlives(value)) fail('schema.invalid')
   if (message === 'SyncReply' && !syncStateConsistent(value.state)) fail('schema.invalid')
   if ((message === 'SiteRecipe' || message === 'JarContents') && !(recipeOriginsCanonical(value) && recipeWellFormed(message, value))) {
     fail('schema.invalid')
   }
   return value
 }
+
+/** A session lease that gives its parent's expiry names that parent and does not outlive it. */
+const parentOutlives = (lease) =>
+  lease.parent_expires_at_ms === undefined || (lease.parent_lease_id !== undefined && lease.expires_at_ms <= lease.parent_expires_at_ms)
 
 /** A sync state a relay host can hold: a locked switch is off, and each site appears once. */
 function syncStateConsistent(state) {
@@ -498,15 +503,26 @@ export function jsonEqual(a, b) {
 }
 
 /**
+ * Whether an answer's epoch is stale. An action's must be the current one. A
+ * page request's may be older, back to driver_since: the first epoch since
+ * which no other agent or person took control and the lease was not revoked.
+ */
+function staleEpoch(epoch, held) {
+  if (held.driver_since === undefined) return epoch !== held.epoch
+  return epoch < held.driver_since || epoch > held.epoch
+}
+
+/**
  * Checks a verified decision against the held operation ({operation_id,
- * origin, class, epoch, ticket?}) and clock ({nowMs, consumed}).
+ * origin, class, epoch, driver_since?, ticket?}) and clock ({nowMs,
+ * consumed}).
  */
 export function checkDecision(d, held, clock) {
   if (clock.nowMs >= d.expires_at_ms) fail('meaning.expired')
   if (d.operation_id !== held.operation_id || d.origin !== held.origin || d.class !== held.class) {
     fail('meaning.wrong_operation')
   }
-  if (d.epoch !== held.epoch) fail('meaning.stale_epoch')
+  if (staleEpoch(d.epoch, held)) fail('meaning.stale_epoch')
   if ((d.ticket ?? null) !== (held.ticket ?? null)) fail('meaning.stale_ticket')
   if (clock.consumed.includes(d.decision_id)) fail('meaning.replay')
 }
@@ -526,7 +542,7 @@ export function checkApproval(a, held, clock) {
   ) {
     fail('meaning.wrong_operation')
   }
-  if (a.epoch !== held.epoch) fail('meaning.stale_epoch')
+  if (staleEpoch(a.epoch, held)) fail('meaning.stale_epoch')
   if (a.ticket !== (held.ticket ?? null)) fail('meaning.stale_ticket')
   if (clock.consumed.includes(a.approval_id)) fail('meaning.replay')
 }
@@ -670,6 +686,36 @@ export function leaseRefusal(request, state) {
   const scopesCovered = request.scopes.every((sc) => grant.scopes.includes(sc))
   if (grant.expired || !identitiesCovered || !scopesCovered) return 'not_granted'
   return null
+}
+
+/**
+ * Why the provider denies a descriptor before any policy, or null. `lease`
+ * is its record of the lease the descriptor names ({identities, revoked,
+ * expires_at_ms, parent_expires_at_ms}) or undefined. No lease or a revoked
+ * one is `revoked`; an expired one, or an Identity it does not cover, is
+ * `not_granted`. For a page descriptor alone the lease counts until its
+ * parent expires: the relay host asks past expiry only while the agent's
+ * handoff waits, which the provider cannot see.
+ */
+export function leaseDenies(descriptor, lease, nowMs) {
+  if (descriptor.type !== 'action' && descriptor.type !== 'page') return null
+  if (!lease || lease.revoked) return 'revoked'
+  const ends = (descriptor.type === 'page' ? lease.parent_expires_at_ms : undefined) ?? lease.expires_at_ms
+  return nowMs >= ends || !lease.identities.includes(descriptor.identity) ? 'not_granted' : null
+}
+
+/**
+ * Whether an unused approval of a read covers one origin of this read, so the
+ * relay host uses it up instead of asking again: the same op, lease, Identity
+ * and origin. False for every other descriptor, scroll and tab included.
+ */
+export function readApproved(descriptor, approval, nowMs) {
+  return (
+    descriptor.type === 'action' &&
+    ['read', 'snapshot', 'screenshot'].includes(descriptor.op) &&
+    nowMs < approval.expires_at_ms &&
+    ['lease_id', 'identity', 'op', 'origin'].every((k) => approval[k] === descriptor[k])
+  )
 }
 
 /**

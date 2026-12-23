@@ -1,0 +1,8 @@
+{
+  "description": "Scrolling: input of class read, not a read.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"at_ms\":1800000000000,\"class\":\"read\",\"epoch\":4,\"identity\":\"work\",\"lease_id\":\"lease-1\",\"op\":\"scroll\",\"operation_id\":\"op-9\",\"origin\":\"https://shop.example\",\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"https://shop.example/\"}",
+  "message": "Descriptor"
+}

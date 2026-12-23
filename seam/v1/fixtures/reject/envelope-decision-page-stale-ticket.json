@@ -1,0 +1,28 @@
+{
+  "context": {
+    "consumed": [],
+    "held": {
+      "class": "submit",
+      "decision_id": "dec-2",
+      "driver_since": 4,
+      "epoch": 4,
+      "operation_id": "op-8",
+      "origin": "https://api.shop.example",
+      "request_id": "req-2",
+      "ticket": "t-4-19"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000,
+    "payload_type": "decision"
+  },
+  "description": "A decision for a page-initiated request with another ticket than its descriptor's.",
+  "expect": {
+    "error": "meaning.stale_ticket",
+    "stage": "meaning",
+    "state": "operation_refused"
+  },
+  "input": "{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjbGFzcyI6InN1Ym1pdCIsImRlY2lzaW9uX2lkIjoiZGVjLTIiLCJlcG9jaCI6NCwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDAzMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJvcGVyYXRpb25faWQiOiJvcC04Iiwib3JpZ2luIjoiaHR0cHM6Ly9hcGkuc2hvcC5leGFtcGxlIiwidGlja2V0IjoidC00LTIwIiwidHlwZSI6ImRlY2lzaW9uIiwidmVyZGljdCI6eyJraW5kIjoiYXNrIiwicmVxdWVzdF9pZCI6InJlcS0yIiwidHlwZSI6ImdhdGUifX0\",\"payload_type\":\"decision\",\"sig\":\"M1MKo45sEpFnxPY8wW7s5YSUoUN_i_iLYwOYIQzD0KNUHB1fppEr0TWXU7U2wGlV3yJ7rCI3AY6LeaP3JpYxDw\"}",
+  "message": "Envelope"
+}

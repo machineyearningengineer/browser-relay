@@ -173,6 +173,9 @@ from the session directory's owner only (peer credentials). The request names
 the agent and carries the client's own session public key; the key never
 leaves the client. The reply is a `session_lease` envelope delegated to that
 key, for the scopes asked, lasting an hour at most and never past the grant.
+It also carries the grant's own end (`parent_expires_at_ms`): requests from a
+page the agent left for a person can count under the lease until then, while
+the agent itself can do nothing past the lease.
 Every refusal about authority is `not_granted`: an unknown agent, a revoked or
 expired grant, or a scope or Identity the grant does not cover, so a caller
 learns nothing about which agents exist. A provider key that cannot be read is
@@ -303,7 +306,10 @@ return "done"
 
 ## Browser action policy (recording only)
 
-**Nothing is blocked yet.** SEAM C3's consequence policy is not enforced: Relay
+**Nothing is blocked unless a session's `action-policy.json` says so**, and no
+command writes that file yet: agents' own actions are judged under it, but what
+they read and what pages do by themselves are not. By default SEAM C3's
+consequence policy is not enforced: Relay
 only counts what it would have decided about each action an agent sends to a
 page, including each step of a workflow, and each request the page makes by
 itself. Grants, leases, tickets and the
@@ -368,6 +374,39 @@ Some requests are not counted, and the report says so:
 - Around a change of control, up to a tenth of a second of them can be counted
   on the wrong side of it.
 
+### When it is enforced
+
+`action-policy.json` in the session directory holds `{"enforced":true,"level":"default"}`
+(or `strict`). It is read for every action, so a change counts at once. A file
+that cannot be read enforces `strict`. `status` then carries `"policy":"enforced"`.
+
+Before an agent's action reaches the page, the host asks the built-in provider
+(`src/provider.rs`) about it, in SEAM's own signed messages, and does one of three
+things:
+
+- Lets it go ahead.
+- Refuses it. An action no one can classify is a person's to do: the agent is
+  told to hand off. An action on a page with no web address is too.
+- Holds it, for up to 5 minutes, while a person is asked. The agent's request
+  stays open and nothing reaches the page.
+
+A viewer sees the question as `asks` in its status, and an approval client in its
+reply to `status`: `step`, `until`, `agent`, `op`, `class`, `site` and `stands`.
+Agents never see it. Either answers with
+`{"op":"answer","step":"ID","approve":true}` under the current epoch, which takes
+no control. After a yes the driver looks at the page again, and the action goes
+ahead only if the page, the control and its class are still the ones asked about.
+A takeover, a change of tab, a revoke or a lost agent ends the question, and the
+action is refused.
+
+At `default` a yes also stands for later actions of that class by that agent on
+that site (`"stands":true`), for 90 days or until its grant is revoked or
+replaced. These are kept in `standing.json` (mode 0600) in the session directory.
+At `strict` each yes covers one action.
+
+A custom driver that does not ask before dispatching can only be read from while
+the policy is enforced.
+
 ## Driver protocol v1
 
 Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted executable. It receives three arguments in order, session directory, optional upload directory and optional Chromium executable (empty strings when absent). Drivers can include a nonempty `keys` array in their greeting to limit the MCP key enum. Each implementation owns its own profile folder. The service owns the session lock. Communicate using one JSON object per line over stdin and stdout. Log only non-sensitive diagnostics to stderr. Close the browser on EOF.
@@ -376,7 +415,7 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 2. For `{"action":{"op":"inspect"},"human":false}`, reply once with `{"result":{"tree":"...","tabs":[]}}` or `{"error":true}`. An inspect can carry `offset`, the number of tree lines to skip. A driver that supports it returns the same `offset` in its result and sets `truncated` when more follows. Without that echo the client skips the lines itself. Other actions return an object, usually empty. A screenshot result uses image with base64 JPEG bytes. Never log the input. The server serializes driver actions.
 3. Emit `{"changed":true}` for an unsolicited tab change. An explicit tab action rotates the epoch on success. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
-5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
+5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. If the action came with `"judged":true`, the policy is enforced: the driver adds `"policy":{"class":"submit","site":"https://shop.example"}` (as in 6, without `operation`) to its `dispatch` line, and without it the action is refused as a person's to do. The host may first answer `{"dispatch":"ID","wait":true}` while a person is asked. Then `"ok":false` with a `why` refuses, and `{"dispatch":"ID","again":true}` tells the driver to check that the page and the control are unchanged and send its `dispatch` line once more. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
 6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy-recording-only)) and gets no answer; an action without one counts as not recorded. At any time it can send `{"requests":[{"class":"read","site":"https://shop.example","count":3}],"missed":0}` for requests a page made by itself, with `missed` for how many it could not classify.
 7. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
 

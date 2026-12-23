@@ -1,0 +1,21 @@
+{
+  "context": {
+    "deny": "not_granted",
+    "issued_leases": {
+      "lease-1": {
+        "expires_at_ms": 1799999999999,
+        "identities": [
+          "work"
+        ],
+        "parent_expires_at_ms": 1800000000000,
+        "revoked": false
+      }
+    }
+  },
+  "description": "The parent expires at this instant, so nothing outlasts it.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"at_ms\":1800000000000,\"class\":\"submit\",\"epoch\":4,\"identity\":\"work\",\"initiator\":\"https://shop.example\",\"lease_id\":\"lease-1\",\"method\":\"POST\",\"op\":\"request\",\"operation_id\":\"op-8\",\"origin\":\"https://api.shop.example\",\"ticket\":\"t-4-19\",\"type\":\"page\",\"url\":\"https://api.shop.example/v1/cart\"}",
+  "message": "Descriptor"
+}

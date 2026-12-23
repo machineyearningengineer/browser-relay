@@ -21,7 +21,7 @@ test('operations that need no element', () => {
     [{ op: 'goto' }, 'navigate'],
     [{ op: 'back' }, 'navigate'],
     [{ op: 'password' }, 'login'],
-    [{ op: 'close' }, 'unknown close_tab'],
+    [{ op: 'close' }, 'input'],
     [{ op: 'point' }, 'unknown point'],
     [{ op: 'upload' }, 'unknown upload'],
     [{ op: 'something_new' }, 'unknown unsupported'],

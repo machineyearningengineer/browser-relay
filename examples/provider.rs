@@ -38,6 +38,9 @@ fn world(p: &mut Provider, w: &V) -> Result<()> {
             identities: names(&l["identities"]),
             parent: l["parent_lease_id"].as_str().map(String::from),
             device: l["device"].as_str().map(String::from),
+            // The suite's leases do not end.
+            expires_at_ms: u64::MAX,
+            parent_expires_at_ms: None,
         };
         p.issued(&text(&l, "lease_id")?, lease);
     }

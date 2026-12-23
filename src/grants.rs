@@ -170,7 +170,7 @@ pub fn load(dir: &Path) -> Result<Grants> {
 }
 
 /// Writes a file and syncs it and its directory before returning.
-fn durable_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub fn durable_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -739,6 +739,7 @@ fn answer(dir: &Path, line: &[u8], clock: impl FnOnce() -> u64) -> V {
         "session_key": request.session_key,
         "issued_at_ms": now,
         "expires_at_ms": expires_at_ms,
+        "parent_expires_at_ms": grant.expires_at_ms,
     });
     let Ok(payload) = serde_json::to_vec(&payload) else {
         return refused("unavailable");
@@ -869,6 +870,10 @@ mod tests {
         assert_eq!(
             s.parent_lease_id.as_deref().map(|s| s.as_str()),
             Some(grant.grant_id.as_str())
+        );
+        assert_eq!(
+            s.parent_expires_at_ms.map(|t| *t),
+            Some(grant.expires_at_ms)
         );
         // Never past the grant.
         let late = grant.expires_at_ms - 1000;

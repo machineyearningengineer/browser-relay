@@ -24,7 +24,6 @@ export type Class =
 export type Why =
   | 'ambiguous_name' // its name means more than one class
   | 'card_form' // a form with card fields, under a name that does not say pay
-  | 'close_tab'
   | 'editor_enter' // Enter in an editor: a new line, or send
   | 'file_input'
   | 'form_frame' // a form holding a frame, whose fields cannot be read
@@ -56,6 +55,8 @@ export interface Facts {
   role: string
   // The words a person would go by: text, label, title and value.
   name: string
+  // The site whose document holds it: a frame's own.
+  origin?: string
   editable: boolean
   // For a link: where it goes. `script` is anything but another http(s) page.
   link: 'web' | 'script' | ''
@@ -221,7 +222,7 @@ export function classify(
     case 'back':
       return { class: 'navigate' }
     case 'close':
-      return unknown('close_tab')
+      return { class: 'input' }
     case 'point':
       return unknown('point')
     case 'upload':
@@ -322,6 +323,7 @@ export const FACTS = `function () {
   const scripted = [...Element.prototype.getAttributeNames.call(e)].some((n) =>
     /^(on(click|mouse|pointer|touch)|download|ping|hx-|data-(method|remote|confirm|turbo-method|action|toggle|bs-))/.test(n))
   return {
+    origin: e.ownerDocument.defaultView?.origin,
     tag, type: presses || field ? e.type : '', role: attr(e, 'role') || '',
     // A field's name is not read, and its text never is.
     name: field ? '' : name(e), editable: !!e.isContentEditable, link, path, scripted, form,

@@ -58,6 +58,13 @@ pub fn lease(scopes: &[&str], session: &str) -> Value {
     })
 }
 
+/// [`lease`], which expires an hour from now, with its parent's expiry.
+pub fn lease_with_parent_expiry(parent_expires_at_ms: u64) -> Value {
+    let mut lease = lease(&["act"], "session");
+    lease["parent_expires_at_ms"] = json!(parent_expires_at_ms);
+    lease
+}
+
 /// An envelope signed by `signer` over `payload` as `payload_type`.
 pub fn envelope(signer: &str, payload_type: PayloadType, payload: &[u8]) -> Value {
     let env = sign_envelope(&key(signer), payload_type, payload).expect("sign");
@@ -263,18 +270,27 @@ pub fn receipt(outcome: Value) -> Value {
     })
 }
 
-/// The page-initiated operation the relay host holds: attributed to the
-/// epoch's current driver, so it carries that driver's ticket.
+/// The page-initiated operation the relay host holds: attributed to the agent
+/// that drove last, with the ticket its descriptor carried.
 pub fn page_held() -> Value {
     json!({
         "operation_id": "op-8",
         "origin": "https://api.shop.example",
         "class": "submit",
         "epoch": EPOCH,
+        "driver_since": EPOCH,
         "ticket": TICKET,
         "request_id": "req-2",
         "decision_id": "dec-2",
     })
+}
+
+/// [`page_held`] one epoch later. The driver has been the same since `since`.
+pub fn page_held_later(since: u64) -> Value {
+    let mut held = page_held();
+    held["epoch"] = json!(EPOCH + 1);
+    held["driver_since"] = json!(since);
+    held
 }
 
 /// A gate decision for the page-initiated operation.
