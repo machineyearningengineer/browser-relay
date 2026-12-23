@@ -1054,7 +1054,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     // Only sessions in an account directory have named agents to count.
     #[cfg(not(fuzzing))]
     if lease.is_some() {
-        state.record = Some(record::Recorder::start(&session_dir));
+        state.record = Some(record::Recorder::start(
+            &session_dir,
+            hello["visible"] == true,
+        ));
     }
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;

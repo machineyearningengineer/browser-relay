@@ -16,6 +16,7 @@ type Day = {
   >
   dropped: number
   cut: number
+  visible?: boolean
 }
 type Seen = { since_ms: number; days: Record<string, Day> }
 
@@ -26,10 +27,11 @@ const VERDICTS = [
   'covered',
   'human_step',
   'deny',
+  'with_action',
   'cannot_tell',
 ]
 // How a page's own requests are marked, before their class.
-const PAGE = /^(page|handoff|ended) /
+const PAGE = /^(caused|page|handoff|ended) /
 const date = (ms: number) => new Date(ms).toISOString().slice(0, 10)
 const some = (n: number, one: string, many = one + 's') =>
   `${n} ${n === 1 ? one : many}`
@@ -40,6 +42,7 @@ export function policyReport(base: string): string[] {
     RECORDING,
     'Counts are of actions agents sent to a page, and requests the page made by itself, judged as at the default level with nothing granted yet.',
     'ask: a person would be asked. covered: approving the earlier questions would have covered it. human_step: a person would have to do it.',
+    "with_action: the page asked it of the action's own site within 10 seconds and before the next action, so the action's decision covers it. It needs none of its own.",
     "Page requests go by who drove last. Once an agent's lease or grant ends they would be refused. cannot_tell: made before anyone drove since Relay started, so they may be an agent's from before.",
     'Not counted: any after a person drove, which would be let through, and requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
   ]
@@ -92,6 +95,11 @@ function session(name: string, seen: Seen): string[] {
     out.push(
       `  INCOMPLETE: the service stopped without closing the record ${some(sum('cut'), 'time')}. Each may have lost its last 5 seconds or so.`,
     )
+  const visible = days.filter(([, day]) => day.visible).length
+  if (visible)
+    out.push(
+      `  The browser window was visible on ${some(visible, 'of these days', 'of these days')}. Relay cannot see a person use it directly, so what they did there is counted as the agent's that drove last.`,
+    )
   const sites = new Map<string, number>()
   const classes = new Map<string, Map<string, number[]>>()
   for (const [, day] of days)
@@ -113,7 +121,8 @@ function session(name: string, seen: Seen): string[] {
     // What a page did by itself is kept apart from what the agent did.
     for (const [what, page] of [
       ['action', ''],
-      ['page request', 'page '],
+      ['page request its actions caused', 'caused '],
+      ['other page request', 'page '],
       ['page request while its handoff waited', 'handoff '],
       ['page request after its lease or grant ended', 'ended '],
     ] as const) {
@@ -128,7 +137,7 @@ function session(name: string, seen: Seen): string[] {
         )
       const total = (row: number[]) => row.reduce((a, b) => a + b, 0)
       out.push(
-        `    ${some(total(totals), what, what.replace(/^(page )?(action|request)/, '$&s'))}: ${shown(totals)}`,
+        `    ${some(total(totals), what, what.replace(/^((other )?page )?(action|request)/, '$&s'))}: ${shown(totals)}`,
       )
       for (const [kind, row] of own.sort(
         ([a, x], [b, y]) => total(y) - total(x) || (a < b ? -1 : 1),

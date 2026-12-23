@@ -1950,6 +1950,8 @@ emit({
     ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
   ],
   engine,
+  // A person can use the window itself, which Relay does not see.
+  visible: native || headed,
   operations: [
     'tab',
     'close',

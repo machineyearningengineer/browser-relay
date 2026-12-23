@@ -328,8 +328,9 @@ who drives now:
 - An agent whose handoff waits for a person: judged as its own until its grant
   ends, even if its lease has.
 - A person, through the viewer or an approval: not counted, as they are let
-  through, until an agent inspects again. A person using a headed window directly is not
-  seen, so what they do in a tab an agent drove last counts as the agent's.
+  through, until an agent inspects again. A person using a visible browser window
+  directly is not seen, so what they do in a tab an agent drove last counts as
+  the agent's. The report says on how many days the window was visible.
 - Nobody since the service started: `cannot_tell`. Who drove before is not
   saved, and a worker an agent left in the profile outlives a restart.
 
@@ -339,8 +340,12 @@ and actions are still counted. Remove the file to start again.
 
  A reading request is `read`, a main-frame navigation `navigate`, one
 that can change something `unknown: page_write`, and a WebSocket
-`unknown: page_socket`. An agent's action often causes some, such as a form's
-POST after a click on Submit: the action and the request are both counted.
+`unknown: page_socket`.
+
+An agent's action often causes requests, such as a form's POST after a click
+on Submit. Those to the action's own site within 10 seconds, before the
+agent's next action, are listed apart as `with_action`: the decision on the
+action covers them. A scroll or a change of tab covers nothing.
 
 Some requests are not counted, and the report says so:
 

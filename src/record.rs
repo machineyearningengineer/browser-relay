@@ -47,6 +47,9 @@ const QUEUE: usize = 256;
 const CLASSES: [&str; 4] = ["navigate", "input", "submit", "login"];
 /// How long counts wait before they are written, and so what a crash loses.
 const WRITE: Duration = Duration::from_secs(5);
+/// How long an action covers what the page asks of the action's own site,
+/// unless the agent acts again first.
+const COVERS: Duration = Duration::from_secs(10);
 
 /// Whose a page's requests are: whoever drove last, not whoever drives now.
 #[derive(Clone, Default)]
@@ -108,8 +111,8 @@ impl Action {
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 struct Agent {
-    /// `class`, `class reason` or `class password`, after `page `, `handoff `
-    /// or `ended ` for what a page did by itself, then verdict, then count.
+    /// `class`, `class reason` or `class password`, after `caused `, `page `,
+    /// `handoff ` or `ended ` for a page's requests, then verdict, then count.
     kinds: BTreeMap<String, BTreeMap<String, u64>>,
     /// Sites with a question. A restart counts a site again.
     #[serde(default)]
@@ -126,6 +129,9 @@ struct Day {
     /// to the last few seconds.
     #[serde(default)]
     cut: u64,
+    /// The browser window was one a person can use directly, unseen by Relay.
+    #[serde(default)]
+    visible: bool,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -152,7 +158,8 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(dir: &Path) -> Self {
+    /// `visible`: whether a person can use the browser's window directly.
+    pub fn start(dir: &Path, visible: bool) -> Self {
         let (tx, rx) = sync_channel(QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let (path, lost) = (dir.to_owned(), dropped.clone());
@@ -160,7 +167,11 @@ impl Recorder {
         // the file then stays as it was, with no day for this run.
         let thread = std::thread::Builder::new()
             .name("policy-record".into())
-            .spawn(move || Book::open(path).run(&rx, &lost))
+            .spawn(move || {
+                let mut book = Book::open(path);
+                book.visible = visible;
+                book.run(&rx, &lost);
+            })
             .ok();
         Self {
             tx: Some(tx),
@@ -203,6 +214,9 @@ struct Book {
     dir: PathBuf,
     seen: Seen,
     asked: HashSet<(String, String, String)>,
+    /// The agent action under way: whose, at which site and since when.
+    acted: Option<(String, String, Instant)>,
+    visible: bool,
     /// A file that cannot be read is left alone and nothing is written.
     broken: bool,
 }
@@ -223,6 +237,8 @@ impl Book {
             dir,
             seen,
             asked: HashSet::new(),
+            acted: None,
+            visible: false,
             broken,
         };
         let now = now_ms();
@@ -284,8 +300,8 @@ impl Book {
 
     /// Whom a record is counted under, the word before its class, and its
     /// verdict where the policy is not what decides.
-    fn whose(&self, by: &By) -> (String, &'static str, Option<&'static str>) {
-        let Drove::Agent { bound, handoff } = (match by {
+    fn whose(&self, a: &Action) -> (String, &'static str, Option<&'static str>) {
+        let Drove::Agent { bound, handoff } = (match &a.by {
             By::Agent(name) => return (name.clone(), "", None),
             By::Page(drove) => drove,
         }) else {
@@ -296,14 +312,26 @@ impl Book {
         if *handoff && bound.grant_live(&self.dir) {
             (agent, "handoff ", None)
         } else if bound.holds(&self.dir) {
-            (agent, "page ", None)
+            let caused = self.acted.as_ref().is_some_and(|(by, site, at)| {
+                *by == agent && *site == a.site && at.elapsed() < COVERS
+            });
+            if caused {
+                (agent, "caused ", Some("with_action"))
+            } else {
+                (agent, "page ", None)
+            }
         } else {
             (agent, "ended ", Some("deny"))
         }
     }
 
     fn count(&mut self, a: &Action, now: u64) {
-        let (name, before, fixed) = self.whose(&a.by);
+        if let By::Agent(name) = &a.by {
+            // A scroll or a change of tab ends the last action but covers nothing.
+            self.acted = (a.class != "read" && !a.site.is_empty())
+                .then(|| (name.clone(), a.site.clone(), Instant::now()));
+        }
+        let (name, before, fixed) = self.whose(a);
         let (verdict, new) = fixed.map_or_else(|| self.verdict(&name, a), |v| (v, false));
         // Of several alike, only the first is a question if it can stand.
         let first = if verdict == "ask" && self.stands(&name, a) {
@@ -317,7 +345,9 @@ impl Book {
         } else if !a.why.is_empty() {
             kind = format!("{kind} {}", a.why);
         }
+        let visible = self.visible;
         let day = self.day(now);
+        day.visible |= visible;
         if day.agents.len() >= AGENTS && !day.agents.contains_key(&name) {
             day.dropped += a.count;
             return;
@@ -423,7 +453,7 @@ mod tests {
     #[test]
     fn counts_what_default_would_decide_and_keeps_no_page_data() {
         let dir = dir();
-        let r = Recorder::start(&dir);
+        let r = Recorder::start(&dir, false);
         let site = "https://secret-site.example";
         for said in [
             json!({"class":"read","site":site}),
@@ -470,7 +500,7 @@ mod tests {
             bound: bound.clone(),
             handoff,
         };
-        let r = Recorder::start(&dir);
+        let r = Recorder::start(&dir, false);
         r.see(Action::page(by(&a, false), &of("read", 40)));
         // Three alike: approving the first would have covered the others.
         r.see(Action::page(by(&a, false), &of("navigate", 3)));
@@ -478,6 +508,14 @@ mod tests {
         r.see(action(json!({"class":"input","site":"https://s"})));
         // But a submit asks for itself.
         r.see(action(json!({"class":"submit","site":"https://s"})));
+        // What the submit makes the page ask of its site goes with it.
+        r.see(Action::page(by(&a, false), &of("submit", 7)));
+        r.see(Action::page(
+            by(&a, false),
+            &json!({"class":"read","site":"https://other","count":4}),
+        ));
+        // Until the agent does something else, here a scroll.
+        r.see(action(json!({"class":"read","site":"https://s"})));
         // A human step covers nothing.
         r.see(Action::page(
             by(&a, false),
@@ -505,7 +543,9 @@ mod tests {
             serde_json::to_value(&today(&book.seen).agents).unwrap(),
             json!({
                 "a": {"sites": 1, "kinds": {
-                    "page read": {"allow": 40},
+                    "page read": {"allow": 44},
+                    "read": {"allow": 1},
+                    "caused submit": {"with_action": 7},
                     "page navigate": {"ask": 1, "covered": 2},
                     "input": {"covered": 1},
                     "submit": {"ask": 1},
@@ -517,6 +557,28 @@ mod tests {
                 "gone": {"sites": 0, "kinds": {"ended read": {"deny": 9}}},
             })
         );
+        fs::remove_dir_all(account).unwrap();
+    }
+
+    #[test]
+    fn an_action_covers_its_site_for_a_while() {
+        let account = dir();
+        let dir = account.join("work");
+        fs::create_dir(&dir).unwrap();
+        let bound = handshake::granted(&account, "a").unwrap();
+        let mut book = Book::open(dir);
+        book.visible = true;
+        let request = |handoff| {
+            let bound = bound.clone();
+            let said = json!({"class":"read","site":"https://s"});
+            Action::page(Drove::Agent { bound, handoff }, &said)
+        };
+        book.count(&action(json!({"class":"submit","site":"https://s"})), 1);
+        assert_eq!(book.whose(&request(false)).1, "caused ");
+        assert_eq!(book.whose(&request(true)).1, "handoff ");
+        book.acted.as_mut().unwrap().2 = Instant::now().checked_sub(COVERS).unwrap();
+        assert_eq!(book.whose(&request(false)).1, "page ");
+        assert!(today(&book.seen).visible);
         fs::remove_dir_all(account).unwrap();
     }
 
@@ -553,11 +615,11 @@ mod tests {
         book.count(&action(json!({"class":"read"})), now - DAY_MS);
         assert!(book.write());
         // As after a crash: the file still says open.
-        drop(Recorder::start(&dir));
+        drop(Recorder::start(&dir, false));
         let seen = load(&dir);
         assert_eq!(seen.days.len(), 2, "{seen:?}");
         assert_eq!(today(&seen).cut, 1);
-        drop(Recorder::start(&dir));
+        drop(Recorder::start(&dir, false));
         assert_eq!(today(&load(&dir)).cut, 1, "the last run closed");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -578,13 +640,13 @@ mod tests {
     fn a_damaged_or_unwritable_record_stops_nothing() {
         let dir = dir();
         fs::write(dir.join(FILE), "{").unwrap();
-        let r = Recorder::start(&dir);
+        let r = Recorder::start(&dir, false);
         r.see(action(json!({"class":"read"})));
         drop(r);
         assert_eq!(fs::read_to_string(dir.join(FILE)).unwrap(), "{");
         fs::remove_dir_all(&dir).unwrap();
         // The directory is gone: every write fails.
-        let r = Recorder::start(&dir);
+        let r = Recorder::start(&dir, false);
         r.see(action(json!({"class":"read"})));
         drop(r);
     }

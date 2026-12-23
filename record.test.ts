@@ -80,7 +80,7 @@ test('counts what agents do, by class', { skip: !chrome, timeout: 60000 }, async
   assert.deepEqual([seen.open, day.dropped, day.cut], [false, 0, 0])
   // The page's own requests are the next test's.
   const kinds = Object.fromEntries(
-    Object.entries(day.agents[TEST_AGENT].kinds).filter(([k]) => !k.startsWith('page ')),
+    Object.entries(day.agents[TEST_AGENT].kinds).filter(([k]) => !/^(page|caused) /.test(k)),
   ) as Record<string, any>
   // Clicks and fills are read while the click is still being checked. A key
   // or typed text goes at once, so its facts may come too late to count.
@@ -214,17 +214,24 @@ setInterval(() => document.title === 'Went' && post('/planted'), 200)</script>`)
   const own = day.agents[TEST_AGENT].kinds
   // The goto is the agent's; the redirect it met is the page's.
   assert.deepEqual(own.navigate, { ask: 1 }, raw)
-  assert.deepEqual(own['page navigate'], { covered: 1 }, raw)
-  assert.deepEqual(own['page unknown page_socket'], { human_step: 1 }, raw)
-  assert.ok(own['page read'].allow >= 2, raw)
-  // The frame's POST, the write, the beacon, then the timer's.
-  assert.ok(own['page unknown page_write'].human_step >= 4, raw)
+  // So is what it, and the click, made the page ask of the same site.
+  assert.deepEqual(own['caused navigate'], { with_action: 1 }, raw)
+  assert.deepEqual(own['caused unknown page_socket'], { with_action: 1 }, raw)
+  assert.ok(own['caused read'].with_action >= 1, raw)
+  // The write, the beacon and the timer's for 10 seconds.
+  assert.ok(own['caused unknown page_write'].with_action >= 3, raw)
+  // The other site's frame and its POST, then the timer's.
+  assert.ok(own['page read'].allow >= 1, raw)
+  assert.ok(own['page unknown page_write'].human_step >= 2, raw)
   const ended = own['ended unknown page_write']
   assert.deepEqual(Object.keys(ended), ['deny'], raw)
   // Not the ones after the person took over; a few either side are in flight.
   assert.ok(ended.deny >= 2 && ended.deny <= held - revoked + 4, `${ended.deny} of ${held - revoked}, ${planted()} in all`)
   assert.deepEqual(Object.keys(day.agents), [TEST_AGENT], 'nothing is counted once a person has driven')
   const report = policyReport(base).join('\n')
+  assert.match(report, /\d+ page requests its actions caused: \d+ with_action\n/)
+  assert.match(report, /\d+ other page requests: /)
+  assert.doesNotMatch(report, /window was visible/)
   assert.match(report, /\d+ page requests after its lease or grant ended: \d+ deny/)
 })
 
@@ -236,11 +243,16 @@ test('the report says when it is incomplete or unreadable', (t) => {
   mkdirSync(join(base, 'b'))
   writeFileSync(
     join(base, 'a', 'policy-seen.json'),
-    JSON.stringify({ since_ms: 1, open: true, days: { 20000: { agents: {}, dropped: 3, cut: 1 } } }),
+    JSON.stringify({
+      since_ms: 1,
+      open: true,
+      days: { 20000: { agents: {}, dropped: 3, cut: 1, visible: true }, 20001: { agents: {}, dropped: 0, cut: 0 } },
+    }),
   )
   writeFileSync(join(base, 'b', 'policy-seen.json'), '{')
   const report = policyReport(base).join('\n')
   assert.match(report, /INCOMPLETE: 3 actions or page requests happened but could not be recorded/)
   assert.match(report, /INCOMPLETE: .* 1 time\./)
+  assert.match(report, /The browser window was visible on 1 of these days/)
   assert.match(report, /Session b: its record cannot be read/)
 })
