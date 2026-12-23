@@ -868,11 +868,14 @@ impl Session {
         #[cfg(fuzzing)]
         let _ = said;
     }
-    /// Counts the requests a page made by itself, by who drove it last.
+    /// Counts the requests a page made by itself, by who drove it last. After
+    /// a person, none: they would be let through without asking.
     /// Never fails and never waits: the recorder checks the agent's lease.
     fn saw(&self, requests: &V, missed: u64) {
         #[cfg(not(fuzzing))]
-        if let Some(record) = &self.record {
+        if let Some(record) = &self.record
+            && !matches!(self.drove, record::Drove::Person)
+        {
             for said in requests.as_array().into_iter().flatten() {
                 record.see(record::Action::page(self.drove.clone(), said));
             }

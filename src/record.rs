@@ -51,7 +51,8 @@ const WRITE: Duration = Duration::from_secs(5);
 /// Whose a page's requests are: whoever drove last, not whoever drives now.
 #[derive(Clone, Default)]
 pub enum Drove {
-    /// No one since the service started. It starts with one blank tab.
+    /// No one since the service started, and who drove before is not saved.
+    /// A worker an agent left in the profile can outlive a restart.
     #[default]
     Nobody,
     /// An agent, connected or not, and whether it handed off to a person
@@ -288,12 +289,8 @@ impl Book {
             By::Agent(name) => return (name.clone(), "", None),
             By::Page(drove) => drove,
         }) else {
-            // The parentheses keep these apart from any agent's name.
-            let name = match by {
-                By::Page(Drove::Person) => "(person)",
-                _ => "(nobody)",
-            };
-            return (name.into(), "page ", Some("not_asked"));
+            // The parentheses keep this apart from any agent's name.
+            return ("(nobody yet)".into(), "page ", Some("cannot_tell"));
         };
         let agent = bound.agent.clone();
         if *handoff && bound.grant_live(&self.dir) {
@@ -489,7 +486,6 @@ mod tests {
         // The lease ran out: refused, unless its handoff waits for a person.
         r.see(Action::page(by(&a.clone().lapsed(), false), &of("read", 5)));
         r.see(Action::page(by(&a.clone().lapsed(), true), &of("read", 6)));
-        r.see(Action::page(Drove::Person, &of("submit", 7)));
         r.see(Action::page(Drove::Nobody, &of("read", 8)));
         drop(r);
         // Without its grant a handoff keeps nothing.
@@ -517,8 +513,7 @@ mod tests {
                     "ended read": {"deny": 5},
                     "handoff read": {"allow": 6},
                 }},
-                "(person)": {"sites": 0, "kinds": {"page submit": {"not_asked": 7}}},
-                "(nobody)": {"sites": 0, "kinds": {"page read": {"not_asked": 8}}},
+                "(nobody yet)": {"sites": 0, "kinds": {"page read": {"cannot_tell": 8}}},
                 "gone": {"sites": 0, "kinds": {"ended read": {"deny": 9}}},
             })
         );

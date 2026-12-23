@@ -166,6 +166,23 @@ setInterval(() => document.title === 'Went' && post('/planted'), 200)</script>`)
   const s = await a.inspect()
   await a.act(s, 'click', { selector: s.tree!.match(/(@e\d+) button/)![1] })
   await until(() => planted() > 1)
+  // The switch stops it without a restart, and starts it again.
+  const page = () => {
+    const seen = JSON.parse(readFileSync(join(dir, 'policy-seen.json'), 'utf8'))
+    const kinds = (Object.values(seen.days)[0] as any).agents[TEST_AGENT].kinds
+    return kinds['page unknown page_write']?.human_step ?? 0
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 11000))
+  writeFileSync(join(base, 'page-requests-off'), '')
+  assert.match(policyReport(base).join(), /Page requests are switched off, since 20/)
+  await settle()
+  const stopped = [page(), planted()]
+  await settle()
+  assert.equal(page(), stopped[0], 'switched off')
+  assert.ok(planted() > stopped[1] + 10)
+  rmSync(join(base, 'page-requests-off'))
+  await settle()
+  assert.ok(page() > stopped[0], 'on again')
   const left = planted()
   assert.match((await a.inspect()).tree!, /Went/, 'the oversized message changed nothing')
   // The agent goes, and the timer it left keeps posting. Its lease is still
@@ -206,12 +223,9 @@ setInterval(() => document.title === 'Went' && post('/planted'), 200)</script>`)
   assert.deepEqual(Object.keys(ended), ['deny'], raw)
   // Not the ones after the person took over; a few either side are in flight.
   assert.ok(ended.deny >= 2 && ended.deny <= held - revoked + 4, `${ended.deny} of ${held - revoked}, ${planted()} in all`)
-  const person = day.agents['(person)'].kinds
-  assert.deepEqual(Object.keys(person), ['page unknown page_write'], raw)
-  assert.ok(person['page unknown page_write'].not_asked >= 8, raw)
+  assert.deepEqual(Object.keys(day.agents), [TEST_AGENT], 'nothing is counted once a person has driven')
   const report = policyReport(base).join('\n')
   assert.match(report, /\d+ page requests after its lease or grant ended: \d+ deny/)
-  assert.match(report, /\(person\): .*\n +\d+ page requests: \d+ not_asked/)
 })
 
 test('the report says when it is incomplete or unreadable', (t) => {

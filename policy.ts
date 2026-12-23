@@ -1,10 +1,13 @@
 // The report on what the browser action policy would have stopped. The core
 // counts it (src/record.rs); nothing is blocked while the policy is recording.
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 export const RECORDING =
   'browser action policy: recording only, nothing is blocked'
+
+// While this file is in the account directory, page requests are not watched.
+export const PAGE_REQUESTS_OFF = 'page-requests-off'
 
 type Day = {
   agents: Record<
@@ -17,7 +20,14 @@ type Day = {
 type Seen = { since_ms: number; days: Record<string, Day> }
 
 const DAY = 24 * 60 * 60 * 1000
-const VERDICTS = ['allow', 'ask', 'covered', 'human_step', 'deny', 'not_asked']
+const VERDICTS = [
+  'allow',
+  'ask',
+  'covered',
+  'human_step',
+  'deny',
+  'cannot_tell',
+]
 // How a page's own requests are marked, before their class.
 const PAGE = /^(page|handoff|ended) /
 const date = (ms: number) => new Date(ms).toISOString().slice(0, 10)
@@ -30,9 +40,16 @@ export function policyReport(base: string): string[] {
     RECORDING,
     'Counts are of actions agents sent to a page, and requests the page made by itself, judged as at the default level with nothing granted yet.',
     'ask: a person would be asked. covered: approving the earlier questions would have covered it. human_step: a person would have to do it.',
-    "Page requests go by who drove last. Once an agent's lease or grant ends they would be refused. After a person drove they are not_asked: not judged, and let through.",
-    'Not counted: requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
+    "Page requests go by who drove last. Once an agent's lease or grant ends they would be refused. cannot_tell: made before anyone drove since Relay started, so they may be an agent's from before.",
+    'Not counted: any after a person drove, which would be let through, and requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
   ]
+  const off = statSync(join(base, PAGE_REQUESTS_OFF), {
+    throwIfNoEntry: false,
+  })
+  if (off)
+    out.push(
+      `Page requests are switched off, since ${date(off.mtimeMs)}. To count them again, remove ${join(base, PAGE_REQUESTS_OFF)}.`,
+    )
   const names = existsSync(base)
     ? readdirSync(base, { withFileTypes: true })
         .filter((d) => d.isDirectory())

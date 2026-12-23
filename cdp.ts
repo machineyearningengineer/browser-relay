@@ -22,6 +22,7 @@ import { passwordStore } from './passwords.js'
 import { guard } from './fetch.js'
 import { FACTS, classify, type Facts } from './classify.js'
 import { watch as overhear } from './watch.js'
+import { PAGE_REQUESTS_OFF } from './policy.js'
 import './fetch-handlers.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
@@ -146,6 +147,7 @@ const watching = overhear(
   (session) => (mine.has(session) ? { page: shown.get(session) } : undefined),
   (target, url, method) => agentGoto(target, url, method, 'watch'),
   (requests, missed) => emit({ requests, missed }),
+  join(dir, '..', PAGE_REQUESTS_OFF),
 )
 const follow = (send: Send) =>
   send('Target.setAutoAttach', {

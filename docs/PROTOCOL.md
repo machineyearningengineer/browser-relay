@@ -327,10 +327,15 @@ who drives now:
   good, and refused once either ends.
 - An agent whose handoff waits for a person: judged as its own until its grant
   ends, even if its lease has.
-- A person, through the viewer or an approval: `not_asked`, so let through,
-  until an agent inspects again. A person using a headed window directly is not
+- A person, through the viewer or an approval: not counted, as they are let
+  through, until an agent inspects again. A person using a headed window directly is not
   seen, so what they do in a tab an agent drove last counts as the agent's.
-- Nobody since the service started: `not_asked`.
+- Nobody since the service started: `cannot_tell`. Who drove before is not
+  saved, and a worker an agent left in the profile outlives a restart.
+
+To stop watching page requests, `touch ~/.browser-relay/page-requests-off` on
+the browser host. Every session stops within about 5 seconds, with no restart,
+and actions are still counted. Remove the file to start again.
 
  A reading request is `read`, a main-frame navigation `navigate`, one
 that can change something `unknown: page_write`, and a WebSocket

@@ -7,6 +7,7 @@
 // running, so its own requests are not seen, nor those of dedicated and shared
 // workers, other tabs, or a new tab or frame before the driver is on it.
 import type { EventEmitter } from 'node:events'
+import { access } from 'node:fs/promises'
 import { classifyRequest, type Classified } from './classify.js'
 
 type Send = (method: any, ...params: any[]) => Promise<any>
@@ -14,6 +15,8 @@ export type Seen = Classified & { site: string; count: number }
 
 // How long requests gather before they are sent on as one line.
 export const GATHER = 100
+// How often the switch is looked at.
+const CHECK = 5000
 const KINDS = 100
 const RECENT = 1000
 
@@ -21,13 +24,15 @@ const RECENT = 1000
  * `target` is the page a session of the driver's shows (a frame's session has
  * none), or undefined for any other session. `agent` says, once, whether a
  * main-frame document is the agent's own goto. `emit` gets the counts, and
- * how many requests are missing from them.
+ * how many requests are missing from them. While a file is at `off`, nothing
+ * is watched.
  */
 export function watch(
   events: EventEmitter,
   target: (session: string) => { page?: string } | undefined,
   agent: (target: string, url: string, method: string) => boolean,
   emit: (seen: Seen[], missed: number) => void,
+  off: string,
 ) {
   let kinds = new Map<string, Seen>(),
     missed = 0,
@@ -81,18 +86,39 @@ export function watch(
       to.origin.replace(/^ws/, 'http'),
     )
   })
+  // The driver's sessions, and whether a person has switched this off.
+  const sessions = new Map<string, Send>()
+  let on = false
+  const enable = (send: Send, session: string) =>
+    // Response bodies are not kept, and request bodies are not sent here.
+    send('Network.enable', {
+      maxTotalBufferSize: 0,
+      maxResourceBufferSize: 0,
+    }).catch(() => {
+      if (!target(session)) return
+      missed++
+      later()
+    })
+  const check = async () => {
+    const wanted = await access(off).then(
+      () => false,
+      () => true,
+    )
+    if (wanted === on) return
+    on = wanted
+    for (const [session, send] of sessions)
+      if (!target(session)) sessions.delete(session)
+      else if (on) void enable(send, session)
+      else send('Network.disable').catch(() => {})
+  }
+  void check()
+  setInterval(check, CHECK).unref()
   return {
     /** Starts watching one of the driver's sessions. Nothing waits for it. */
     start(send: Send, session: string) {
-      // Response bodies are not kept, and request bodies are not sent here.
-      send('Network.enable', {
-        maxTotalBufferSize: 0,
-        maxResourceBufferSize: 0,
-      }).catch(() => {
-        if (!target(session)) return
-        missed++
-        later()
-      })
+      for (const old of sessions.keys()) if (!target(old)) sessions.delete(old)
+      sessions.set(session, send)
+      if (on) void enable(send, session)
     },
   }
 }
