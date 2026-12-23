@@ -87,11 +87,15 @@ All tests passed on each, at 100 approvals per run:
 | Browser | Virtual authenticator: approvals signed more than once | Signer in Relay |
 |---|---|---|
 | Chromium 156.0.8078.159, Linux arm64 container | 87 of 100, up to 5 | never |
+| Google Chrome 158.0.8127.88 (the ordinary release), Linux x64 CI | 93 of 100, up to 4 | never |
 | Chrome for Testing 159.0.8154.112, Linux x64 CI | 92 of 100, up to 4 | never |
 | Chrome for Testing 160.0.8195.19, Linux x64 CI | 99 of 100, up to 4 | never |
 | Chrome for Testing 162.0.8228.0, Linux x64 CI | 95 of 100, up to 5 | never |
 
-The CI runs are [51311460149](https://github.com/machineyearningengineer/browser-relay/actions/runs/51311460149).
+CI runs: [Chrome for Testing](https://github.com/machineyearningengineer/browser-relay/actions/runs/51311460149)
+and [Google Chrome](https://github.com/machineyearningengineer/browser-relay/actions/runs/51318680007).
+Google Chrome first refused to start on the runner, whose copy of
+`chrome-sandbox` had the wrong mode; the passing run restored mode 4755.
 
 ## What lane I2 needs to know
 
@@ -113,7 +117,7 @@ The CI runs are [51311460149](https://github.com/machineyearningengineer/browser
 
 ## Not tested
 
-The branded Google Chrome build; macOS and Windows; a real site or account; several accounts on one site; passkey autofill (conditional
+macOS and Windows; a real site or account; several accounts on one site; passkey autofill (conditional
 mediation); a password manager in the same profile; the extension's worker
 being stopped mid-request; and two extensions competing for the proxy.
 
