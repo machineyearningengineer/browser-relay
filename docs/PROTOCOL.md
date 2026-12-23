@@ -64,7 +64,7 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 | inspect | offset, optional, in tree lines |
 | screenshot, back | None |
 | goto | url |
-| tab, close | zero-based index (close refuses the last tab) |
+| tab, close | zero-based index (close refuses the last tab; an agent cannot choose a tab that is not a web page) |
 | click | selector |
 | fill, select | selector, text (label for select) |
 | upload | selector, file |
@@ -76,6 +76,10 @@ Each action consumes last.next. The last.ticket field names the last dispatched 
 The MCP adapter adds `fill_form` when the driver supports fill or select. Its `fields` is a list of up to 50 `{selector, text, op}` entries, where op is fill (the default when supported) or select. Each entry runs as its own fill or select action on the previous result's ticket, so every edit keeps its receipt and only the model round trips between them go away. It stops at the first failure and says which field failed; earlier fields stay filled.
 
 ### Passwords the agent never sees
+
+An agent sees and uses only web pages and blank tabs. A tab that holds anything else, such as an extension's window (`chrome-extension:`), a browser page (`chrome:`) or a local file, stays in the tab list so indexes hold, under the name `Not a web page`. If it is the active tab, inspect returns only the tab list, and every other agent operation except switching or closing another tab is refused before acting. A person sees and uses it as before.
+
+The same goes for a frame an extension puts in a web page, such as a password manager's menu. Inspect leaves its contents out. A click that would land in it, or a key or text while it has the focus, is refused; so is a click anywhere in another site's frame that holds one. This does not cover controls an extension adds to the page without a frame, which cannot be told from the page's own, nor what a screenshot shows. Chromium's PDF viewer counts as part of the page.
 
 `fill_password` (driver operation `password`) fills a password field without the value passing through the agent. With `new: true` the driver generates a random password from lower and upper case letters, digits and `-_.!@#%+=`, at least one of each, then saves it for the Identity, the page's origin and the named `account` (for example the sign-up email), reads it back, and only then fills the field. Only the named field is filled: a confirm field can look just like one for a PIN, so fill it with a second call and `new: false`, then inspect: the page may have cleared the first. A field marked `current-password` never takes a new password. It never replaces a saved password: a second `new: true` for the same account and origin is refused. With `new: false` it reads the saved password and fills the field with it. The origin comes from the browser's own record of the page, not from the agent, so a password saved for one site is never typed into another. Only HTTPS pages qualify, plus plain HTTP on loopback for tests. The field must be a visible, editable `input type=password` in the top page, not in a frame or a closed shadow root.
 

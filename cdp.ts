@@ -121,6 +121,39 @@ const list = () =>
     host: URL.parse(url)?.hostname || 'New tab',
     active: key === page.targetId,
   }))
+// What an agent may see and use: web pages and tabs with nothing in them yet.
+// Not an extension's window (a password manager's, say) or the browser's own
+// pages. Only a person uses those.
+function web(url: string) {
+  const u = URL.parse(url.replace(/^blob:/, ''))
+  return (
+    !url ||
+    /^(https?|data):$/.test(u?.protocol ?? '') ||
+    /^(about:blank|chrome:\/\/(newtab|new-tab-page)\/?$|chrome-error:)/.test(url)
+  )
+}
+// An agent counts every tab, but learns nothing of one it may not use.
+const named = () => {
+  const urls = [...pages.values()]
+  return list().map((t, i) => (web(urls[i]) ? t : { ...t, host: 'Not a web page' }))
+}
+const NOT_WEB =
+  'This tab is not a web page, so only a person can use it. Do not retry. Hand off, or switch to another tab'
+// Asked of the browser itself: what a tab shows in its address can differ from
+// the document it holds, and the page's own process may be busy.
+async function webOnly(send: Send) {
+  // Not answered for a moment while one document takes the place of another, as
+  // just after going back.
+  const ask = async (tries: number): ReturnType<typeof get> =>
+    get().catch(async (e: Error) => {
+      if (!tries || e.message !== 'CDP command failed') throw e
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      return ask(tries - 1)
+    })
+  const get = () => send('Page.getNavigationHistory')
+  const { currentIndex, entries } = await ask(80)
+  if (!web(entries[currentIndex]?.url ?? '')) throw new Refused(NOT_WEB)
+}
 function tab(targetId: string) {
   return { targetId, isClosed: () => !pages.has(targetId) }
 }
@@ -245,15 +278,28 @@ async function activate(targetId: string, notify = true) {
     forget(previous)
   }
 }
+// Frames an extension put in a page, such as a password manager's menu. Each has
+// a process, and so a target, of its own. Chromium's PDF viewer is one as well,
+// but it shows what the page holds.
+const foreign = new Set<string>()
+const extension = (url: string) =>
+  /^chrome-extension:\/\/(?!mhjfbmdgcfjbbpaeojofohoefgiehjai\/)/.test(url)
+function sort(t: Protocol.Target.TargetInfo) {
+  if (t.type === 'iframe' && extension(t.url)) foreign.add(t.targetId)
+  else foreign.delete(t.targetId)
+}
 events.on('Target.targetInfoChanged', ({ targetInfo: t }) => {
+  sort(t)
   if (pages.has(t.targetId)) pages.set(t.targetId, t.url)
 })
 events.on('Target.targetCreated', ({ targetInfo: t }) => {
+  sort(t)
   if (t.type !== 'page') return
   pages.set(t.targetId, t.url)
   if (page) emit({ changed: true })
 })
 events.on('Target.targetDestroyed', ({ targetId }) => {
+  foreign.delete(targetId)
   if (!pages.delete(targetId) || !page) return
   if (targetId === closing) closing = undefined
   else if (targetId === page.targetId) {
@@ -289,7 +335,7 @@ async function fallback(tried: Set<string>) {
 await guard(browser, agentGoto, (line) => process.stderr.write(line))
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
-  filter: [{ type: 'page' }],
+  filter: [{ type: 'page' }, { type: 'iframe' }],
 })
 const initial = [...pages.keys()][0]
 requireThat(initial, 'No browser page')
@@ -465,12 +511,73 @@ async function frames(top: Send, session: string) {
   await visit(session, own)
   return { all: [...found.values()], whole }
 }
+// Whether a frame is an extension's, or inside one that is.
+const owned = (frame?: Frame): boolean =>
+  !!frame && (foreign.has(frame.id) || owned(frame.owner?.frame))
+// The extension frames in the page. All must be found: one that is not could be
+// where the agent's input is about to land.
+async function extensions(send: Send) {
+  const held = [...remote.values()].filter((r) => foreign.has(r.target))
+  if (!held.length) return
+  const { all } = await frames(send, id)
+  if (held.some((r) => foreign.has(r.target) && !all.some((f) => f.id === r.target)))
+    throw new Refused('A frame an extension added to the page did not answer')
+  return all
+}
+const NOT_YOURS =
+  'That part of the page belongs to a browser extension, so only a person can use it. Do not retry. Hand off'
+// Refuses a click that would land in an extension's frame.
+async function clear(send: Send, x: number, y: number) {
+  const all = await extensions(send)
+  if (!all) return
+  // It takes a place in the document, not in the view.
+  const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
+  const { backendNodeId } = await send('DOM.getNodeForLocation', {
+    x: Math.round(x + view.pageX),
+    y: Math.round(y + view.pageY),
+  })
+  const at = all.find(
+    (f) => f.owner?.frame.send === send && f.owner.node === backendNodeId,
+  )
+  // Of another site's frame only the edge is known here, so one that holds an
+  // extension's frame is refused whole.
+  const within = (f?: Frame): boolean => !!f && (f === at || within(f.owner?.frame))
+  if (at && all.some((f) => foreign.has(f.id) && within(f))) throw new Refused(NOT_YOURS)
+}
+// Refuses keys and text while an extension's frame has the focus. Asked of the
+// element that holds it, where the page's own script cannot answer.
+async function unfocused(send: Send) {
+  for (const { id: frame, owner } of (await extensions(send)) ?? []) {
+    if (!foreign.has(frame) || !owner) continue
+    const own = owner.frame.send
+    const { executionContextId } = await own('Page.createIsolatedWorld', {
+      frameId: owner.frame.id,
+      worldName: 'browser-relay-focus',
+    })
+    const { object } = await own('DOM.resolveNode', {
+      backendNodeId: owner.node,
+      executionContextId,
+    })
+    const { result } = await own('Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      functionDeclaration: 'function(){return this.getRootNode().activeElement===this}',
+      returnByValue: true,
+    })
+    if (result.value !== false) throw new Refused(NOT_YOURS)
+  }
+}
+// Such a check, made now and again if a person is asked before the action.
+async function avoid(check: () => Promise<void>) {
+  if (about) about.clear = check
+  await check()
+}
 // The accessibility nodes of the page, then of each frame it shows.
 async function* trees(send: Send, missed = { any: false }) {
   type Nodes = Protocol.Accessibility.AXNode[]
   type Read = { frame: Frame; nodes: Nodes; inside: Promise<Read>[] }
   const start = Date.now()
-  const { all, whole } = await frames(send, id)
+  const { all: found, whole } = await frames(send, id)
+  const all = found.filter((frame) => !owned(frame))
   missed.any = !whole
   // Shared with the search for frames, so hangs in both do not add up.
   const patience = Math.max(1500, start + 3000 - Date.now())
@@ -642,7 +749,7 @@ async function inspect(send: Send, offset = 0) {
   // Cut between lines: half of @e123 is a different element.
   if (tree.length > 30000)
     tree = tree.slice(0, tree.lastIndexOf('\n', 29999) + 1 || 30000)
-  return { tree, tabs: list(), truncated, offset }
+  return { tree, truncated, offset }
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
 class Refused extends Error {}
@@ -656,6 +763,8 @@ const before = <T>(step: Promise<T>, message = 'Inspect again') =>
 // action was admitted (SEAM, P6). Human actions and reads have no operation.
 let operation: string | undefined
 let committed = false
+// The tab an agent's action works in.
+let using: Send | undefined
 // Set when stdin closes: no answer can come, so every ask is a no.
 let closed = false
 type Answer = { ok?: boolean; wait?: true; again?: true; why?: string | null }
@@ -669,6 +778,8 @@ const changes = new Set<() => void>()
 let waiting = false
 async function commit() {
   if (!operation || committed) return
+  // The tab may have moved on since the action began.
+  if (using) await webOnly(using)
   const asked = operation
   const next = (send?: object) =>
     new Promise<Answer>((resolve) => {
@@ -687,6 +798,8 @@ async function commit() {
       waiting = false
       if (answer.again) {
         // Minutes may have passed. It must be the same page and control.
+        if (using) await webOnly(using)
+        await about?.clear?.()
         about?.again?.()
         const now = await describe()
         const same = page !== undefined && page === (await seen())
@@ -725,6 +838,8 @@ let about:
       // Settles once the facts are read, or cannot be.
       reading?: Promise<void>
       again?: () => void
+      // Checks again that no extension's frame is where the input would go.
+      clear?: () => Promise<void>
       // Where `back`, `tab` or `close` goes, or which tab it is about.
       url?: string
     }
@@ -839,6 +954,7 @@ async function target(send: Send, selector: string) {
 async function point(send: Send, x: number, y: number) {
   if (!(x >= 0 && x < width && y >= 0 && y < height))
     throw new Refused('Bounds')
+  if (using) await avoid(() => clear(send, x, y))
   await commit()
   for (const type of ['mousePressed', 'mouseReleased'] as const)
     await send('Input.dispatchMouseEvent', {
@@ -1668,6 +1784,7 @@ async function click(
   const seen = await find(false).catch((e) => {
     if (!(e instanceof Away)) throw e
   })
+  if (seen && using) await avoid(() => clear(input, seen.x, seen.y))
   await commit()
   if (!seen) await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   const { x, y } = await find(true)
@@ -1807,6 +1924,7 @@ async function press(
   // (A viewer always says its platform; its code is empty for some keyboards.)
   if (a.mac === undefined && !agentKeys.test(a.key))
     throw new Refused('Unknown key')
+  if (using) await avoid(() => unfocused(send))
   const code = a.code || a.key,
     vk = /^(Key[A-Z]|Digit[0-9])$/.test(code)
       ? code.charCodeAt(code.length - 1)
@@ -1867,6 +1985,7 @@ async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'tab') {
     const key = [...pages.keys()][a.index]
     if (!key) throw new Refused('Unknown tab')
+    if (!human && !web(pages.get(key)!)) throw new Refused(NOT_WEB)
     if (about) about.url = pages.get(key)
     await commit()
     if (key !== page.targetId) await activate(key, false)
@@ -1877,6 +1996,7 @@ async function operate(a: DriverAction, human: boolean) {
     const key = keys[a.index]
     if (!key) throw new Refused('Unknown tab')
     if (keys.length === 1) throw new Refused('Keep one tab')
+    if (!human && !web(pages.get(key)!)) throw new Refused(NOT_WEB)
     if (about) about.url = pages.get(key)
     await commit()
     if (key === page.targetId)
@@ -1889,6 +2009,7 @@ async function operate(a: DriverAction, human: boolean) {
   }
   // Pin every step to the same CDP session even if a tab closes mid-action.
   const send = active
+  if (!human && a.op !== 'inspect') await webOnly((using = send))
   if (human && a.op === 'device_approval') return documentCheck(send, a.op)
   if (human && a.op === 'check_resume' && autoURL)
     return documentCheck(send, a.op, a.final === true)
@@ -1897,7 +2018,19 @@ async function operate(a: DriverAction, human: boolean) {
     !['point', 'key', 'text', 'scroll', 'goto', 'back'].includes(a.op)
   )
     throw Error('Viewer operation')
-  if (a.op === 'inspect') return inspect(send, a.offset)
+  if (a.op === 'inspect')
+    try {
+      await webOnly(send)
+      const seen = await inspect(send, a.offset)
+      // It may have moved to another kind of page while it was read.
+      await webOnly(send)
+      return { ...seen, tabs: named() }
+    } catch (e) {
+      if (!(e instanceof Refused) || e.message !== NOT_WEB) throw e
+      // The tabs alone, so the agent can switch to one it may use.
+      refs.clear()
+      return { tree: NOT_WEB + '\n', tabs: named(), truncated: false, offset: a.offset }
+    }
   if (a.op === 'screenshot') {
     // Checked before and after the capture, so the frame falls between two
     // clean reads; only the site's own script could show the password in
@@ -1911,6 +2044,7 @@ async function operate(a: DriverAction, human: boolean) {
       quality: 72,
     })
     if (await exposed(send)) throw visible
+    await webOnly(send)
     return { image: data }
   }
   if (a.op === 'goto' && !/^https?:$/.test(URL.parse(a.url)?.protocol ?? ''))
@@ -1937,6 +2071,7 @@ async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'key' || a.op === 'text') look(send, page.targetId)
   if (a.op === 'key') return press(send, a)
   if (a.op === 'text') {
+    if (!human) await avoid(() => unfocused(send))
     await commit()
     await send('Input.insertText', { text: a.text })
     return
@@ -2105,6 +2240,7 @@ async function act(msg: {
     )
   } finally {
     operation = undefined
+    using = undefined
     about = undefined
     // Field edits keep node identity, so refs survive them; anything that can
     // open, close or navigate needs a fresh look. Navigation also clears refs.
