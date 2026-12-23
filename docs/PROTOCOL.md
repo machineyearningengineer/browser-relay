@@ -91,6 +91,8 @@ The driver saves through `browser-relay-core --password-store SESSION_DIR`, one 
 
 On Linux the first saved password records its store in the session directory's `password-store` file (a keyring before its first item, the sealed file once written), and later requests use only that store: if it becomes unreachable they refuse rather than switch, and a sealed file that has gone missing refuses rather than start empty. The file store is chosen only when there is no session bus at all or the bus says no Secret Service runs or can be started; a bus that does not answer refuses. Relay never answers a keyring's prompts, so a save that would need one is refused. Saves never overwrite: the Keychain and Secret Service add an item only if none exists, and the file store takes a lock, writes a new file and renames it into place.
 
+The same store can hold secrets of the Identity's browser backend, a connection URL or a provider key, for a browser Relay does not launch (not wired in yet). They sit apart from passwords: Keychain service `Browser Relay backend (IDENTITY)`, keyring attributes `application=browser-relay-backend`, `identity`, `name`, and their own keys in `passwords.enc`. A request names either `origin` and `account` or a `backend` secret, and one naming both is refused, so filling a password can never read one, whatever origin a page has. They can be replaced (`put`) and deleted (`delete`); a saved password cannot.
+
 The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so tests never reach an OS store. A person can still read a saved password in Keychain Access or the keyring. Relay has no operation that returns one.
 
 ### Grants and leases (built-in)
