@@ -31,9 +31,14 @@ use tokio_tungstenite::{
     },
 };
 use uuid::Uuid;
-// Wired into admission and the provider channel by the next lane G change.
+// Used by the built-in provider.
 #[cfg_attr(not(test), allow(dead_code))]
 mod policy;
+// The built-in provider. The next lane G change wires it into admission;
+// until then only its tests and the shared suite run it.
+#[cfg(not(fuzzing))]
+#[allow(dead_code)]
+mod provider;
 // Built-in grants and the lease channel (SEAM C0, C1). Not part of the fuzzed actor.
 #[cfg(not(fuzzing))]
 mod grants;

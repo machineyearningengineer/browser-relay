@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   # The shared acceptance suite (suite/README.md) against every provider this
-  # repository has. Lane G adds the built-in provider, lane D2 latch.
+  # repository has. Lane D2 adds latch.
   suite:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -29,6 +29,9 @@ jobs:
         run: npx tsc -p suite/tsconfig.json
       - name: Shared suite against the reference provider
         run: node --test --test-reporter=spec suite/reference.test.ts
+      - run: cargo build --locked --example provider
+      - name: Shared suite against the built-in provider
+        run: node --test --test-reporter=spec suite/builtin.test.ts
 
   # Build the package a release would ship, plus the contract's fixtures as
   # separate test data.

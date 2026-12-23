@@ -15,17 +15,20 @@ with the vendored validators in `../seam`.
 | `reference.ts` | The TypeScript reference provider, test only |
 | `wire.ts` | JSON-lines framing, Ed25519 keys and envelope signing |
 | `reference.test.ts` | The suite against the reference provider, with and without `seam.money` |
+| `builtin.ts` | Relay's built-in provider (`src/provider.rs`), run in the test-only process `examples/provider.rs` |
+| `builtin.test.ts` | The suite against the built-in provider, which has no `seam.money` |
 
 Run it with Node 24, which runs the TypeScript directly:
 
 ```sh
 node --test suite/reference.test.ts
+cargo build --example provider && node --test suite/builtin.test.ts
 npx tsc -p suite/tsconfig.json
 ```
 
 **Adding a provider.** Implement `ProviderUnderTest` and call
-`sharedSuite(() => new YourProvider())` from a `*.test.ts` here. Lane G adds
-the built-in provider and lane D2 latch, run from the pinned commit.
+`sharedSuite(() => new YourProvider())` from a `*.test.ts` here. Lane D2
+adds latch, run from the pinned commit.
 `start(world, hostKey)` maps `World` onto the provider's own records and
 pins the host key, as pairing would. `World` names each lease's agent,
 parent lease and paired device (by key ID), so revoke scenarios can check
