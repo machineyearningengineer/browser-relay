@@ -135,7 +135,7 @@ const named = () => {
   return list().map((t, i) => (web(urls[i]) ? t : { ...t, host: 'Not a web page' }))
 }
 const NOT_WEB =
-  'This tab is not a web page, so only a person can use it. Switch to another tab, or hand off'
+  'This tab is not a web page, so only a person can use it. Do not retry. Hand off, or switch to another tab'
 // Asked of the browser itself: what a tab shows in its address can differ from
 // the document it holds, and the page's own process may be busy.
 async function webOnly(send: Send) {
@@ -492,7 +492,7 @@ async function extensions(send: Send) {
   return all
 }
 const NOT_YOURS =
-  'That part of the page belongs to a browser extension, so only a person can use it'
+  'That part of the page belongs to a browser extension, so only a person can use it. Do not retry. Hand off'
 // Refuses a click that would land in an extension's frame.
 async function clear(send: Send, x: number, y: number) {
   const all = await extensions(send)
