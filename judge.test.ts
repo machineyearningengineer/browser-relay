@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createServer } from 'node:http'
+import { createServer, type IncomingMessage } from 'node:http'
 import { once } from 'node:events'
 import { chrome, launchViewer, visible } from './probes.js'
 import { serve } from './relay.js'
@@ -18,31 +18,26 @@ const page = `<title>Shop</title><form onsubmit="hit('saved');return false"><but
 <script>const hit=(what)=>fetch('/hit?'+what)
 setInterval(async()=>{const name=await(await fetch('/name')).text();if(name)save.textContent=name},50)</script>`
 
-test('an enforced policy asks a person before acting', { skip: !chrome, timeout: 90000 }, async (t) => {
+type Test = import('node:test').TestContext
+// A session that enforces the policy, an agent, a viewer's socket and a site.
+async function bench(t: Test, level: string, answer: (req: IncomingMessage) => string) {
   const home = mkdtempSync('/tmp/br-judge-'),
     base = join(home, '.browser-relay'),
     dir = join(base, 'judge')
   mkdirSync(dir, { recursive: true })
   const enforce = (on: boolean, level = 'default') =>
     writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: on, level }))
-  enforce(true)
+  enforce(true, level)
   const old = process.env.HOME
-  const hits: string[] = []
-  let name = ''
   const site = createServer((req, res) => {
-    if (req.url!.startsWith('/hit?')) hits.push(req.url!.slice(5))
-    res.setHeader('content-type', 'text/html').end(req.url === '/name' ? name : page)
+    res.setHeader('content-type', req.url!.endsWith('.js') ? 'text/javascript' : 'text/html').end(answer(req))
   }).listen(0, '127.0.0.1')
   await once(site, 'listening')
   grantTestAgent(base)
   let stop: (() => Promise<unknown>) | undefined
-  let a!: Awaited<ReturnType<typeof connect>>
+  let a: Awaited<ReturnType<typeof connect>> | undefined
   let ws: ReturnType<typeof socket> | undefined
-  let ui: Awaited<ReturnType<typeof viewer>> | undefined
-  let browser: Awaited<ReturnType<typeof launchViewer>> | undefined
   t.after(async () => {
-    await browser?.close()
-    ui?.close()
     a?.close()
     ws?.terminate()
     await stop?.()
@@ -55,7 +50,6 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   stop = await serve(dir, { executablePath: chrome })
   process.env.HOME = home
   a = await connect('judge')
-  assert.equal((await a.status()).policy, 'enforced')
 
   const said: any[] = []
   let frames = 0
@@ -68,7 +62,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   watch()
   const until = async (ok: () => unknown) => {
     for (let i = 0; i < 400; i++) {
-      if (ok()) return
+      if (await ok()) return
       await new Promise((r) => setTimeout(r, 25))
     }
     assert.fail('timed out: ' + ok)
@@ -76,7 +70,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   const now = () => said.findLast((m) => m.mode)
   let n = 0
   const send = (op: string, more = {}) => ws!.send(JSON.stringify({ id: ++n, op, epoch: now().epoch, ...more }))
-  const answer = async (approve: boolean, step = now().asks.step) => {
+  const answered = async (approve: boolean, step = now().asks.step) => {
     send('answer', { step, approve })
     const id = n
     await until(() => said.some((m) => m.id === id))
@@ -84,9 +78,36 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   }
   const asked = () => until(() => now()?.asks)
   await until(() => now())
+  // Where every read is asked about, the person says yes to each.
+  const inspect = async () => {
+    for (;;)
+      try {
+        return await a!.inspect()
+      } catch (e) {
+        if (!/has been asked whether you may read/.test(String(e))) throw e
+        await until(() => now()?.asks?.class === 'read')
+        await answered(true)
+      }
+  }
+  const port = (site.address() as import('node:net').AddressInfo).port
+  return { a, dir, site, port, enforce, said, until, now, send, answer: answered, asked, watch, inspect, frames: () => frames }
+}
+
+test('an enforced policy asks a person before acting', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const hits: string[] = []
+  let name = ''
+  const { a, dir, port, enforce, until, now, send, answer, asked, watch, inspect, frames } = await bench(
+    t,
+    'default',
+    (req) => {
+      if (req.url!.startsWith('/hit?')) hits.push(req.url!.slice(5))
+      return req.url === '/name' ? name : page
+    },
+  )
+  assert.equal((await a.status()).policy, 'enforced')
 
   // A new site: the agent waits, and nothing is loaded until a person says so.
-  const url = 'http://127.0.0.1:' + (site.address() as import('node:net').AddressInfo).port
+  const url = 'http://127.0.0.1:' + port
   const going = a.act(await a.inspect(), 'goto', { url })
   await asked()
   const { until: end, step, ...shown } = now().asks
@@ -101,7 +122,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   const click = async (name: string) => {
     // A page just loaded renames its button a moment later.
     for (let i = 0; ; i++) {
-      const s = await a.inspect()
+      const s = await inspect()
       const selector = s.tree!.match(new RegExp(`(@e\\d+) \\w+ "${name}"`))?.[1]
       if (selector) return a.act(s, 'click', { selector })
       if (i === 40) throw Error('No ' + name)
@@ -114,7 +135,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   let act = assert.rejects(click('Save'), /Refused before acting: a person said no/)
   await asked()
   watch()
-  await until(() => frames && now()?.asks)
+  await until(() => frames() && now()?.asks)
   await answer(false)
   await act
 
@@ -139,7 +160,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   // Asked every time at the strictest level; a takeover ends the question.
   enforce(true, 'strict')
   act = assert.rejects(click('Save draft'), /Outcome uncertain|Refused before acting/)
-  await asked()
+  await until(() => now()?.asks?.class === 'submit')
   assert.equal(now().asks.stands, false)
   send('take')
   await act
@@ -149,8 +170,10 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   assert.deepEqual(hits, ['saved'])
 
   // The same from the viewer's page: what is asked, and the answer.
-  ui = await viewer(join(dir, 'viewer.sock'))
-  browser = await launchViewer()
+  const ui = await viewer(join(dir, 'viewer.sock'))
+  t.after(() => ui.close())
+  const browser = await launchViewer()
+  t.after(() => browser.close())
   const person = await browser.newPage()
   person.setDefaultTimeout(6000)
   await person.goto('file://' + ui.file)
@@ -188,4 +211,175 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
     [TEST_AGENT, 'navigate', url],
     [TEST_AGENT, 'submit', url],
   ])
+})
+
+test('content is returned only where a person lets the agent read', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const { a, port, enforce, until, now, answer, asked } = await bench(t, 'default', (req) =>
+    req.url === '/framed'
+      ? '<p>Framed secret</p>'
+      : `<title>Private title</title><p>Own words</p><select aria-label=Size><option>Tiny<option>Huge</select>
+         <iframe srcdoc="<p>Inline words</p>"></iframe><iframe src="http://localhost:${port}/framed"></iframe>`,
+  )
+  const url = `http://127.0.0.1:${port}`
+  // A blank tab has nothing to ask about.
+  const going = a.act(await a.inspect(), 'goto', { url })
+  await asked()
+  await answer(true)
+  await going
+  await until(async () => /Framed secret/.test((await a.inspect()).tree!))
+  enforce(true, 'strict')
+
+  const refused = /Refused before acting: a person has been asked whether you may read this site/
+  const read = async (op: 'inspect' | 'screenshot') => {
+    const state = await a.status()
+    // No ticket: a read never needs one.
+    return op === 'inspect' ? a.inspect() : a.act({ epoch: state.epoch } as typeof state, op)
+  }
+  const e = await a.inspect().catch((e) => e)
+  assert.match(String(e), refused)
+  assert.ok(!/Private|words|secret/.test(String(e)))
+  await asked()
+  assert.deepEqual([now().asks.class, now().asks.site, now().asks.op], ['read', url, 'inspect'])
+  await answer(true)
+  const s = await a.inspect()
+  assert.match(s.tree!, /Own words/)
+  assert.match(s.tree!, /Inline words/)
+  assert.ok(!s.tree!.includes('Framed secret') && !s.tree!.includes('localhost'), s.tree)
+  assert.match(s.tree!, /an iframe from another site is left out/)
+  assert.deepEqual(s.tabs, [{ host: '127.0.0.1', active: true }])
+  // Used up: the next one is asked about again.
+  await assert.rejects(read('inspect'), refused)
+
+  await asked()
+  await answer(false)
+  await until(() => !now().asks)
+  await assert.rejects(a.inspect(), refused)
+  await asked()
+  await answer(true)
+  await a.inspect()
+
+  // A picture shows every frame, so each site in it is asked about.
+  await assert.rejects(read('screenshot'), refused)
+  const sites = new Set<string>()
+  for (let i = 0; i < 2; i++) {
+    await asked()
+    sites.add(now().asks.site)
+    const step = now().asks.step
+    await answer(true)
+    await until(() => now().asks?.step !== step)
+  }
+  assert.deepEqual(sites, new Set([url, `http://localhost:${port}`]))
+  assert.ok(((await read('screenshot')) as any).image)
+
+  // The default level lets an agent read what it reached.
+  enforce(true, 'default')
+  const all = await a.inspect()
+  assert.match(all.tree!, /Framed secret/)
+  // An error that quotes the page is a read of it too.
+  const size = all.tree!.match(/(@e\d+) combobox "Size"/)![1]
+  await assert.rejects(a.act(all, 'select', { selector: size, text: 'Middling' }), /Options: \["Tiny","Huge"\]/)
+  const again = await a.inspect()
+  enforce(true, 'strict')
+  const same = again.tree!.match(/(@e\d+) combobox "Size"/)![1]
+  await assert.rejects(a.act(again, 'select', { selector: same, text: 'Middling' }), (e) => {
+    assert.match(String(e), /The page did not accept that/)
+    assert.ok(!String(e).includes('Tiny'))
+    return true
+  })
+})
+
+test('what a page sends by itself goes by who drove last', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const hits: string[] = []
+  const planted = `<title>Planted</title><button>Plain</button><button onclick="window.open('/popup')">Open</button><p id=log></p>
+<script>
+const say = (word) => (log.textContent += word + ' ')
+const post = () => fetch('/post', { method: 'POST' }).then(() => say('posted'), () => say('stopped'))
+const socket = () => { const s = new WebSocket('ws://' + location.host + '/socket'); s.onopen = () => say('joined'); s.onerror = () => say('barred') }
+setInterval(async () => { const word = await (await fetch('/word')).text(); if (word) eval(word) }, 50)
+</script>`
+  let word = ''
+  const { a, site, port, enforce, until, now, send, answer, asked, inspect } = await bench(t, 'default', (req) => {
+    const path = req.url!
+    if (path === '/word') {
+      const say = word
+      word = ''
+      return say
+    }
+    hits.push(`${req.method} ${req.headers.host!.split(':')[0]}${path}`)
+    if (path === '/worker.js') return `new WebSocket('ws://' + location.host + '/worker-socket').onerror = () => fetch('/worker-barred')`
+    return planted
+  })
+  site.on('upgrade', (req, socket) => {
+    hits.push('socket ' + req.url)
+    socket.destroy()
+  })
+  const url = `http://127.0.0.1:${port}`
+  const other = `http://localhost:${port}`
+  // Has the page do something, once what an action covers has run out.
+  const plant = async (code: string) => {
+    word = code
+    await until(() => !word)
+  }
+  const says = async (want: RegExp) => {
+    for (let all = ''; ; ) {
+      const { tree } = await inspect()
+      all += tree
+      if (want.test(tree!)) return all
+      await new Promise((r) => setTimeout(r, 100))
+    }
+  }
+  const going = a.act(await inspect(), 'goto', { url })
+  await asked()
+  await answer(true)
+  await going
+
+  // What the page does at once on the site of an allowed action is part of it.
+  await plant('post()')
+  await says(/posted/)
+  // The agent's next action ends that; a scroll covers nothing.
+  await a.act(await inspect(), 'scroll', { dy: 1 })
+  const sent = hits.filter((h) => h.startsWith('POST')).length
+  await plant('post()')
+  const tree = await says(/stopped/)
+  assert.match(tree, /Note: this page was stopped from sending a request: only a person may do that/)
+  assert.equal(hits.filter((h) => h.startsWith('POST')).length, sent)
+
+  // A new site is asked about, once, and a yes lets the page try again.
+  await plant(`location = '${other}/away'`)
+  await asked()
+  assert.deepEqual([now().asks.op, now().asks.class, now().asks.site], ['request', 'navigate', other])
+  assert.ok(!hits.includes('GET localhost/away'))
+  await until(async () => /has been asked whether it may/.test((await inspect()).tree!))
+  const step = now().asks.step
+  await plant(`location = '${other}/away'`)
+  await new Promise((r) => setTimeout(r, 300))
+  assert.equal(now().asks.step, step)
+  await answer(true)
+  await plant(`location = '${other}/away'`)
+  await until(() => hits.includes('GET localhost/away'))
+
+  // No WebSocket connects, from the page or from a worker of any kind.
+  await says(/Plain/)
+  await plant('socket(); new Worker("/worker.js"); new SharedWorker("/worker.js")')
+  await says(/barred/)
+  await until(() => hits.filter((h) => h.includes('worker-barred')).length === 2)
+
+  // Once a person drives, the page is theirs, until an agent drives again.
+  send('take')
+  await until(() => now().mode !== 'agent')
+  await plant('post(); socket()')
+  await until(() => hits.filter((h) => h.startsWith('POST')).length > sent)
+  await until(() => hits.includes('socket /socket'))
+  assert.ok(!hits.includes('socket /worker-socket'))
+  send('release')
+  await until(() => now().mode === 'agent')
+  await a.inspect()
+
+  // Off: nothing is held.
+  enforce(false)
+  await new Promise((r) => setTimeout(r, 1500))
+  const before = hits.filter((h) => h.startsWith('POST')).length
+  await plant('post()')
+  await until(() => hits.filter((h) => h.startsWith('POST')).length > before)
+  assert.equal((await a.status()).policy, 'recording')
 })

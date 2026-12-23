@@ -19,11 +19,12 @@ import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
 import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
-import { guard } from './fetch.js'
+import { guard, wanted } from './fetch.js'
 import { FACTS, classify, type Facts } from './classify.js'
 import { watch as overhear } from './watch.js'
 import { PAGE_REQUESTS_OFF } from './policy.js'
 import './fetch-handlers.js'
+import { requests } from './requests.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -133,10 +134,7 @@ function web(url: string) {
   )
 }
 // An agent counts every tab, but learns nothing of one it may not use.
-const named = () => {
-  const urls = [...pages.values()]
-  return list().map((t, i) => (web(urls[i]) ? t : { ...t, host: 'Not a web page' }))
-}
+const named = () => nameable(open(), [...pages].map(() => true))
 const NOT_WEB =
   'This tab is not a web page, so only a person can use it. Do not retry. Hand off, or switch to another tab'
 // Asked of the browser itself: what a tab shows in its address can differ from
@@ -245,6 +243,7 @@ function agentGoto(
 }
 async function activate(targetId: string, notify = true) {
   const next = await browser.attach(targetId)
+  if (agents) await touch(targetId)
   mine.add(next)
   const nextSend = browser.session(next)
   shown.set(next, targetId)
@@ -292,13 +291,19 @@ events.on('Target.targetInfoChanged', ({ targetInfo: t }) => {
   sort(t)
   if (pages.has(t.targetId)) pages.set(t.targetId, t.url)
 })
+// A new tab can ask for something before the browser says it was created.
+events.on('Target.attachedToTarget', ({ targetInfo: t }) => {
+  if (t.type === 'page') requests.open(t)
+})
 events.on('Target.targetCreated', ({ targetInfo: t }) => {
   sort(t)
   if (t.type !== 'page') return
+  requests.open(t)
   pages.set(t.targetId, t.url)
   if (page) emit({ changed: true })
 })
 events.on('Target.targetDestroyed', ({ targetId }) => {
+  requests.closed(targetId)
   foreign.delete(targetId)
   if (!pages.delete(targetId) || !page) return
   if (targetId === closing) closing = undefined
@@ -330,9 +335,36 @@ async function fallback(tried: Set<string>) {
   tried.add(next)
   await activate(next).catch(() => fallback(tried))
 }
-// Every target's requests pause for the Fetch handlers (fetch.ts), from
-// before any page runs.
-await guard(browser, agentGoto, (line) => process.stderr.write(line))
+// Every target's requests pause for the Fetch handlers (fetch.ts) while one
+// has something to decide: from before any page runs, if so at the start.
+requests.begin(process.env.BROWSER_RELAY_GUARD === '1', emit)
+let interception: Awaited<ReturnType<typeof guard>> | undefined
+async function intercept() {
+  if (!wanted()) {
+    const ending = interception
+    interception = undefined
+    await ending?.()
+  } else if (interception) await interception.refresh()
+  else
+    interception = await guard(
+      browser,
+      agentGoto,
+      (line) => process.stderr.write(line),
+      requests.stopsSockets,
+    )
+}
+// One change at a time. The agent's next action waits for it.
+let intercepting = intercept()
+await intercepting
+// Whether the last action was an agent's.
+let agents = false
+// The agent has this tab: what it asks for from now on may be the agent's doing.
+async function touch(targetId: string) {
+  if (!requests.touch(targetId)) return
+  intercepting = intercepting.then(intercept)
+  intercepting.catch(fail)
+  await intercepting
+}
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
   filter: [{ type: 'page' }, { type: 'iframe' }],
@@ -340,6 +372,7 @@ await browser.root('Target.setDiscoverTargets', {
 const initial = [...pages.keys()][0]
 requireThat(initial, 'No browser page')
 await activate(initial)
+requests.watching()
 events.on('Page.frameNavigated', ({ frame }, source) => {
   if (source !== id || frame.parentId) return
   refs.clear()
@@ -410,6 +443,7 @@ type Frame = {
   id: string
   loader: string
   host: string
+  url: string
   send: Send
   owner?: { frame: Frame; node: number }
   doc?: number
@@ -438,7 +472,7 @@ async function frames(top: Send, session: string) {
     const walk = (tree: Protocol.Page.FrameTree, holder?: Frame) => {
       const { id, loaderId, url } = tree.frame
       const host = URL.parse(url)?.hostname || 'inline'
-      const frame = { id, loader: loaderId, host, send }
+      const frame = { id, loader: loaderId, host, url, send }
       all.push({ frame, holder })
       for (const child of tree.childFrames ?? []) walk(child, frame)
     }
@@ -655,6 +689,38 @@ async function* trees(send: Send, missed = { any: false }) {
     done = true
   }
 }
+// Whose content a document is, as the policy names it: its web origin, nothing
+// for a blank page or the browser's own error page, and for any other page its
+// scheme, which is never read.
+function siteOf(url: string) {
+  const parsed = URL.parse(url)
+  if (!parsed || /^(about|chrome-error):/.test(url)) return
+  return /^https?:/.test(parsed.origin) ? parsed.origin : parsed.protocol
+}
+// A frame with no web origin of its own counts as the frame that holds it.
+function siteIn(frame: Frame): string | undefined {
+  const own = siteOf(frame.url)
+  const holder = frame.owner?.frame
+  return holder && !own?.startsWith('http') ? siteIn(holder) : own
+}
+// What was captured is one document in each frame, or it is not one capture.
+const documents = (all: Frame[]) =>
+  JSON.stringify([page.targetId, ...all.map((f) => [f.id, f.loader, f.url])])
+// Asks the core which sites' content, already captured, the agent may have.
+let reading: ((answer: { read: boolean[] | null; why?: string }) => void) | undefined
+async function readable(sites: { site?: string; needed: boolean }[]) {
+  const { read, why } = await new Promise<{
+    read: boolean[] | null
+    why?: string
+  }>((resolve) => {
+    if (closed) return resolve({ read: null })
+    reading = resolve
+    emit({ read: sites })
+  })
+  reading = undefined
+  if (!read) throw new Refused(why || 'Control changed')
+  return read
+}
 // Passwords this driver filled in this session (#33). No agent-visible output
 // carries one: page trees mask it, and a screenshot that would show it fails.
 const secrets = new Set<string>()
@@ -662,12 +728,62 @@ function mask(text: string) {
   for (const secret of secrets) text = text.replaceAll(secret, '[password]')
   return text
 }
+type Shown = { frame: Frame; nodes: Protocol.Accessibility.AXNode[] }
+// The whole page, captured before anything asks whether it may be returned.
+// Taken again if a frame changed meanwhile, which advertising often does.
+async function capture(send: Send, missed: { any: boolean }) {
+  for (let i = 0; i < 3; i++) {
+    const { all } = await frames(send, id)
+    const shown: Shown[] = []
+    missed.any = false
+    for await (const part of trees(send, missed)) shown.push(part)
+    const tabs = open()
+    if (documents(all) === documents((await frames(send, id)).all))
+      return { shown, tabs }
+  }
+  throw new Refused('The page kept changing while it was read')
+}
+async function allowed(send: Send, missed: { any: boolean }) {
+  const { shown, tabs } = await capture(send, missed)
+  const may = await readable([
+    ...shown.map(({ frame }) => ({ site: siteIn(frame), needed: !frame.owner })),
+    ...tabs.map(nameOf),
+  ])
+  return {
+    shown: shown.filter((_, i) => may[i]),
+    hidden: shown.some((_, i) => !may[i]),
+    tabs: nameable(tabs, may.slice(shown.length)),
+  }
+}
+type Tab = { key: string; url: string }
+const open = (): Tab[] => [...pages].map(([key, url]) => ({ key, url }))
+// A tab's host name is its content. Only the name is at stake.
+const nameOf = ({ url }: Tab) => ({
+  site: web(url) ? siteOf(url) : undefined,
+  needed: false,
+})
+const nameable = (tabs: Tab[], may: boolean[]) =>
+  tabs.map(({ key, url }, i) => ({
+    host: !web(url)
+      ? 'Not a web page'
+      : may[i]
+        ? URL.parse(url)?.hostname || 'New tab'
+        : 'Hidden: not allowed',
+    active: key === page.targetId,
+  }))
+// What an agent is told of the tabs alone.
+async function tabNames() {
+  if (!judged) return named()
+  const tabs = open()
+  return nameable(tabs, await readable(tabs.map(nameOf)))
+}
 async function inspect(send: Send, offset = 0) {
   refs.clear()
   let tree = ''
   let line = 0
   const missed = { any: false }
-  for await (const { frame, nodes } of trees(send, missed)) {
+  const checked = judged ? await allowed(send, missed) : undefined
+  for await (const { frame, nodes } of checked?.shown ?? trees(send, missed)) {
     const names = new Map<string, string>()
     for (const n of nodes) {
       const outer = names.get(n.parentId ?? '')
@@ -744,15 +860,23 @@ async function inspect(send: Send, offset = 0) {
   // A line like any other, so paging past the end still ends.
   if (missed.any && tree.length < 30000 && line++ >= offset)
     tree += 'Note: an iframe did not answer in time and is left out. Inspect again to retry.\n'
+  if (checked?.hidden && tree.length < 30000 && line++ >= offset)
+    tree += "Note: an iframe from another site is left out, as this browser's policy does not let you read it.\n"
+  const stopped = checked && requests.stopped()
+  if (stopped && tree.length < 30000 && line++ >= offset)
+    tree += `Note: this page was stopped from sending a request: ${stopped}.\n`
   // Say when the tree was cut. A later offset, counted in lines, reads the rest.
   const truncated = tree.length >= 30000
   // Cut between lines: half of @e123 is a different element.
   if (tree.length > 30000)
     tree = tree.slice(0, tree.lastIndexOf('\n', 29999) + 1 || 30000)
-  return { tree, truncated, offset }
+  return { tree, tabs: checked?.tabs ?? named(), truncated, offset }
 }
 // Thrown only before any input reaches the page, so the agent may correct and act again.
-class Refused extends Error {}
+class Refused extends Error {
+  // Set when the message holds the page's own text.
+  quotes = false
+}
 // For steps that only look or scroll: if one fails, nothing has been sent.
 const before = <T>(step: Promise<T>, message = 'Inspect again') =>
   step.catch((e) => {
@@ -815,6 +939,12 @@ async function commit() {
     answers.delete(asked)
   }
   committed = true
+  if (judged) {
+    const done = said()
+    // Looking around asks for nothing.
+    if (done && done.class !== 'read')
+      requests.cover(page.targetId, done.site)
+  }
   tell(asked)
 }
 // The document the active tab shows, and what was read about the control the
@@ -853,10 +983,7 @@ function said() {
       : (about.url ?? pages.get(page.targetId) ?? '')
   // A control in another site's frame acts on that site.
   const frame = /^https?:/.test(facts?.origin ?? '') ? facts!.origin : undefined
-  return {
-    ...classify(action, facts),
-    site: frame ?? URL.parse(url)?.origin,
-  }
+  return { ...classify(action, facts), site: frame ?? siteOf(url) }
 }
 function tell(operation: string) {
   try {
@@ -1832,7 +1959,8 @@ async function fillField(
     [a.text],
   )
   // It can quote the page's option labels, so mask it like the tree.
-  if (problem) throw new Refused(mask(problem))
+  if (problem)
+    throw Object.assign(new Refused(mask(problem)), { quotes: true })
   await commit()
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   // Keep focus, selection and input on the same element. No caller-provided code.
@@ -2024,12 +2152,12 @@ async function operate(a: DriverAction, human: boolean) {
       const seen = await inspect(send, a.offset)
       // It may have moved to another kind of page while it was read.
       await webOnly(send)
-      return { ...seen, tabs: named() }
+      return seen
     } catch (e) {
       if (!(e instanceof Refused) || e.message !== NOT_WEB) throw e
       // The tabs alone, so the agent can switch to one it may use.
       refs.clear()
-      return { tree: NOT_WEB + '\n', tabs: named(), truncated: false, offset: a.offset }
+      return { tree: NOT_WEB + '\n', tabs: await tabNames(), truncated: false, offset: a.offset }
     }
   if (a.op === 'screenshot') {
     // Checked before and after the capture, so the frame falls between two
@@ -2039,12 +2167,24 @@ async function operate(a: DriverAction, human: boolean) {
       'A password you filled is still in the page, or a frame could not be checked for it. Submit or leave the page, then take a screenshot',
     )
     if (await exposed(send)) throw visible
+    const before = judged ? await frames(send, id) : undefined
     const { data } = await send('Page.captureScreenshot', {
       format: 'jpeg',
       quality: 72,
     })
     if (await exposed(send)) throw visible
     await webOnly(send)
+    if (before) {
+      // Which frames are in view cannot be told, so every one counts.
+      const after = await frames(send, id)
+      if (
+        !before.whole ||
+        !after.whole ||
+        documents(before.all) !== documents(after.all)
+      )
+        throw new Refused('A frame changed or did not answer. Take it again')
+      await readable(after.all.map((f) => ({ site: siteIn(f), needed: true })))
+    }
     return { image: data }
   }
   if (a.op === 'goto' && !/^https?:$/.test(URL.parse(a.url)?.protocol ?? ''))
@@ -2155,6 +2295,7 @@ async function operate(a: DriverAction, human: boolean) {
 emit({
   protocol: 1,
   dispatch: true,
+  guard: true,
   keys: [
     ...Object.keys(virtual).filter((key) => agentKeys.test(key)),
     ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
@@ -2189,6 +2330,20 @@ let queue = Promise.resolve()
 const input = createInterface({ input: process.stdin })
 input.on('line', (line) => {
   const msg = JSON.parse(line)
+  if (msg.read !== undefined) {
+    reading?.(msg)
+    return
+  }
+  if (msg.request !== undefined) {
+    requests.answer(msg)
+    return
+  }
+  if (msg.guard !== undefined) {
+    requests.set(msg.guard)
+    intercepting = intercepting.then(intercept)
+    intercepting.catch(fail)
+    return
+  }
   if (msg.dispatch !== undefined) {
     answers.get(msg.dispatch)?.(msg)
     return
@@ -2212,6 +2367,11 @@ function fail(error: unknown) {
   console.error('Driver failed:', error instanceof Error ? error.name : 'error')
   process.exit(1)
 }
+// Page text in an action's answer needs what a read of the page needs.
+async function quoted() {
+  const { all } = await frames(active, id)
+  await readable(all.map((f) => ({ site: siteIn(f), needed: !f.owner })))
+}
 async function act(msg: {
   action: DriverAction
   human: boolean
@@ -2222,18 +2382,30 @@ async function act(msg: {
   judged = msg.judged === true
   committed = false
   about = operation ? { action: msg.action } : undefined
+  agents = !msg.human
+  // An agent's next action ends what its last one covered.
+  if (operation) requests.cover(page.targetId)
   try {
+    await intercepting
+    if (agents) await touch(page.targetId)
     const result = await operate(msg.action, msg.human)
     // An action that touched nothing still asks, so its success is recorded
     // only while the agent holds control.
     await commit()
+    // Copied text is the page's.
+    if (judged && result && 'copied' in result) await quoted()
     emit({ result: result ?? {} })
-  } catch (error) {
+  } catch (caught) {
+    let error = caught
+    if (judged && error instanceof Refused && error.quotes)
+      await quoted().catch(() => {
+        error = new Refused('The page did not accept that')
+      })
     // After commit, input may have reached the page: never a refusal, but
     // the reason still helps (a node found covered once scrolled to).
     emit(
       !(error instanceof Refused)
-        ? { error: true }
+        ? { error: true, reason: judged ? requests.stopped() : undefined }
         : committed
           ? { error: true, reason: error.message }
           : { error: true, refused: error.message },
@@ -2263,5 +2435,6 @@ async function act(msg: {
 await new Promise((resolve) => input.once('close', resolve))
 closed = true
 for (const answer of answers.values()) answer({})
+reading?.({ read: null })
 await queue
 await browser.close()

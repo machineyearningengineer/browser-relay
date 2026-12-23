@@ -28,6 +28,12 @@ export interface PausedRequest {
   redirect: boolean
   // The agent's own goto (the first request of it), or anything else.
   initiator: 'agent' | 'page'
+  // The tab it came from, or none for a worker that no one tab owns.
+  page?: string
+  // A browser extension's own page or worker made it.
+  extension?: boolean
+  // The site that made it, where the browser says.
+  from?: string
 }
 
 export type Verdict =
@@ -37,6 +43,8 @@ export type Verdict =
 
 export interface FetchHandler {
   name: string
+  // Whether it has anything to decide now; always, without this.
+  active?(): boolean
   decide(
     request: PausedRequest,
   ): Verdict | undefined | Promise<Verdict | undefined>
@@ -50,6 +58,9 @@ export function register(handler: FetchHandler) {
     throw Error('A Fetch handler is already registered as ' + handler.name)
   handlers.push(handler)
 }
+
+// Whether anything needs requests to pause.
+export const wanted = () => handlers.some((h) => h.active?.() ?? true)
 
 // For tests: drop every registered handler.
 export function reset() {
@@ -99,26 +110,63 @@ export async function decide(request: PausedRequest): Promise<Verdict> {
   return { continue: true }
 }
 
+// A target of the browser's, and what is known of whose it is.
+export type Owner = Pick<PausedRequest, 'page' | 'extension'>
+
+// Fetch does not see WebSockets. This rule takes every one offline before it
+// connects. It works only with the Network domain on, and it leaves a socket
+// that is already open alone.
+const sockets = (stop: boolean) => ({
+  matchedNetworkConditions: (stop ? ['ws://*:*/*', 'wss://*:*/*'] : []).map(
+    (urlPattern) => ({
+      urlPattern,
+      latency: 0,
+      downloadThroughput: -1,
+      uploadThroughput: -1,
+      offline: true,
+    }),
+  ),
+})
+
+// The site a request says made it. The browser writes both headers.
+function maker(headers: Record<string, string> = {}) {
+  for (const name of ['origin', 'referer'])
+    for (const [key, value] of Object.entries(headers)) {
+      const from = key.toLowerCase() === name && URL.parse(value)?.origin
+      if (from && from !== 'null') return from
+    }
+}
+
 const INTERCEPTED = ['page', 'iframe', 'service_worker', 'shared_worker']
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 // Starts interception for every target, present and future. `agent` reports,
 // once, whether a main-frame GET document is the agent's own goto in that
-// target; anything uncertain is the page's. Returns a function that stops
-// listening (the sessions stay until their targets go).
+// target; anything uncertain is the page's. `stops` says whether a target's
+// WebSockets are to be stopped. Returns a function that ends interception,
+// with `refresh`, which asks `stops` again for every target.
 export async function guard(
   browser: Browser,
   agent: (target: string, url: string, method: string) => boolean = () => false,
   log: (line: string) => void = () => {},
+  stops?: (owner: Owner) => boolean,
 ) {
-  if (!handlers.length) return () => {}
+  if (!handlers.length)
+    return Object.assign(async () => {}, { refresh: async () => {} })
+  // A page can try the same thing many times a second.
+  const told = new Map<string, number>()
   const say = (line: string) => {
+    if (Date.now() - (told.get(line) ?? 0) < 60_000) return
+    told.set(line, Date.now())
     try {
       log(line)
     } catch {}
   }
   // Our sessions, by session ID, with their target.
-  const sessions = new Map<string, { target: string; send: Send }>()
+  const sessions = new Map<
+    string,
+    { target: string; type: string; send: Send; owner: Owner; stopped: boolean }
+  >()
   const targets = new Set<string>()
   // Answers one paused request. A full transport is retried until the session
   // goes; any other error means the request or the target is already gone.
@@ -135,7 +183,11 @@ export async function guard(
   const paused = async (
     event: {
       requestId: string
-      request: { url: string; method: string }
+      request: {
+        url: string
+        method: string
+        headers?: Record<string, string>
+      }
       frameId: string
       resourceType: string
       redirectedRequestId?: string
@@ -163,6 +215,8 @@ export async function guard(
           agent(own.target, event.request.url, event.request.method)
             ? 'agent'
             : 'page',
+        ...own.owner,
+        from: maker(event.request.headers),
       }
       verdict = await decide(request)
     } catch {}
@@ -170,40 +224,93 @@ export async function guard(
       say(`fetch: blocked a ${request?.resourceType ?? 'request'}\n`)
       await answer(source, 'Fetch.failRequest', {
         requestId: event.requestId,
-        errorReason: 'BlockedByClient',
+        // Aborted, a tab or frame keeps the page it has.
+        errorReason:
+          event.resourceType === 'Document' ? 'Aborted' : 'BlockedByClient',
       })
     } else
       await answer(source, 'Fetch.continueRequest', {
         requestId: event.requestId,
       })
   }
+  // Stops one target's WebSockets, or lets them connect again.
+  async function apply(sessionId: string, starting = false) {
+    const own = sessions.get(sessionId)
+    const stop = !!own && !!stops?.(own.owner)
+    if (!own || own.stopped === stop) return
+    own.stopped = stop
+    const rule = () =>
+      own.send('Network.emulateNetworkConditionsByRule', sockets(stop))
+    // Nothing is kept for reading back.
+    const on = own.send('Network.enable', {
+      maxTotalBufferSize: 0,
+      maxResourceBufferSize: 0,
+    })
+    if (starting && own.type === 'service_worker') {
+      // Paused at its start, one answers only once it runs, so the rule is
+      // sent now and again when it has answered.
+      const both = [rule(), on.then(rule)]
+      for (const sent of both) sent.catch(() => {})
+      return
+    }
+    await on
+    await rule()
+  }
   // Adopts one session: Fetch on, children paused at start, then it runs.
   async function adopt(
     sessionId: string,
-    info: { targetId: string; type: string },
+    info: { targetId: string; type: string; url?: string },
     waiting: boolean,
+    parent?: string,
   ) {
     const send = browser.session(sessionId)
+    let runs = true
     try {
-      if (targets.has(info.targetId) || info.type === 'worker') {
-        // A second session on a target, or a dedicated worker, whose
-        // requests its frame's interception already sees.
-        return
-      }
-      if (!INTERCEPTED.includes(info.type)) return
+      // A dedicated worker's requests are seen by its frame's interception,
+      // but its WebSockets are its own.
+      const worker = info.type === 'worker'
+      // A second session on a target has nothing left to do.
+      if (targets.has(info.targetId)) return
+      if (worker ? !stops : !INTERCEPTED.includes(info.type)) return
       targets.add(info.targetId)
-      sessions.set(sessionId, { target: info.targetId, send })
+      const holder = parent ? sessions.get(parent)?.owner : undefined
+      sessions.set(sessionId, {
+        target: info.targetId,
+        type: info.type,
+        send,
+        stopped: false,
+        owner: {
+          page:
+            info.type === 'page'
+              ? info.targetId
+              : worker || info.type === 'iframe'
+                ? holder?.page
+                : undefined,
+          extension:
+            info.type !== 'page' &&
+            (!!info.url?.startsWith('chrome-extension://') ||
+              (worker && !!holder?.extension)),
+        },
+      })
       try {
-        await send('Fetch.enable', {
-          patterns: [{ urlPattern: '*', requestStage: 'Request' }],
-        })
-        if (info.type === 'page' || info.type === 'iframe')
+        if (!worker)
+          await send('Fetch.enable', {
+            patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+          })
+        await apply(sessionId, waiting)
+        if (
+          info.type !== 'service_worker' &&
+          (stops || !/worker/.test(info.type))
+        )
           await send('Target.setAutoAttach', {
             autoAttach: true,
             waitForDebuggerOnStart: true,
             flatten: true,
           })
       } catch {
+        if (!sessions.has(sessionId)) return
+        // It stays paused at its start: no other command can end one.
+        if (worker) return void (runs = false)
         // Unseen requests would fail open: the target goes instead.
         say(`fetch: closed a ${info.type} that could not be intercepted\n`)
         await browser
@@ -211,7 +318,8 @@ export async function guard(
           .catch(() => {})
       }
     } finally {
-      if (waiting) await send('Runtime.runIfWaitingForDebugger').catch(() => {})
+      if (waiting && runs)
+        await send('Runtime.runIfWaitingForDebugger').catch(() => {})
     }
   }
   // Adoptions under way, which startup waits for: a target counts as
@@ -220,7 +328,7 @@ export async function guard(
   const attached = (
     event: {
       sessionId: string
-      targetInfo: { targetId: string; type: string }
+      targetInfo: { targetId: string; type: string; url?: string }
       waitingForDebugger: boolean
     },
     source?: string,
@@ -233,6 +341,7 @@ export async function guard(
       event.sessionId,
       event.targetInfo,
       event.waitingForDebugger,
+      source,
     )
     adopting.add(adoption)
     void adoption.finally(() => adopting.delete(adoption))
@@ -253,7 +362,15 @@ export async function guard(
   })
   // Targets already running get a session of their own.
   const { targetInfos } = await browser.root('Target.getTargets')
-  for (const t of targetInfos as { targetId: string; type: string }[]) {
+  const running = targetInfos as { targetId: string; type: string }[]
+  // Tabs first, as what is in one is then found through it.
+  const pages = running.filter((t) => t.type === 'page')
+  const others = running.filter((t) => t.type !== 'page')
+  for (const t of [...pages, undefined, ...others]) {
+    if (!t) {
+      while (adopting.size) await Promise.all(adopting)
+      continue
+    }
     if (!INTERCEPTED.includes(t.type) || targets.has(t.targetId)) continue
     const { sessionId } = await browser.root('Target.attachToTarget', {
       targetId: t.targetId,
@@ -262,9 +379,39 @@ export async function guard(
     await adopt(sessionId, t, false)
   }
   while (adopting.size) await Promise.all(adopting)
-  return () => {
-    browser.events.off('Fetch.requestPaused', paused)
+  const stop = async () => {
     browser.events.off('Target.attachedToTarget', attached)
+    // What is paused then goes on, and so does a target paused at its start.
+    await Promise.allSettled(
+      [...sessions].map(async ([sessionId, own]) => {
+        if (own.stopped)
+          await own.send(
+            'Network.emulateNetworkConditionsByRule',
+            sockets(false),
+          )
+        await browser.root('Target.detachFromTarget', { sessionId })
+      }),
+    )
+    await browser
+      .root('Target.setAutoAttach', {
+        autoAttach: false,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      })
+      .catch(() => {})
+    browser.events.off('Fetch.requestPaused', paused)
     browser.events.off('Target.detachedFromTarget', detached)
   }
+  return Object.assign(stop, {
+    async refresh() {
+      await Promise.all(
+        [...sessions.keys()].map((sessionId) =>
+          apply(sessionId).catch((e) => {
+            // One that went away has no sockets to stop.
+            if (sessions.has(sessionId)) throw e
+          }),
+        ),
+      )
+    },
+  })
 }

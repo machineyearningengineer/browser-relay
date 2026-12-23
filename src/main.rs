@@ -66,6 +66,10 @@ mod host {
         Ask(Question),
         Refuse(&'static str),
     }
+    pub struct Captured<'a> {
+        pub site: Option<&'a str>,
+        pub needed: bool,
+    }
     pub struct Judge;
     pub fn enforced(_: &Path) -> Option<()> {
         Some(())
@@ -89,6 +93,27 @@ mod host {
         pub fn answer(&mut self, _: &Operation<'_>, _: &Question, yes: bool, _: u64) -> bool {
             yes
         }
+        pub fn read(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: u64,
+            captured: &[Captured<'_>],
+            _: (&Bound, ()),
+            _: u64,
+        ) -> Result<Vec<bool>, &'static str> {
+            Ok(captured
+                .iter()
+                .map(|c| c.needed || c.site.is_some())
+                .collect())
+        }
+        pub fn reading(&self, _: u64) -> Option<V> {
+            None
+        }
+        pub fn answer_read(&mut self, _: &str, _: bool, _: u64) -> Option<bool> {
+            None
+        }
+        pub fn forget_reads(&mut self) {}
     }
 }
 // Counts what the policy would decide. Nothing is enforced yet.
@@ -294,6 +319,8 @@ struct Pending {
     request: V,
     epoch: String,
     op: String,
+    // The policy let the agent have what the driver captured.
+    read: bool,
 }
 struct Session {
     dir: PathBuf,
@@ -314,6 +341,11 @@ struct Session {
     // The driver asks before an agent action's first input (`dispatch`), so
     // `dispatching` is recorded at that moment, not when the action is sent.
     dispatch: bool,
+    // It holds what pages ask for by themselves until this answers.
+    guards: bool,
+    // What it was last told: whether to, and whether an agent drove last.
+    #[cfg(not(fuzzing))]
+    guarded: Option<bool>,
     ops: Vec<String>,
     engine: String,
     supported_keys: Option<Vec<String>>,
@@ -403,6 +435,9 @@ impl Session {
             last,
             log,
             dispatch: false,
+            guards: false,
+            #[cfg(not(fuzzing))]
+            guarded: None,
             ops,
             engine: "custom".into(),
             supported_keys: None,
@@ -455,7 +490,9 @@ impl Session {
     fn question(&self) -> V {
         let (Some(asked), Some(p)) = (self.asked.as_ref().filter(|a| !a.approved), &self.pending)
         else {
-            return V::Null;
+            // A read does not wait, so its question can outlast it.
+            let reading = self.judge.as_ref().and_then(|j| j.reading(now_ms()));
+            return reading.unwrap_or(V::Null);
         };
         json!({"step":asked.question.request_id,"until":asked.question.until_ms,
             "agent":self.peers.get(&p.peer).and_then(|p| p.bound.as_ref()).map(|b| &b.agent),
@@ -561,7 +598,17 @@ impl Session {
             &self.pending,
             a["approve"].as_bool(),
         ) else {
-            self.reject(id, key, "This question is no longer open");
+            let read = match (&mut self.judge, a["step"].as_str(), a["approve"].as_bool()) {
+                (Some(j), Some(step), Some(yes)) => j.answer_read(step, yes, now_ms()),
+                _ => None,
+            };
+            match read {
+                Some(approved) => {
+                    self.reply(id, key, json!({"approved":approved}));
+                    self.notify();
+                }
+                None => self.reject(id, key, "This question is no longer open"),
+            }
             return Ok(());
         };
         let operation = host::Operation {
@@ -611,6 +658,9 @@ impl Session {
                 },
             );
         }
+        if self.opened().is_none() {
+            return Ok(Judged::No(Some("the action policy cannot start")));
+        }
         let Some(pending) = &self.pending else {
             return Ok(Judged::No(None));
         };
@@ -619,15 +669,6 @@ impl Session {
                 "this session has no named agents to judge",
             )));
         };
-        if self.judge.is_none() {
-            match host::Judge::open(&self.dir) {
-                Ok(judge) => self.judge = Some(judge),
-                Err(e) => {
-                    eprintln!("Browser Relay: the action policy cannot start: {e:#}");
-                    return Ok(Judged::No(Some("the action policy cannot start")));
-                }
-            }
-        }
         let operation = host::Operation {
             id: self.last["operation_id"].as_str().unwrap_or(""),
             ticket: self.last["ticket"].as_str().unwrap_or(""),
@@ -652,6 +693,59 @@ impl Session {
             Some(host::Ruling::Refuse(why)) => Judged::No(Some(why)),
             None => Judged::No(None),
         })
+    }
+    /// The provider that judges, started when first needed.
+    fn opened(&mut self) -> Option<&mut host::Judge> {
+        if self.judge.is_none() {
+            self.judge = host::Judge::open(&self.dir)
+                .inspect_err(|e| eprintln!("Browser Relay: the action policy cannot start: {e:#}"))
+                .ok();
+        }
+        self.judge.as_mut()
+    }
+    /// A ticket that authorizes nothing: the one last issued or now running.
+    fn ticket(&self) -> String {
+        ["next", "ticket"]
+            .iter()
+            .find_map(|k| self.last[k].as_str().map(String::from))
+            .unwrap_or_else(fresh)
+    }
+    /// Which of the sites whose content the driver captured the agent may
+    /// have: one answer for each, or why none.
+    fn readable(&mut self, sites: &V) -> Result<Vec<bool>, &'static str> {
+        let sites = sites.as_array().ok_or("nothing says what was read")?;
+        let Some(level) = host::enforced(&self.dir) else {
+            return Ok(vec![true; sites.len()]);
+        };
+        let Some((bound, op)) = self
+            .pending
+            .as_ref()
+            .filter(|p| !p.human && p.epoch == self.epoch && self.control == Control::Agent)
+            .and_then(|p| Some((self.peers.get(&p.peer)?.bound.clone()?, p.op.clone())))
+        else {
+            return Err("control changed");
+        };
+        let _hold = self
+            .pending
+            .as_ref()
+            .and_then(|p| self.granted(p.peer))
+            .ok_or("the agent's grant or lease ended")?;
+        let ticket = self.ticket();
+        let captured: Vec<host::Captured<'_>> = sites
+            .iter()
+            .map(|s| host::Captured {
+                site: s["site"].as_str(),
+                needed: s["needed"] == true,
+            })
+            .collect();
+        let op = if matches!(op.as_str(), "inspect" | "screenshot") {
+            &op
+        } else {
+            "read"
+        };
+        let epoch = self.epochs.load(Ordering::SeqCst);
+        let judge = self.opened().ok_or("the action policy cannot start")?;
+        judge.read(op, &ticket, epoch, &captured, (&bound, level), now_ms())
     }
     fn change(&mut self, control: Control, reason: &str) -> Result<()> {
         let marker = self.dir.join("paused");
@@ -681,6 +775,9 @@ impl Session {
             });
         }
         self.driver = None;
+        if let Some(judge) = &mut self.judge {
+            judge.forget_reads();
+        }
         self.rotate()?;
         // Retain 64 transitions plus the preceding cursor. No page data or authority.
         let mut event = json!({"eventId":fresh(),"time":SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
@@ -947,12 +1044,18 @@ impl Session {
                 return Ok(());
             }
             let reads = matches!(op, "inspect" | "screenshot");
-            if !reads && !self.dispatch && host::enforced(&self.dir).is_some() {
-                // It would act without asking, so nothing could stop it.
-                self.reject(id, key, "This browser driver cannot be held to the action policy, which is on. It can only be read from");
+            if !(self.guards && (reads || self.dispatch)) && host::enforced(&self.dir).is_some() {
+                // It would act without asking, or let a page do it.
+                self.reject(
+                    id,
+                    key,
+                    "This browser driver cannot be held to the action policy, which is on",
+                );
                 return Ok(());
             }
             self.drive(id);
+            #[cfg(not(fuzzing))]
+            self.guard()?;
             if !reads {
                 // A one-use ticket makes a stale command unrepeatable even if its reply was lost.
                 if a["ticket"] != self.last["next"] || !a["ticket"].is_string() {
@@ -975,6 +1078,7 @@ impl Session {
             request: key.clone(),
             epoch: self.epoch.clone(),
             op: op.into(),
+            read: false,
         });
         if !human {
             self.notify()
@@ -982,10 +1086,11 @@ impl Session {
         let mut message = json!({"action":a,"human":human});
         if !human && self.last["state"] == "admitted" {
             message["operation"] = self.last["operation_id"].clone();
-            // The driver says what the action is as it asks to dispatch it.
-            if judged {
-                message["judged"] = json!(true);
-            }
+        }
+        // The driver says what an action is as it asks to dispatch it, and
+        // whose content it read before it returns any.
+        if judged {
+            message["judged"] = json!(true);
         }
         self.pipe.try_send(message)?;
         Ok(())
@@ -1042,6 +1147,26 @@ impl Session {
                     self.pipe.try_send(refusal(op, why))?;
                 }
             }
+        } else if let Some(sites) = v.get("read") {
+            let answer = self.readable(sites);
+            if let Some(p) = self.pending.as_mut() {
+                p.read = answer.is_ok();
+            }
+            self.pipe.try_send(match answer {
+                Ok(may) => json!({"read":may}),
+                Err(why) => json!({"read":null,"why":why}),
+            })?;
+            self.notify();
+        } else if v["request"].is_string() {
+            #[cfg(not(fuzzing))]
+            {
+                let mut answer = json!({"request":v["request"],"ok":true});
+                if let Err(why) = self.page(&v) {
+                    answer["ok"] = json!(false);
+                    answer["why"] = json!(why);
+                }
+                self.pipe.try_send(answer)?;
+            }
         } else if let Some(said) = v.get("policy") {
             self.see(said);
         } else if let Some(requests) = v.get("requests") {
@@ -1052,6 +1177,14 @@ impl Session {
             let id = pending.peer;
             let human = pending.human;
             let mut failed = v.get("error").is_some();
+            // Content the driver returned without asking whether it may.
+            let unasked = !human
+                && !failed
+                && !pending.read
+                && matches!(pending.op.as_str(), "inspect" | "screenshot")
+                && cfg!(not(fuzzing))
+                && host::enforced(&self.dir).is_some();
+            failed |= unasked;
             // The driver refuses only before any input reaches the page.
             let mut refused = v["refused"]
                 .as_str()
@@ -1087,11 +1220,21 @@ impl Session {
                 failed |= outcome == "unknown";
             }
             if let Some(reason) = refused {
-                self.observed = false;
-                let reason = format!(
-                    "Refused before acting: {reason}. Nothing reached the page. Inspect, then choose another action."
-                );
+                // A refused screenshot leaves the last snapshot's refs good.
+                self.observed &= pending.op == "screenshot";
+                let next = match pending.op.as_str() {
+                    "inspect" | "screenshot" => "Nothing was read.",
+                    _ => "Nothing reached the page. Inspect, then choose another action.",
+                };
+                let reason = format!("Refused before acting: {reason}. {next}");
                 self.reject(id, &pending.request, &reason)
+            } else if unasked && self.epoch == pending.epoch {
+                self.observed = false;
+                self.reject(
+                    id,
+                    &pending.request,
+                    "Refused: this browser driver cannot be held to the action policy, which is on",
+                )
             } else if failed || self.epoch != pending.epoch {
                 self.observed = false;
                 // A driver may say why it stopped after dispatching, such as
@@ -1173,6 +1316,12 @@ impl Session {
         self.driver = Some(id);
         #[cfg(not(fuzzing))]
         if let Some(bound) = self.peers.get(&id).and_then(|p| p.bound.clone()) {
+            // What another agent's page asked for is void now.
+            if !matches!(&self.drove, drove::Drove::Agent { bound: was, .. } if was.lease_id() == bound.lease_id())
+                && let Some(judge) = &mut self.judge
+            {
+                judge.forget_reads();
+            }
             self.drove(drove::Drove::Agent {
                 bound,
                 handoff: false,
@@ -1185,7 +1334,53 @@ impl Session {
         if self.drove != now {
             drove::save(&self.dir, &now);
             self.drove = now;
+            // The next look, at most a second away, tries again.
+            let _ = self.guard();
         }
+    }
+    /// Tells the driver whether to hold what pages ask for by themselves,
+    /// and whether to ask about it: not after a person, or before anyone.
+    #[cfg(not(fuzzing))]
+    fn guard(&mut self) -> Result<()> {
+        let judge = !matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody);
+        let now = host::enforced(&self.dir).map(|_| judge);
+        if self.guards && now != self.guarded {
+            self.pipe
+                .try_send(json!({"guard":{"on":now.is_some(),"judge":judge}}))?;
+            self.guarded = now;
+        }
+        Ok(())
+    }
+    /// Whether a request a page made by itself may go ahead (SEAM C3). A
+    /// person takes minutes to answer and the browser gives seconds, so one
+    /// that needs a person fails now, and approving it helps the next.
+    #[cfg(not(fuzzing))]
+    fn page(&mut self, said: &V) -> Result<(), &'static str> {
+        let Some(level) = host::enforced(&self.dir) else {
+            return Ok(());
+        };
+        if matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody) {
+            return Ok(());
+        }
+        let now = now_ms();
+        // A revoke waits until this has been answered.
+        let (bound, _hold) = self
+            .drove
+            .asks(&self.dir, now)
+            .ok_or("the agent's grant or lease ended")?;
+        // Part of an action that was allowed.
+        if said["covered"] == true {
+            return Ok(());
+        }
+        let ticket = self.ticket();
+        let epoch = self.epochs.load(Ordering::SeqCst);
+        let judge = self.opened().ok_or("the action policy cannot start")?;
+        let before = judge.waiting();
+        let ruling = judge.page(said, &ticket, epoch, (&bound, level), now);
+        if judge.waiting() != before {
+            self.notify();
+        }
+        ruling
     }
     fn event(&mut self, e: Event) -> Result<()> {
         match e {
@@ -1309,8 +1504,14 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .transpose()?;
     #[cfg(not(fuzzing))]
     let used = drove::used(&dir);
+    #[cfg(not(fuzzing))]
+    let guarded = host::enforced(&dir).map(|_| true);
+    #[cfg(fuzzing)]
+    let guarded = None::<bool>;
     let mut child = Command::new(&args[1])
         .args([&args[0], &args[2], &args[3]])
+        // So nothing a page asks for as the browser starts goes unseen.
+        .env("BROWSER_RELAY_GUARD", guarded.map_or("0", |_| "1"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -1346,6 +1547,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(not(fuzzing))]
     {
         state.drove = drove::load(&session_dir, used);
+        state.guards = hello["guard"] == true;
+        state.guarded = guarded;
+        state.guard()?;
     }
     // Only sessions in an account directory have named agents to count.
     #[cfg(not(fuzzing))]
@@ -1387,7 +1591,12 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
                 continue
             },
-            _=lapse.tick(), if state.asked.is_some() => {state.lapse()?;continue},
+            _=lapse.tick() => {
+                #[cfg(not(fuzzing))]
+                state.guard()?;
+                state.lapse()?;
+                continue
+            },
             _=tokio::signal::ctrl_c()=>break,
             event=queue.recv()=>{state.event(event.unwrap())?;continue},
             result=lines.next_line()=>{let line=result?.context("Browser driver exited")?;state.driver_event(serde_json::from_str(&line)?)?;continue},
@@ -1687,23 +1896,102 @@ mod tests {
 
     #[test]
     #[cfg(not(fuzzing))]
-    fn a_driver_that_does_not_ask_acts_only_while_nothing_is_enforced() -> Result<()> {
+    fn a_driver_that_does_not_ask_works_only_while_nothing_is_enforced() -> Result<()> {
         let (account, mut s, mut driver, _replies) = admitted()?;
         s.driver_event(json!({"error":true,"refused":"x"}))?;
-        s.dispatch = false;
         let dir = account.join("work");
-        for (enforced, sent) in [(true, false), (false, true)] {
+        // What it holds: its own actions, what pages do by themselves.
+        for (dispatch, guards, enforced, reads, acts) in [
+            (true, true, true, true, true),
+            (false, true, true, true, false),
+            (true, false, true, false, false),
+            (false, false, false, true, true),
+        ] {
+            (s.dispatch, s.guards) = (dispatch, guards);
             let policy = json!({"enforced":enforced,"level":"default"});
             fs::write(dir.join(host::FILE), policy.to_string())?;
+            let mut sent = |s: &mut Session, a: V| -> Result<bool> {
+                while driver.try_recv().is_ok() {}
+                s.request(1, a)?;
+                Ok(std::iter::from_fn(|| driver.try_recv().ok()).any(|m| m["action"].is_object()))
+            };
             let epoch = s.epoch.clone();
-            s.request(1, json!({"op":"inspect","epoch":epoch,"id":3}))?;
-            s.driver_event(json!({"result":{}}))?;
-            while driver.try_recv().is_ok() {}
+            let read = sent(&mut s, json!({"op":"inspect","epoch":epoch,"id":3}))?;
+            assert_eq!(read, reads);
+            if read {
+                s.driver_event(json!({"read":[]}))?;
+                s.driver_event(json!({"result":{}}))?;
+            }
             let ticket = s.last["next"].clone();
             let click = json!({"op":"click","epoch":epoch,"ticket":ticket,"id":4});
-            s.request(1, click)?;
-            assert_eq!(driver.try_recv().is_ok(), sent);
+            let acted = sent(&mut s, click)?;
+            assert_eq!(acted, acts);
+            if acted {
+                s.driver_event(json!({"error":true,"refused":"x"}))?;
+            }
         }
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_page_sends_only_what_who_drove_last_may() -> Result<()> {
+        let (account, mut s, mut driver, _replies) = admitted()?;
+        s.driver_event(json!({"error":true,"refused":"x"}))?;
+        let dir = account.join("work");
+        let mut may = |s: &mut Session, class: &str, covered: bool| -> Result<bool> {
+            while driver.try_recv().is_ok() {}
+            s.driver_event(
+                json!({"request":"1","class":class,"site":"https://s.example",
+                "method":"GET","navigation":false,"covered":covered}),
+            )?;
+            Ok(driver.try_recv()?["ok"] == true)
+        };
+        assert!(may(&mut s, "unknown", false)?, "nothing is enforced");
+        s.guards = true;
+        fs::write(
+            dir.join(host::FILE),
+            r#"{"enforced":true,"level":"default"}"#,
+        )?;
+        assert!(may(&mut s, "read", false)?);
+        assert!(!may(&mut s, "unknown", false)?);
+        assert!(may(&mut s, "unknown", true)?, "part of its action");
+        // Gone, the agent still answers for what it left.
+        let drove::Drove::Agent { bound, .. } = s.drove.clone() else {
+            panic!("an agent drove");
+        };
+        s.event(Event::Gone(1))?;
+        assert!(may(&mut s, "read", false)?);
+        assert!(!may(&mut s, "unknown", false)?);
+        // Its lease over, nothing goes, unless its handoff waits for a person.
+        let by = |handoff| drove::Drove::Agent {
+            bound: bound.clone().lapsed(),
+            handoff,
+        };
+        s.drove(by(false));
+        assert!(!may(&mut s, "read", false)?);
+        assert!(!may(&mut s, "read", true)?);
+        s.drove(by(true));
+        assert!(may(&mut s, "read", false)?);
+        assert!(!may(&mut s, "unknown", false)?);
+        // A person drove last, or nobody: theirs. No record: refused.
+        for (drove, ok) in [
+            (drove::Drove::Person, true),
+            (drove::Drove::Unknown, false),
+            (drove::Drove::Nobody, true),
+        ] {
+            s.drove(drove);
+            assert_eq!(may(&mut s, "unknown", false)?, ok);
+        }
+        // Revoked, even a handoff ends.
+        s.drove(by(true));
+        grants::handle(
+            &account,
+            &json!({"op":"revoke","agent":"a"}),
+            grants::now_ms(),
+        )?;
+        assert!(!may(&mut s, "read", false)?);
         fs::remove_dir_all(account)?;
         Ok(())
     }

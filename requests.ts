@@ -1,0 +1,115 @@
+// What pages ask the network for by themselves, where the action policy is
+// enforced (SEAM C3, "Requests a page makes by itself"). This decides which
+// requests could be an agent's doing and holds each until the core
+// (src/main.rs) answers; the core knows who drives and what is allowed.
+import { classifyRequest } from './classify.js'
+import {
+  register,
+  type Owner,
+  type PausedRequest,
+  type Verdict,
+} from './fetch.js'
+
+type Answer = { request: string; ok: boolean; why?: string }
+
+// How long an action the agent was allowed also covers what its tab then asks
+// of the action's site.
+const COVERS = 10_000
+// Questions at the core at once. More wait their turn.
+const ASKING = 32
+
+let on = false
+// Whether an agent drove last, or nothing says who did.
+let judging = true
+let emit: (line: object) => void = () => {}
+let started = false
+// Tabs opened by nothing an agent touched. Every other target counts as
+// touched: a tab that was there before, one that is gone, a shared worker.
+const untouched = new Set<string>()
+const opened = new Set<string>()
+let cover: { page: string; site: string; until: number } | undefined
+let stopped: string | undefined
+let next = 0
+const asking = new Map<string, (answer: Answer) => void>()
+const queue: (() => void)[] = []
+
+const applies = (owner: Owner) =>
+  on && judging && !owner.extension && !untouched.has(owner.page ?? '')
+
+async function ask(r: PausedRequest): Promise<Verdict | undefined> {
+  if (!applies(r)) return
+  const to = URL.parse(r.url)
+  // These never leave the browser.
+  if (to && /^(data|blob|about|chrome-extension|chrome):$/.test(to.protocol))
+    return
+  if (!to || !/^https?:$/.test(to.protocol)) return { block: 'scheme' }
+  const { class: said } = classifyRequest(r)
+  const covered =
+    r.initiator === 'agent' ||
+    (cover !== undefined &&
+      cover.page === r.page &&
+      cover.site === to.origin &&
+      Date.now() < cover.until)
+  while (asking.size >= ASKING) await new Promise<void>((go) => queue.push(go))
+  const request = String(++next)
+  const answer = await new Promise<Answer>((resolve) => {
+    asking.set(request, resolve)
+    emit({
+      request,
+      class: said,
+      site: to.origin,
+      from: r.from,
+      method: r.method,
+      navigation: r.navigation,
+      covered,
+    })
+  })
+  if (answer.ok) return
+  // An image or script left out is too common to tell the agent about.
+  if (said !== 'read') stopped = answer.why ?? 'not allowed'
+  return { block: 'policy' }
+}
+
+register({ name: 'policy', active: () => on, decide: ask })
+
+export const requests = {
+  begin(enforced: boolean, send: typeof emit) {
+    on = enforced
+    emit = send
+  },
+  // From here on the driver sees every tab open.
+  watching() {
+    started = true
+  },
+  set(guard: { on: boolean; judge: boolean }) {
+    on = guard.on
+    judging = guard.judge
+  },
+  answer(answer: Answer) {
+    asking.get(answer.request)?.(answer)
+    asking.delete(answer.request)
+    queue.shift()?.()
+  },
+  open(tab: { targetId: string; openerId?: string }) {
+    if (opened.has(tab.targetId)) return
+    opened.add(tab.targetId)
+    if (started && (!tab.openerId || untouched.has(tab.openerId)))
+      untouched.add(tab.targetId)
+  },
+  closed(page: string) {
+    untouched.delete(page)
+  },
+  // The agent acts on this tab or reads it. True the first time.
+  touch: (page: string) => untouched.delete(page),
+  // An action was allowed: what the page does next on that site is part of it.
+  cover(page: string, site?: string) {
+    cover = site ? { page, site, until: Date.now() + COVERS } : undefined
+  },
+  stopsSockets: applies,
+  // Why a page was last kept from doing something, told once.
+  stopped() {
+    const why = stopped
+    stopped = undefined
+    return why
+  },
+}
