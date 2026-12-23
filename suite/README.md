@@ -10,7 +10,7 @@ with the vendored validators in `../seam`.
 | File | What it is |
 |---|---|
 | `world.ts` | `ProviderUnderTest`, what a provider offers the suite, and `World`, the provider state a scenario starts from |
-| `suite.ts` | The scenarios: handshake, the C3 policy matrix from `seam/v1/suite/policy-matrix.json` (with the standing grant an approval leaves), attribution by lease, spend holds, receipts, revocation push, heartbeats and sync |
+| `suite.ts` | The scenarios: handshake, the C3 policy matrix from `seam/v1/suite/policy-matrix.json` (with the standing grant an approval leaves), decisions a page starts, attribution by lease, spend holds, receipts, revocation push, heartbeats and sync |
 | `host.ts` | The relay host's side of the provider channel |
 | `reference.ts` | The TypeScript reference provider, test only |
 | `wire.ts` | JSON-lines framing, Ed25519 keys and envelope signing |
@@ -42,11 +42,14 @@ reading Owen decided on 2026-12-22, recorded in latch `docs/SEAM.md` C3.
 The reference provider follows it. Any later change lands in latch's matrix
 first, and the pin bump brings it here.
 
-**Not covered yet:** decisions a page starts (the descriptor arrives from
-the extension, not from a `describe`), receipt queries from the provider,
-approval expiry, heartbeat timing and the action lifecycle's restart rules.
-Lane G adds page-initiated decisions with the built-in provider. The P6 model in
-latch `spec/p6` covers those until lanes G and D1 add trace replay.
+**Decisions a page starts** use `page` descriptors, sent like any other: every
+matrix case a page can start, plus what decides them (the destination, not the
+initiator) and the gates a revoke drops. A page descriptor carries no adapter
+evidence, `password_field` or `login`, so the cases that need one are left out.
+
+**Not covered yet:** a `page` descriptor with no lease (a person is driving),
+receipt queries from the provider, approval expiry, heartbeat timing and the
+action lifecycle's restart rules. The P6 model in latch `spec/p6` covers those until lanes G and D1 add trace replay.
 
 **Packaging.** `scripts/package.d/30-seam.sh` ships the generated
 validators, the decoding stages and `check-fixtures.mjs` in the package. The

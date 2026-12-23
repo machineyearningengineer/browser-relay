@@ -306,7 +306,9 @@ export class ReferenceProvider implements ProviderUnderTest {
   private handle(c: Channel, m: Record<string, any>) {
     switch (m.type) {
       case 'describe':
-        if (m.descriptor.type === 'action') c.lines.send({ type: 'decision', decision: this.decision(m.descriptor) })
+        // A page descriptor is decided like an action that carries no
+        // password_field, login or evidence: its schema has none of them.
+        if (m.descriptor.type === 'action' || m.descriptor.type === 'page') c.lines.send({ type: 'decision', decision: this.decision(m.descriptor) })
         return
       case 'dispatch_intent':
         c.lines.send({ type: 'dispatch_ack', ack: this.dispatchAck(m) })
