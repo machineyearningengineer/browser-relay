@@ -1,0 +1,28 @@
+{
+  "context": {
+    "consumed": [],
+    "held": {
+      "class": "submit",
+      "decision_id": "dec-2",
+      "driver_since": 4,
+      "epoch": 4,
+      "operation_id": "op-8",
+      "origin": "https://api.shop.example",
+      "request_id": "req-2",
+      "ticket": "t-4-19"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000,
+    "payload_type": "decision"
+  },
+  "description": "A decision for a page-initiated request in an epoch that has not begun.",
+  "expect": {
+    "error": "meaning.stale_epoch",
+    "stage": "meaning",
+    "state": "operation_refused"
+  },
+  "input": "{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjbGFzcyI6InN1Ym1pdCIsImRlY2lzaW9uX2lkIjoiZGVjLTIiLCJlcG9jaCI6NSwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDAzMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJvcGVyYXRpb25faWQiOiJvcC04Iiwib3JpZ2luIjoiaHR0cHM6Ly9hcGkuc2hvcC5leGFtcGxlIiwidGlja2V0IjoidC00LTE5IiwidHlwZSI6ImRlY2lzaW9uIiwidmVyZGljdCI6eyJraW5kIjoiYXNrIiwicmVxdWVzdF9pZCI6InJlcS0yIiwidHlwZSI6ImdhdGUifX0\",\"payload_type\":\"decision\",\"sig\":\"5-lUSg4TAZDK9576SKl_UFmcRJ9kDqfRWwihOLYYcOqefE3W3a7Ba6p23KUxtQ2zR7lNGUlXusuDRir_6uynBg\"}",
+  "message": "Envelope"
+}

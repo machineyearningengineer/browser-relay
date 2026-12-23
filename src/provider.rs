@@ -14,11 +14,14 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use latch_seam::{
     GENERATION,
     decode::{b64url_decode, b64url_encode, decode_value},
-    meaning::{Ledger, check_receipt, negotiate_for},
+    meaning::{IssuedLease, Ledger, check_receipt, lease_denies, negotiate_for},
     sign::{
         ProviderTranscript, Role, sign_envelope, sign_provider_transcript, verify_provider_auth,
     },
-    types::{Capability, ChannelBinding, Envelope, ErrorTag, PayloadType, Receipt, RevokeTarget},
+    types::{
+        Capability, ChannelBinding, DenyReason, Descriptor, Envelope, ErrorTag, PayloadType,
+        Receipt, RevokeTarget,
+    },
     validate::Target,
 };
 use serde_json::{Value as V, json};
@@ -44,6 +47,11 @@ pub struct Lease {
     pub parent: Option<String>,
     /// The paired device it belongs to, by key ID.
     pub device: Option<String>,
+    /// When it ends. The default has already ended.
+    pub expires_at_ms: u64,
+    /// When what it was issued under ends. Until then it still counts for a
+    /// `page` descriptor: the agent's page may be waiting for a person.
+    pub parent_expires_at_ms: Option<u64>,
 }
 
 /// Lets an agent act at one origin of an Identity without asking.
@@ -394,13 +402,25 @@ impl Provider {
         // its lease ended. Only the relay host knows who drives, and it does
         // not ask while a person does, so here no lease is a dead one.
         let lease_id = text(d, "lease_id");
-        if self.dead(lease_id, identity) {
-            return deny("revoked");
-        }
-        let lease = &self.leases[lease_id].lease;
-        if !lease.identities.iter().any(|i| i == identity) {
-            return deny("not_granted");
-        }
+        let Ok(descriptor) = serde_json::from_value::<Descriptor>(d.clone()) else {
+            return deny("policy");
+        };
+        let record = self.leases.get(lease_id).map(|l| &l.lease);
+        let identities: Vec<&str> = record
+            .iter()
+            .flat_map(|l| l.identities.iter().map(String::as_str))
+            .collect();
+        let issued = record.map(|l| IssuedLease {
+            identities: &identities,
+            revoked: self.dead(lease_id, identity),
+            expires_at_ms: l.expires_at_ms,
+            parent_expires_at_ms: l.parent_expires_at_ms,
+        });
+        let lease = match (lease_denies(&descriptor, issued.as_ref(), now), record) {
+            (None, Some(lease)) => lease,
+            (Some(DenyReason::NotGranted), _) => return deny("not_granted"),
+            _ => return deny("revoked"),
+        };
         let class = text(d, "class");
         let granted = |class: Option<&str>| {
             self.standing.iter().any(|g| {
@@ -583,6 +603,7 @@ mod tests {
         Lease {
             agent: agent.into(),
             identities: vec!["work".into()],
+            expires_at_ms: u64::MAX,
             ..Lease::default()
         }
     }
@@ -711,6 +732,31 @@ mod tests {
             let v = verdict(&mut p, &d, NOW);
             assert_eq!(v, json!({"type": "deny", "reason": "revoked"}), "{class}");
         }
+    }
+
+    #[test]
+    fn an_expired_lease_counts_only_for_its_pages_until_its_parent_ends() {
+        let mut p = provider();
+        let (end, parent) = (NOW + 10, NOW + 20);
+        let timed = |parent_expires_at_ms| Lease {
+            expires_at_ms: end,
+            parent_expires_at_ms,
+            ..lease("a")
+        };
+        p.issued("l", timed(Some(parent)));
+        let ended = json!({"type": "deny", "reason": "not_granted"});
+        let (act, load) = (action("op-1", "read"), page("op-2", "read"));
+        assert_eq!(verdict(&mut p, &act, end - 1).to_string(), ALLOW);
+        assert_eq!(verdict(&mut p, &act, end), ended);
+        assert_eq!(verdict(&mut p, &load, end).to_string(), ALLOW);
+        assert_eq!(verdict(&mut p, &load, parent), ended);
+        p.issued("l", timed(None));
+        assert_eq!(verdict(&mut p, &load, end), ended);
+        // A revoke covers the page too, whatever time is left.
+        p.issued("l", timed(Some(parent)));
+        p.revoke(&target(json!({"type": "lease", "lease_id": "l"})), NOW)
+            .unwrap();
+        assert_eq!(verdict(&mut p, &load, end)["reason"], "revoked");
     }
 
     #[test]

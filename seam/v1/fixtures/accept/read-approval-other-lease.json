@@ -1,0 +1,18 @@
+{
+  "context": {
+    "approved": false,
+    "read_approval": {
+      "expires_at_ms": 1800000000001,
+      "identity": "work",
+      "lease_id": "lease-0",
+      "op": "snapshot",
+      "origin": "https://shop.example"
+    }
+  },
+  "description": "The approval was given under another lease.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"at_ms\":1800000000000,\"class\":\"read\",\"epoch\":4,\"field_names\":[\"card-number\",\"email\"],\"identity\":\"work\",\"lease_id\":\"lease-1\",\"op\":\"snapshot\",\"operation_id\":\"op-7\",\"origin\":\"https://shop.example\",\"target\":{\"name\":\"Place order\",\"role\":\"button\"},\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"https://shop.example/checkout/pay\"}",
+  "message": "Descriptor"
+}

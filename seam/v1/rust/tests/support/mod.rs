@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 pub mod accept;
+pub mod attribution;
 pub mod build;
 pub mod ed25519;
 pub mod lease;
@@ -289,6 +290,7 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
                 lease::check_refusal(&request, st, ctx.get("refusal"));
             }
         }
+        Target::Descriptor => attribution::check(&from(&value), ctx, now_ms),
         Target::SyncToHost => {
             if let SyncToHost::Frame { frame } = from(&value) {
                 sync::run_frame(&frame, ctx, &trusted, now_ms)?;
@@ -342,6 +344,7 @@ fn run_envelope(
                 origin: held_json["origin"].as_str().expect("origin"),
                 class: from(&held_json["class"]),
                 epoch: held_json["epoch"].as_u64().expect("epoch"),
+                driver_since: held_json.get("driver_since").and_then(Value::as_u64),
                 ticket: held_json.get("ticket").and_then(Value::as_str),
                 request_id: held_json.get("request_id").and_then(Value::as_str),
                 decision_id: held_json.get("decision_id").and_then(Value::as_str),

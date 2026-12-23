@@ -1,5 +1,5 @@
 {
-  "description": "A lease narrowed from a parent lease.",
+  "description": "A lease narrowed from a parent lease. It does not say when the parent expires, so nothing outlasts it.",
   "expect": {
     "accept": true
   },

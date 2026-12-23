@@ -6,9 +6,9 @@
 //! returns the same tag for the same input.
 
 use crate::types::{
-    AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DispatchAck, ErrorTag,
-    Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Member, Receipt, Revoke, Scope, SyncFrame,
-    SyncOutcome, SyncReply,
+    ActionOp, AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DenyReason,
+    Descriptor, DispatchAck, ErrorTag, Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Member,
+    Receipt, Revoke, Scope, SyncFrame, SyncOutcome, SyncReply,
 };
 
 /// Version and capability negotiation for an `auth` frame against the
@@ -71,7 +71,13 @@ pub struct Held<'a> {
     pub class: ConsequenceClass,
     /// The current epoch.
     pub epoch: u64,
-    /// The driver's current ticket, for operations that carry one.
+    /// For a page request: the first epoch since which nothing has voided
+    /// answers about it. It moves up when another agent or a person takes
+    /// control and when the lease is revoked, not when the agent only
+    /// disconnects. `None` for an action, which is void in any other epoch.
+    pub driver_since: Option<u64>,
+    /// The driver's current ticket, for operations that carry one. For a page
+    /// request or a read, the ticket its descriptor carried.
     pub ticket: Option<&'a str>,
     /// The gate request the operation waits on, if any.
     pub request_id: Option<&'a str>,
@@ -79,6 +85,15 @@ pub struct Held<'a> {
     pub decision_id: Option<&'a str>,
     /// Adapter evidence read immediately before dispatch, if any.
     pub evidence: Option<&'a AdapterEvidence>,
+}
+
+impl Held<'_> {
+    fn stale(&self, epoch: u64) -> bool {
+        match self.driver_since {
+            Some(since) => epoch < since || epoch > self.epoch,
+            None => epoch != self.epoch,
+        }
+    }
 }
 
 /// The receiver's clock and its record of single-use IDs.
@@ -99,7 +114,7 @@ pub fn check_decision(d: &Decision, held: &Held<'_>, clock: &Clock<'_>) -> Resul
     if *d.operation_id != held.operation_id || *d.origin != held.origin || d.class != held.class {
         return Err(ErrorTag::MeaningWrongOperation);
     }
-    if *d.epoch != held.epoch {
+    if held.stale(*d.epoch) {
         return Err(ErrorTag::MeaningStaleEpoch);
     }
     if d.ticket.as_ref().map(|t| t.as_str()) != held.ticket {
@@ -126,7 +141,7 @@ pub fn check_approval(a: &Approval, held: &Held<'_>, clock: &Clock<'_>) -> Resul
     {
         return Err(ErrorTag::MeaningWrongOperation);
     }
-    if *a.epoch != held.epoch {
+    if held.stale(*a.epoch) {
         return Err(ErrorTag::MeaningStaleEpoch);
     }
     if Some(a.ticket.as_str()) != held.ticket {
@@ -485,6 +500,84 @@ pub fn lease_refusal(request: &LeaseRequest, state: &LeaseState<'_>) -> Option<L
         return Some(LeaseRefusal::NotGranted);
     }
     None
+}
+
+/// A session lease the provider issued, as it stands when a descriptor
+/// naming it arrives.
+#[derive(Clone, Copy, Debug)]
+pub struct IssuedLease<'a> {
+    pub identities: &'a [&'a str],
+    /// A revoke covers the lease or a parent of it.
+    pub revoked: bool,
+    pub expires_at_ms: u64,
+    /// The signed lease's `parent_expires_at_ms`.
+    pub parent_expires_at_ms: Option<u64>,
+}
+
+/// Why the provider denies a descriptor before any policy: `lease` is its
+/// own record of the lease the descriptor names, if it names one and there
+/// is one. `None` means policy decides (or, for `observe` and `human`, that
+/// nothing does).
+///
+/// - no such lease, or a revoked one: `revoked`;
+/// - an Identity the lease does not cover: `not_granted`;
+/// - an expired lease: `not_granted`. For a `page` descriptor alone, the
+///   lease counts until its parent expires, so a sign-in page keeps working
+///   while the agent's handoff is unresolved. The provider cannot see that
+///   and relies on the relay host to ask past expiry only then.
+pub fn lease_denies(
+    descriptor: &Descriptor,
+    lease: Option<&IssuedLease<'_>>,
+    now_ms: u64,
+) -> Option<DenyReason> {
+    let (identity, page) = match descriptor {
+        Descriptor::Action { identity, .. } => (identity, false),
+        Descriptor::Page { identity, .. } => (identity, true),
+        Descriptor::Observe { .. } | Descriptor::Human { .. } => return None,
+    };
+    let Some(lease) = lease.filter(|l| !l.revoked) else {
+        return Some(DenyReason::Revoked);
+    };
+    let ends = match lease.parent_expires_at_ms {
+        Some(parent) if page => parent,
+        _ => lease.expires_at_ms,
+    };
+    if now_ms >= ends || !lease.identities.contains(&identity.as_str()) {
+        return Some(DenyReason::NotGranted);
+    }
+    None
+}
+
+/// A person's approval of a read that is not used up yet. Everything but the
+/// expiry comes from the read they were asked about.
+#[derive(Clone, Debug)]
+pub struct ReadApproval<'a> {
+    pub lease_id: &'a str,
+    pub identity: &'a str,
+    pub op: ActionOp,
+    pub origin: &'a str,
+    pub expires_at_ms: u64,
+}
+
+/// Whether `approval` covers one origin of a read, so the relay host uses it
+/// up instead of asking the provider again. False for every other descriptor,
+/// scroll and tab included, whatever the approval says.
+pub fn read_approved(descriptor: &Descriptor, approval: &ReadApproval<'_>, now_ms: u64) -> bool {
+    let Descriptor::Action {
+        op: op @ (ActionOp::Read | ActionOp::Snapshot | ActionOp::Screenshot),
+        identity,
+        lease_id,
+        origin,
+        ..
+    } = descriptor
+    else {
+        return false;
+    };
+    now_ms < approval.expires_at_ms
+        && *op == approval.op
+        && **lease_id == *approval.lease_id
+        && **identity == *approval.identity
+        && **origin == *approval.origin
 }
 
 /// The adapter's check of a lease reply against the request it has open:
