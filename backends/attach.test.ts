@@ -131,6 +131,9 @@ async function site(t: TestContext) {
   t.after(() => void server.close())
   return { hits, url: 'http://127.0.0.1:' + (server.address() as AddressInfo).port }
 }
+// Chrome starts service workers of its own in each new context, a little later.
+const pages = async (b: Awaited<ReturnType<typeof attachBrowser>>) =>
+  (await b.root('Target.getTargets')).targetInfos.filter((t) => t.type === 'page')
 const value = async (send: any, expression: string) =>
   (await send('Runtime.evaluate', { expression, returnByValue: true, userGesture: true }))
     .result.value
@@ -148,7 +151,7 @@ test('borrows a browser without touching or stopping what is not its own', { tim
     b.events.on(name, (params) => heard.push(params.targetInfo))
 
   await b.root('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] })
-  const { targetInfos } = await b.root('Target.getTargets')
+  const targetInfos = await pages(b)
   assert.equal(targetInfos.length, 1)
   const [mine] = targetInfos
   assert.equal(mine.browserContextId, saved.saved)
@@ -170,9 +173,10 @@ test('borrows a browser without touching or stopping what is not its own', { tim
   const send = b.session(await b.attach(mine.targetId))
   await send('Page.navigate', { url: web.url + '/mine' })
   await until(async () => web.hits.includes('/mine'), 'page', 5000)
-  const popup = once(b.events, 'Target.attachedToTarget', { signal: AbortSignal.timeout(5000) })
+  const popups: any[] = []
+  b.events.on('Target.attachedToTarget', (p) => p.targetInfo.type === 'page' && popups.push(p))
   await value(send, `void open('/popup','_blank','noopener')`)
-  const [event] = await popup
+  const event = (await until(async () => popups[0], 'popup', 5000))!
   assert.equal(event.waitingForDebugger, true)
   const later = (await owner('Target.createTarget', { url: web.url + '/later' })).targetId
   await until(async () => web.hits.includes('/later'), 'owner tab to load', 5000)
@@ -203,7 +207,7 @@ test('a reconnect finds the same tab, and sends nothing twice', { timeout: 40000
   const b = await attachBrowser(source(wire.url), saved)
   t.after(() => b.close())
   await b.root('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] })
-  const { targetId } = (await b.root('Target.getTargets')).targetInfos[0]
+  const { targetId } = (await pages(b))[0]
   const old = await b.attach(targetId)
   const send = b.session(old)
   await send('Page.navigate', { url: web.url + '/form' })
@@ -212,7 +216,7 @@ test('a reconnect finds the same tab, and sends nothing twice', { timeout: 40000
   // A tab the page closes while Relay is away.
   await value(send, `void(globalThis.other=open('/other'))`)
   const popup = await until(
-    async () => (await b.root('Target.getTargets')).targetInfos.find((t) => t.targetId !== targetId),
+    async () => (await pages(b)).find((t) => t.targetId !== targetId),
     'popup',
     5000,
   )
@@ -347,7 +351,7 @@ test('a start after a crash finds its tabs again', { timeout: 30000 }, async (t)
   const wire = await proxy(t, url)
   const saved = memory()
   const first = await attachBrowser(source(wire.url), saved, { patience: 0 })
-  const tabs = (await first.root('Target.getTargets')).targetInfos.map((t) => t.targetId)
+  const tabs = (await pages(first)).map((t) => t.targetId)
   const context = saved.saved
   first.onLost(() => {})
   wire.down = true
@@ -355,7 +359,7 @@ test('a start after a crash finds its tabs again', { timeout: 30000 }, async (t)
   wire.down = false
   const second = await attachBrowser(source(wire.url), saved)
   assert.equal(saved.saved, context)
-  assert.deepEqual((await second.root('Target.getTargets')).targetInfos.map((t) => t.targetId), tabs)
+  assert.deepEqual((await pages(second)).map((t) => t.targetId), tabs)
   await second.close()
   // One the browser does not know is replaced, not trusted.
   const stale = memory('0'.repeat(32))
