@@ -57,6 +57,15 @@ enum Act {
         outcome: String,
     },
     DriverDispatch,
+    DriverAsks,
+    HumanAnswer {
+        who: String,
+        yes: bool,
+        current: bool,
+    },
+    Lapse {
+        late: bool,
+    },
     DriverChanged,
     DriverFrame {
         current: bool,
@@ -104,6 +113,7 @@ enum Fault {
     ERefused,
     EUncertain,
     EControllerGone,
+    ENoQuestion,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "tag", content = "value")]
@@ -136,6 +146,16 @@ enum DriverMsg {
     Action(ActionMsg),
     Stream(StreamMsg),
     Dispatch(DispatchMsg),
+    Wait,
+    Again,
+}
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(tag = "tag", content = "value")]
+enum Asking {
+    #[default]
+    NotAsked,
+    Waiting,
+    Approved,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Pend {
@@ -185,6 +205,9 @@ struct P4State {
     purpose: String,
     preview: bool,
     frame: bool,
+    /// Absent from traces saved before the policy asked.
+    #[serde(default)]
+    asked: Asking,
     replies: Vec<Out>,
     to_driver: Vec<DriverMsg>,
 }
@@ -230,6 +253,7 @@ fn error_kind(text: &str) -> Result<Fault> {
         ("Refused before acting", ERefused),
         ("Outcome uncertain", EUncertain),
         ("Controller disconnected", EControllerGone),
+        ("This question is no longer open", ENoQuestion),
     ];
     table
         .into_iter()
@@ -278,6 +302,7 @@ struct P4 {
     /// The operation ID on the last action the driver received, as cdp.ts
     /// reads it, so replay checks the ID the core sends, not its memory.
     delivered: V,
+    question: String,
     peers: BTreeMap<Id, Receiver<Message>>,
     slots: HashMap<String, Id>,
     conns: Id,
@@ -424,10 +449,34 @@ impl P4 {
         };
         self.session()?.driver_event(v)
     }
-    /// The driver asks to dispatch the action in flight, by its operation ID.
-    fn dispatch(&mut self) -> Result<()> {
+    /// The driver asks to dispatch the action in flight, by its operation ID:
+    /// with the policy enforced, one of a class a person is always asked about.
+    fn dispatch(&mut self, ask: bool) -> Result<()> {
         let op = self.delivered.clone();
-        self.session()?.driver_event(json!({"dispatch":op}))
+        let dir = self.dir.as_deref().context("No directory")?;
+        let policy = json!({"enforced":ask,"level":"strict"});
+        fs::write(dir.join(crate::host::FILE), policy.to_string())?;
+        let mut line = json!({"dispatch":op});
+        if ask {
+            line["policy"] = json!({"class":"submit","site":"https://shop.example"});
+        }
+        self.session()?.driver_event(line)
+    }
+    fn answer(&mut self, who: &str, yes: bool, current: bool) -> Result<()> {
+        // A person who answers late still names the last question they saw.
+        if let Some(asked) = &self.session()?.asked {
+            self.question = asked.question.request_id.clone();
+        }
+        let a = json!({"op":"answer","epoch":self.epoch(current)?,"step":self.question,
+            "approve":yes});
+        self.send(who, a)
+    }
+    fn lapse(&mut self, late: bool) -> Result<()> {
+        let session = self.session()?;
+        if let Some(asked) = session.asked.as_mut().filter(|_| late) {
+            asked.question.until_ms = 0;
+        }
+        session.lapse()
     }
     fn frame(&mut self, current: bool) -> Result<()> {
         let epoch = self.epoch(current)?;
@@ -454,6 +503,10 @@ impl P4 {
                 self.run(Act::ApproverRequest { who, op, current })?,
             DriverReply(outcome: String) => self.run(Act::DriverReply { outcome })?,
             DriverDispatch => self.run(Act::DriverDispatch)?,
+            DriverAsks => self.run(Act::DriverAsks)?,
+            HumanAnswer(who: String, yes: bool, current: bool) =>
+                self.run(Act::HumanAnswer { who, yes, current })?,
+            Lapse(late: bool) => self.run(Act::Lapse { late })?,
             DriverChanged => self.run(Act::DriverChanged)?,
             DriverFrame(current: bool) => self.run(Act::DriverFrame { current })?,
             Restart => self.run(Act::Restart)?,
@@ -478,7 +531,10 @@ impl P4 {
                 self.human(&who, &op, current)
             }
             Act::DriverReply { outcome } => self.reply(&outcome),
-            Act::DriverDispatch => self.dispatch(),
+            Act::DriverDispatch => self.dispatch(false),
+            Act::DriverAsks => self.dispatch(true),
+            Act::HumanAnswer { who, yes, current } => self.answer(&who, yes, current),
+            Act::Lapse { late } => self.lapse(late),
             Act::DriverChanged => self.session()?.driver_event(json!({"changed":true})),
             Act::DriverFrame { current } => self.frame(current),
             Act::Restart => self.restart(),
@@ -491,6 +547,10 @@ impl P4 {
         while let Ok(v) = pipe.try_recv() {
             to_driver.push(if let Some(ok) = v["ok"].as_bool() {
                 DriverMsg::Dispatch(DispatchMsg { ok })
+            } else if v["wait"] == true {
+                DriverMsg::Wait
+            } else if v["again"] == true {
+                DriverMsg::Again
             } else if let Some(on) = v["stream"].as_bool() {
                 DriverMsg::Stream(StreamMsg {
                     on,
@@ -584,6 +644,11 @@ impl P4 {
             purpose: s.purpose.clone().unwrap_or_default(),
             preview: s.preview,
             frame: s.frame.is_some(),
+            asked: match &s.asked {
+                None => Asking::NotAsked,
+                Some(a) if a.approved => Asking::Approved,
+                Some(_) => Asking::Waiting,
+            },
             replies,
             to_driver,
         })
@@ -658,6 +723,10 @@ fn model_scenarios_replay_against_the_actor() -> Result<()> {
         "revokeBeforeDispatchTest",
         "revokeAfterDispatchTest",
         "revokeWhileWaitingTest",
+        "approvedActionTest",
+        "unapprovedActionTest",
+        "approvalVoidTest",
+        "askerLeavesTest",
     ] {
         runner::run_test(
             P4::default(),

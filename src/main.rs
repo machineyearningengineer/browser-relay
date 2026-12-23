@@ -34,11 +34,63 @@ use uuid::Uuid;
 // Used by the built-in provider and the recorder.
 #[cfg_attr(not(test), allow(dead_code))]
 mod policy;
-// The built-in provider. The next lane G change wires it into admission;
-// until then only its tests and the shared suite run it.
+// The built-in provider, and the relay host's side of the channel to it. A
+// session with nobody to revoke by hand and no page requests yet leaves some
+// of the provider to its tests and the shared suite.
+#[cfg(not(fuzzing))]
+mod host;
 #[cfg(not(fuzzing))]
 #[allow(dead_code)]
 mod provider;
+/// For the fuzzed actor, which has no keys: the class alone decides, and an
+/// action the driver said nothing about goes ahead as if not enforced.
+#[cfg(fuzzing)]
+mod host {
+    use super::{Bound, V};
+    use std::path::Path;
+    pub struct Operation<'a> {
+        pub id: &'a str,
+        pub ticket: &'a str,
+        pub epoch: u64,
+        pub op: &'a str,
+        pub said: &'a V,
+    }
+    #[derive(Clone)]
+    pub struct Question {
+        pub request_id: String,
+        pub until_ms: u64,
+        pub stands: bool,
+    }
+    pub enum Ruling {
+        Allow,
+        Ask(Question),
+        Refuse(&'static str),
+    }
+    pub struct Judge;
+    pub fn enforced(_: &Path) -> Option<()> {
+        Some(())
+    }
+    impl Judge {
+        pub fn open(_: &Path) -> anyhow::Result<Self> {
+            Ok(Self)
+        }
+        pub fn ask(&mut self, o: &Operation<'_>, _: &Bound, _: (), _: u64) -> Ruling {
+            let _ = (o.ticket, o.epoch, o.op);
+            match o.said["class"].as_str() {
+                None | Some("read") => Ruling::Allow,
+                Some("submit") => Ruling::Ask(Question {
+                    request_id: format!("rq-{}", o.id),
+                    until_ms: u64::MAX,
+                    stands: false,
+                }),
+                _ => Ruling::Refuse("no"),
+            }
+        }
+        pub fn answer(&mut self, _: &Operation<'_>, _: &Question, yes: bool, _: u64) -> bool {
+            yes
+        }
+    }
+}
 // Counts what the policy would decide. Nothing is enforced yet.
 #[cfg(not(fuzzing))]
 mod drove;
@@ -228,6 +280,13 @@ enum Control {
     Human(Id),
     Paused,
 }
+/// An action held before its first input while a person is asked about it.
+struct Asked {
+    question: host::Question,
+    /// What the driver said the action is. It must say the same again.
+    said: V,
+    approved: bool,
+}
 struct Pending {
     peer: Id,
     // Who sent it, fixed when admitted: the sender may be gone by the reply.
@@ -276,10 +335,30 @@ struct Session {
     drove: drove::Drove,
     // Whether the driver has classified the action now in flight.
     classed: bool,
+    // Opened at the first action an enforced policy judges.
+    judge: Option<host::Judge>,
+    // The question the action in flight waits on.
+    asked: Option<Asked>,
 }
-/// What enforces the browser action policy (SEAM C3). The one place its
-/// default is set.
-const POLICY: &str = "recording";
+/// Whether an action may be dispatched.
+enum Judged {
+    Yes,
+    Wait,
+    No(Option<&'static str>),
+}
+/// Tells the driver not to act, with a reason for the agent if there is one.
+fn refusal(op: &V, why: Option<&str>) -> V {
+    let mut v = json!({"dispatch":op,"ok":false});
+    if let Some(why) = why {
+        v["why"] = json!(why);
+    }
+    v
+}
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 fn fresh() -> String {
     Uuid::new_v4().to_string()
 }
@@ -338,6 +417,8 @@ impl Session {
             #[cfg(not(fuzzing))]
             drove: Default::default(),
             classed: false,
+            judge: None,
+            asked: None,
         })
     }
     /// Nothing a person or agent holds would be lost by a restart: agent control with no
@@ -359,7 +440,27 @@ impl Session {
         // The session name is the browser identity a remote agent sees through duplex.
         // Bump protocol only for a change older peers cannot read.
         let identity = self.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":POLICY})
+        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":self.policy()})
+    }
+    /// Whether the browser action policy (SEAM C3) is enforced or only counted.
+    fn policy(&self) -> &'static str {
+        if cfg!(not(fuzzing)) && host::enforced(&self.dir).is_some() {
+            "enforced"
+        } else {
+            "recording"
+        }
+    }
+    /// The question that waits for a person, as a viewer or an approval
+    /// client shows it. Agents never see it.
+    fn question(&self) -> V {
+        let (Some(asked), Some(p)) = (self.asked.as_ref().filter(|a| !a.approved), &self.pending)
+        else {
+            return V::Null;
+        };
+        json!({"step":asked.question.request_id,"until":asked.question.until_ms,
+            "agent":self.peers.get(&p.peer).and_then(|p| p.bound.as_ref()).map(|b| &b.agent),
+            "op":p.op,"class":asked.said["class"],"site":asked.said["site"],
+            "stands":asked.question.stands})
     }
     /// The receipt as clients read it: an action not yet dispatched is pending.
     fn reported(&self) -> V {
@@ -379,15 +480,20 @@ impl Session {
     }
     fn notify(&mut self) {
         let s = self.status();
+        let asks = self.question();
         for (&id, p) in &mut self.peers {
             if p.role == Role::Viewer {
                 let mut v = s.clone();
                 v["mine"] = json!(self.control == Control::Human(id));
+                v["asks"] = asks.clone();
                 // Only agent actions are a takeover barrier. Human keystrokes serialize.
+                // One that waits for a person has not begun.
                 v["busy"] = json!(
-                    self.pending
-                        .as_ref()
-                        .is_some_and(|a| self.control != Control::Human(a.peer))
+                    asks.is_null()
+                        && self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|a| self.control != Control::Human(a.peer))
                 );
                 if p.tx.try_send(text(v)).is_err() {
                     p.tx = mpsc::channel(1).0;
@@ -411,8 +517,141 @@ impl Session {
         self.epochs.fetch_add(1, Ordering::SeqCst);
         self.observed = false;
         self.keys.clear();
+        self.unask(None)?;
         self.notify();
         self.stream()
+    }
+    /// Ends the question the action in flight waits on, refusing the action.
+    fn unask(&mut self, why: Option<&'static str>) -> Result<()> {
+        if self.asked.take().is_some() {
+            let op = &self.last["operation_id"];
+            self.pipe.try_send(refusal(op, why))?;
+        }
+        Ok(())
+    }
+    /// Checks a waiting question every second: its time runs out, or its
+    /// agent's grant ends.
+    fn lapse(&mut self) -> Result<()> {
+        let Some(asked) = &self.asked else {
+            return Ok(());
+        };
+        let granted = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| self.granted(p.peer).is_some());
+        if granted && now_ms() < asked.question.until_ms {
+            return Ok(());
+        }
+        self.unask(Some(if granted {
+            "nobody answered in time"
+        } else {
+            "the agent's grant or lease ended"
+        }))?;
+        self.notify();
+        Ok(())
+    }
+    /// A person answers the question an action waits on. An approval lets the
+    /// driver look again and ask once more; it dispatches nothing itself.
+    fn answer(&mut self, id: Id, a: &V) -> Result<()> {
+        let key = &a["id"];
+        let (Some(asked), Some(pending), Some(yes)) = (
+            self.asked
+                .as_mut()
+                .filter(|q| !q.approved && a["step"] == *q.question.request_id),
+            &self.pending,
+            a["approve"].as_bool(),
+        ) else {
+            self.reject(id, key, "This question is no longer open");
+            return Ok(());
+        };
+        let operation = host::Operation {
+            id: self.last["operation_id"].as_str().unwrap_or(""),
+            ticket: self.last["ticket"].as_str().unwrap_or(""),
+            epoch: self.epochs.load(Ordering::SeqCst),
+            op: &pending.op,
+            said: &asked.said,
+        };
+        let approved = self
+            .judge
+            .as_mut()
+            .is_some_and(|j| j.answer(&operation, &asked.question, yes, now_ms()));
+        if approved {
+            asked.approved = true;
+            self.pipe
+                .try_send(json!({"dispatch":self.last["operation_id"],"again":true}))?;
+        } else {
+            self.unask(Some(if yes {
+                "a person's approval could not be used"
+            } else {
+                "a person said no"
+            }))?;
+        }
+        if yes && !approved {
+            self.reject(id, key, "Not approved: the question ran out or changed");
+        } else {
+            self.reply(id, key, json!({"approved":approved}));
+        }
+        self.notify();
+        Ok(())
+    }
+    /// Whether the enforced policy lets the action in flight go ahead. The
+    /// caller has checked that its agent is granted and in control.
+    fn judge(&mut self, said: &V) -> Result<Judged> {
+        let asked = self.asked.take();
+        let Some(level) = host::enforced(&self.dir) else {
+            return Ok(Judged::Yes);
+        };
+        if let Some(asked) = asked {
+            // The approval is for what was described then, and is used up here.
+            return Ok(
+                if asked.approved && asked.said == *said && now_ms() < asked.question.until_ms {
+                    Judged::Yes
+                } else {
+                    Judged::No(Some("the page changed while a person was asked"))
+                },
+            );
+        }
+        let Some(pending) = &self.pending else {
+            return Ok(Judged::No(None));
+        };
+        let Some(bound) = self.peers.get(&pending.peer).and_then(|p| p.bound.clone()) else {
+            return Ok(Judged::No(Some(
+                "this session has no named agents to judge",
+            )));
+        };
+        if self.judge.is_none() {
+            match host::Judge::open(&self.dir) {
+                Ok(judge) => self.judge = Some(judge),
+                Err(e) => {
+                    eprintln!("Browser Relay: the action policy cannot start: {e:#}");
+                    return Ok(Judged::No(Some("the action policy cannot start")));
+                }
+            }
+        }
+        let operation = host::Operation {
+            id: self.last["operation_id"].as_str().unwrap_or(""),
+            ticket: self.last["ticket"].as_str().unwrap_or(""),
+            epoch: self.epochs.load(Ordering::SeqCst),
+            op: &pending.op,
+            said,
+        };
+        let ruling = self
+            .judge
+            .as_mut()
+            .map(|j| j.ask(&operation, &bound, level, now_ms()));
+        Ok(match ruling {
+            Some(host::Ruling::Allow) => Judged::Yes,
+            Some(host::Ruling::Ask(question)) => {
+                self.asked = Some(Asked {
+                    question,
+                    said: said.clone(),
+                    approved: false,
+                });
+                Judged::Wait
+            }
+            Some(host::Ruling::Refuse(why)) => Judged::No(Some(why)),
+            None => Judged::No(None),
+        })
     }
     fn change(&mut self, control: Control, reason: &str) -> Result<()> {
         let marker = self.dir.join("paused");
@@ -553,7 +792,7 @@ impl Session {
         let approver = p.role == Role::Approver;
         let op = a["op"].as_str().unwrap_or("");
         let key = &a["id"];
-        if approver && !matches!(op, "status" | "device_approval" | "release") {
+        if approver && !matches!(op, "status" | "device_approval" | "release" | "answer") {
             self.reject(id, key, "Approval endpoint only");
             return Ok(());
         }
@@ -568,6 +807,9 @@ impl Session {
                 p.watch = true;
             }
             let mut status = self.status();
+            if human {
+                status["asks"] = self.question();
+            }
             if subscribe {
                 status["history"] = json!(self.history);
                 if let Some(keys) = &self.supported_keys {
@@ -589,6 +831,10 @@ impl Session {
         if a["epoch"] != self.epoch {
             self.reject(id, key, "Control changed. Inspect again.");
             return Ok(());
+        }
+        // Answering takes no control: the agent keeps it.
+        if human && op == "answer" {
+            return self.answer(id, &a);
         }
         // An approval endpoint has no screen or input access. Only an
         // already parked session can delegate a single invitation.
@@ -700,8 +946,14 @@ impl Session {
                 self.reject(id, key, "Only a human may hand back");
                 return Ok(());
             }
+            let reads = matches!(op, "inspect" | "screenshot");
+            if !reads && !self.dispatch && host::enforced(&self.dir).is_some() {
+                // It would act without asking, so nothing could stop it.
+                self.reject(id, key, "This browser driver cannot be held to the action policy, which is on. It can only be read from");
+                return Ok(());
+            }
             self.drive(id);
-            if !matches!(op, "inspect" | "screenshot") {
+            if !reads {
                 // A one-use ticket makes a stale command unrepeatable even if its reply was lost.
                 if a["ticket"] != self.last["next"] || !a["ticket"].is_string() {
                     self.reject(
@@ -716,6 +968,7 @@ impl Session {
             }
         }
         self.classed = false;
+        let judged = !human && host::enforced(&self.dir).is_some();
         self.pending = Some(Pending {
             peer: id,
             human,
@@ -729,6 +982,10 @@ impl Session {
         let mut message = json!({"action":a,"human":human});
         if !human && self.last["state"] == "admitted" {
             message["operation"] = self.last["operation_id"].clone();
+            // The driver says what the action is as it asks to dispatch it.
+            if judged {
+                message["judged"] = json!(true);
+            }
         }
         self.pipe.try_send(message)?;
         Ok(())
@@ -763,16 +1020,35 @@ impl Session {
                 && self.last["state"] == "admitted"
                 && op.is_string()
                 && self.last["operation_id"] == *op;
-            if ok {
-                self.record("pending")?;
+            let judged = if ok {
+                self.judge(&v["policy"])?
+            } else {
+                self.asked = None;
+                Judged::No(None)
+            };
+            match judged {
+                Judged::Yes => {
+                    self.record("pending")?;
+                    self.pipe.try_send(json!({"dispatch":op,"ok":true}))?;
+                }
+                Judged::Wait => {
+                    let operation = op.as_str().unwrap_or("");
+                    self.log
+                        .record(operation, &self.last["ticket"], &["awaiting"])?;
+                    self.pipe.try_send(json!({"dispatch":op,"wait":true}))?;
+                    self.notify();
+                }
+                Judged::No(why) => {
+                    self.pipe.try_send(refusal(op, why))?;
+                }
             }
-            self.pipe.try_send(json!({"dispatch":op,"ok":ok}))?;
         } else if let Some(said) = v.get("policy") {
             self.see(said);
         } else if let Some(requests) = v.get("requests") {
             self.saw(requests, v["missed"].as_u64().unwrap_or(0));
         } else {
             let pending = self.pending.take().context("Unexpected driver event")?;
+            self.asked = None;
             let id = pending.peer;
             let human = pending.human;
             let mut failed = v.get("error").is_some();
@@ -1095,6 +1371,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .and_then(|exe| current_link(&exe))
         .map(|current| (fs::canonicalize(&current).ok(), current));
     let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let mut lapse = tokio::time::interval(Duration::from_secs(1));
     let mut switching = false;
     println!("Ready");
     loop {
@@ -1110,6 +1387,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
                 continue
             },
+            _=lapse.tick(), if state.asked.is_some() => {state.lapse()?;continue},
             _=tokio::signal::ctrl_c()=>break,
             event=queue.recv()=>{state.event(event.unwrap())?;continue},
             result=lines.next_line()=>{let line=result?.context("Browser driver exited")?;state.driver_event(serde_json::from_str(&line)?)?;continue},
@@ -1405,6 +1683,29 @@ mod tests {
         )?;
         assert_eq!(s.last["state"], "admitted");
         Ok((account, s, driver, replies))
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_driver_that_does_not_ask_acts_only_while_nothing_is_enforced() -> Result<()> {
+        let (account, mut s, mut driver, _replies) = admitted()?;
+        s.driver_event(json!({"error":true,"refused":"x"}))?;
+        s.dispatch = false;
+        let dir = account.join("work");
+        for (enforced, sent) in [(true, false), (false, true)] {
+            let policy = json!({"enforced":enforced,"level":"default"});
+            fs::write(dir.join(host::FILE), policy.to_string())?;
+            let epoch = s.epoch.clone();
+            s.request(1, json!({"op":"inspect","epoch":epoch,"id":3}))?;
+            s.driver_event(json!({"result":{}}))?;
+            while driver.try_recv().is_ok() {}
+            let ticket = s.last["next"].clone();
+            let click = json!({"op":"click","epoch":epoch,"ticket":ticket,"id":4});
+            s.request(1, click)?;
+            assert_eq!(driver.try_recv().is_ok(), sent);
+        }
+        fs::remove_dir_all(account)?;
+        Ok(())
     }
 
     #[test]

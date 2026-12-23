@@ -36,6 +36,8 @@ pub fn legacy(state: &str) -> &str {
     match state {
         "dispatching" => "pending",
         "done" => "completed",
+        // Before `dispatching`, whatever is being decided about it.
+        "described" | "decided" | "awaiting" | "ready" => "admitted",
         other => other,
     }
 }

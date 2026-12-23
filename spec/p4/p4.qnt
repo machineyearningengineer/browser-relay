@@ -14,6 +14,11 @@
  *   viewerRequest            Session::request from viewer.sock
  *   approverRequest          Session::request from approval.sock
  *   driverReply              Session::driver_event with a result, error or refusal
+ *   doAsk                    Session::driver_event {"dispatch"} for an action the enforced
+ *                            policy asks a person about (src/host.rs); doDispatch is one
+ *                            it allows, or any action while it is not enforced
+ *   answer                   Session::answer, from viewer.sock or approval.sock
+ *   lapse                    Session::lapse: the question's time or the grant ended
  *   driverChanged            Session::driver_event {"changed":true}
  *   driverFrame              Session::driver_event with a frame
  *   restart                  a crash and Session::new on the same directory
@@ -41,15 +46,17 @@ module p4 {
   type Control = Agent | Human(int) | Paused
   // Admitted: the action is with the driver, which has not asked to dispatch it.
   // Pending: `dispatching`, recorded when the driver asked, before any input.
+  // A question a person must answer before the action in flight is dispatched.
+  type Asking = NotAsked | Waiting | Approved
   type Receipt = NoReceipt | Admitted | Pending | Completed | Refused | Unknown
   type ErrKind =
     | EApprovalOnly | ENotGranted | EEpoch | ENeedsWaitingHandoff | EControllerOnly | EUnsupported
     | ENoControl | EWaitActive | EPausedOrOccupied | EBusy | EInvalidPurpose
     | EInspectBeforeWait | EInspectBeforeActing | EHumanHandback | EStaleTicket
-    | ERefused | EUncertain | EControllerGone
+    | ERefused | EUncertain | EControllerGone | ENoQuestion
   type Reply = Answered | Rejected(ErrKind)
   type Out = { to: int, reply: Reply }
-  type DriverMsg = Action({ op: str, human: bool }) | Stream({ on: bool, epoch: int }) | Dispatch({ ok: bool })
+  type DriverMsg = Action({ op: str, human: bool }) | Stream({ on: bool, epoch: int }) | Dispatch({ ok: bool }) | Wait | Again
   // `human` is the sender's role at admission, which the actor keeps (issue #46).
   // `ticket` is a ghost: the ticket spent.
   type Pend = { peer: int, epoch: int, op: str, human: bool, ticket: int }
@@ -76,6 +83,7 @@ module p4 {
     purpose: str,
     preview: bool,
     frame: bool,
+    asked: Asking,
     // Connections whose grant or lease ended. A new grant needs a new connection.
     revoked: Set[int],
     replies: List[Out],
@@ -97,6 +105,8 @@ module p4 {
     staleDispatch: bool,
     // An action admitted or dispatched for an agent no longer granted.
     ungrantedAct: bool,
+    // An action the policy asks about, dispatched without an approval.
+    unapproved: bool,
   }
 
   type Act =
@@ -110,6 +120,9 @@ module p4 {
     | ApproverRequest({ who: str, op: str, current: bool })
     | DriverReply({ outcome: str })
     | DriverDispatch
+    | DriverAsks
+    | HumanAnswer({ who: str, yes: bool, current: bool })
+    | Lapse({ late: bool })
     | DriverChanged
     | DriverFrame({ current: bool })
     | Restart
@@ -174,7 +187,13 @@ module p4 {
     }
     { ...st, frame: false, toDriver: st.toDriver.append(Stream({ on: on, epoch: st.epoch })) }
 
-  pure def rotate(st: Sess): Sess =
+  // The question ends and the action it holds is refused.
+  pure def unask(st: Sess): Sess =
+    if (st.asked == NotAsked) st
+    else { ...st, asked: NotAsked, toDriver: st.toDriver.append(Dispatch({ ok: false })) }
+
+  pure def rotate(old: Sess): Sess =
+    val st = unask(old)
     stream({ ...st, epoch: st.epochs + 1, epochs: st.epochs + 1, observed: false, keys: List() })
 
   // `record` keeps the ticket and drops `next`, in memory and on disk.
@@ -276,7 +295,7 @@ module p4 {
   pure def driverReply(st: Sess, outcome: str): Sess = match st.pending {
     | Idle => st
     | Busy(p) =>
-      val st0 = { ...st, pending: Idle, inflight: st.inflight - 1 }
+      val st0 = { ...st, pending: Idle, inflight: st.inflight - 1, asked: NotAsked }
       // The sender's role as admitted: a person who has since left is still a person.
       val human = p.human
       val mutation = st0.lastState.in(Set(Admitted, Pending)) and not(human) and not(p.op.in(Set("inspect", "screenshot")))
@@ -316,15 +335,44 @@ module p4 {
   // The driver asks before an agent action's first input. Dispatching needs the
   // freshness admission had: the agent granted, and in control under the
   // action's epoch.
-  pure def driverDispatch(st: Sess): Sess = match st.pending {
-    | Idle => st
+  pure def fresh(st: Sess, p: Pend): bool =
+    p.epoch == st.epoch and st.control == Agent and not(p.peer.in(st.revoked))
+
+  pure def driverDispatch(st0: Sess): Sess = match st0.pending {
+    | Idle => st0
     | Busy(p) =>
-      val ok = p.epoch == st.epoch and st.control == Agent and not(p.peer.in(st.revoked))
+      val st = { ...st0, asked: NotAsked }
+      val ok = fresh(st, p)
       val st1 = if (ok) record(st, Pending) else st
       // Written apart from `ok`, so a weaker guard shows here.
       val stale = st1.lastState == Pending and not(p.epoch == st.epoch and st.control == Agent)
       { ...st1, toDriver: st1.toDriver.append(Dispatch({ ok: ok })), staleDispatch: st1.staleDispatch or stale,
         ungrantedAct: st1.ungrantedAct or (st1.lastState == Pending and p.peer.in(st.revoked)) }
+  }
+
+  // The same for an action the policy asks about: the first time it waits,
+  // and once approved it is dispatched like any other, if still fresh.
+  pure def driverAsks(st: Sess): Sess = match st.pending {
+    | Idle => st
+    | Busy(p) =>
+      if (fresh(st, p) and st.asked == NotAsked)
+        { ...st, asked: Waiting, toDriver: st.toDriver.append(Wait) }
+      else if (fresh(st, p) and st.asked == Waiting) unask(st)
+      else
+        val st1 = driverDispatch(st)
+        { ...st1, unapproved: st1.unapproved or (st1.lastState == Pending and st.asked != Approved) }
+  }
+
+  // A person answers. It takes no control, and only lets the driver ask again.
+  pure def answer(st: Sess, c: int, yes: bool, current: bool): Sess =
+    if (not(current)) send(st, c, Rejected(EEpoch))
+    else if (st.asked != Waiting) send(st, c, Rejected(ENoQuestion))
+    else if (yes) send({ ...st, asked: Approved, toDriver: st.toDriver.append(Again) }, c, Answered)
+    else send(unask(st), c, Answered)
+
+  pure def lapse(st: Sess, late: bool): Sess = match st.pending {
+    | Idle => st
+    | Busy(p) => if (late or p.peer.in(st.revoked)) unask(st) else st
   }
 
   pure def join(st: Sess, who: str): Sess =
@@ -385,6 +433,7 @@ module p4 {
     lastNext: 0,
     purpose: "",
     preview: false,
+    asked: NotAsked,
     inflight: 0,
     }
   }
@@ -398,6 +447,7 @@ module p4 {
     frame: false, replies: List(), toDriver: List(), conns: 0, epochs: 1, tickets: 0,
     inflight: 0, maxUsed: 0, replayed: false, blindAct: false, misattributed: false,
     observedAt: 0, review: false, staleDispatch: false, revoked: Set(), ungrantedAct: false,
+    asked: NotAsked, unapproved: false,
   }
 
   // Actions. Each sets `act`, which the adapter reads to replay the step.
@@ -467,6 +517,26 @@ module p4 {
     act' = DriverDispatch,
   }
 
+  action doAsk = all {
+    s.lastState == Admitted,
+    s.pending != Idle,
+    s' = driverAsks(begin(s)),
+    act' = DriverAsks,
+  }
+
+  action doAnswer(who: str, yes: bool, current: bool): bool = all {
+    who.in(Set("v1", "p1")),
+    connOf(s.slots, who) != 0,
+    s' = answer(begin(s), connOf(s.slots, who), yes, current),
+    act' = HumanAnswer({ who: who, yes: yes, current: current }),
+  }
+
+  action doLapse(late: bool): bool = all {
+    s.asked != NotAsked,
+    s' = lapse(begin(s), late),
+    act' = Lapse({ late: late }),
+  }
+
   action driverChanged = all { s' = rotate(begin(s)), act' = DriverChanged }
 
   action doFrame(current: bool): bool = all {
@@ -501,6 +571,13 @@ module p4 {
     doApprover(op, roll > 1)
   }
   action driverReplyAny = { nondet pick = 0.to(OUTCOMES.length() - 1).oneOf() doReply(OUTCOMES[pick]) }
+  action answerAny = {
+    nondet who = Set("v1", "p1").oneOf()
+    nondet yes = Bool.oneOf()
+    nondet roll = 1.to(4).oneOf()
+    all { s.asked != NotAsked or roll == 1, doAnswer(who, yes, roll < 4) }
+  }
+  action lapse_ = { nondet late = Bool.oneOf() doLapse(late) }
   action driverFrame = { nondet roll = 1.to(4).oneOf() doFrame(roll > 1) }
 
   // Repeated alternatives are chosen more often by the simulator.
@@ -518,6 +595,11 @@ module p4 {
     driverReplyAny,
     doDispatch,
     doDispatch,
+    doAsk,
+    doAsk,
+    answerAny,
+    answerAny,
+    lapse_,
     driverChanged,
     driverFrame,
     restart,
@@ -560,6 +642,15 @@ module p4 {
   // An agent whose grant or lease ended starts nothing and dispatches nothing
   // (SEAM C5). What it dispatched before may finish.
   val revokedNeverActs = not(s.ungrantedAct)
+  // Only an agent's action not yet dispatched waits for a person, and only
+  // while it could still be dispatched: a new epoch ends the question.
+  val questionFresh = s.asked != NotAsked implies (s.lastState == Admitted and s.control == Agent and
+    (match s.pending {
+      | Busy(p) => not(p.human) and p.epoch == s.epoch
+      | Idle => false
+    }))
+  // What the policy asks about is dispatched only once a person approved it.
+  val approvedFirst = not(s.unapproved)
   // Memory and disk agree on the receipt.
   val receiptDurable = s.lastState == s.diskState and s.lastTicket == s.diskTicket
   // A receipt is written only from the outcome of an agent's own action, even when
@@ -569,7 +660,7 @@ module p4 {
   val SAFETY = and {
     oneInFlight, noReplay, inspectBeforeAct, observedThisEpoch, takeoverWaits,
     parkedNotUnderAgent, approverHoldsOnlyForWaiter, crashPauses, unfinishedInFlight, markerOnlyWhenNotAgent, dispatchFresh,
-    revokedNeverActs,
+    revokedNeverActs, questionFresh, approvedFirst,
     receiptDurable, receiptAttributed,
   }
 
@@ -592,6 +683,7 @@ module p4 {
     conns: 2, epochs: 1, tickets: 1,
     inflight: 1, maxUsed: 1, replayed: false, blindAct: false, misattributed: false,
     observedAt: 1, review: false, staleDispatch: false, revoked: Set(), ungrantedAct: false,
+    asked: NotAsked, unapproved: false,
   }
 
   // CUT: from ADMITTED the driver dispatched the click, then Relay restarted.
@@ -604,6 +696,7 @@ module p4 {
     conns: 2, epochs: 2, tickets: 1,
     inflight: 0, maxUsed: 1, replayed: false, blindAct: false, misattributed: false,
     observedAt: 1, review: true, staleDispatch: false, revoked: Set(), ungrantedAct: false,
+    asked: NotAsked, unapproved: false,
   }
 
   action initAdmitted = all { s' = ADMITTED, act' = Init }
@@ -621,6 +714,10 @@ module p4 {
     doViewer(op, true),
     driverReplyAny,
     doDispatch,
+    doAsk,
+    nondet yes = Bool.oneOf()
+    doAnswer("v1", yes, true),
+    doLapse(true),
     driverChanged,
     restart,
   }
@@ -701,6 +798,55 @@ module p4 {
   run okWithoutDispatchTest =
     admittedWindowTest.then(doReply("ok"))
       .expect(s.lastState == Unknown and s.replies == List({ to: 1, reply: Rejected(EUncertain) }))
+
+  // The policy asks: the action waits, a person approves, the driver looks
+  // again and asks once more, and only then is it dispatched.
+  run approvedActionTest =
+    admittedWindowTest.then(doAsk)
+      .expect(s.toDriver == List(Wait) and s.asked == Waiting and s.lastState == Admitted)
+      .then(doAnswer("v1", true, false))
+      .expect(s.replies == List({ to: 2, reply: Rejected(EEpoch) }))
+      .then(doAnswer("v1", true, true))
+      .expect(s.toDriver == List(Again) and s.lastState == Admitted and s.control == Agent)
+      .then(doAnswer("v1", true, true))
+      .expect(s.replies == List({ to: 2, reply: Rejected(ENoQuestion) }))
+      .then(doAsk)
+      .expect(s.toDriver == List(Dispatch({ ok: true })) and s.asked == NotAsked and s.lastState == Pending)
+      .then(doReply("ok"))
+      .expect(s.lastState == Completed)
+
+  // A no, silence, or asking again without an answer: nothing is dispatched.
+  run unapprovedActionTest =
+    admittedWindowTest.then(doAsk).then(doAnswer("v1", false, true))
+      .expect(s.toDriver == List(Dispatch({ ok: false })) and s.asked == NotAsked)
+      .then(doReply("refused"))
+      .expect(s.lastState == Refused and s.replies == List({ to: 1, reply: Rejected(ERefused) }))
+      .then(doAgent("a1", "inspect", true, false, false, "")).then(doReply("ok"))
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doAsk).then(doLapse(false))
+      .expect(s.asked == Waiting and s.toDriver == List())
+      .then(doLapse(true))
+      .expect(s.asked == NotAsked and s.toDriver == List(Dispatch({ ok: false })))
+      .then(doAsk).then(doAsk)
+      .expect(s.asked == NotAsked and s.lastState == Admitted and s.toDriver == List(Dispatch({ ok: false })))
+
+  // An approval is void once a person takes over, and once the grant ends.
+  run approvalVoidTest =
+    admittedWindowTest.then(doAsk).then(doAnswer("v1", true, true)).then(doViewer("take", true))
+      .expect(s.asked == NotAsked and s.toDriver == List(Dispatch({ ok: false }), Stream({ on: true, epoch: 2 })))
+      .then(doReply("refused"))
+      .then(doViewer("release", true))
+      .then(doAgent("a1", "inspect", true, false, false, "")).then(doReply("ok"))
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .then(doAsk).then(doAnswer("v1", true, true)).then(doRevoke("a1")).then(doAsk)
+      .expect(s.toDriver == List(Dispatch({ ok: false })) and s.lastState == Admitted and s.asked == NotAsked)
+
+  // The agent leaves while a person is asked: the question goes with it.
+  run askerLeavesTest =
+    admittedWindowTest.then(doAsk).then(doDisconnect("a1"))
+      .expect(s.asked == NotAsked and s.toDriver.head() == Dispatch({ ok: false }))
+      .then(doAnswer("v1", true, true))
+      .expect(s.replies == List({ to: 2, reply: Rejected(ENoQuestion) }))
 
   run takeoverTest =
     init

@@ -22,7 +22,7 @@ export interface Status {
   operations: string[]
   // Whether the browser action policy blocks anything (latch docs/SEAM.md C3):
   // `recording` counts what it would decide and blocks nothing.
-  policy?: 'recording'
+  policy?: 'recording' | 'enforced'
   keys?: string[]
   slot?: number | null
   last: {
@@ -32,6 +32,18 @@ export interface Status {
     operation_id?: string
     state?: 'unknown' | 'completed' | 'pending' | 'refused'
   } | null
+}
+/** What an action waits for a person to allow. Only viewers and approval
+ * clients see it; they reply with op `answer`, its `step` and `approve`. */
+export interface Asks {
+  step: string
+  until: number
+  agent: string | null
+  op: string
+  class: string
+  site: string
+  // Allowing it also covers later ones of its class there, for this agent.
+  stands: boolean
 }
 export interface Result extends Status {
   tabs?: Tab[]

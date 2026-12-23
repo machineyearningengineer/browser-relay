@@ -1,4 +1,4 @@
-import type { Status, Tab } from './protocol.js'
+import type { Asks, Status, Tab } from './protocol.js'
 type ElementFor<S extends string> = S extends keyof HTMLElementTagNameMap
   ? HTMLElementTagNameMap[S]
   : S extends '#typing' | '#tools'
@@ -9,7 +9,7 @@ type ElementFor<S extends string> = S extends keyof HTMLElementTagNameMap
         ? HTMLAnchorElement
         : S extends 'dialog img'
           ? HTMLImageElement
-          : S extends '#control' | '#site'
+          : S extends '#control' | '#site' | '#allow' | '#refuse'
             ? HTMLButtonElement
             : HTMLElement
 const $ = <S extends string>(s: S) =>
@@ -147,6 +147,48 @@ function clear() {
   $('nav').replaceChildren()
   previous = ''
 }
+// What an action that waits would do, in a person's words.
+const DOES: Record<string, string> = {
+  navigate: 'open',
+  input: 'fill in or change something on',
+  submit: 'submit a form on',
+  login: 'sign in on',
+  read: 'read',
+}
+let shown = ''
+function ask(asks?: Asks | null) {
+  $('#asks').hidden = !asks
+  if (shown === (asks?.step ?? '')) return
+  shown = asks?.step ?? ''
+  if (!asks) return
+  $('#question').textContent =
+    `${asks.agent ?? 'The agent'} wants to ${DOES[asks.class] ?? asks.class + ' on'} ${asks.site}`
+  $('#stands').textContent = asks.stands
+    ? 'Allowing this also allows it to do the same kind of thing on this site for 90 days.'
+    : 'This allows it once.'
+  // A click meant for something else must not answer a question just shown.
+  for (const [id, approve] of [
+    ['#allow', true],
+    ['#refuse', false],
+  ] as const) {
+    $(id).disabled = true
+    $(id).onclick = () => {
+      ws.send(
+        JSON.stringify({
+          op: 'answer',
+          epoch: session.epoch,
+          step: asks.step,
+          approve,
+        }),
+      )
+      $('#asks').hidden = true
+    }
+  }
+  setTimeout(() => {
+    if (shown === asks.step)
+      $('#allow').disabled = $('#refuse').disabled = false
+  }, 600)
+}
 function send(op: string, params = {}) {
   if (active && !['scroll', 'check_resume'].includes(op)) touched = true
   if (invitation && !['device_approval', 'scroll'].includes(op)) forget()
@@ -156,7 +198,7 @@ function send(op: string, params = {}) {
     ws.send(JSON.stringify({ op, epoch: session.epoch, ...params }))
   }
 }
-function render(s: Status & { mine: boolean }) {
+function render(s: Status & { mine: boolean; asks?: Asks | null }) {
   const changed = session.epoch !== s.epoch
   if (changed) {
     clear()
@@ -164,6 +206,7 @@ function render(s: Status & { mine: boolean }) {
   }
   const wasActive = active
   session = s
+  ask(s.asks)
   // The bar moves when control changes hands; its menu would be left behind.
   if ($('#stage').hasAttribute('data-mine') !== s.mine) closeModes()
   $('#stage').toggleAttribute('data-mine', s.mine)
@@ -191,11 +234,13 @@ function render(s: Status & { mine: boolean }) {
     ? s.busy
       ? 'Finishing action'
       : 'You have control'
-    : s.mode === 'agent'
-      ? 'Agent has control'
-      : s.mode === 'paused'
-        ? 'Paused for you'
-        : 'Another viewer has control'
+    : s.asks
+      ? 'Agent is waiting for you'
+      : s.mode === 'agent'
+        ? 'Agent has control'
+        : s.mode === 'paused'
+          ? 'Paused for you'
+          : 'Another viewer has control'
   $('#shade').textContent =
     !s.mine && s.mode === 'human'
       ? 'Another viewer has control'
@@ -213,6 +258,7 @@ function connect() {
   ws.onopen = () => ws.send(secret || '')
   ws.onclose = (event) => {
     clear()
+    ask()
     active = false
     session = {}
     $('#state').textContent = 'Disconnected'

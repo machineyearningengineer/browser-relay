@@ -311,6 +311,42 @@
       line-height: 17px;
       margin-top: 2px;
     }
+    #asks {
+      position: fixed;
+      /* Clear of the bar below the page: taking over is another way to answer. */
+      inset: 60px 8px auto auto;
+      z-index: 3;
+      max-width: min(360px, calc(100vw - 16px));
+      padding: 12px 14px;
+      background: #202125;
+      border: 1px solid #0866d6;
+      border-radius: 8px;
+      box-shadow: 0 4px 16px #0005;
+    }
+    #asks[hidden] {
+      display: none;
+    }
+    #asks p {
+      margin: 0 0 8px;
+      overflow-wrap: anywhere;
+    }
+    #asks button {
+      display: inline-flex;
+      margin-right: 8px;
+      padding: 7px 14px;
+      background: #393b40;
+      color: white;
+    }
+    #asks #allow {
+      background: #0866d6;
+    }
+    #asks button:disabled {
+      opacity: 0.45;
+    }
+    #asks #stands {
+      color: #c4c6cd;
+      font-size: 13px;
+    }
     #idle {
       position: fixed;
       inset: auto 8px 12px auto;
@@ -595,6 +631,12 @@
       <span role="status" id="notice"></span>
       <button id="stay">Keep control</button
       ><button id="resume">Hand back now</button>
+    </div>
+    <div id="asks" role="alertdialog" aria-labelledby="question" hidden>
+      <p id="question"></p>
+      <p id="stands"></p>
+      <button id="refuse">Don’t allow</button>
+      <button id="allow">Allow</button>
     </div>
     <dialog>
       <p id="scan" hidden>Scan on a trusted device within 60 seconds.</p>

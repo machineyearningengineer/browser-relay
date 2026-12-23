@@ -65,6 +65,13 @@ impl Hello {
     }
 }
 
+/// What the lease itself says.
+struct Issued {
+    id: String,
+    expires_at_ms: u64,
+    parent_expires_at_ms: Option<u64>,
+}
+
 /// The agent a welcomed connection speaks for, and what it may do.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bound {
@@ -72,33 +79,58 @@ pub struct Bound {
     /// The lease's scope is `act`; otherwise only `status` (and its events).
     pub act: bool,
     grant_id: String,
+    lease_id: String,
     lease_expires_at_ms: u64,
+    /// When the grant ended as the lease was issued: how long a page it left
+    /// for a person still counts under the lease (SEAM C3).
+    parent_expires_at_ms: Option<u64>,
     /// The same moment on `uptime_ms`, a clock nobody can set back.
     ends_ms: u64,
 }
 impl Bound {
-    fn new(agent: String, act: bool, grant_id: String, expires: u64, now: u64) -> Self {
+    fn new(agent: String, act: bool, grant_id: String, lease: Issued, now: u64) -> Self {
+        let expires = lease.expires_at_ms;
         Self {
             agent,
             act,
             grant_id,
+            lease_id: lease.id,
             lease_expires_at_ms: expires,
+            parent_expires_at_ms: lease.parent_expires_at_ms,
             ends_ms: uptime_ms() + expires.saturating_sub(now),
         }
     }
     /// What a later start needs to check the lease and grant again.
     pub fn saved(&self) -> V {
         json!({"agent":self.agent,"act":self.act,"grant_id":self.grant_id,
-            "expires_at_ms":self.lease_expires_at_ms})
+            "lease_id":self.lease_id,"expires_at_ms":self.lease_expires_at_ms,
+            "parent_expires_at_ms":self.parent_expires_at_ms})
     }
     pub fn restore(v: &V) -> Option<Self> {
         Some(Self::new(
             v["agent"].as_str()?.into(),
             v["act"].as_bool()?,
             v["grant_id"].as_str()?.into(),
-            v["expires_at_ms"].as_u64()?,
+            Issued {
+                // Not in a record from before leases were judged.
+                id: v["lease_id"].as_str().unwrap_or_default().into(),
+                expires_at_ms: v["expires_at_ms"].as_u64()?,
+                parent_expires_at_ms: v["parent_expires_at_ms"].as_u64(),
+            },
             grants::now_ms(),
         ))
+    }
+    pub fn grant_id(&self) -> &str {
+        &self.grant_id
+    }
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+    pub fn expires_at_ms(&self) -> u64 {
+        self.lease_expires_at_ms
+    }
+    pub fn parent_expires_at_ms(&self) -> Option<u64> {
+        self.parent_expires_at_ms
     }
     /// Whether the agent may still act: its lease has not expired, by the
     /// host's clock or by the time passed since it connected, and the grant
@@ -250,7 +282,11 @@ pub fn auth(dir: &Path, hello: &Hello, frame: &[u8], now: u64) -> Result<(Bound,
             agent,
             auth.scope == Scope::Act,
             grant.grant_id,
-            *lease.expires_at_ms,
+            Issued {
+                id: lease.lease_id.to_string(),
+                expires_at_ms: *lease.expires_at_ms,
+                parent_expires_at_ms: lease.parent_expires_at_ms.map(|t| *t),
+            },
             now,
         ),
         welcome,
@@ -267,7 +303,11 @@ pub fn granted(account: &Path, agent: &str) -> Result<Bound> {
         agent.into(),
         true,
         grant.grant_id,
-        now + 3_600_000,
+        Issued {
+            id: format!("lease-{}", uuid::Uuid::new_v4().simple()),
+            expires_at_ms: now + 3_600_000,
+            parent_expires_at_ms: Some(grant.expires_at_ms),
+        },
         now,
     ))
 }

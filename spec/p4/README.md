@@ -53,7 +53,7 @@ and does not check it.
 | Scenarios | `quint test` | 19 named runs, including a revoke before the next action, before dispatch, after it and during a waiting handoff, with the heartbeat that closes the connection, each bounded window's start, a tab change before dispatch, a refusal after dispatch, a success never dispatched, a crash and a takeover before dispatch, including two successful mutations with a spent ticket resubmitted before and after a restart, and queued inputs draining |
 | Safety by simulation | `quint run --invariant SAFETY` | 10000 random traces of 30 steps, new seed each run |
 | Bounded windows | `quint verify` (Apalache) | Every trace of 2 steps from `initAdmitted` and 3 from `initCut`, two windows next to the dispatch races (below) |
-| Mutants | `node spec/p4/mutants.mjs` | 9 guards removed one at a time; each must be caught |
+| Mutants | `node spec/p4/mutants.mjs` | 11 guards removed one at a time; each must be caught |
 | Trace replay against Rust | `cargo test --features p4` (Quint Connect) | 100 random traces of 20 steps, every scenario, every saved trace |
 | Actor properties | `cargo test --features p4` (proptest) | 1000 random scripts of up to 60 lines, plus caps, tickets, purposes and backpressure |
 | Fuzzing | `sh scripts/formal-tools.sh fuzz-run 60` | 60 seconds from [fuzz/seeds](../../fuzz/seeds) |
