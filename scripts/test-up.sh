@@ -79,6 +79,9 @@ cat "$unit"
 grep -q "^ExecStart=\"$home/.local/bin/browser-relay\" \"serve\"" "$unit" || fail "The unit does not run the stable command"
 ! grep -q 'versions/' "$unit" || fail "The unit names a versioned path"
 grep -q '"browser"' "$home/.cursor/mcp.json" || fail "Cursor was not set up"
+# Without a terminal up lets no agent in; it prints the command.
+case $started in *'browser-relay grant --agent cursor'*) ;; *) fail "up did not say how to let Cursor in" ;; esac
+! as browser-relay grants | grep '^cursor ' || fail "up granted an agent without asking"
 # #33: with no keyring, the service gets the key that seals generated passwords
 # from the service manager, and the key stays private to the user.
 grep -Eq '^LoadCredential(Encrypted)?=browser-relay-passwords:' "$unit" || fail "The unit loads no password key"
@@ -122,7 +125,7 @@ dev=$home/devices
 as mkdir -m 700 "$dev"
 device() {
   as env PKG="$home/.local/share/browser-relay/current" ORIGIN=https://relay.test PORT="$port" \
-    "$node" "$work/fresh-device.mjs" "$@"
+    BROWSER_RELAY_AGENT=fresh-agent "$node" "$work/fresh-device.mjs" "$@"
 }
 bg() { # OUT ARGS...: run a fresh-device command in the background, output to OUT
   out=$1
@@ -174,6 +177,11 @@ c=$(pair c)
 # also after the service restarts.
 device signin "$dev/key-c" "http://127.0.0.1:$site_port/" fresh
 grep -q '^signed in fresh$' "$dev/site.log" || fail "The site never saw the sign-in"
+# A new account enforces grants from the start: no agent gets in until the
+# person grants it, and a refused one is told how.
+if out=$(device signed "http://127.0.0.1:$site_port/" fresh 2>&1); then fail "An agent without a grant got in"; fi
+case $out in *'browser-relay grant --agent'*) ;; *) echo "$out"; fail "An agent without a grant was not told how to get one" ;; esac
+as browser-relay grant --agent fresh-agent
 device signed "http://127.0.0.1:$site_port/" fresh
 as systemctl --user restart browser-relay-default.service
 for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && break; sleep 0.5; done
@@ -184,6 +192,11 @@ site=
 again=$(as browser-relay up)
 echo "$again"
 case $again in *'unchanged, running'*) ;; *) fail "A second up changed the running service" ;; esac
+
+# At a terminal it asks once about the agents it sets up, and yes lets them in.
+as rm "$home/.cursor/mcp.json"
+printf 'y\n' | as script -qec 'browser-relay up' /dev/null | grep -v '#' || fail "up failed at a terminal"
+as browser-relay grants | grep -q '^cursor  act,observe  .*  live  ' || fail "A yes at the terminal did not let Cursor in"
 
 as browser-relay doctor || fail "doctor found a problem on a fresh install"
 as browser-relay doctor | grep -q 'browser-relay-default.service is running' || fail "doctor did not see the service"

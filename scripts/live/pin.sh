@@ -20,7 +20,7 @@ desk() {
   case $s in *"\"identity\":\"$own\""*) ;; *) fail "$s" "$own does not report its identity" ;; esac
   [ ! -e "$HOME/.browser-relay/$own/duplex" ] || fail "$own is published from another host, not the desk's own browser"
 }
-s=$(browser-relay status --session mac-chrome 2>&1) || fail "$s" "mac-chrome is not connected"
+s=$(BROWSER_RELAY_AGENT=job-harness-watch browser-relay status --session mac-chrome 2>&1) || fail "$s" "mac-chrome is not connected"
 case $s in *'"identity":"mac-chrome"'*) ;; *) fail "$s" "mac-chrome does not report its identity" ;; esac
 p=$(pinned) || fail "$p" "jh browser mcp failed"
 case $p in *'\"identity\":\"mac-chrome\"'*) ;; *) fail "$p" "A pinned agent does not reach mac-chrome" ;; esac
@@ -28,7 +28,7 @@ desk
 printf 'Stop mac-chrome.sh on the Mac (Ctrl-C) or turn off its network, then press Enter. '
 read -r _
 sleep 2
-if out=$(browser-relay status --session mac-chrome 2>&1); then fail "$out" "An offline pin answered"; fi
+if out=$(BROWSER_RELAY_AGENT=job-harness-watch browser-relay status --session mac-chrome 2>&1); then fail "$out" "An offline pin answered"; fi
 case $out in *'"identity"'*) fail "$out" "An offline pin reached another browser" ;; esac
 [ -n "$out" ] || fail "The offline pin failed without saying why"
 p=$(pinned) || true

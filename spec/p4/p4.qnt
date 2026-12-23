@@ -7,7 +7,9 @@
  * the behaviour modelled here.
  *
  * What is modelled, one action per actor entry point:
- *   connect / disconnect     Event::Join / Event::Gone
+ *   connect / disconnect     Event::Join / Event::Gone; an agent joins granted
+ *   revoke                   the agent's grant or lease ends while it is connected
+ *   beat                     Event::Ended: a heartbeat finds that agent's grant ended
  *   agentRequest             Session::request from agent.sock
  *   viewerRequest            Session::request from viewer.sock
  *   approverRequest          Session::request from approval.sock
@@ -41,7 +43,7 @@ module p4 {
   // Pending: `dispatching`, recorded when the driver asked, before any input.
   type Receipt = NoReceipt | Admitted | Pending | Completed | Refused | Unknown
   type ErrKind =
-    | EApprovalOnly | EEpoch | ENeedsWaitingHandoff | EControllerOnly | EUnsupported
+    | EApprovalOnly | ENotGranted | EEpoch | ENeedsWaitingHandoff | EControllerOnly | EUnsupported
     | ENoControl | EWaitActive | EPausedOrOccupied | EBusy | EInvalidPurpose
     | EInspectBeforeWait | EInspectBeforeActing | EHumanHandback | EStaleTicket
     | ERefused | EUncertain | EControllerGone
@@ -74,6 +76,8 @@ module p4 {
     purpose: str,
     preview: bool,
     frame: bool,
+    // Connections whose grant or lease ended. A new grant needs a new connection.
+    revoked: Set[int],
     replies: List[Out],
     toDriver: List[DriverMsg],
     // Counters for fresh ids. The adapter numbers ids itself.
@@ -91,12 +95,16 @@ module p4 {
     review: bool,
     // An action recorded as dispatching without the freshness admission had.
     staleDispatch: bool,
+    // An action admitted or dispatched for an agent no longer granted.
+    ungrantedAct: bool,
   }
 
   type Act =
     | Init
     | Connect({ who: str })
     | Disconnect({ who: str })
+    | Revoke({ who: str })
+    | Beat({ who: str })
     | AgentRequest({ who: str, op: str, current: bool, fresh: bool, wait: bool, purpose: str })
     | ViewerRequest({ who: str, op: str, current: bool })
     | ApproverRequest({ who: str, op: str, current: bool })
@@ -190,6 +198,7 @@ module p4 {
     ...st,
     pending: Busy({ peer: c, epoch: st.epoch, op: op, human: human, ticket: st.lastTicket }),
     inflight: st.inflight + 1,
+    ungrantedAct: st.ungrantedAct or (not(human) and c.in(st.revoked)),
     toDriver: st.toDriver.append(Action({ op: op, human: human })),
   }
 
@@ -256,6 +265,7 @@ module p4 {
     if (role == "") st
     else if (approver and not(req.op.in(Set("status", "device_approval", "release"))))
       send(st, c, Rejected(EApprovalOnly))
+    else if (role == "agent" and c.in(st.revoked)) send(st, c, Rejected(ENotGranted))
     else if (req.epoch != st.epoch) send(st, c, Rejected(EEpoch))
     else if (approver and req.op == "device_approval" and st.control != Human(c))
       if (st.control != Paused or st.pending != Idle or st.parked == 0)
@@ -304,15 +314,17 @@ module p4 {
   }
 
   // The driver asks before an agent action's first input. Dispatching needs the
-  // freshness admission had: the agent in control under the action's epoch.
+  // freshness admission had: the agent granted, and in control under the
+  // action's epoch.
   pure def driverDispatch(st: Sess): Sess = match st.pending {
     | Idle => st
     | Busy(p) =>
-      val ok = p.epoch == st.epoch and st.control == Agent
+      val ok = p.epoch == st.epoch and st.control == Agent and not(p.peer.in(st.revoked))
       val st1 = if (ok) record(st, Pending) else st
       // Written apart from `ok`, so a weaker guard shows here.
       val stale = st1.lastState == Pending and not(p.epoch == st.epoch and st.control == Agent)
-      { ...st1, toDriver: st1.toDriver.append(Dispatch({ ok: ok })), staleDispatch: st1.staleDispatch or stale }
+      { ...st1, toDriver: st1.toDriver.append(Dispatch({ ok: ok })), staleDispatch: st1.staleDispatch or stale,
+        ungrantedAct: st1.ungrantedAct or (st1.lastState == Pending and p.peer.in(st.revoked)) }
   }
 
   pure def join(st: Sess, who: str): Sess =
@@ -337,6 +349,15 @@ module p4 {
     else if (st2.driver == c) rotate({ ...st2, driver: 0 })
     else if (wasViewer and st2.slots.v1 == 0) stream(st2)
     else st2
+
+  // The heartbeat found the grant ended. An action or read in flight finishes
+  // and is reported first; otherwise the connection closes. Rust also keeps a
+  // waiting handoff, and an observing agent, when only the lease ran out:
+  // `revoke` here ends the grant, so the model has no such case.
+  pure def ended(st: Sess, c: int): Sess = match st.pending {
+    | Busy(p) => if (p.peer == c) st else gone(st, c)
+    | Idle => gone(st, c)
+  }
 
   // A new Session on the same directory. Only the operation log and the marker
   // survive. An action cut off in dispatching (Pending) becomes Unknown at once,
@@ -376,7 +397,7 @@ module p4 {
     marker: false, diskTicket: 0, diskState: NoReceipt, purpose: "", preview: false,
     frame: false, replies: List(), toDriver: List(), conns: 0, epochs: 1, tickets: 0,
     inflight: 0, maxUsed: 0, replayed: false, blindAct: false, misattributed: false,
-    observedAt: 0, review: false, staleDispatch: false,
+    observedAt: 0, review: false, staleDispatch: false, revoked: Set(), ungrantedAct: false,
   }
 
   // Actions. Each sets `act`, which the adapter reads to replay the step.
@@ -393,6 +414,21 @@ module p4 {
     connOf(s.slots, who) != 0,
     s' = gone(begin(s), connOf(s.slots, who)),
     act' = Disconnect({ who: who }),
+  }
+
+  action doRevoke(who: str): bool = all {
+    who.in(AGENTS),
+    connOf(s.slots, who) != 0,
+    s' = { ...begin(s), revoked: s.revoked.union(Set(connOf(s.slots, who))) },
+    act' = Revoke({ who: who }),
+  }
+
+  action doBeat(who: str): bool = all {
+    who.in(AGENTS),
+    connOf(s.slots, who) != 0,
+    connOf(s.slots, who).in(s.revoked),
+    s' = ended(begin(s), connOf(s.slots, who)),
+    act' = Beat({ who: who }),
   }
 
   pure def epochFor(st: Sess, current: bool): int = if (current) st.epoch else -1
@@ -442,6 +478,8 @@ module p4 {
 
   action connect = { nondet who = SLOTS.oneOf() doConnect(who) }
   action disconnect = { nondet who = SLOTS.oneOf() doDisconnect(who) }
+  action revoke = { nondet who = AGENTS.oneOf() doRevoke(who) }
+  action beat = { nondet who = AGENTS.oneOf() doBeat(who) }
   action agentRequest = {
     nondet who = AGENTS.oneOf()
     nondet pick = 0.to(AGENT_OPS.length() - 1).oneOf()
@@ -469,6 +507,8 @@ module p4 {
   action step = any {
     connect,
     disconnect,
+    revoke,
+    beat,
     agentRequest,
     agentRequest,
     agentRequest,
@@ -517,6 +557,9 @@ module p4 {
   // Dispatching is recorded only for the agent in control under the action's
   // epoch (SEAM, P6).
   val dispatchFresh = not(s.staleDispatch)
+  // An agent whose grant or lease ended starts nothing and dispatches nothing
+  // (SEAM C5). What it dispatched before may finish.
+  val revokedNeverActs = not(s.ungrantedAct)
   // Memory and disk agree on the receipt.
   val receiptDurable = s.lastState == s.diskState and s.lastTicket == s.diskTicket
   // A receipt is written only from the outcome of an agent's own action, even when
@@ -526,6 +569,7 @@ module p4 {
   val SAFETY = and {
     oneInFlight, noReplay, inspectBeforeAct, observedThisEpoch, takeoverWaits,
     parkedNotUnderAgent, approverHoldsOnlyForWaiter, crashPauses, unfinishedInFlight, markerOnlyWhenNotAgent, dispatchFresh,
+    revokedNeverActs,
     receiptDurable, receiptAttributed,
   }
 
@@ -547,7 +591,7 @@ module p4 {
     replies: List(), toDriver: List(Action({ op: "click", human: false })),
     conns: 2, epochs: 1, tickets: 1,
     inflight: 1, maxUsed: 1, replayed: false, blindAct: false, misattributed: false,
-    observedAt: 1, review: false, staleDispatch: false,
+    observedAt: 1, review: false, staleDispatch: false, revoked: Set(), ungrantedAct: false,
   }
 
   // CUT: from ADMITTED the driver dispatched the click, then Relay restarted.
@@ -559,7 +603,7 @@ module p4 {
     replies: List(), toDriver: List(),
     conns: 2, epochs: 2, tickets: 1,
     inflight: 0, maxUsed: 1, replayed: false, blindAct: false, misattributed: false,
-    observedAt: 1, review: true, staleDispatch: false,
+    observedAt: 1, review: true, staleDispatch: false, revoked: Set(), ungrantedAct: false,
   }
 
   action initAdmitted = all { s' = ADMITTED, act' = Init }
@@ -568,6 +612,8 @@ module p4 {
   action windowStep = any {
     nondet who = Set("a1", "v1").oneOf()
     any { doConnect(who), doDisconnect(who) },
+    doRevoke("a1"),
+    doBeat("a1"),
     nondet op = Set("inspect", "click").oneOf()
     nondet current = Bool.oneOf()
     doAgent("a1", op, current, true, false, ""),
@@ -599,6 +645,52 @@ module p4 {
       .expect(s.toDriver == List(Dispatch({ ok: false })) and s.lastState == Admitted)
       .then(doReply("refused"))
       .expect(s.lastState == Refused)
+
+  // The very next action after a revoke is refused; a new grant takes a new
+  // connection.
+  run revokeRefusesNextActionTest =
+    init
+      .then(doConnect("a1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .then(doReply("ok"))
+      .then(doRevoke("a1"))
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .expect(s.replies == List({ to: 1, reply: Rejected(ENotGranted) }) and s.pending == Idle and s.toDriver == List())
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .expect(s.replies == List({ to: 1, reply: Rejected(ENotGranted) }))
+      .then(doAgent("a1", "handoff", true, false, false, ""))
+      .expect(s.replies == List({ to: 1, reply: Rejected(ENotGranted) }) and s.control == Agent)
+      .then(doDisconnect("a1")).then(doConnect("a1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .expect(s.pending != Idle)
+
+  // Revoked after admission, before the driver asks: nothing is dispatched.
+  run revokeBeforeDispatchTest =
+    admittedWindowTest.then(doRevoke("a1")).then(doDispatch)
+      .expect(s.toDriver == List(Dispatch({ ok: false })) and s.lastState == Admitted)
+      .then(doReply("refused"))
+      .expect(s.lastState == Refused and s.replies == List({ to: 1, reply: Rejected(ERefused) }))
+
+  // Revoked after dispatching: the action finishes and is reported, though
+  // heartbeats come meanwhile; the next one closes the connection.
+  run revokeAfterDispatchTest =
+    admittedWindowTest.then(doDispatch).then(doRevoke("a1")).then(doBeat("a1")).then(doReply("ok"))
+      .expect(s.lastState == Completed and s.replies == List({ to: 1, reply: Answered }))
+      .then(doAgent("a1", "click", true, true, false, ""))
+      .expect(s.replies == List({ to: 1, reply: Rejected(ENotGranted) }))
+      .then(doBeat("a1"))
+      .expect(s.slots.a1 == 0 and s.driver == 0)
+
+  // Revoked while its handoff waits: the connection closes, and the person
+  // keeps the page.
+  run revokeWhileWaitingTest =
+    init
+      .then(doConnect("a1"))
+      .then(doAgent("a1", "inspect", true, false, false, ""))
+      .then(doReply("ok"))
+      .then(doAgent("a1", "handoff", true, false, true, "question"))
+      .then(doRevoke("a1")).then(doBeat("a1"))
+      .expect(s.slots.a1 == 0 and s.parked == 0 and s.control == Paused)
 
   // After dispatching, a refusal is uncertain, in the receipt and the reply.
   run refusedAfterDispatchTest =

@@ -25,6 +25,7 @@ endpoint, disconnects and crashes. It is P4 in latch's `docs/SEAM.md`.
 | `takeoverWaits` | Takeover changes ownership at once; an agent action admitted before it finishes under a stale epoch and cannot report success. |
 | `parkedNotUnderAgent` | A waiting agent is parked only while a person holds the browser. |
 | `approverHoldsOnlyForWaiter` | The approval endpoint holds control only for a waiting agent. |
+| `revokedNeverActs` | An agent whose grant or lease ended starts nothing and dispatches nothing; what it dispatched before may finish. |
 | `crashPauses` | After a restart cut off a dispatched action, the agent stays out until a person hands back. A restart turns a dispatched action `Unknown` and sets the paused marker before writing it, and an admitted one never dispatched `Refused`. |
 | `unfinishedInFlight` | A receipt is `Admitted` or `Pending` only while its action is with the driver. `Admitted` becomes `Pending` only when the driver asks to dispatch under the action's epoch with the agent in control. |
 | `markerOnlyWhenNotAgent` | The paused marker is never left behind under agent control. |
@@ -49,10 +50,10 @@ and does not check it.
 
 | Check | Where | Bound |
 |---|---|---|
-| Scenarios | `quint test` | 15 named runs, including each bounded window's start, a tab change before dispatch, a refusal after dispatch, a success never dispatched, a crash and a takeover before dispatch, including two successful mutations with a spent ticket resubmitted before and after a restart, and queued inputs draining |
+| Scenarios | `quint test` | 19 named runs, including a revoke before the next action, before dispatch, after it and during a waiting handoff, with the heartbeat that closes the connection, each bounded window's start, a tab change before dispatch, a refusal after dispatch, a success never dispatched, a crash and a takeover before dispatch, including two successful mutations with a spent ticket resubmitted before and after a restart, and queued inputs draining |
 | Safety by simulation | `quint run --invariant SAFETY` | 10000 random traces of 30 steps, new seed each run |
 | Bounded windows | `quint verify` (Apalache) | Every trace of 2 steps from `initAdmitted` and 3 from `initCut`, two windows next to the dispatch races (below) |
-| Mutants | `node spec/p4/mutants.mjs` | 6 guards removed one at a time; each must be caught |
+| Mutants | `node spec/p4/mutants.mjs` | 9 guards removed one at a time; each must be caught |
 | Trace replay against Rust | `cargo test --features p4` (Quint Connect) | 100 random traces of 20 steps, every scenario, every saved trace |
 | Actor properties | `cargo test --features p4` (proptest) | 1000 random scripts of up to 60 lines, plus caps, tickets, purposes and backpressure |
 | Fuzzing | `sh scripts/formal-tools.sh fuzz-run 60` | 60 seconds from [fuzz/seeds](../../fuzz/seeds) |
@@ -83,12 +84,12 @@ exhaustive checks next to the races of the dispatch handshake and the operation
 log. `quint verify` checks `SAFETY` on every trace of a few steps from two
 window states, under `windowStep`: the actions that matter there (a1 or v1
 connecting or leaving, the agent inspecting or clicking with a current or stale
-epoch, the viewer taking or releasing control, any driver reply, a dispatch
+epoch, a1's grant revoked, a heartbeat after it, the viewer taking or releasing control, any driver reply, a dispatch
 request, a tab change and a restart).
 
 | Window | Starts at | Reached by | What it covers |
 |---|---|---|---|
-| `initAdmitted` | An agent click admitted and with the driver, not yet dispatched, while a person watches | `admittedWindowTest` | Takeover, tab change, disconnect or restart racing the driver's dispatch request; every reply before and after it |
+| `initAdmitted` | An agent click admitted and with the driver, not yet dispatched, while a person watches | `admittedWindowTest` | Takeover, tab change, revoke, disconnect or restart racing the driver's dispatch request; every reply before and after it |
 | `initCut` | Relay restarted after the click was dispatched: receipt `Unknown`, paused | `cutWindowTest` | The agent coming back before a person reviews; a person handing back |
 
 CI checks 2 steps from `initAdmitted` (about 4 minutes) and 3 from `initCut`
@@ -105,10 +106,10 @@ reaches its state exactly. From `init`, Apalache cannot finish even one step
 
 `mutants.mjs` removes one guard at a time and requires a catch by a scenario,
 by random runs, or by a window counterexample to `SAFETY`. A mutant that does not
-typecheck, or any other tool failure, fails the script. All 6 are caught by a
-scenario. Dispatch without the epoch check must also be caught by the `initAdmitted`
-window on its own, in 2 steps (a tab change, then the driver's dispatch
-request), so CI shows the window and `dispatchFresh` bite. Two
+typecheck, or any other tool failure, fails the script. All 8 are caught by a
+scenario. Dispatch without the epoch check, and dispatch after a revoke, must also be
+caught by the `initAdmitted` window on its own, in 2 steps (a tab change or a revoke, then
+the driver's dispatch request), so CI shows the window and `dispatchFresh` bite. Two
 guards are not in it: the control check at dispatch alone (takeover always moves
 the epoch, so removing it changes no reachable state), and #46's fix (since the
 operation log, a restart finishes a pending receipt at once, so a person's input
@@ -120,7 +121,8 @@ Liveness ("the agent eventually regains control") is not checked; see Properties
 ## How replay maps the model to Rust
 
 Each model action is one call in [src/p4.rs](../../src/p4.rs): `connect` and
-`disconnect` are `Event::Join` and `Event::Gone`; the three request actions are
+`disconnect` are `Event::Join` and `Event::Gone`, an agent joining under a grant made for
+it; `revoke` revokes that grant in the account's `grants.json`; `beat` is what that connection's heartbeat sends; the three request actions are
 `Session::request` from that socket; `driverReply`, `driverChanged` and `driverFrame`
 are `Session::driver_event`; `restart` drops the session and calls `Session::new` on
 the same directory. After every step the adapter drains the driver pipe and each

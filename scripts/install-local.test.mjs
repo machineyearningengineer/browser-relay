@@ -5,15 +5,16 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 const lstat = path => { try { return lstatSync(path) } catch { return undefined } }
-import { MARK, checkRelease, publish, refuseDowngrade, refuseForeign, sameFiles } from './install-local.mjs'
+import { MARK, checkRelease, publish, readyToEnforce, refuseDowngrade, refuseForeign, sameFiles } from './install-local.mjs'
 
 // A stub build writes the files the real package step produces; no npm or cargo runs.
-const stub = (dest, version = '0.1.0') => {
+const stub = (dest, version = '0.1.0', cli = '', enforcesGrants = false) => {
   mkdirSync(join(dest, 'dist'), { recursive: true })
-  writeFileSync(join(dest, 'dist', 'cli.js'), '#!/usr/bin/env node\n')
-  writeFileSync(join(dest, 'package.json'), JSON.stringify({ name: 'browser-relay', version }))
+  writeFileSync(join(dest, 'dist', 'cli.js'), '#!/usr/bin/env node\n' + cli)
+  writeFileSync(join(dest, 'package.json'), JSON.stringify({ name: 'browser-relay', version, ...(enforcesGrants && { browserRelay: { enforcesGrants } }) }))
   writeFileSync(join(dest, MARK), '')
 }
+const enforcing = (cli = '') => dest => stub(dest, '0.1.0', cli, true)
 
 function sandbox() {
   const temp = mkdtempSync(join(tmpdir(), 'relay-install-'))
@@ -574,5 +575,65 @@ test('stale processes are found under paths with spaces, and a malformed row is 
       'garbage',
     ]
     assert.deepEqual(install(env, 'b', { listProcesses: () => running }).stale, [202, 203, 204])
+  } finally { env.cleanup() }
+})
+
+test('the first switch to a version that enforces grants waits until every agent has one', () => {
+  const env = sandbox()
+  const asked = []
+  const notReady = dir => { asked.push(dir); throw new Error('job-harness connected to work without a grant.') }
+  try {
+    // With no version in use, the account may still have sessions, from an
+    // install moved away: the new version is asked too.
+    assert.throws(() => install(env, 'a', { build: enforcing(), ready: notReady }), /job-harness connected/)
+    assert.ok(!existsSync(join(env.home, 'current')))
+    assert.equal(asked.length, 1)
+    asked.length = 0
+    install(env, 'a', { build: enforcing(), ready: () => {} })
+    install(env, 'b', { ready: notReady })
+    assert.deepEqual(asked, [])
+    assert.throws(() => install(env, 'c', { build: enforcing(), ready: notReady }), /job-harness connected/)
+    assert.equal(asked.length, 1)
+    // Nothing changed: current still runs b, and no staging is left.
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'b'))
+    assert.deepEqual(versions(env), ['a', 'b'])
+    assert.deepEqual(readdirSync(join(env.temp, 'share')), ['browser-relay'])
+  } finally { env.cleanup() }
+})
+
+test('a ready account, an enforcing version in use or BROWSER_RELAY_ENFORCE_NOW switches', () => {
+  const env = sandbox()
+  const asked = []
+  try {
+    install(env, 'a')
+    install(env, 'b', { build: enforcing(), ready: dir => asked.push(dir) })
+    assert.equal(asked.length, 1)
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'b'))
+    // From one that enforces, nothing is asked.
+    install(env, 'c', { build: enforcing(), ready: () => { throw new Error('asked') } })
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'c'))
+    install(env, 'd')
+    process.env.BROWSER_RELAY_ENFORCE_NOW = '1'
+    try {
+      install(env, 'e', { build: enforcing(), ready: () => { throw new Error('asked') } })
+    } finally { delete process.env.BROWSER_RELAY_ENFORCE_NOW }
+    assert.equal(link(env, 'current'), join(env.home, 'versions', 'e'))
+  } finally { env.cleanup() }
+})
+
+test('the new version itself says whether the account is ready, and what to run if not', () => {
+  const env = sandbox()
+  try {
+    const say = (code, line) => `if (process.argv.slice(2).join(' ') === 'grants --ready') { console.log(${JSON.stringify(line)}); process.exit(${code}) }\n`
+    const ready = join(env.temp, 'ready')
+    enforcing(say(0, 'Every agent seen lately has a grant that covers it.'))(ready)
+    readyToEnforce(ready)
+    const not = join(env.temp, 'not')
+    enforcing(say(3, 'Grant it: browser-relay grant --agent job-harness'))(not)
+    assert.throws(() => readyToEnforce(not), e => /grant --agent job-harness/.test(e.message) && /Kept the Browser Relay in use/.test(e.message) && /BROWSER_RELAY_ENFORCE_NOW=1/.test(e.message))
+    // One that cannot answer keeps the version in use too.
+    const broken = join(env.temp, 'broken')
+    enforcing('process.exit(1)\n')(broken)
+    assert.throws(() => readyToEnforce(broken), /grants --ready did not run/)
   } finally { env.cleanup() }
 })

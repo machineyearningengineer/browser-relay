@@ -4,9 +4,10 @@ import { once } from 'node:events'
 import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { serve } from './relay.js'
 import { client, socket } from './client.js'
+import { grantTestAgent } from './testing.js'
 
 // Ten cells that each open an editor, one that focuses a search box, and one whose
 // editor holds more than it shows.
@@ -59,6 +60,7 @@ test(
     ).listen(0, '127.0.0.1')
     t.after(() => server.close())
     await once(server, 'listening')
+    grantTestAgent(dirname(dir))
     const stop = await serve(dir)
     const c = await client(join(dir, 'agent.sock'))
     const h = socket(join(dir, 'viewer.sock'))

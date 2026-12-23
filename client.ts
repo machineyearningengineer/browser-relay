@@ -73,8 +73,12 @@ export async function client(
     const call = calls.get(msg.id)
     if (!call) return
     calls.delete(msg.id)
-    if (msg.error) call.reject(Error(msg.error))
-    else call.resolve(msg.result)
+    if (msg.error) {
+      call.reject(Error(msg.error))
+      // Its lease or grant ended: the next call connects again, unless a
+      // handoff still waits here for a person.
+      if (/^Not granted now/.test(msg.error) && !calls.size) ws.close()
+    } else call.resolve(msg.result)
   }
   ws.on('message', receive)
   for (const raw of read.stop()) receive(raw)
@@ -263,6 +267,9 @@ export async function mcp(path: string, query = '') {
           ensureConnection().catch(() => {}),
           setTimeout(1000, undefined, { ref: false }),
         ])
+      // A lease that ran out closed the connection: events go on over a new one.
+      else if (/^events\//.test(req.method))
+        await ensureConnection().catch(() => {})
       if (events.handle(req) !== false) continue
       const { id, method, params } = req
       if (method === 'tools/list' || method === 'initialize') {

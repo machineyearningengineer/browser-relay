@@ -42,7 +42,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -254,6 +254,22 @@ fn lock_shared(dir: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+/// `lock_shared`, waiting at most two seconds: the actor asks, and refuses
+/// rather than stall behind a writer that hangs.
+pub fn hold(dir: &Path) -> Option<fs::File> {
+    let file = open_lock(dir).ok()?;
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Some(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(2))
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 fn open_lock(dir: &Path) -> Result<fs::File> {
     Ok(fs::OpenOptions::new()
         .create(true)
@@ -404,7 +420,7 @@ pub fn grant_command(agent: &str, scopes: &[Scope], identities: Option<&[String]
 pub fn ungranted(grants: &Grants, seen: Option<&Seen>, now: u64) -> V {
     let recent = |t: u64| now.saturating_sub(t) < RECENT_MS;
     let Some(seen) = seen else {
-        return json!({"agents": [], "unnamed": [], "since_ms": null, "acted_since_ms": null, "complete": true});
+        return json!({"agents": [], "unnamed": [], "ineligible_used": [], "seen": {}, "since_ms": null, "acted_since_ms": null, "complete": true});
     };
     let entry =
         |agent: &str, mut sessions: Vec<(&String, u64)>, state: &str, grant: Option<&Grant>| {
@@ -454,15 +470,35 @@ pub fn ungranted(grants: &Grants, seen: Option<&Seen>, now: u64) -> V {
             agents.push(entry(agent, observe_only, "observe_only", grant));
         }
     }
+    // Everyone seen lately by session, granted or not: a route from another
+    // machine must name each that comes through it.
+    let mut by_session: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+    for (agent, sessions) in &seen.agents {
+        for (session, _) in sessions.iter().filter(|(_, t)| recent(**t)) {
+            by_session.entry(session).or_default().push(agent);
+        }
+    }
     let unnamed: Vec<V> = seen
         .unnamed
         .iter()
         .filter(|(_, t)| recent(**t))
         .map(|(s, t)| json!({"session": s, "last_seen_ms": t}))
         .collect();
+    // Sessions used lately whose names no lease can carry: once grants are
+    // enforced, no agent gets in there, whatever its grant.
+    let ineligible_used: std::collections::BTreeSet<&String> = seen
+        .agents
+        .values()
+        .flatten()
+        .chain(&seen.unnamed)
+        .filter(|(s, t)| recent(**t) && !valid_identity(s))
+        .map(|(s, _)| s)
+        .collect();
     json!({
         "agents": agents,
         "unnamed": unnamed,
+        "ineligible_used": ineligible_used,
+        "seen": by_session,
         "since_ms": seen.since_ms,
         // Which agents act is known only since `acted_since_ms`.
         "acted_since_ms": seen.acted_since_ms,
@@ -1241,7 +1277,7 @@ mod tests {
         );
         assert_eq!(
             gaps,
-            json!({"agents": [], "unnamed": [], "since_ms": now, "acted_since_ms": now, "complete": true})
+            json!({"agents": [], "unnamed": [], "ineligible_used": [], "seen": {}, "since_ms": now, "acted_since_ms": now, "complete": true})
         );
         // Expiring grants are flagged in the listing.
         let listed = handle(account, &json!({"op":"list"}), later - DAY_MS).unwrap();
@@ -1261,6 +1297,22 @@ mod tests {
         assert_eq!(ineligible(account), ["Batch_1"]);
         let listed = handle(account, &json!({"op":"list"}), 1).unwrap();
         assert_eq!(listed["ineligible"], json!(["Batch_1"]));
+        assert_eq!(listed["ungranted"]["ineligible_used"], json!([]));
+        // Used lately, by an agent with a grant for everything or by one
+        // that named none, it is one enforcing grants would cut off.
+        handle(account, &json!({"op":"grant","agent":"all"}), 1).unwrap();
+        saw(account, "Batch_1", Some("all"), false, 2).unwrap();
+        saw(account, "Other_2", None, false, 2).unwrap();
+        let listed = handle(account, &json!({"op":"list"}), 3).unwrap();
+        assert_eq!(listed["ungranted"]["agents"], json!([]));
+        // Granted agents too, for the routes that must name them.
+        assert_eq!(listed["ungranted"]["seen"], json!({"Batch_1": ["all"]}));
+        assert_eq!(
+            listed["ungranted"]["ineligible_used"],
+            json!(["Batch_1", "Other_2"])
+        );
+        let later = handle(account, &json!({"op":"list"}), 2 + RECENT_MS).unwrap();
+        assert_eq!(later["ungranted"]["ineligible_used"], json!([]));
         assert!(account.join("Batch_1").is_dir());
     }
 

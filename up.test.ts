@@ -16,7 +16,7 @@ import {
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { agents, doctor, down, service, up, type Host } from './up.js'
+import { admit, agents, doctor, down, service, up, type Host } from './up.js'
 
 // A temporary home and recorded commands: no real service, agent or setting is touched.
 function fake(
@@ -115,7 +115,7 @@ test('up installs and starts the unit once, then leaves a running service alone'
     assert.ok(existsSync(unit.path))
     assert.ok(calls.includes('systemctl --user daemon-reload'))
     assert.ok(calls.includes('systemctl --user enable --now browser-relay-default.service'))
-    assert.ok(calls.includes('claude mcp add --scope user browser -- /home/u/.local/bin/browser-relay mcp'))
+    assert.ok(calls.includes('claude mcp add --scope user browser --env BROWSER_RELAY_AGENT=claude-code -- /home/u/.local/bin/browser-relay mcp'))
     active = true
     calls.length = 0
     up(host, 'default')
@@ -303,16 +303,18 @@ test('agents are added once and existing entries are kept', () => {
     mkdirSync(join(host.home, '.cursor'))
     const path = join(host.home, '.cursor', 'mcp.json')
     writeFileSync(path, JSON.stringify({ mcpServers: { other: { command: 'x' } } }))
-    agents(host, 'jobs')
+    assert.deepEqual(agents(host, 'jobs'), ['cursor'])
     assert.ok(calls.includes('codex mcp get browser-jobs'))
     assert.ok(!calls.some((c) => c.startsWith('codex mcp add')))
     const config = JSON.parse(readFileSync(path, 'utf8'))
     assert.deepEqual(config.mcpServers['browser-jobs'], {
       command: '/home/u/.local/bin/browser-relay',
       args: ['mcp', '--session=jobs'],
+      env: { BROWSER_RELAY_AGENT: 'cursor' },
     })
+    assert.match(lines.find((l) => l.startsWith('Codex: kept'))!, /names no agent, so set BROWSER_RELAY_AGENT/)
     assert.deepEqual(config.mcpServers.other, { command: 'x' })
-    agents(host, 'jobs')
+    assert.deepEqual(agents(host, 'jobs'), [])
     assert.ok(lines.includes('Cursor: browser-jobs server unchanged'))
 
     writeFileSync(path, '{broken')
@@ -327,7 +329,7 @@ test('with no agent found, up prints the server entry to add', () => {
   const { host, lines, cleanup } = fake('linux', () => 0, [])
   try {
     agents(host, 'default')
-    assert.match(lines.at(-1)!, /"browser":\{"command":"\/home\/u\/.local\/bin\/browser-relay","args":\["mcp"\]\}/)
+    assert.match(lines.at(-1)!, /"browser":\{"command":"\/home\/u\/.local\/bin\/browser-relay","args":\["mcp"\],"env":\{"BROWSER_RELAY_AGENT":"my-agent"\}\}.*grant --agent my-agent$/)
   } finally {
     cleanup()
   }
@@ -440,6 +442,58 @@ test('up refuses a session reserved by duplex from another host', () => {
     assert.deepEqual(calls, [])
   } finally {
     cleanup()
+  }
+})
+
+test('up lets in the agents it set up only when a person at a terminal says yes', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'relay-admit-'))
+  try {
+    const { grantStore } = await import('./grants.js')
+    const store = grantStore(base)
+    const held = () => store.list().grants.filter((g) => g.state === 'live').map((g) => g.agent)
+    const run = async (added: string[], answer?: string, session = 'default') => {
+      const lines: string[] = []
+      let asked = 0
+      await admit((l) => lines.push(l), session, added, store,
+        answer === undefined ? undefined : async () => (asked++, answer))
+      return { text: lines.join('\n'), asked }
+    }
+    const both = ['claude-code', 'cursor']
+    // No terminal: never a grant, only the commands.
+    let r = await run(both)
+    assert.match(r.text, /browser-relay grant --agent claude-code\n.*browser-relay grant --agent cursor$/)
+    assert.deepEqual(held(), [])
+    // No is the default; only y or yes allows.
+    for (const answer of ['', 'n', 'no', 'yep', 'claude-code']) {
+      r = await run(both, answer)
+      assert.equal(r.asked, 1)
+      assert.match(r.text, /claude-code, cursor .*for 90 days/)
+      assert.match(r.text, /To allow it, run: browser-relay grant --agent cursor$/)
+      assert.deepEqual(held(), [])
+    }
+    // An observe-only grant on one session is the person's choice: never widened.
+    store.grant('codex', ['observe'], { days: 1, identity: 'work' })
+    // Yes gives each the grant the command would.
+    r = await run([...both, 'codex'], ' Yes ')
+    assert.equal(r.asked, 1)
+    assert.match(r.text, /Allowed claude-code until .*\nAllowed cursor until /)
+    assert.match(r.text, /codex's grant does not cover default/)
+    const all = store.list().grants
+    for (const agent of both) {
+      const g = all.find((g) => g.agent === agent)!
+      assert.deepEqual([[...g.scopes].sort(), g.identities, g.state], [['act', 'observe'], null, 'live'])
+      assert.equal(Math.round((g.expires_at_ms - Date.now()) / 864e5), 90)
+    }
+    // The command's own default lasts as long.
+    const same = store.grant('plain', ['act', 'observe'])
+    assert.equal(Math.round((same.expires_at_ms - Date.now()) / 864e5), 90)
+    const codex = all.find((g) => g.agent === 'codex')!
+    assert.deepEqual([codex.scopes, codex.identities], [['observe'], ['work']])
+    // Covered already, or nothing set up: no question.
+    for (const [agents, session] of [[both, 'default'], [['codex'], 'work'], [[], 'default']] as const)
+      assert.deepEqual(await run([...agents], 'y', session), { text: '', asked: 0 })
+  } finally {
+    rmSync(base, { recursive: true, force: true })
   }
 })
 
@@ -674,7 +728,7 @@ test('a conflict or a failed serve leaves no view.json, and no QR origin', () =>
   const taken = tailscaleHost({ '/': { Proxy: 'http://127.0.0.1:3000' } })
   try {
     const file = stale(taken.host)
-    assert.equal(up(taken.host, 'default'), undefined)
+    assert.equal(up(taken.host, 'default').origin, undefined)
     assert.ok(!existsSync(file), 'an old origin does not outlive its route')
   } finally {
     taken.cleanup()
@@ -686,7 +740,7 @@ test('a conflict or a failed serve leaves no view.json, and no QR origin', () =>
   }))
   try {
     const file = stale(hung.host)
-    assert.equal(up(hung.host, 'default'), undefined)
+    assert.equal(up(hung.host, 'default').origin, undefined)
     assert.ok(!existsSync(file))
     assert.ok(
       hung.timeouts.every((t) => typeof t === 'number' && t > 0),
@@ -779,9 +833,9 @@ test('a custom origin is remembered by a later up and kept by down', () => {
   try {
     const file = join(host.home, '.browser-relay', 'default', 'view.json')
     const env = { ...host.env, BROWSER_RELAY_PAIR_ORIGIN: 'https://relay.test' }
-    assert.equal(up({ ...host, env }, 'default'), 'https://relay.test')
+    assert.equal(up({ ...host, env }, 'default').origin, 'https://relay.test')
     const view = readFileSync(file, 'utf8')
-    assert.equal(up(host, 'default'), 'https://relay.test')
+    assert.equal(up(host, 'default').origin, 'https://relay.test')
     assert.equal(readFileSync(file, 'utf8'), view)
     down(host, 'default')
     assert.equal(readFileSync(file, 'utf8'), view)

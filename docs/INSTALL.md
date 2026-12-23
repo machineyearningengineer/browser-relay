@@ -19,6 +19,8 @@ The command installs dependencies, builds the runtime and Rust helpers, and pack
 
 After an update it lists running `browser-relay` processes started before it, which still run the older code. It does not stop them. A `serve` run by systemd or launchd switches to the new version by itself once idle: agent control, no action in flight and nobody connected but watchers. It exits with status 75 and its service manager starts it again, so it must restart on failure. A browser paused for a person keeps running. Restart other sessions yourself; a restart loses open tabs. Set `BROWSER_RELAY_HOME` or `BIN_DIR` to install elsewhere.
 
+Before the first switch to a version that checks each agent's grant, the installer runs that version's `browser-relay grants --ready`. It keeps the version in use, and prints the commands to run, unless every agent seen in the last 30 days has a grant covering the sessions it used and what it did there, every client named its agent (`BROWSER_RELAY_AGENT`), no session used lately has a name grants cannot cover, every running `duplex` and agent `share` names each agent (`--agent`) that used its session lately, and the record of who connects covers at least seven days. It prints the date that happens. It asks the same when no version is in use, since sessions may remain from an install you moved away. A client that named no agent counts for 30 days after its last connection; the message gives the date. It cannot tell whether Browser Relay on another machine is new enough to prove a grant, so update that machine first. An account with no sessions and no record is new, so it enforces grants from the start. Run what it prints, then install again. To switch anyway, set `BROWSER_RELAY_ENFORCE_NOW=1`; agents without a grant then get an error naming the command that lets them in. A machine that reaches this browser host over `--ssh` or a route needs this version too: an older client there is told to update.
+
 Update Job Harness before Relay. Relay renamed its MCP tools, so `browser_handoff` is now `hand_off` and `browser_status` is `get_status`. The CAPTCHA guard in `jh browser mcp` knows the new names only from the first Job Harness release after 0.8.0; an older one lets a verification handoff under the new name through and pauses the browser. Relay still accepts the old names on `tools/call` without listing them, so an older Job Harness keeps working until it is updated.
 
 The installer deletes nothing. It refuses a `BROWSER_RELAY_HOME` that holds anything but `versions`, `current` and `previous`, such as a checkout, unless `current` already points to an installed version; then other files stay as they are. It also refuses a `browser-relay` link in `BIN_DIR` that another install made. After switching it runs `browser-relay --version`, and puts the earlier version back if that fails. An install from before `versions/` (`~/.local/share/browser-relay` holding `dist/` directly) is refused: move it away or remove it, remove `~/.local/bin/browser-relay` if it points into it, then install again. Sessions in `~/.browser-relay` are not affected.
@@ -51,7 +53,7 @@ Homebrew owns that copy. The install script refuses to replace a `browser-relay`
 
 `browser-relay up` runs the `default` session as a user service and adds it to your agents. On macOS it is a launchd agent; on Linux, a systemd user unit. The service runs the `browser-relay` link on your PATH, so it follows updates. It restarts if it stops with an error, which includes the idle switch to a newer install described under [From a checkout](#from-a-checkout). Run `up` again at any time. It changes nothing that is already set up, and it does not restart a running service. Add `--session NAME` for another Identity. Names use letters, digits, `-` and `_`, and never `__`.
 
-`up` adds an MCP server called `browser` (or `browser-NAME`) to Claude Code and Codex when their commands are on PATH, and to Cursor when `~/.cursor` exists. It never replaces an entry that already exists. If it finds no agent, it prints the entry to add yourself.
+`up` adds an MCP server called `browser` (or `browser-NAME`) to Claude Code and Codex when their commands are on PATH, and to Cursor when `~/.cursor` exists. Each entry names its agent (`claude-code`, `codex` or `cursor`) in `BROWSER_RELAY_AGENT`. Before an agent can connect, you must allow it. In a terminal, `up` says what that permits and asks once for the agents it just set up; the answer is no unless you type `y`. Otherwise it allows nothing and prints the commands to run, such as `browser-relay grant --agent claude-code`. It never replaces an entry that already exists. If it finds no agent, it prints the entry to add yourself.
 
 `browser-relay down` stops the service and removes it. Session data in `~/.browser-relay/NAME` and agent settings stay.
 
@@ -72,12 +74,12 @@ For a coding agent, give it the [agent setup guide](AGENT-SETUP.md). For an appl
 ### MCP
 
 ```json
-{"mcpServers":{"browser":{"command":"browser-relay","args":["mcp","--session","demo"]}}}
+{"mcpServers":{"browser":{"command":"browser-relay","args":["mcp","--session","demo"],"env":{"BROWSER_RELAY_AGENT":"my-agent"}}}}
 ```
 
 ### Agent SDK
 
-Run from the checkout with Node in module mode. The SDK never retries an action.
+Run from the checkout with Node in module mode, with `BROWSER_RELAY_AGENT` set to a name granted with `browser-relay grant --agent NAME`. The SDK never retries an action.
 
 ```js
 import { connect } from './dist/sdk.js'

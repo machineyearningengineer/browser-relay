@@ -9,6 +9,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -33,6 +37,10 @@ mod policy;
 // Built-in grants and the lease channel (SEAM C0, C1). Not part of the fuzzed actor.
 #[cfg(not(fuzzing))]
 mod grants;
+// SEAM's agent handshake on agent.sock. The fuzz build drives the actor
+// alone, so there every agent connection is bound as before grants.
+#[cfg(not(fuzzing))]
+mod handshake;
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
 mod oplog;
@@ -51,14 +59,22 @@ struct Peer {
     sent: u64,
     waiting: bool,
     watch: bool,
+    // The lease and grant an agent proved; none outside an account directory.
+    bound: Option<Bound>,
 }
 enum Event {
     Join(Id, Peer),
     Request(Id, V),
+    /// Its lease or grant no longer holds, as its heartbeat found.
+    Ended(Id),
     Gone(Id),
 }
-/// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`. A
-/// label until the handshake enforces grants: it is only recorded.
+/// The grants lock, held shared while a revoke must wait; none without grants.
+type Hold = Option<fs::File>;
+/// What an agent hears when its grant or lease ended on an open connection.
+const NOT_GRANTED: &str = "Not granted now: this agent's grant or lease ended. Connect again; if that is refused, run browser-relay grants on the browser host.";
+/// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`: a
+/// label, only recorded. The lease names the agent (src/handshake.rs).
 const AGENT_HEADER: &str = "x-browser-relay-agent";
 async fn connection(
     stream: UnixStream,
@@ -66,17 +82,28 @@ async fn connection(
     role: Role,
     events: Sender<Event>,
     dir: PathBuf,
+    epochs: Arc<AtomicU64>,
 ) -> Result<()> {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(131072))
         .max_frame_size(Some(131072));
     let mut agent = None;
-    let named = |request: &Request, response: Response| {
+    // Grants live in the account directory: a session outside one, such as
+    // a test's or an embedder's, has none to check and no handshake.
+    let enforced =
+        role == Role::Agent && dir.parent().is_some_and(|a| a.ends_with(".browser-relay"));
+    let named = |request: &Request, mut response: Response| {
         agent = request
             .headers()
             .get(AGENT_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(String::from);
+        // A client that knows the handshake waits for hello.
+        if enforced {
+            response
+                .headers_mut()
+                .insert(SEAM_HEADER, SEAM_GENERATION.parse().expect("header"));
+        }
         Ok(response)
     };
     let mut socket = timeout(
@@ -84,17 +111,30 @@ async fn connection(
         accept_hdr_async_with_config(stream, named, Some(cfg)),
     )
     .await??;
-    // Recorded at connect and hourly while connected, so a watcher that
-    // stays connected for weeks still counts as seen.
+    // Recorded at connect, before the handshake, so `grants` lists an agent
+    // it turns away; then hourly while connected, so a watcher that stays
+    // connected for weeks still counts as seen. Written before the
+    // connection joins: an upgrade that follows never misses it.
     let mut recorded = std::time::Instant::now();
-    // Whether this connection sent anything but `status` (which also
-    // subscribes to events): such an agent needs `act`, not only `observe`.
-    let mut acted = false;
-    // Written before the connection joins: an upgrade that follows never
-    // misses it.
     if role == Role::Agent {
         record_agent(dir.clone(), agent.clone(), false).await;
     }
+    // An agent proves a lease before anything else (src/handshake.rs); the
+    // lease, not the header, names it from here on.
+    let bound = if enforced {
+        match handshake(&mut socket, &dir, id, epochs.load(Ordering::SeqCst)).await? {
+            Some(bound) => {
+                agent = Some(bound.agent.clone());
+                Some(bound)
+            }
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+    // Whether this connection sent anything but `status` (which also
+    // subscribes to events): such an agent needs `act`, not only `observe`.
+    let mut acted = false;
     let (tx, mut rx) = mpsc::channel(32);
     events
         .send(Event::Join(
@@ -105,15 +145,25 @@ async fn connection(
                 sent: 0,
                 waiting: false,
                 watch: false,
+                bound: bound.clone(),
             },
         ))
         .await?;
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(6));
+    // The handshake has just checked the lease, so the first beat is one
+    // period away.
+    let period = Duration::from_secs(6);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     let mut alive = true;
     loop {
         tokio::select! {
             _=heartbeat.tick()=>{
                 if !alive {break}
+                // A revoked, replaced or expired grant, or an expired lease,
+                // ends the connection (SEAM C5) once the actor, which knows
+                // what it still waits for, agrees; then `rx` closes.
+                if let Some(b) = &bound && !holds(b, &dir).await {
+                    events.send(Event::Ended(id)).await?;
+                }
                 if role == Role::Agent && recorded.elapsed() >= Duration::from_secs(3600) {
                     recorded = std::time::Instant::now();
                     record_agent(dir.clone(), agent.clone(), acted).await;
@@ -126,9 +176,18 @@ async fn connection(
                     let request: V = serde_json::from_str(&s)?;
                     // Recorded before the operation reaches the browser, so it
                     // can never run unrecorded; a failed write is tried again
-                    // with the next such frame.
+                    // with the next such frame. An observing agent that asks
+                    // to act is recorded too, so `grants` says it needs act.
                     if role == Role::Agent && !acted && request["op"] != "status" {
                         acted = record_agent(dir.clone(), agent.clone(), true).await;
+                    }
+                    // An observing agent has status and its events only.
+                    if let Some(b) = bound.as_ref().filter(|b| !b.act) && request["op"] != "status" {
+                        let refused = json!({"id": request["id"], "error": format!(
+                            "{} may only observe here: its grant has no act. On the browser host, run browser-relay grants",
+                            b.agent)});
+                        timeout(Duration::from_secs(5), socket.send(text(refused))).await??;
+                        continue
                     }
                     events.send(Event::Request(id,request)).await?
                 },
@@ -195,6 +254,9 @@ struct Session {
     history: VecDeque<V>,
     // Viewers keep the picture through an agent's handoff, never after a human's.
     preview: bool,
+    // How many times the epoch rotated: SEAM's `welcome` carries the epoch
+    // as a number, and the epoch itself is a UUID. Only read outside.
+    epochs: Arc<AtomicU64>,
 }
 fn fresh() -> String {
     Uuid::new_v4().to_string()
@@ -248,6 +310,7 @@ impl Session {
             acp_session: None,
             history: VecDeque::from([json!({"eventId":fresh()})]),
             preview: false,
+            epochs: Arc::default(),
         })
     }
     /// Nothing a person or agent holds would be lost by a restart: agent control with no
@@ -318,6 +381,7 @@ impl Session {
     }
     fn rotate(&mut self) -> Result<()> {
         self.epoch = fresh();
+        self.epochs.fetch_add(1, Ordering::SeqCst);
         self.observed = false;
         self.keys.clear();
         self.notify();
@@ -415,6 +479,35 @@ impl Session {
         self.last = json!({"ticket":ticket,"state":state,"operation_id":operation});
         Ok(())
     }
+    /// Whether this connection's agent is still granted, read from the
+    /// grants now: at admission and again before dispatching (SEAM C5).
+    /// The caller keeps the hold until it has recorded what it started, so
+    /// a revoke that reported success orders after it, never before.
+    fn granted(&self, id: Id) -> Option<Hold> {
+        match &self.peers.get(&id)?.bound {
+            Some(b) => b.hold(&self.dir),
+            None => Some(None),
+        }
+    }
+    /// Whether a connection whose lease or grant ended stays open a while:
+    /// its action or read in flight finishes and is reported. If only the
+    /// lease ran out, a handoff still waiting for a person does too, and an
+    /// observing agent keeps its events: it could only ever ask for status.
+    fn keeps(&self, id: Id) -> bool {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.peer == id && !p.human)
+        {
+            return true;
+        }
+        let waits = self.parked.as_ref().is_some_and(|(peer, _)| *peer == id);
+        self.peers.get(&id).is_some_and(|p| {
+            p.bound
+                .as_ref()
+                .is_some_and(|b| (waits || !b.act) && b.grant_live(&self.dir))
+        })
+    }
     fn request(&mut self, id: Id, a: V) -> Result<()> {
         let Some(p) = self.peers.get_mut(&id) else {
             return Ok(());
@@ -447,6 +540,15 @@ impl Session {
             self.reply(id, key, status);
             return Ok(());
         }
+        // Held to the end, so what this admits is recorded and sent first.
+        let _hold = if human {
+            None
+        } else if let Some(hold) = self.granted(id) {
+            hold
+        } else {
+            self.reject(id, key, NOT_GRANTED);
+            return Ok(());
+        };
         if a["epoch"] != self.epoch {
             self.reject(id, key, "Control changed. Inspect again.");
             return Ok(());
@@ -611,11 +713,14 @@ impl Session {
         } else if let Some(op) = v.get("dispatch") {
             // Any `dispatch` line is a request, never an action's reply.
             // Moving to `dispatching` needs the freshness admission had: the
-            // agent still in control under the action's epoch (SEAM, P6).
-            let ok = self
+            // agent still granted and in control under the action's epoch
+            // (SEAM, P6).
+            let hold = self
                 .pending
                 .as_ref()
-                .is_some_and(|p| !p.human && p.epoch == self.epoch)
+                .filter(|p| !p.human && p.epoch == self.epoch)
+                .and_then(|p| self.granted(p.peer));
+            let ok = hold.is_some()
                 && self.control == Control::Agent
                 && self.last["state"] == "admitted"
                 && op.is_string()
@@ -715,6 +820,15 @@ impl Session {
                     } else {
                         self.stream()?
                     }
+                }
+            }
+            Event::Ended(id) => {
+                if self.peers.contains_key(&id) && !self.keeps(id) {
+                    eprintln!(
+                        "Browser Relay: an agent's lease or grant ended; closing its connection"
+                    );
+                    // Dropping the peer closes its socket, after any reply.
+                    self.event(Event::Gone(id))?
                 }
             }
             Event::Gone(id) => {
@@ -894,8 +1008,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         let id = next;
         let events = events.clone();
         let session_dir = session_dir.clone();
+        let epochs = state.epochs.clone();
         tokio::spawn(async move {
-            let _ = connection(stream, id, role, events.clone(), session_dir).await;
+            let _ = connection(stream, id, role, events.clone(), session_dir, epochs).await;
             let _ = events.send(Event::Gone(id)).await;
         });
     }
@@ -934,6 +1049,102 @@ async fn record_agent(dir: PathBuf, agent: Option<String>, acted: bool) -> bool 
 }
 #[cfg(fuzzing)]
 async fn record_agent(_: PathBuf, _: Option<String>, _: bool) -> bool {
+    true
+}
+
+#[cfg(not(fuzzing))]
+const SEAM_HEADER: &str = handshake::HEADER;
+#[cfg(not(fuzzing))]
+const SEAM_GENERATION: &str = latch_seam::GENERATION;
+#[cfg(not(fuzzing))]
+type Bound = handshake::Bound;
+type Socket = tokio_tungstenite::WebSocketStream<UnixStream>;
+/// Sends a last answer, then closes.
+#[cfg(not(fuzzing))]
+async fn close(socket: &mut Socket, reply: V) {
+    let _ = timeout(Duration::from_secs(5), socket.send(text(reply))).await;
+    let _ = timeout(Duration::from_secs(5), socket.close(None)).await;
+}
+/// Runs the agent handshake (src/handshake.rs): `None` when the connection
+/// ends instead, after any answer it needs. An adapter from before grants
+/// sends a request first; it hears what to update.
+#[cfg(not(fuzzing))]
+async fn handshake(socket: &mut Socket, dir: &Path, id: Id, epoch: u64) -> Result<Option<Bound>> {
+    let hello = handshake::Hello::new()?;
+    timeout(Duration::from_secs(5), socket.send(text(hello.frame()))).await??;
+    let frame = loop {
+        match timeout(Duration::from_secs(10), socket.next()).await {
+            Ok(Some(Ok(Message::Text(s)))) => break s,
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+            _ => return Ok(None),
+        }
+    };
+    if let Ok(old) = serde_json::from_str::<V>(&frame)
+        && old.get("op").is_some()
+        && old.get("type").is_none()
+    {
+        close(
+            socket,
+            json!({"id": old["id"], "error": handshake::OLD_CLIENT}),
+        )
+        .await;
+        return Ok(None);
+    }
+    let dir = dir.to_owned();
+    let checked = tokio::task::spawn_blocking(move || {
+        handshake::auth(&dir, &hello, frame.as_bytes(), grants::now_ms())
+    })
+    .await?;
+    match checked {
+        Ok((bound, mut welcome)) => {
+            welcome["connection_id"] = json!(format!("conn-{id}"));
+            welcome["epoch"] = json!(epoch);
+            timeout(Duration::from_secs(5), socket.send(text(welcome))).await??;
+            Ok(Some(bound))
+        }
+        Err(Some(error)) => {
+            close(socket, error).await;
+            Ok(None)
+        }
+        Err(None) => Ok(None),
+    }
+}
+#[cfg(not(fuzzing))]
+async fn holds(bound: &Bound, dir: &Path) -> bool {
+    // The grant store is a small file, read off the runtime.
+    let (bound, dir) = (bound.clone(), dir.to_owned());
+    tokio::task::spawn_blocking(move || bound.holds(&dir))
+        .await
+        .unwrap_or(false)
+}
+#[cfg(fuzzing)]
+const SEAM_HEADER: &str = "x-browser-relay-seam";
+#[cfg(fuzzing)]
+const SEAM_GENERATION: &str = "seam/v1";
+#[cfg(fuzzing)]
+#[derive(Clone)]
+struct Bound {
+    agent: String,
+    act: bool,
+}
+#[cfg(fuzzing)]
+impl Bound {
+    fn hold(&self, _: &Path) -> Option<Hold> {
+        Some(None)
+    }
+    fn grant_live(&self, _: &Path) -> bool {
+        true
+    }
+}
+#[cfg(fuzzing)]
+async fn handshake(_: &mut Socket, _: &Path, _: Id, _: u64) -> Result<Option<Bound>> {
+    Ok(Some(Bound {
+        agent: String::new(),
+        act: true,
+    }))
+}
+#[cfg(fuzzing)]
+async fn holds(_: &Bound, _: &Path) -> bool {
     true
 }
 
@@ -1027,6 +1238,7 @@ mod tests {
             sent: 0,
             waiting: false,
             watch,
+            bound: None,
         };
         assert!(s.idle());
         s.event(Event::Join(1, peer(Role::Viewer, true)))?;
@@ -1041,6 +1253,154 @@ mod tests {
         s.change(Control::Paused, "handoff")?;
         assert!(!s.idle(), "a person holds the page");
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// An agent with an action at the driver, waiting to dispatch, in a
+    /// session of its own account.
+    #[cfg(not(fuzzing))]
+    fn admitted() -> Result<(PathBuf, Session, mpsc::Receiver<V>, mpsc::Receiver<Message>)> {
+        let account = std::env::temp_dir().join(fresh());
+        let dir = account.join("work");
+        fs::create_dir_all(&dir)?;
+        let (tx, driver) = mpsc::channel(64);
+        let mut s = Session::new(dir, tx, vec!["inspect".into(), "click".into()])?;
+        s.dispatch = true;
+        let (tx, replies) = mpsc::channel(64);
+        s.event(Event::Join(
+            1,
+            Peer {
+                role: Role::Agent,
+                tx,
+                sent: 0,
+                waiting: false,
+                watch: false,
+                bound: Some(handshake::granted(&account, "a")?),
+            },
+        ))?;
+        let epoch = s.epoch.clone();
+        s.request(1, json!({"op":"inspect","epoch":epoch,"id":1}))?;
+        s.driver_event(json!({"result":{}}))?;
+        let ticket = s.last["next"].clone();
+        s.request(
+            1,
+            json!({"op":"click","epoch":epoch,"ticket":ticket,"id":2}),
+        )?;
+        assert_eq!(s.last["state"], "admitted");
+        Ok((account, s, driver, replies))
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_revoke_that_reported_success_comes_before_no_dispatch() -> Result<()> {
+        let revoke = |account: &Path| {
+            grants::handle(
+                account,
+                &json!({"op":"revoke","agent":"a"}),
+                grants::now_ms(),
+            )
+        };
+        // A revoke under way: the dispatch waits for it, then is refused.
+        let (account, mut s, _driver, _replies) = admitted()?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(account.join("grants.lock"))?;
+        lock.lock()?;
+        let writer = std::thread::spawn({
+            let account = account.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut g = grants::load(&account).unwrap();
+                g.grants[0].revoked_at_ms = Some(1);
+                fs::write(account.join("grants.json"), serde_json::to_vec(&g).unwrap()).unwrap();
+                drop(lock);
+            }
+        });
+        let op = s.last["operation_id"].clone();
+        s.driver_event(json!({"dispatch":op}))?;
+        writer.join().unwrap();
+        assert_eq!(s.last["state"], "admitted");
+        fs::remove_dir_all(account)?;
+        // Raced: what the log holds once the revoke reports is final.
+        let mut started = 0;
+        for i in 0..60u64 {
+            let (account, mut s, _driver, _replies) = admitted()?;
+            let op = s.last["operation_id"].clone();
+            let revoked = std::thread::spawn({
+                let account = account.clone();
+                move || {
+                    std::thread::sleep(Duration::from_micros(i * 50));
+                    revoke(&account).unwrap();
+                    oplog::receipt(&account.join("work")).unwrap()
+                }
+            });
+            std::thread::sleep(Duration::from_millis(1));
+            s.driver_event(json!({"dispatch":op}))?;
+            let reported = revoked.join().unwrap();
+            assert_eq!(reported["state"], s.last["state"], "trial {i}");
+            started += u32::from(s.last["state"] == "pending");
+            fs::remove_dir_all(account)?;
+        }
+        eprintln!("{started} of 60 dispatched before the revoke");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_lapsed_lease_closes_only_a_connection_nothing_waits_on() -> Result<()> {
+        let (account, mut s, _driver, mut replies) = admitted()?;
+        let lapse = |s: &mut Session| {
+            let p = s.peers.get_mut(&1).unwrap();
+            p.bound = p.bound.take().map(handshake::Bound::lapsed);
+        };
+        let op = s.last["operation_id"].clone();
+        s.driver_event(json!({"dispatch":op}))?;
+        lapse(&mut s);
+        // In flight: it finishes and is reported, then the connection ends.
+        s.event(Event::Ended(1))?;
+        s.driver_event(json!({"result":{}}))?;
+        s.event(Event::Ended(1))?;
+        assert!(s.peers.is_empty() && s.driver.is_none());
+        let mut last = V::Null;
+        while let Ok(m) = replies.try_recv() {
+            let v: V = serde_json::from_str(&m.into_text()?)?;
+            if v["id"] == 2 {
+                last = v;
+            }
+        }
+        assert!(last["result"].is_object(), "{last}");
+        // The peer's sender is gone, so its socket closes.
+        assert_eq!(
+            replies.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Disconnected
+        );
+        fs::remove_dir_all(account)?;
+
+        // Waiting for a person, it stays while the grant does, and hears
+        // the handback; an observing agent keeps its events the same way.
+        for observing in [false, true] {
+            let (account, mut s, _driver, _replies) = admitted()?;
+            s.pending = None;
+            lapse(&mut s);
+            if observing {
+                let p = s.peers.get_mut(&1).unwrap();
+                p.bound = p.bound.take().map(handshake::Bound::observing);
+            } else {
+                s.parked = Some((1, json!(3)));
+            }
+            s.event(Event::Ended(1))?;
+            assert!(s.peers.contains_key(&1));
+            grants::handle(
+                &account,
+                &json!({"op":"revoke","agent":"a"}),
+                grants::now_ms(),
+            )?;
+            s.event(Event::Ended(1))?;
+            assert!(s.peers.is_empty() && s.parked.is_none());
+            fs::remove_dir_all(account)?;
+        }
         Ok(())
     }
 
@@ -1073,6 +1433,7 @@ mod tests {
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    bound: None,
                 },
             ))?;
         }
@@ -1107,6 +1468,7 @@ mod tests {
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    bound: None,
                 },
             ))?;
         }
@@ -1146,6 +1508,7 @@ mod tests {
                 sent: 0,
                 waiting: false,
                 watch: false,
+                bound: None,
             },
         ))?;
         let epoch = s.epoch.clone();
@@ -1199,6 +1562,7 @@ mod tests {
             sent: 0,
             waiting: false,
             watch: false,
+            bound: None,
         };
         s.event(Event::Join(1, peer(Role::Agent)))?;
         s.event(Event::Join(2, peer(Role::Viewer)))?;

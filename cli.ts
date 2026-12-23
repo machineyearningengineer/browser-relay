@@ -10,6 +10,7 @@ import {
   existsSync,
   writeFileSync,
   readFileSync,
+  readdirSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -22,9 +23,11 @@ import {
   leaseSocket,
   openRoute,
   openRoutes,
+  routeNotices,
+  runningRoutes,
   validAgent,
 } from './layout.js'
-import { doctor, down, localHost, up } from './up.js'
+import { admit, doctor, down, localHost, up } from './up.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -43,6 +46,7 @@ const { positionals, values: v } = parseArgs({
     device: { type: 'string' },
     agent: { type: 'string', multiple: true },
     observe: { type: 'boolean' },
+    ready: { type: 'boolean' },
     days: { type: 'string' },
     port: { type: 'string' },
     'exit-on-close': { type: 'boolean' },
@@ -59,6 +63,21 @@ const [command] = positionals
 const cmd = command?.startsWith('mcp?') ? 'mcp' : command
 const clean: Array<() => unknown> = []
 // A one-use pairing link for the session in dir, as a terminal QR and as text.
+// One answer from the terminal; closing it (Ctrl-C or Ctrl-D) is no answer.
+async function prompt(question: string) {
+  const { createInterface } = await import('node:readline/promises')
+  const terminal = createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  })
+  const closed = new Promise<undefined>((resolve) =>
+    terminal.once('close', () => resolve(undefined)),
+  )
+  const answer = await Promise.race([terminal.question(question), closed])
+  if (answer === undefined) console.log()
+  terminal.close()
+  return answer ?? ''
+}
 async function showPair(dir: string, given?: string) {
   const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
   const origin = pairOrigin(dir, given)
@@ -180,9 +199,20 @@ async function main() {
     const host = localHost()
     if (cmd === 'down') return down(host, v.session)
     if (cmd === 'up') {
+      const { origin, added } = up(host, v.session)
+      const { grantStore } = await import('./grants.js')
+      const base = join(homedir(), '.browser-relay')
+      mkdirSync(base, { recursive: true, mode: 0o700 })
+      await admit(
+        host.log,
+        v.session,
+        added,
+        grantStore(base),
+        process.stdin.isTTY && process.stdout.isTTY ? prompt : undefined,
+      )
       // The QR holds a pairing secret: show it only to a person at a terminal,
       // and only for an origin this run of up checked.
-      if ((await up(host, v.session)) && process.stdout.isTTY)
+      if (origin && process.stdout.isTTY)
         await showPair(join(homedir(), '.browser-relay', v.session))
       return
     }
@@ -214,7 +244,7 @@ async function main() {
   ) {
     const allowed: string[] = {
       grant: ['session', 'agent', 'observe', 'days'],
-      grants: [],
+      grants: ['ready'],
       revoke: ['agent'],
     }[cmd]
     if (
@@ -225,11 +255,11 @@ async function main() {
       (v.days !== undefined && !/^[1-9][0-9]{0,2}$/.test(v.days))
     )
       throw Error(
-        'Use grant --agent NAME [--observe] [--days N] [--session NAME], revoke --agent NAME, or grants',
+        'Use grant --agent NAME [--observe] [--days N] [--session NAME], revoke --agent NAME, or grants [--ready]',
       )
     const base = join(homedir(), '.browser-relay')
     mkdirSync(base, { recursive: true, mode: 0o700 })
-    const { grantStore, notices } = await import('./grants.js')
+    const { grantStore, notices, readiness } = await import('./grants.js')
     const store = grantStore(base)
     const until = (ms: number) => new Date(ms).toISOString()
     const where = (ids: string[] | null) =>
@@ -263,11 +293,25 @@ async function main() {
           : `${agents[0]} has no grant.`,
       )
     const listing = store.list()
+    // The installer asks before switching to a build that enforces grants.
+    if (v.ready) {
+      const { ready, lines } = readiness(
+        listing,
+        runningRoutes(base),
+        readdirSync(base, { withFileTypes: true }).some(
+          (e) => e.isDirectory() && !e.name.startsWith('.'),
+        ),
+      )
+      for (const line of lines) console.log(line)
+      if (!ready) process.exitCode = 3
+      else console.log('Every agent seen lately has a grant that covers it.')
+      return
+    }
     for (const g of listing.grants)
       console.log(
         `${g.agent}  ${g.scopes.join(',')}  ${where(g.identities)}  ${g.expiring ? 'expiring' : g.state}  until ${until(g.expires_at_ms)}`,
       )
-    for (const line of [...notices(listing), ...openRoutes(base)])
+    for (const line of [...notices(listing), ...routeNotices(openRoutes(base))])
       console.log(line)
     return
   }
@@ -418,8 +462,8 @@ async function main() {
           agents,
         }),
       )
+      if (role === 'agent') clean.push(openRoute(dir, agents))
       if (role === 'agent' && !agents.length) {
-        clean.push(openRoute(dir))
         console.error(
           'No --agent named: the other end gets no lease, so its agents cannot connect once grants are enforced. Name each with --agent NAME.',
         )
@@ -627,6 +671,7 @@ async function main() {
     // (handshake.ts). Over -L the caller already logs in as the browser
     // host's user. Over duplex's reverse route the far machine could name
     // any agent granted here, so it reaches an endpoint limited to --agent.
+    if (reverse) clean.push(openRoute(dir, agents))
     if (role === 'agent' && !reverse)
       forward.push(
         '-L',
@@ -643,7 +688,6 @@ async function main() {
       clean.push(() => server.close())
       forward.push('-R', join(setup.stdout, 'lease.sock') + ':' + routed)
     } else if (reverse) {
-      clean.push(openRoute(dir))
       console.error(
         'No --agent named: agents on ' +
           v.ssh +
@@ -743,7 +787,7 @@ async function main() {
         const base = join(homedir(), '.browser-relay')
         for (const line of [
           ...notices(grantStore(base).list()),
-          ...openRoutes(base),
+          ...routeNotices(openRoutes(base)),
         ])
           console.error(line)
       } catch (e) {

@@ -253,12 +253,28 @@ export async function handshake(
     ws.close()
     // Maybe no grant, or one that expired or covers other sessions or only
     // observing: grants says which, and keeps its limits when renewing.
+    // A route from another machine (duplex or share) passes leases only for
+    // the agents it names.
+    const route =
+      ' If this machine reaches the browser through browser-relay duplex or share, that command must name it too: --agent ' +
+      agent
     if (e instanceof LeaseRefused && e.reason === 'not_granted')
       throw Error(
         agent +
           ' has no grant that covers this browser. On the browser host, run browser-relay grants to see why, or browser-relay grant --agent ' +
           agent +
-          ' to let it act on every session there.',
+          ' to let it act on every session there.' +
+          route,
+      )
+    const code = (e as { code?: string }).code
+    if (
+      code === 'ENOENT' ||
+      code === 'ECONNREFUSED' ||
+      (e as Error).message === 'The lease channel closed without a reply'
+    )
+      throw Error(
+        "The browser host checks each agent's grant, and no lease reaches this machine from it." +
+          route,
       )
     throw e
   }

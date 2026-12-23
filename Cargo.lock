@@ -281,6 +281,7 @@ dependencies = [
  "latch-seam",
  "proptest",
  "quint-connect",
+ "rustix",
  "security-framework",
  "serde",
  "serde_json",

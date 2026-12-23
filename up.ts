@@ -25,6 +25,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { browsers, checkNewSession, inspect, validName } from './layout.js'
 import { pairOrigin } from './devices.js'
+import type { grantStore } from './grants.js'
 
 export type Host = {
   home: string
@@ -434,8 +435,7 @@ export function up(host: Host, session: string) {
       `Phone viewer: ${viewer.origin}. Pair a device with: browser-relay pair` +
         (session === 'default' ? '' : ' --session ' + session),
     )
-  agents(host, session)
-  return viewer.origin
+  return { origin: viewer.origin, added: agents(host, session) }
 }
 
 function start(
@@ -760,23 +760,85 @@ export function down(host: Host, session: string) {
   )
 }
 
+// How long a grant from `up` lasts, the same as browser-relay grant's default.
+export const GRANT_DAYS = 90
+
+/**
+ * Lets in the agents `up` just set up, if the person says so. `ask` puts a
+ * question at a terminal; without one nothing is ever granted, only the
+ * commands are printed. An agent whose grant already covers this session is
+ * left alone, and one granted something narrower keeps it.
+ */
+export async function admit(
+  log: Host['log'],
+  session: string,
+  added: string[],
+  store: Pick<ReturnType<typeof grantStore>, 'grant' | 'list'>,
+  ask?: (question: string) => Promise<string>,
+) {
+  if (!added.length) return
+  const { grants } = store.list()
+  const held = (agent: string) =>
+    grants.find((g) => g.agent === agent && g.state === 'live')
+  const missing = added.filter((agent) => {
+    const g = held(agent)
+    return !g || (g.identities && !g.identities.includes(session))
+  })
+  if (!missing.length) return
+  const fresh = missing.filter((agent) => !held(agent))
+  let yes = false
+  if (ask && fresh.length) {
+    log(
+      `Allow ${fresh.join(', ')} to use your browsers? Each could read pages, click, type and use the sites you are signed in to, in every session on this host, including ones you add later, for ${GRANT_DAYS} days. Stop one at any time with: browser-relay revoke --agent NAME`,
+    )
+    yes = /^y(es)?$/i.test((await ask('Allow? [y/N] ')).trim())
+  }
+  for (const agent of missing) {
+    if (yes && fresh.includes(agent)) {
+      const g = store.grant(agent, ['act', 'observe'], { days: GRANT_DAYS })
+      log(
+        `Allowed ${agent} until ${new Date(g.expires_at_ms).toISOString().slice(0, 10)}`,
+      )
+    } else
+      log(
+        (fresh.includes(agent)
+          ? `${agent} cannot connect yet. To allow it, run: `
+          : `${agent}'s grant does not cover ${session}. To cover every session, run: `) +
+          `browser-relay grant --agent ${agent}`,
+      )
+  }
+}
+
 // MCP settings for the agents found here. An existing entry is never replaced.
-export function agents(host: Host, session: string) {
+// Returns the names of the agents set up by this run.
+const UNNAMED =
+  '; it names no agent, so set BROWSER_RELAY_AGENT in it to a name you grant with browser-relay grant --agent NAME'
+export function agents(host: Host, session: string): string[] {
   const name = session === 'default' ? 'browser' : 'browser-' + session
   const args = session === 'default' ? ['mcp'] : ['mcp', '--session=' + session]
-  const entry = { command: host.command, args }
+  const entry = (agent: string) => ({
+    command: host.command,
+    args,
+    env: { BROWSER_RELAY_AGENT: agent },
+  })
+  const added: string[] = []
   let found = 0
   for (const cli of ['claude', 'codex']) {
     if (!host.which(cli)) continue
     found++
     const label = cli === 'claude' ? 'Claude Code' : 'Codex'
+    const agent = cli === 'claude' ? 'claude-code' : 'codex'
     const got = host.run(cli, ['mcp', 'get', name])
+    const said = (got.stdout + (got.stderr ?? '')).toLowerCase()
     if (got.status === 0) {
-      host.log(`${label}: kept its existing ${name} server`)
+      // Both print the names of the entry's variables, if not their values.
+      const named = said.includes('browser_relay_agent')
+      host.log(
+        `${label}: kept its existing ${name} server` + (named ? '' : UNNAMED),
+      )
       continue
     }
     // Add only when the agent says the entry is missing: `add` may replace one.
-    const said = (got.stdout + (got.stderr ?? '')).toLowerCase()
     if (got.status !== 1 || !said.includes(`no mcp server named`)) {
       host.log(
         `${label}: could not tell whether ${name} is set up; add it yourself`,
@@ -788,11 +850,15 @@ export function agents(host: Host, session: string) {
       'mcp',
       'add',
       ...scope,
+      // After the name: claude's --env takes every word up to the next option.
       name,
+      '--env',
+      'BROWSER_RELAY_AGENT=' + agent,
       '--',
       host.command,
       ...args,
     ])
+    if (result.status === 0) added.push(agent)
     host.log(
       result.status === 0
         ? `${label}: added the ${name} server`
@@ -802,13 +868,17 @@ export function agents(host: Host, session: string) {
   const cursor = join(host.home, '.cursor')
   if (existsSync(cursor)) {
     found++
-    host.log('Cursor: ' + cursorEntry(join(cursor, 'mcp.json'), name, entry))
+    const said = cursorEntry(join(cursor, 'mcp.json'), name, entry('cursor'))
+    if (said.startsWith('added')) added.push('cursor')
+    host.log('Cursor: ' + said)
   }
   if (!found)
     host.log(
       'No agent found. Add this MCP server to yours: ' +
-        JSON.stringify({ mcpServers: { [name]: entry } }),
+        JSON.stringify({ mcpServers: { [name]: entry('my-agent') } }) +
+        '; then let it in: browser-relay grant --agent my-agent',
     )
+  return added
 }
 
 // Add one server to Cursor's mcp.json, one writer at a time, and never over an
@@ -843,11 +913,13 @@ function cursorEntry(path: string, name: string, entry: object) {
       Array.isArray(servers)
     )
       return `${path} is not an MCP settings file, left as is`
-    if (Object.hasOwn(servers, name))
-      return JSON.stringify((servers as Record<string, unknown>)[name]) ===
-        JSON.stringify(entry)
+    if (Object.hasOwn(servers, name)) {
+      const had = JSON.stringify((servers as Record<string, unknown>)[name])
+      return had === JSON.stringify(entry)
         ? `${name} server unchanged`
-        : `kept its existing ${name} server`
+        : `kept its existing ${name} server` +
+            (had.includes('"BROWSER_RELAY_AGENT"') ? '' : UNNAMED)
+    }
     config.mcpServers = { ...servers, [name]: entry }
     const mode = text === undefined ? 0o600 : statSync(path).mode & 0o777
     return writeAtomic(path, JSON.stringify(config, null, 2) + '\n', mode, text)

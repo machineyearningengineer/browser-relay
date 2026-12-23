@@ -13,6 +13,7 @@ import { once } from 'node:events'
 import { serve } from './relay.js'
 import { client } from './client.js'
 import { share, direct, identity as createIdentity } from './direct.js'
+import { grantTestAgent } from './testing.js'
 
 function identity(base, name) {
   const dir = join(base, name)
@@ -102,6 +103,7 @@ test(
       light = join(base, 'light')
     for (const dir of [jobs, light]) mkdirSync(dir, { recursive: true })
     writeFileSync(join(base, 'max-sessions'), '1')
+    grantTestAgent(base)
     const site = createServer((req, res) =>
       res.writeHead(200, {
         'Content-Type': 'text/html',

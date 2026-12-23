@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline'
 import { serve } from './relay.js'
 import { WebSocketServer } from 'ws'
 import { catalog, content, invalid, limit, scope, workflowHandoffs } from './tools.js'
+import { grantTestAgent } from './testing.js'
 
 const fields = [{ selector: 'input', text: 'Ada' }]
 const examples: Record<string, [string, object]> = {
@@ -599,6 +600,7 @@ test(
     mkdirSync(home + '/creds')
     writeFileSync(home + '/creds/browser-relay-passwords', 'k'.repeat(32))
     process.env.CREDENTIALS_DIRECTORY = home + '/creds'
+    grantTestAgent(home + '/.browser-relay')
     const stop = await serve(dir, { uploads })
     const proc = spawn(process.execPath, ['cli.js', 'mcp'], {
       env: { ...process.env, HOME: home, BROWSER_RELAY_MCP_TOOLS: undefined },

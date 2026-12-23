@@ -4,6 +4,9 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "browserRelay": {
+    "enforcesGrants": true
+  },
   "bin": {
     "browser-relay": "dist/cli.js"
   },
