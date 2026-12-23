@@ -60,6 +60,11 @@ export function action(operation: string, cls: string, over: Record<string, unkn
   }
 }
 
+/** The same operation started by the page itself: a request from `initiator` to `origin`. */
+export function page(operation: string, cls: string, over: Record<string, unknown> = {}): Record<string, any> {
+  return action(operation, cls, { type: 'page', op: 'request', method: 'POST', initiator: ORIGIN, ...over })
+}
+
 const world = (over: Partial<World> = {}): World => ({
   ...emptyWorld(),
   leases: [{ lease_id: LEASE, agent: AGENT, identities: [IDENTITY] }],
@@ -273,6 +278,96 @@ export function sharedSuite(make: () => ProviderUnderTest) {
           }
         })
       }
+    })
+
+    // SEAM C3: what a page does by itself is checked like a click, attributed
+    // to the driver whose lease and ticket it carries.
+    describe('decisions a page starts (SEAM C3)', () => {
+      // A page descriptor has no evidence, password_field or login, so the
+      // cases that need one of them cannot come from a page.
+      const cases = matrix.cases.filter((c) => !c.given.adapter && !c.given.password_field && c.given.login !== 'restore')
+
+      for (const c of cases) {
+        it(`${c.name}, started by the page`, async (t) => {
+          const { provider, channel } = await connect(t, make, fromCase(c).w)
+          if (c.given.approved_before) {
+            const before = page('op-0', c.class)
+            const d0 = await decide(channel, before)
+            sameVerdict(d0.verdict, { type: 'gate', kind: 'ask' }, 'the earlier request')
+            await approve(provider, channel, before, d0)
+          }
+          const first = page('op-1', c.class)
+          const d = await decide(channel, first)
+          sameVerdict(d.verdict, c.expect)
+          if (c.approval_grants_standing === undefined) return
+          await approve(provider, channel, first, d)
+          // A standing grant names the agent, Identity, origin and class, not
+          // who started the operation.
+          const after = c.approval_grants_standing ? { type: 'allow' } : c.expect
+          sameVerdict((await decide(channel, page('op-2', c.class))).verdict, after, 'the page again')
+          sameVerdict((await decide(channel, action('op-3', c.class))).verdict, after, 'the agent itself')
+          for (const [what, over] of [
+            ['other agent', { lease_id: OTHER_LEASE }],
+            ['other Identity', { identity: OTHER_IDENTITY }],
+            ['other origin', { origin: OTHER_ORIGIN }],
+          ] as const) {
+            sameVerdict((await decide(channel, page('op-4', c.class, over))).verdict, c.expect, what)
+          }
+        })
+      }
+
+      const granted = () =>
+        world({
+          leases: [
+            { lease_id: LEASE, agent: AGENT, identities: [IDENTITY], device: DEVICE_A },
+            { lease_id: OTHER_LEASE, agent: OTHER_AGENT, identities: [IDENTITY] },
+          ],
+          levels: { [IDENTITY]: 'default' },
+          siteGrants: [{ agent: AGENT, identity: IDENTITY, origin: ORIGIN }],
+        })
+
+      it('decides by where a request goes, not by the page that sent it', async (t) => {
+        const { channel } = await connect(t, make, granted())
+        for (const op of ['navigation', 'request', 'websocket', 'worker']) {
+          const out = page(`out-${op}`, 'navigate', { op, origin: OTHER_ORIGIN, initiator: ORIGIN })
+          sameVerdict((await decide(channel, out)).verdict, { type: 'gate', kind: 'ask' }, `${op} from a granted site to another`)
+          const back = page(`back-${op}`, 'navigate', { op, origin: ORIGIN, initiator: OTHER_ORIGIN })
+          sameVerdict((await decide(channel, back)).verdict, { type: 'allow' }, `${op} to a granted site from another`)
+        }
+      })
+
+      it('denies an Identity the lease does not cover', async (t) => {
+        const { channel } = await connect(t, make, granted())
+        const other = page('op-1', 'read', { identity: OTHER_IDENTITY })
+        sameVerdict((await decide(channel, other)).verdict, { type: 'deny', reason: 'not_granted' })
+      })
+
+      for (const target of [
+        { type: 'lease', lease_id: LEASE },
+        { type: 'agent', agent: AGENT },
+        { type: 'identity', identity: IDENTITY },
+        { type: 'device', kid: DEVICE_A },
+      ]) {
+        it(`drops the gate a page opened when its ${target.type} is revoked`, async (t) => {
+          const { provider, channel } = await connect(t, make, granted())
+          const d = await decide(channel, page('op-1', 'submit'))
+          sameVerdict(d.verdict, { type: 'gate', kind: 'ask' })
+          await provider.revoke(target as never)
+          await channel.expect('revoke')
+          // A person's answer afterwards sends nothing.
+          await provider.answer(d.verdict.request_id, true)
+          await channel.silent(300)
+          sameVerdict((await decide(channel, page('op-2', 'submit'))).verdict, { type: 'deny', reason: 'revoked' })
+        })
+      }
+
+      it("keeps a page's gate when another agent is revoked", async (t) => {
+        const { provider, channel } = await connect(t, make, granted())
+        const descriptor = page('op-1', 'submit')
+        const d = await decide(channel, descriptor)
+        await provider.revoke({ type: 'agent', agent: OTHER_AGENT })
+        await approve(provider, channel, descriptor, d)
+      })
     })
 
     describe('attribution', () => {
