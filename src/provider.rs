@@ -389,11 +389,11 @@ impl Provider {
     fn verdict(&self, d: &V, now: u64) -> (V, bool) {
         let deny = |reason: &str| (json!({"type": "deny", "reason": reason}), false);
         let identity = text(d, "identity");
-        let Some(lease_id) = d["lease_id"].as_str() else {
-            // Only a page request may lack a lease: a person is driving, and
-            // what a person does is not agent policy.
-            return (json!({"type": "allow"}), false);
-        };
+        // A page descriptor may lack a lease. That does not prove a person is
+        // driving: a timer or worker an agent left in the page can fire after
+        // its lease ended. Only the relay host knows who drives, and it does
+        // not ask while a person does, so here no lease is a dead one.
+        let lease_id = text(d, "lease_id");
         if self.dead(lease_id, identity) {
             return deny("revoked");
         }
@@ -692,10 +692,25 @@ mod tests {
             .unwrap();
         let v = verdict(&mut p, &page("op-5", "read"), NOW);
         assert_eq!(v, json!({"type": "deny", "reason": "revoked"}));
-        // With no lease, a person is driving.
-        let mut person = page("op-6", "submit");
-        person.as_object_mut().unwrap().remove("lease_id");
-        assert_eq!(verdict(&mut p, &person, NOW).to_string(), ALLOW);
+    }
+
+    #[test]
+    fn a_page_request_with_no_lease_is_denied() {
+        let mut p = provider();
+        // Whatever the Identity allows: agent `a` may do all of this.
+        let settings = Settings {
+            level: Level::Trusted,
+            relaxed_until_ms: u64::MAX,
+            ..Settings::default()
+        };
+        p.set("work", settings);
+        for class in ["read", "navigate", "submit", "unknown"] {
+            let mut d = page("op-1", class);
+            assert_eq!(verdict(&mut p, &d, NOW).to_string(), ALLOW, "{class}");
+            d.as_object_mut().unwrap().remove("lease_id");
+            let v = verdict(&mut p, &d, NOW);
+            assert_eq!(v, json!({"type": "deny", "reason": "revoked"}), "{class}");
+        }
     }
 
     #[test]
