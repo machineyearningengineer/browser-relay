@@ -1,5 +1,5 @@
 //! What the built-in policy (`src/policy.rs`) would have decided for each
-//! agent action, counted and never enforced. `browser-relay policy` reports
+//! agent action, and each request a page makes by itself, counted and never enforced. `browser-relay policy` reports
 //! it, so a person can see what enforcement would stop before switching it on.
 //!
 //! The actor only offers a record to a bounded queue. A thread of its own
@@ -40,16 +40,25 @@ const KINDS: usize = 256;
 /// Questions told apart in memory, per service start.
 const QUESTIONS: usize = 10_000;
 const QUEUE: usize = 256;
+/// The classes `default` asks about; approving one leaves a standing grant.
+const CLASSES: [&str; 4] = ["navigate", "input", "submit", "login"];
 /// How long counts wait before they are written, and so what a crash loses.
 const WRITE: Duration = Duration::from_secs(5);
 
-/// One action about to be dispatched, as the driver classified it.
+/// Who a page's request is counted under when no agent holds the page. The
+/// parentheses keep it apart from any agent's name.
+const NOBODY: &str = "(nobody)";
+
+/// One action about to be dispatched, or requests of one kind that a page
+/// made by itself, as the driver classified them.
 pub struct Action {
     pub agent: String,
     pub class: String,
     pub why: String,
     pub password: bool,
     pub site: String,
+    pub page: bool,
+    pub count: u64,
 }
 impl Action {
     pub fn new(agent: &str, said: &V) -> Self {
@@ -65,13 +74,24 @@ impl Action {
             why: word("why"),
             password: said["password"] == true,
             site: said["site"].as_str().unwrap_or("").into(),
+            page: false,
+            count: 1,
+        }
+    }
+    /// `agent` is the one holding the page, if any does.
+    pub fn page(agent: Option<&str>, said: &V) -> Self {
+        Self {
+            page: true,
+            count: said["count"].as_u64().unwrap_or(1),
+            ..Self::new(agent.unwrap_or(NOBODY), said)
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 struct Agent {
-    /// `class`, `class reason` or `class password`, then verdict, then count.
+    /// `class`, `class reason` or `class password`, after `page ` for what a
+    /// page did by itself, then verdict, then count.
     kinds: BTreeMap<String, BTreeMap<String, u64>>,
     /// Sites with a question. A restart counts a site again.
     #[serde(default)]
@@ -81,7 +101,7 @@ struct Agent {
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 struct Day {
     agents: BTreeMap<String, Agent>,
-    /// Actions that happened but were not recorded.
+    /// Actions and page requests that happened but were not recorded.
     #[serde(default)]
     dropped: u64,
     /// Times the service stopped without closing the record, each losing up
@@ -131,16 +151,18 @@ impl Recorder {
         }
     }
 
-    /// An action went ahead that the driver did not classify.
-    pub fn miss(&self) {
-        self.dropped.fetch_add(1, Ordering::Relaxed);
+    /// Actions went ahead, or pages made requests, that the driver did not
+    /// classify.
+    pub fn miss(&self, count: u64) {
+        self.dropped.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Offers a record. Never waits.
     pub fn see(&self, action: Action) {
+        let count = action.count;
         let sent = self.tx.as_ref().is_some_and(|t| t.try_send(action).is_ok());
         if !sent {
-            self.miss();
+            self.miss(count);
         }
     }
 }
@@ -244,7 +266,13 @@ impl Book {
 
     fn count(&mut self, a: &Action, now: u64) {
         let (verdict, new) = self.verdict(a);
-        let mut kind = a.class.clone();
+        // Of several alike, only the first is a question if it can stand.
+        let first = if verdict == "ask" && self.stands(a) {
+            1
+        } else {
+            a.count
+        };
+        let mut kind = if a.page { "page " } else { "" }.to_owned() + &a.class;
         if a.password {
             kind += " password";
         } else if !a.why.is_empty() {
@@ -252,46 +280,72 @@ impl Book {
         }
         let day = self.day(now);
         if day.agents.len() >= AGENTS && !day.agents.contains_key(&a.agent) {
-            day.dropped += 1;
+            day.dropped += a.count;
             return;
         }
         let agent = day.agents.entry(a.agent.clone()).or_default();
         if agent.kinds.len() >= KINDS && !agent.kinds.contains_key(&kind) {
-            day.dropped += 1;
+            day.dropped += a.count;
             return;
         }
         let verdicts = agent.kinds.entry(kind).or_default();
-        *verdicts.entry(verdict.into()).or_default() += 1;
+        *verdicts.entry(verdict.into()).or_default() += first;
+        if a.count > first {
+            *verdicts.entry("covered".into()).or_default() += a.count - first;
+        }
         agent.sites += u64::from(new);
     }
 
     /// What `default` would decide with nothing granted, and whether it is
-    /// this agent's first question at the site. `covered` is a question one
-    /// approval of an earlier one would have answered.
+    /// this agent's first question at the site. `covered` is a question that
+    /// approving the earlier ones would have answered.
     fn verdict(&mut self, a: &Action) -> (&'static str, bool) {
-        let facts = Facts {
-            password_field: a.password,
-            ..Facts::default()
-        };
-        let v = policy::decide(Level::Default, &a.class, &facts);
+        // With no lease every page request is refused.
+        if a.agent == NOBODY {
+            return ("deny", false);
+        }
+        let v = Self::decide(a, false, false);
         match v.rule {
             Rule::Allow => ("allow", false),
             Rule::HumanStep => ("human_step", false),
             Rule::Deny => ("deny", false),
             Rule::Ask => {
-                let key = |class: &str| (a.agent.clone(), a.site.clone(), class.to_owned());
-                if v.standing && self.asked.contains(&key(&a.class)) {
+                if self.stands(a) {
                     return ("covered", false);
                 }
                 if self.asked.len() >= QUESTIONS {
                     return ("ask", false);
                 }
-                // The empty class marks the site itself.
-                let new = self.asked.insert(key(""));
-                self.asked.insert(key(&a.class));
-                ("ask", new)
+                if v.standing {
+                    self.asked.insert(Self::key(a, &a.class));
+                }
+                // The empty class marks a site with a question.
+                ("ask", self.asked.insert(Self::key(a, "")))
             }
         }
+    }
+
+    /// Whether approving the questions so far would let it through.
+    fn stands(&self, a: &Action) -> bool {
+        let class = self.asked.contains(&Self::key(a, &a.class));
+        let site = CLASSES
+            .iter()
+            .any(|c| self.asked.contains(&Self::key(a, c)));
+        Self::decide(a, site, class).rule == Rule::Allow
+    }
+
+    fn key(a: &Action, class: &str) -> (String, String, String) {
+        (a.agent.clone(), a.site.clone(), class.to_owned())
+    }
+
+    fn decide(a: &Action, site_granted: bool, standing_grant: bool) -> policy::Verdict {
+        let facts = Facts {
+            password_field: a.password,
+            site_granted,
+            standing_grant,
+            ..Facts::default()
+        };
+        policy::decide(Level::Default, &a.class, &facts)
     }
 
     fn write(&self) -> bool {
@@ -371,6 +425,42 @@ mod tests {
     }
 
     #[test]
+    fn page_requests_are_kept_apart_and_judged_by_who_holds_the_page() {
+        let dir = dir();
+        let r = Recorder::start(&dir);
+        let of = |class: &str, count: u64| json!({"class":class,"site":"https://s","count":count});
+        r.see(Action::page(Some("a"), &of("read", 40)));
+        // Three alike: approving the first would have covered the others.
+        r.see(Action::page(Some("a"), &of("navigate", 3)));
+        // Which leaves a grant for the site, so input there is covered too.
+        r.see(action(json!({"class":"input","site":"https://s"})));
+        // But a submit asks for itself.
+        r.see(action(json!({"class":"submit","site":"https://s"})));
+        // A human step covers nothing.
+        r.see(Action::page(
+            Some("a"),
+            &json!({"class":"unknown","why":"page_write","site":"https://t","count":2}),
+        ));
+        r.see(Action::page(None, &of("read", 5)));
+        drop(r);
+        let seen = load(&dir);
+        assert_eq!(
+            serde_json::to_value(&today(&seen).agents).unwrap(),
+            json!({
+                "a": {"sites": 1, "kinds": {
+                    "page read": {"allow": 40},
+                    "page navigate": {"ask": 1, "covered": 2},
+                    "input": {"covered": 1},
+                    "submit": {"ask": 1},
+                    "page unknown page_write": {"human_step": 2},
+                }},
+                "(nobody)": {"sites": 0, "kinds": {"page read": {"deny": 5}}},
+            })
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_full_queue_is_counted_and_never_waits() {
         let dir = dir();
         // Nobody reads: the queue fills.
@@ -410,6 +500,18 @@ mod tests {
         drop(Recorder::start(&dir));
         assert_eq!(today(&load(&dir)).cut, 1, "the last run closed");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn classes_lists_every_one_whose_approval_stands() {
+        let of = |class: &str| action(json!({"class":class}));
+        let all = [
+            "read", "navigate", "input", "submit", "login", "pay", "send", "delete", "unknown",
+        ];
+        for class in all {
+            let stands = Book::decide(&of(class), false, false).standing;
+            assert_eq!(stands, CLASSES.contains(&class), "{class}");
+        }
     }
 
     #[test]

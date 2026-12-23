@@ -19,15 +19,17 @@ type Seen = { since_ms: number; days: Record<string, Day> }
 const DAY = 24 * 60 * 60 * 1000
 const VERDICTS = ['allow', 'ask', 'covered', 'human_step', 'deny']
 const date = (ms: number) => new Date(ms).toISOString().slice(0, 10)
-const some = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`
+const some = (n: number, one: string, many = one + 's') =>
+  `${n} ${n === 1 ? one : many}`
 
 /** The report on every session in `base`, as lines to print. */
 export function policyReport(base: string): string[] {
   const out = [
     RECORDING,
-    'Counts are of actions agents sent to a page, judged as at the default level with nothing granted yet.',
-    'ask: a person would be asked. covered: one approval of an earlier question would have covered it. human_step: a person would have to do it.',
-    'Not counted yet: requests a page makes by itself.',
+    'Counts are of actions agents sent to a page, and requests the page made by itself, judged as at the default level with nothing granted yet.',
+    'ask: a person would be asked. covered: approving the earlier questions would have covered it. human_step: a person would have to do it.',
+    'Under (nobody): requests made while no agent held the page. All of them would be refused.',
+    'Not counted: anything while a person drives, and requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
   ]
   const names = existsSync(base)
     ? readdirSync(base, { withFileTypes: true })
@@ -65,7 +67,7 @@ function session(name: string, seen: Seen): string[] {
     days.reduce((n, [, day]) => n + day[key], 0)
   if (sum('dropped'))
     out.push(
-      `  INCOMPLETE: ${some(sum('dropped'), 'action')} happened but could not be recorded.`,
+      `  INCOMPLETE: ${some(sum('dropped'), 'action or page request', 'actions or page requests')} happened but could not be recorded.`,
     )
   if (sum('cut'))
     out.push(
@@ -86,20 +88,32 @@ function session(name: string, seen: Seen): string[] {
     }
   if (!classes.size) out.push('  No agent has acted.')
   for (const [agent, rows] of [...classes].sort()) {
-    const totals = VERDICTS.map((_, i) =>
-      [...rows.values()].reduce((n, row) => n + row[i], 0),
-    )
-    const all = totals.reduce((a, b) => a + b, 0)
     out.push(
-      `  ${agent}: ${some(all, 'action')}, ${VERDICTS.map((v, i) => `${totals[i]} ${v}`).join(', ')}; questions at up to ${some(sites.get(agent)!, 'site')}`,
+      `  ${agent}: questions at up to ${some(sites.get(agent)!, 'site')}`,
     )
-    const total = (row: number[]) => row.reduce((a, b) => a + b, 0)
-    for (const [kind, row] of [...rows].sort(
-      ([a, x], [b, y]) => total(y) - total(x) || (a < b ? -1 : 1),
-    ))
-      out.push(
-        `    ${kind.replace(' ', ': ').padEnd(28)} ${VERDICTS.flatMap((v, i) => (row[i] ? [`${row[i]} ${v}`] : [])).join(', ')}`,
+    // What a page did by itself is kept apart from what the agent did.
+    for (const [what, page] of [
+      ['action', false],
+      ['page request', true],
+    ] as const) {
+      const own = [...rows].filter(([k]) => k.startsWith('page ') === page)
+      if (!own.length) continue
+      const totals = VERDICTS.map((_, i) =>
+        own.reduce((n, [, row]) => n + row[i], 0),
       )
+      const shown = (row: number[]) =>
+        VERDICTS.flatMap((v, i) => (row[i] ? [`${row[i]} ${v}`] : [])).join(
+          ', ',
+        )
+      const total = (row: number[]) => row.reduce((a, b) => a + b, 0)
+      out.push(`    ${some(total(totals), what)}: ${shown(totals)}`)
+      for (const [kind, row] of own.sort(
+        ([a, x], [b, y]) => total(y) - total(x) || (a < b ? -1 : 1),
+      ))
+        out.push(
+          `      ${kind.replace('page ', '').replace(' ', ': ').padEnd(28)} ${shown(row)}`,
+        )
+    }
   }
   return out
 }

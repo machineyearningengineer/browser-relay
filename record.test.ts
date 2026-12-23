@@ -9,6 +9,7 @@ import { once } from 'node:events'
 import { chrome } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
+import { socket } from './client.js'
 import { RECORDING, policyReport } from './policy.js'
 import { TEST_AGENT, grantTestAgent } from './testing.js'
 
@@ -28,17 +29,20 @@ test('counts what agents do, by class', { skip: !chrome, timeout: 60000 }, async
   const site = createServer((_, res) => res.setHeader('content-type', 'text/html').end(page)).listen(0, '127.0.0.1')
   await once(site, 'listening')
   grantTestAgent(dirname(dir))
-  let stop: (() => Promise<unknown>) | undefined = await serve(dir, { executablePath: chrome })
-  process.env.HOME = home
-  const a = await connect('record')
+  let stop: (() => Promise<unknown>) | undefined
+  let a!: Awaited<ReturnType<typeof connect>>
   t.after(async () => {
-    a.close()
+    a?.close()
     await stop?.()
     site.close()
+    site.closeAllConnections()
     if (old === undefined) delete process.env.HOME
     else process.env.HOME = old
     rmSync(home, { recursive: true, force: true })
   })
+  stop = await serve(dir, { executablePath: chrome })
+  process.env.HOME = home
+  a = await connect('record')
   assert.equal((await a.status()).policy, 'recording')
   const url = 'http://127.0.0.1:' + (site.address() as import('node:net').AddressInfo).port
   await a.act(await a.inspect(), 'goto', { url })
@@ -73,7 +77,10 @@ test('counts what agents do, by class', { skip: !chrome, timeout: 60000 }, async
   const seen = JSON.parse(raw)
   const day = Object.values(seen.days)[0] as any
   assert.deepEqual([seen.open, day.dropped, day.cut], [false, 0, 0])
-  const kinds = day.agents[TEST_AGENT].kinds
+  // The page's own requests are the next test's.
+  const kinds = Object.fromEntries(
+    Object.entries(day.agents[TEST_AGENT].kinds).filter(([k]) => !k.startsWith('page ')),
+  ) as Record<string, any>
   // Clicks and fills are read while the click is still being checked. A key
   // or typed text goes at once, so its facts may come too late to count.
   const late = kinds['unknown unreadable']?.human_step ?? 0
@@ -92,14 +99,109 @@ test('counts what agents do, by class', { skip: !chrome, timeout: 60000 }, async
     'unknown point': { human_step: 1 },
     read: { allow: 1 },
   })
-  assert.ok(submit.ask === 1 && input.ask === 1, raw)
+  assert.ok(submit.ask === 1 && input.covered >= 1 && !input.ask, raw)
   t.diagnostic(`${late} of 3 keys and texts went before their facts were read`)
 
   const report = policyReport(base).join('\n')
   assert.ok(report.startsWith(RECORDING))
-  assert.match(report, new RegExp(`${TEST_AGENT}: 15 actions, .*questions at up to 1 site`))
+  assert.match(report, new RegExp(`${TEST_AGENT}: questions at up to 1 site\\n +15 actions: `))
   assert.match(report, /unknown: password_form +1 human_step/)
   assert.doesNotMatch(report, /INCOMPLETE/)
+})
+
+test('counts what a page asks for by itself, and by whom it is held', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const home = mkdtempSync('/tmp/br-record-'),
+    base = join(home, '.browser-relay'),
+    dir = join(base, 'record')
+  mkdirSync(dir, { recursive: true })
+  const old = process.env.HOME
+  const hits: string[] = []
+  const site = createServer((req, res) => {
+    hits.push(req.method + ' ' + req.url)
+    if (req.url === '/start') return res.writeHead(302, { location: '/page' }).end()
+    res.setHeader('content-type', 'text/html')
+    if (req.url === '/frame') return res.end(`<script>fetch('/in-frame', { method: 'POST', body: 'secret' })</script>`)
+    res.end(req.url !== '/page' ? 'ok' : `<title>Page</title><iframe src="http://localhost:${port}/frame"></iframe>
+<button onclick="go()">Go</button><script>
+const post = (to) => fetch(to, { method: 'POST', body: 'private' })
+async function go() {
+  await post('/write'); await fetch('/get'); navigator.sendBeacon('/beacon', 'x')
+  new WebSocket('ws://' + location.host + '/socket')
+  // A message over the largest Relay reads from the browser.
+  const image = new Image(); image.src = 'data:image/png;base64,' + 'A'.repeat(40e6)
+  await new Promise((r) => setTimeout(r, 300))
+  document.title = 'Went'
+}
+setInterval(() => document.title === 'Went' && post('/planted'), 200)</script>`)
+  }).listen(0)
+  await once(site, 'listening')
+  const { port } = site.address() as import('node:net').AddressInfo
+  grantTestAgent(dirname(dir))
+  let stop: (() => Promise<unknown>) | undefined
+  let a!: Awaited<ReturnType<typeof connect>>
+  let ws: ReturnType<typeof socket> | undefined
+  t.after(async () => {
+    a?.close()
+    ws?.terminate()
+    await stop?.()
+    site.close()
+    site.closeAllConnections()
+    if (old === undefined) delete process.env.HOME
+    else process.env.HOME = old
+    rmSync(home, { recursive: true, force: true })
+  })
+  stop = await serve(dir, { executablePath: chrome })
+  process.env.HOME = home
+  a = await connect('record')
+  const until = async (what: () => boolean) => {
+    for (let i = 0; !what(); i++) {
+      assert.ok(i < 200, 'timed out')
+      await new Promise((r) => setTimeout(r, 50))
+    }
+  }
+  const planted = () => hits.filter((h) => h.endsWith('/planted')).length
+  await a.act(await a.inspect(), 'goto', { url: `http://127.0.0.1:${port}/start` })
+  await until(() => hits.includes('POST /in-frame'))
+  const s = await a.inspect()
+  await a.act(s, 'click', { selector: s.tree!.match(/(@e\d+) button/)![1] })
+  await until(() => planted() > 1)
+  assert.match((await a.inspect()).tree!, /Went/, 'the oversized message changed nothing')
+  // The agent goes, and the timer it left keeps posting with nobody there.
+  a.close()
+  const left = planted()
+  await until(() => planted() > left + 2)
+  // A person takes over: from then on nothing is counted.
+  ws = socket(join(dir, 'viewer.sock'))
+  const states: any[] = []
+  ws.on('message', (data, binary) => !binary && states.push(JSON.parse(data.toString())))
+  await until(() => states.some((m) => m.epoch))
+  ws.send(JSON.stringify({ op: 'take', epoch: states.findLast((m) => m.epoch).epoch }))
+  await until(() => states.some((m) => m.mode === 'human'))
+  await new Promise((r) => setTimeout(r, 200))
+  const held = planted()
+  await until(() => planted() > held + 10)
+  await stop()
+  stop = undefined
+
+  const raw = readFileSync(join(dir, 'policy-seen.json'), 'utf8')
+  for (const secret of ['127.0.0.1', 'localhost', 'private', 'secret', 'planted'])
+    assert.ok(!raw.includes(secret), secret)
+  const day = Object.values(JSON.parse(raw).days)[0] as any
+  assert.equal(day.dropped, 0, raw)
+  const own = day.agents[TEST_AGENT].kinds
+  // The goto is the agent's; the redirect it met is the page's.
+  assert.deepEqual(own.navigate, { ask: 1 }, raw)
+  assert.deepEqual(own['page navigate'], { covered: 1 }, raw)
+  assert.deepEqual(own['page unknown page_socket'], { human_step: 1 }, raw)
+  assert.ok(own['page read'].allow >= 2, raw)
+  // The frame's POST, the write, the beacon, then the timer's.
+  assert.ok(own['page unknown page_write'].human_step >= 4, raw)
+  const nobody = day.agents['(nobody)'].kinds['page unknown page_write']
+  assert.deepEqual(Object.keys(nobody), ['deny'], raw)
+  // Not the ones after the person took over; a few either side are in flight.
+  assert.ok(nobody.deny >= 2 && nobody.deny <= held - left + 2, `${nobody.deny} of ${held - left}, ${planted()} in all`)
+  const report = policyReport(base).join('\n')
+  assert.match(report, /\(nobody\): .*\n +\d+ page requests: \d+ deny/)
 })
 
 test('the report says when it is incomplete or unreadable', (t) => {
@@ -114,7 +216,7 @@ test('the report says when it is incomplete or unreadable', (t) => {
   )
   writeFileSync(join(base, 'b', 'policy-seen.json'), '{')
   const report = policyReport(base).join('\n')
-  assert.match(report, /INCOMPLETE: 3 actions happened but could not be recorded/)
+  assert.match(report, /INCOMPLETE: 3 actions or page requests happened but could not be recorded/)
   assert.match(report, /INCOMPLETE: .* 1 time\./)
   assert.match(report, /Session b: its record cannot be read/)
 })

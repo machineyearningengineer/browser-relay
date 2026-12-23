@@ -751,6 +751,8 @@ impl Session {
             self.pipe.try_send(json!({"dispatch":op,"ok":ok}))?;
         } else if let Some(said) = v.get("policy") {
             self.see(said);
+        } else if let Some(requests) = v.get("requests") {
+            self.saw(requests, v["missed"].as_u64().unwrap_or(0));
         } else {
             let pending = self.pending.take().context("Unexpected driver event")?;
             let id = pending.peer;
@@ -781,7 +783,7 @@ impl Session {
                     && !self.classed
                     && let Some(record) = &self.record
                 {
-                    record.miss();
+                    record.miss(1);
                 }
                 // The caller hears what the log says: a refusal only if
                 // nothing was dispatched, and never success for `unknown`.
@@ -853,6 +855,28 @@ impl Session {
         }
         #[cfg(fuzzing)]
         let _ = said;
+    }
+    /// Counts the requests a page made by itself, under the agent holding it.
+    /// A person's own browsing cannot be told from the page's, so nothing is
+    /// counted while one drives; the policy is not asked then either.
+    fn saw(&self, requests: &V, missed: u64) {
+        #[cfg(not(fuzzing))]
+        if let Some(record) = &self.record
+            && !matches!(self.control, Control::Human(_))
+        {
+            let agent = self
+                .driver
+                .and_then(|id| self.peers.get(&id)?.bound.as_ref())
+                .map(|b| b.agent.as_str());
+            for said in requests.as_array().into_iter().flatten() {
+                record.see(record::Action::page(agent, said));
+            }
+            if missed > 0 {
+                record.miss(missed);
+            }
+        }
+        #[cfg(fuzzing)]
+        let _ = (requests, missed);
     }
     fn event(&mut self, e: Event) -> Result<()> {
         match e {
