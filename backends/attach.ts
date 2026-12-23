@@ -10,6 +10,9 @@
 // - What the browser cannot do is reported in `supports`. One that cannot
 //   intercept requests, or whose tabs another client controls, is refused.
 //
+// While the connection is down nothing holds the page's requests. The tabs stay
+// and run on, except at `strict`, and the caller hears how long the gap was.
+//
 // The connection URL is a bearer secret. It never appears in an error or a log.
 import { EventEmitter } from 'node:events'
 import { connect, webSocketTransport } from '../transport.js'
@@ -73,6 +76,9 @@ export async function attachBrowser(
     patience = 60000,
     // How often to check that a quiet connection still answers.
     heartbeat = 15000,
+    // The policy level `strict`: the browser drops Relay's tabs, with their
+    // logins, as soon as the connection goes, so none runs unchecked.
+    strict = false,
     log = (_: string) => {},
   } = {},
 ) {
@@ -83,7 +89,7 @@ export async function attachBrowser(
   let made = false
   let limit = 25000
   let closing = false
-  let onLost: (back: Promise<void>) => void = () => {}
+  let onLost: (back: Promise<number>) => void = () => {}
   // The last Target.setDiscoverTargets, repeated on each new connection.
   let discover: object | undefined
   // Targets of Relay's context, and those discovery reported to the driver.
@@ -169,15 +175,20 @@ export async function attachBrowser(
     const saved = memory.read()
     if (saved) {
       const { browserContextIds } = await root('Target.getBrowserContexts')
-      if (browserContextIds.includes(saved)) context = saved
+      const found = browserContextIds.includes(saved)
+      if (found && !strict) context = saved
+      // Made at another level, it would outlive the connection.
+      else if (found)
+        await root('Target.disposeBrowserContext', { browserContextId: saved })
+      memory.write(context || undefined)
     }
     if (!context) {
       const { browserContextId } = await root('Target.createBrowserContext', {
-        disposeOnDetach: false,
+        disposeOnDetach: strict,
       })
       context = browserContextId
       made = true
-      memory.write(context)
+      if (!strict) memory.write(context)
     }
     await deny(cdp)
     const { targetInfos } = await root('Target.getTargets')
@@ -313,8 +324,10 @@ export async function attachBrowser(
     back.catch(() => {})
     onLost(back)
   }
-  async function restore() {
-    const deadline = Date.now() + patience
+  // Resolves with how long requests went unchecked, in milliseconds.
+  async function restore(): Promise<number> {
+    const start = Date.now()
+    const deadline = start + patience
     for (let wait = 250; !closing; wait = Math.min(wait * 2, 5000)) {
       let next: Link | undefined
       try {
@@ -335,8 +348,9 @@ export async function attachBrowser(
         }
         if (closing) throw Error('Closing')
         use(next)
-        log('backend: connected again\n')
-        return
+        const gap = Date.now() - start
+        log(`backend: connected again; requests were not checked for ${gap} ms\n`)
+        return gap
       } catch (error) {
         next?.close()
         if (closing || error instanceof Refusal) throw error
@@ -470,7 +484,8 @@ export async function attachBrowser(
       limit = 8000
       link?.cdp.timeout(limit)
     },
-    // Called when the connection is lost, with a promise for its return. By
+    // Called when the connection is lost, with a promise for its return that
+    // gives how long requests went unchecked, in milliseconds. By
     // then every session is gone and what was in flight has failed.
     onLost(handler: typeof onLost) {
       onLost = handler

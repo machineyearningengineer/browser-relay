@@ -51,7 +51,7 @@ async function borrowed(t: TestContext) {
   const transport = await webSocketTransport(url)
   const { session } = connect(transport, () => {})
   t.after(() => transport.close())
-  return { url, child, owner: session() }
+  return { url, child, owner: session(), session }
 }
 
 type Packet = { id: number; method: string; params?: any; sessionId?: string }
@@ -228,7 +228,7 @@ test('a reconnect finds the same tab, and sends nothing twice', { timeout: 40000
   b.events.on('Target.targetCreated', (p) => news.push(p.targetInfo.targetId))
   const destroyed: string[] = []
   b.events.on('Target.targetDestroyed', (p) => destroyed.push(p.targetId))
-  let back: Promise<void> | undefined
+  let back: Promise<number> | undefined
   b.onLost((promise) => (back = promise))
   wire.down = true
   wire.cut()
@@ -239,8 +239,10 @@ test('a reconnect finds the same tab, and sends nothing twice', { timeout: 40000
   await assert.rejects(send('Input.insertText', { text: 'y' }), /detached/)
   await assert.rejects(b.root('Target.getTargets'), /disconnected/)
   await owner('Target.closeTarget', { targetId: popup!.targetId })
+  const away = Date.now()
+  await new Promise((resolve) => setTimeout(resolve, 300))
   wire.down = false
-  await back
+  assert.ok((await back!) >= Date.now() - away - 300 && (await back!) >= 300)
   assert.deepEqual(destroyed, [popup!.targetId])
   assert.deepEqual(news, [])
 
@@ -256,6 +258,56 @@ test('a reconnect finds the same tab, and sends nothing twice', { timeout: 40000
   assert.ok(policies.every((p) => p.params.behavior === 'deny' && p.params.browserContextId === saved.saved))
 })
 
+test("someone else's tab held when Relay dies runs on by itself", { timeout: 30000 }, async (t) => {
+  const { url, owner, session } = await borrowed(t)
+  const web = await site(t)
+  const { targetId } = await owner('Target.createTarget', { url: web.url + '/host' })
+  const { sessionId } = await owner('Target.attachToTarget', { targetId, flatten: true })
+  const wire = await proxy(t, url)
+  const b = await attachBrowser(source(wire.url), memory(), { patience: 0 })
+  await b.root('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
+  // Relay dies before its release gets out.
+  wire.answer = (p) =>
+    ['Runtime.runIfWaitingForDebugger', 'Target.detachFromTarget'].includes(p.method) ? 'hold' : undefined
+  wire.sent.length = 0
+  const opened = value(session(sessionId), `void open('/theirs')`)
+  await until(async () => wire.count('Runtime.runIfWaitingForDebugger') === 1, 'hold', 5000)
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  assert.ok(!web.hits.includes('/theirs'), 'the tab was held')
+  wire.down = true
+  wire.cut()
+  await until(async () => web.hits.includes('/theirs'), 'their tab to run on', 5000)
+  await opened
+  // Nothing was asked of it but to go on.
+  assert.deepEqual(
+    wire.sent.filter((p) => p.sessionId).map((p) => p.method),
+    ['Runtime.runIfWaitingForDebugger'],
+  )
+})
+
+test('at strict the browser drops the tabs with the connection', { timeout: 30000 }, async (t) => {
+  const { url, owner } = await borrowed(t)
+  const wire = await proxy(t, url)
+  // Tabs kept by an earlier start at another level go too.
+  const saved = memory()
+  const loose = await attachBrowser(source(wire.url), saved, { patience: 0 })
+  loose.onLost(() => {})
+  const kept = saved.saved!
+  wire.cut()
+  const b = await attachBrowser(source(wire.url), saved, { strict: true })
+  const contexts = async () => (await owner('Target.getBrowserContexts')).browserContextIds
+  const now = await contexts()
+  assert.equal(now.length, 1)
+  assert.ok(!now.includes(kept))
+  assert.equal(saved.saved, undefined)
+  let back: Promise<number> | undefined
+  b.onLost((promise) => (back = promise))
+  wire.cut()
+  await until(async () => !(await contexts()).length, 'tabs to go', 5000)
+  await until(async () => !!back, 'loss', 5000)
+  await assert.rejects(back!, Refusal)
+})
+
 test('a silent connection counts as lost, and a lost context ends the session', { timeout: 40000 }, async (t) => {
   const { url, owner } = await borrowed(t)
   const wire = await proxy(t, url)
@@ -263,7 +315,7 @@ test('a silent connection counts as lost, and a lost context ends the session', 
   const b = await attachBrowser(source(wire.url), saved, { heartbeat: 100 })
   t.after(() => b.close())
   b.ready()
-  let back: Promise<void> | undefined
+  let back: Promise<number> | undefined
   b.onLost((promise) => (back = promise))
   wire.answer = (p) => (p.method === 'Browser.getVersion' ? 'hold' : undefined)
   await until(async () => !!back, 'loss', 12000)
@@ -282,7 +334,7 @@ test('gives up on a browser that stays away', { timeout: 30000 }, async (t) => {
   const { url } = await borrowed(t)
   const wire = await proxy(t, url)
   const b = await attachBrowser(source(wire.url), memory(), { patience: 600 })
-  let back: Promise<void> | undefined
+  let back: Promise<number> | undefined
   b.onLost((promise) => (back = promise))
   wire.down = true
   wire.cut()
@@ -357,7 +409,7 @@ test('the connection URL stays out of errors and logs', { timeout: 30000 }, asyn
   const wire = await proxy(t, url)
   const lines: string[] = []
   const b = await attachBrowser(source(wire.url), memory(), { patience: 300, log: (l) => lines.push(l) })
-  let back: Promise<void> | undefined
+  let back: Promise<number> | undefined
   b.onLost((promise) => (back = promise))
   wire.down = true
   wire.cut()
