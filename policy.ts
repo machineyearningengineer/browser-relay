@@ -17,7 +17,9 @@ type Day = {
 type Seen = { since_ms: number; days: Record<string, Day> }
 
 const DAY = 24 * 60 * 60 * 1000
-const VERDICTS = ['allow', 'ask', 'covered', 'human_step', 'deny']
+const VERDICTS = ['allow', 'ask', 'covered', 'human_step', 'deny', 'not_asked']
+// How a page's own requests are marked, before their class.
+const PAGE = /^(page|handoff|ended) /
 const date = (ms: number) => new Date(ms).toISOString().slice(0, 10)
 const some = (n: number, one: string, many = one + 's') =>
   `${n} ${n === 1 ? one : many}`
@@ -28,8 +30,8 @@ export function policyReport(base: string): string[] {
     RECORDING,
     'Counts are of actions agents sent to a page, and requests the page made by itself, judged as at the default level with nothing granted yet.',
     'ask: a person would be asked. covered: approving the earlier questions would have covered it. human_step: a person would have to do it.',
-    'Under (nobody): requests made while no agent held the page. All of them would be refused.',
-    'Not counted: anything while a person drives, and requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
+    "Page requests go by who drove last. Once an agent's lease or grant ends they would be refused. After a person drove they are not_asked: not judged, and let through.",
+    'Not counted: requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
   ]
   const names = existsSync(base)
     ? readdirSync(base, { withFileTypes: true })
@@ -93,10 +95,12 @@ function session(name: string, seen: Seen): string[] {
     )
     // What a page did by itself is kept apart from what the agent did.
     for (const [what, page] of [
-      ['action', false],
-      ['page request', true],
+      ['action', ''],
+      ['page request', 'page '],
+      ['page request while its handoff waited', 'handoff '],
+      ['page request after its lease or grant ended', 'ended '],
     ] as const) {
-      const own = [...rows].filter(([k]) => k.startsWith('page ') === page)
+      const own = [...rows].filter(([k]) => (PAGE.exec(k)?.[0] ?? '') === page)
       if (!own.length) continue
       const totals = VERDICTS.map((_, i) =>
         own.reduce((n, [, row]) => n + row[i], 0),
@@ -106,12 +110,14 @@ function session(name: string, seen: Seen): string[] {
           ', ',
         )
       const total = (row: number[]) => row.reduce((a, b) => a + b, 0)
-      out.push(`    ${some(total(totals), what)}: ${shown(totals)}`)
+      out.push(
+        `    ${some(total(totals), what, what.replace(/^(page )?(action|request)/, '$&s'))}: ${shown(totals)}`,
+      )
       for (const [kind, row] of own.sort(
         ([a, x], [b, y]) => total(y) - total(x) || (a < b ? -1 : 1),
       ))
         out.push(
-          `      ${kind.replace('page ', '').replace(' ', ': ').padEnd(28)} ${shown(row)}`,
+          `      ${kind.replace(PAGE, '').replace(' ', ': ').padEnd(28)} ${shown(row)}`,
         )
     }
   }

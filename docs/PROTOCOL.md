@@ -320,20 +320,29 @@ record, the report says INCOMPLETE and how often. A record that cannot be read
 is reported and left alone. A session outside `~/.browser-relay` has no named
 agents and records nothing.
 
-Page requests are watched, never paused, and counted under the agent holding
-the page. A reading request is `read`, a main-frame navigation `navigate`, one
+Page requests are watched, never paused, and counted by who drove last, not
+who drives now:
+
+- An agent, connected or not: judged as its own while its lease and grant are
+  good, and refused once either ends.
+- An agent whose handoff waits for a person: judged as its own until its grant
+  ends, even if its lease has.
+- A person, through the viewer or an approval: `not_asked`, so let through,
+  until an agent inspects again. A person using a headed window directly is not
+  seen, so what they do in a tab an agent drove last counts as the agent's.
+- Nobody since the service started: `not_asked`.
+
+ A reading request is `read`, a main-frame navigation `navigate`, one
 that can change something `unknown: page_write`, and a WebSocket
 `unknown: page_socket`. An agent's action often causes some, such as a form's
 POST after a click on Submit: the action and the request are both counted.
-Requests made while no agent holds the page are counted under `(nobody)`, as
-refused, since enforcement refuses a request with no lease.
 
 Some requests are not counted, and the report says so:
 
-- Any made while a person drives. They cannot be told apart from the person's
-  own browsing, even if an agent's script planted them.
 - Those from workers and from tabs the driver is not on, and the first ones of
-  a new tab or cross-site frame, before the driver is on it.
+  a new tab or cross-site frame, before the driver is on it. A tab no agent
+  touched is let through anyway, but a popup an agent's page opened is not, so
+  its refusals are missing here.
 - Around a change of control, up to a tenth of a second of them can be counted
   on the wrong side of it.
 

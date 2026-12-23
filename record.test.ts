@@ -10,6 +10,7 @@ import { chrome } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
 import { socket } from './client.js'
+import { grantStore } from './grants.js'
 import { RECORDING, policyReport } from './policy.js'
 import { TEST_AGENT, grantTestAgent } from './testing.js'
 
@@ -109,7 +110,7 @@ test('counts what agents do, by class', { skip: !chrome, timeout: 60000 }, async
   assert.doesNotMatch(report, /INCOMPLETE/)
 })
 
-test('counts what a page asks for by itself, and by whom it is held', { skip: !chrome, timeout: 60000 }, async (t) => {
+test('counts what a page asks for by itself, and who drove last', { skip: !chrome, timeout: 60000 }, async (t) => {
   const home = mkdtempSync('/tmp/br-record-'),
     base = join(home, '.browser-relay'),
     dir = join(base, 'record')
@@ -165,12 +166,17 @@ setInterval(() => document.title === 'Went' && post('/planted'), 200)</script>`)
   const s = await a.inspect()
   await a.act(s, 'click', { selector: s.tree!.match(/(@e\d+) button/)![1] })
   await until(() => planted() > 1)
-  assert.match((await a.inspect()).tree!, /Went/, 'the oversized message changed nothing')
-  // The agent goes, and the timer it left keeps posting with nobody there.
-  a.close()
   const left = planted()
+  assert.match((await a.inspect()).tree!, /Went/, 'the oversized message changed nothing')
+  // The agent goes, and the timer it left keeps posting. Its lease is still
+  // good, so those are its own, until its grant is revoked.
+  a.close()
   await until(() => planted() > left + 2)
-  // A person takes over: from then on nothing is counted.
+  grantStore(base).revoke(TEST_AGENT)
+  await new Promise((r) => setTimeout(r, 300))
+  const revoked = planted()
+  await until(() => planted() > revoked + 2)
+  // A person takes over: from then on they are not the agent's.
   ws = socket(join(dir, 'viewer.sock'))
   const states: any[] = []
   ws.on('message', (data, binary) => !binary && states.push(JSON.parse(data.toString())))
@@ -196,12 +202,16 @@ setInterval(() => document.title === 'Went' && post('/planted'), 200)</script>`)
   assert.ok(own['page read'].allow >= 2, raw)
   // The frame's POST, the write, the beacon, then the timer's.
   assert.ok(own['page unknown page_write'].human_step >= 4, raw)
-  const nobody = day.agents['(nobody)'].kinds['page unknown page_write']
-  assert.deepEqual(Object.keys(nobody), ['deny'], raw)
+  const ended = own['ended unknown page_write']
+  assert.deepEqual(Object.keys(ended), ['deny'], raw)
   // Not the ones after the person took over; a few either side are in flight.
-  assert.ok(nobody.deny >= 2 && nobody.deny <= held - left + 2, `${nobody.deny} of ${held - left}, ${planted()} in all`)
+  assert.ok(ended.deny >= 2 && ended.deny <= held - revoked + 4, `${ended.deny} of ${held - revoked}, ${planted()} in all`)
+  const person = day.agents['(person)'].kinds
+  assert.deepEqual(Object.keys(person), ['page unknown page_write'], raw)
+  assert.ok(person['page unknown page_write'].not_asked >= 8, raw)
   const report = policyReport(base).join('\n')
-  assert.match(report, /\(nobody\): .*\n +\d+ page requests: \d+ deny/)
+  assert.match(report, /\d+ page requests after its lease or grant ended: \d+ deny/)
+  assert.match(report, /\(person\): .*\n +\d+ page requests: \d+ not_asked/)
 })
 
 test('the report says when it is incomplete or unreadable', (t) => {
