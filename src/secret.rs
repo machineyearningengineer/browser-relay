@@ -16,6 +16,12 @@
 //! - With `BROWSER_RELAY_MOCK_KEYCHAIN=1` (tests only; the installed service
 //!   never has it) only the sealed file, so a test never reaches an OS store.
 //!
+//! The store also holds the Identity's backend secrets, a connection URL or a
+//! provider key (PLAN R6), in a namespace of their own: a request names either
+//! a page's `origin` and `account` or a `backend` secret, never both, so no page
+//! can reach them, whatever its origin. They can be replaced and deleted; a
+//! saved password cannot.
+//!
 //! One request at a time per session directory, under `passwords.lock`. A
 //! missing, locked or failing store is an error, never a fallback.
 use anyhow::{Context, Result, bail};
@@ -51,11 +57,22 @@ pub struct Entry<'a> {
     pub account: &'a str,
 }
 
+/// A secret of the Identity's own browser backend, such as a provider's key.
+pub struct Backend<'a> {
+    pub identity: &'a str,
+    pub name: &'a str,
+}
+
 pub trait Store {
     fn name(&self) -> &'static str;
     fn read(&self, entry: &Entry) -> Result<Option<Zeroizing<String>>>;
     /// Saves a new password. Fails with "exists" if one is already saved.
     fn create(&self, entry: &Entry, secret: &str) -> Result<()>;
+    fn read_backend(&self, backend: &Backend) -> Result<Option<Zeroizing<String>>>;
+    /// Saves a backend secret over any earlier one.
+    fn put_backend(&self, backend: &Backend, secret: &str) -> Result<()>;
+    /// Deletes a backend secret. One that is not there is not an error.
+    fn delete_backend(&self, backend: &Backend) -> Result<()>;
 }
 
 /// The sealed-file store. The key comes from the service manager, so the
@@ -169,6 +186,10 @@ fn durable_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 fn key(entry: &Entry) -> String {
     format!("{} {}", entry.origin, entry.account)
 }
+/// Never a page's key: that starts with http (see `valid`).
+fn backend_key(backend: &Backend) -> String {
+    format!("backend {}", backend.name)
+}
 impl Store for Sealed {
     fn name(&self) -> &'static str {
         "credential"
@@ -187,6 +208,24 @@ impl Store for Sealed {
         map.insert(key(entry), secret.into());
         self.save(entry.identity, &map)
     }
+    fn read_backend(&self, backend: &Backend) -> Result<Option<Zeroizing<String>>> {
+        Ok(self
+            .load(backend.identity)?
+            .remove(&backend_key(backend))
+            .map(Zeroizing::new))
+    }
+    fn put_backend(&self, backend: &Backend, secret: &str) -> Result<()> {
+        let mut map = self.load(backend.identity)?;
+        map.insert(backend_key(backend), secret.into());
+        self.save(backend.identity, &map)
+    }
+    fn delete_backend(&self, backend: &Backend) -> Result<()> {
+        let mut map = self.load(backend.identity)?;
+        match map.remove(&backend_key(backend)) {
+            Some(_) => self.save(backend.identity, &map),
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -202,6 +241,9 @@ mod keychain {
     pub struct Keychain;
     fn service(entry: &Entry) -> String {
         format!("Browser Relay ({})", entry.identity)
+    }
+    fn backend_service(backend: &Backend) -> String {
+        format!("Browser Relay backend ({})", backend.identity)
     }
     impl Store for Keychain {
         fn name(&self) -> &'static str {
@@ -226,6 +268,28 @@ mod keychain {
             match item.add() {
                 Ok(()) => Ok(()),
                 Err(e) if e.code() == DUPLICATE => bail!(EXISTS),
+                Err(e) => bail!("The Keychain refused: {e}"),
+            }
+        }
+        fn read_backend(&self, backend: &Backend) -> Result<Option<Zeroizing<String>>> {
+            match passwords::get_generic_password(&backend_service(backend), backend.name) {
+                Ok(bytes) => Ok(Some(Zeroizing::new(String::from_utf8(bytes)?))),
+                Err(e) if e.code() == NOT_FOUND => Ok(None),
+                Err(e) => bail!("The Keychain refused: {e}"),
+            }
+        }
+        fn put_backend(&self, backend: &Backend, secret: &str) -> Result<()> {
+            passwords::set_generic_password(
+                &backend_service(backend),
+                backend.name,
+                secret.as_bytes(),
+            )
+            .map_err(|e| anyhow::anyhow!("The Keychain refused: {e}"))
+        }
+        fn delete_backend(&self, backend: &Backend) -> Result<()> {
+            match passwords::delete_generic_password(&backend_service(backend), backend.name) {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == NOT_FOUND => Ok(()),
                 Err(e) => bail!("The Keychain refused: {e}"),
             }
         }
@@ -328,16 +392,25 @@ pub mod secret_service {
             ("account", entry.account),
         ])
     }
-    impl Store for Service {
-        fn name(&self) -> &'static str {
-            "secret-service"
-        }
-        fn read(&self, entry: &Entry) -> Result<Option<Zeroizing<String>>> {
+    /// Another `application`, so a search for a page's password never matches.
+    fn backend_attributes<'a>(backend: &'a Backend) -> HashMap<&'a str, &'a str> {
+        HashMap::from([
+            ("application", "browser-relay-backend"),
+            ("identity", backend.identity),
+            ("name", backend.name),
+        ])
+    }
+    impl Service {
+        fn search(&self, attributes: HashMap<&str, &str>) -> Result<Vec<OwnedObjectPath>> {
             let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-                self.call(PATH, SERVICE, "SearchItems", &(attributes(entry),))?;
+                self.call(PATH, SERVICE, "SearchItems", &(attributes,))?;
             if !locked.is_empty() {
                 bail!("The keyring is locked. Unlock it, then try again.")
             }
+            Ok(unlocked)
+        }
+        fn lookup(&self, attributes: HashMap<&str, &str>) -> Result<Option<Zeroizing<String>>> {
+            let unlocked = self.search(attributes)?;
             let Some(item) = unlocked.first() else {
                 return Ok(None);
             };
@@ -346,20 +419,29 @@ pub mod secret_service {
             let (_, _, value, _) = found.get(item).context("The keyring returned no secret")?;
             Ok(Some(Zeroizing::new(String::from_utf8(value.clone())?)))
         }
-        fn create(&self, entry: &Entry, secret: &str) -> Result<()> {
-            let collection = self.default_collection()?;
-            if self.read(entry)?.is_some() {
-                bail!(EXISTS)
-            }
-            let label = format!("Browser Relay: {}", key(entry));
+        /// Never show a prompt on a screen nobody may watch.
+        fn refuse(&self, prompt: &OwnedObjectPath) -> Result<()> {
+            let _ = self.call::<_, ()>(
+                prompt.as_str(),
+                "org.freedesktop.Secret.Prompt",
+                "Dismiss",
+                &(),
+            );
+            bail!("The keyring wants a prompt. Unlock it, then try again.")
+        }
+        fn save(
+            &self,
+            collection: &OwnedObjectPath,
+            label: &str,
+            attributes: HashMap<&str, &str>,
+            secret: &str,
+            replace: bool,
+        ) -> Result<()> {
             let properties: HashMap<&str, Value> = HashMap::from([
-                (
-                    "org.freedesktop.Secret.Item.Label",
-                    Value::from(label.as_str()),
-                ),
+                ("org.freedesktop.Secret.Item.Label", Value::from(label)),
                 (
                     "org.freedesktop.Secret.Item.Attributes",
-                    Value::from(attributes(entry)),
+                    Value::from(attributes),
                 ),
             ]);
             let value = Zeroizing::new(secret.as_bytes().to_vec());
@@ -370,18 +452,51 @@ pub mod secret_service {
                 &(
                     properties,
                     (&self.session, Vec::<u8>::new(), &*value, "text/plain"),
-                    false,
+                    replace,
                 ),
             )?;
             if item.as_str() == "/" {
-                // Never show a prompt on a screen nobody may watch.
-                let _ = self.call::<_, ()>(
-                    prompt.as_str(),
-                    "org.freedesktop.Secret.Prompt",
-                    "Dismiss",
-                    &(),
-                );
-                bail!("The keyring wants a prompt. Unlock it, then try again.")
+                return self.refuse(&prompt);
+            }
+            Ok(())
+        }
+    }
+    impl Store for Service {
+        fn name(&self) -> &'static str {
+            "secret-service"
+        }
+        fn read(&self, entry: &Entry) -> Result<Option<Zeroizing<String>>> {
+            self.lookup(attributes(entry))
+        }
+        fn create(&self, entry: &Entry, secret: &str) -> Result<()> {
+            let collection = self.default_collection()?;
+            if self.read(entry)?.is_some() {
+                bail!(EXISTS)
+            }
+            let label = format!("Browser Relay: {}", key(entry));
+            self.save(&collection, &label, attributes(entry), secret, false)
+        }
+        fn read_backend(&self, backend: &Backend) -> Result<Option<Zeroizing<String>>> {
+            self.lookup(backend_attributes(backend))
+        }
+        fn put_backend(&self, backend: &Backend, secret: &str) -> Result<()> {
+            let collection = self.default_collection()?;
+            let label = format!("Browser Relay backend: {}", backend.name);
+            self.save(
+                &collection,
+                &label,
+                backend_attributes(backend),
+                secret,
+                true,
+            )
+        }
+        fn delete_backend(&self, backend: &Backend) -> Result<()> {
+            for item in self.search(backend_attributes(backend))? {
+                let prompt: OwnedObjectPath =
+                    self.call(item.as_str(), "org.freedesktop.Secret.Item", "Delete", &())?;
+                if prompt.as_str() != "/" {
+                    self.refuse(&prompt)?;
+                }
             }
             Ok(())
         }
@@ -443,18 +558,19 @@ fn valid(entry: &Entry) -> bool {
             .is_some_and(|host| !host.is_empty() && !host.contains('/'))
 }
 
+/// Later requests use only this store. A keyring is recorded before its
+/// first item, so an interrupted save never leaves an item unrecorded; the
+/// sealed file records itself by existing.
+fn record(dir: &Path, store: &dyn Store) -> Result<()> {
+    if !mocked() && !dir.join(CHOICE).exists() {
+        durable_write(dir, CHOICE, store.name().as_bytes())?;
+    }
+    Ok(())
+}
+
 fn create(dir: &Path, store: &dyn Store, entry: &Entry, secret: &str) -> Result<V> {
-    // Later requests use only this store. A keyring is recorded before its
-    // first item, so an interrupted save never leaves an item unrecorded; the
-    // sealed file records itself by existing.
-    let record = |name: &str| -> Result<()> {
-        if !mocked() && !dir.join(CHOICE).exists() {
-            durable_write(dir, CHOICE, name.as_bytes())?;
-        }
-        Ok(())
-    };
     if store.name() == "secret-service" {
-        record(store.name())?;
+        record(dir, store)?;
     }
     match store.create(entry, secret) {
         Err(e) if e.to_string() == EXISTS => return Ok(json!({"exists":true})),
@@ -465,12 +581,58 @@ fn create(dir: &Path, store: &dyn Store, entry: &Entry, secret: &str) -> Result<
         Some(saved) if *saved == secret => {}
         _ => bail!("The password store did not keep the password"),
     }
-    record(store.name())?;
+    record(dir, store)?;
     Ok(json!({"stored":store.name()}))
+}
+
+fn put(dir: &Path, store: &dyn Store, backend: &Backend, secret: &str) -> Result<V> {
+    if store.name() == "secret-service" {
+        record(dir, store)?;
+    }
+    store.put_backend(backend, secret)?;
+    match store.read_backend(backend)? {
+        Some(saved) if *saved == secret => {}
+        _ => bail!("The password store did not keep the secret"),
+    }
+    record(dir, store)?;
+    Ok(json!({"stored":store.name()}))
+}
+
+fn handle_backend(dir: &Path, store: &dyn Store, identity: &str, request: &V) -> V {
+    let name = request["backend"].as_str().unwrap_or("");
+    let named =
+        (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    if !named || request.get("origin").is_some() || request.get("account").is_some() {
+        return json!({"error":"Invalid backend entry"});
+    }
+    let backend = Backend { identity, name };
+    let outcome = match request["op"].as_str() {
+        Some("read") => store.read_backend(&backend).map(|found| match found {
+            Some(secret) => json!({"secret":&*secret}),
+            None => json!({"missing":true}),
+        }),
+        Some("put") => match request["secret"].as_str() {
+            Some(secret)
+                if (1..=2048).contains(&secret.len())
+                    && secret.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                put(dir, store, &backend, secret)
+            }
+            _ => Ok(json!({"error":"Invalid backend secret"})),
+        },
+        Some("delete") => store
+            .delete_backend(&backend)
+            .map(|()| json!({"deleted":true})),
+        _ => Ok(json!({"error":"Unknown password store operation"})),
+    };
+    outcome.unwrap_or_else(|e| json!({"error":e.to_string()}))
 }
 
 /// Answers one request. The caller holds the session's lock.
 pub fn handle(dir: &Path, store: &dyn Store, identity: &str, request: &V) -> V {
+    if request.get("backend").is_some() {
+        return handle_backend(dir, store, identity, request);
+    }
     let entry = Entry {
         identity,
         origin: request["origin"].as_str().unwrap_or(""),
@@ -518,6 +680,17 @@ fn lock(dir: &Path) -> Result<fs::File> {
     }
 }
 
+/// Reads one request of at most 4 KiB, or 8 KiB to put a backend secret.
+fn request(input: impl Read) -> Result<V> {
+    let mut text = Zeroizing::new(String::new());
+    input.take(8193).read_to_string(&mut text)?;
+    let request: V = serde_json::from_str(&text).context("Invalid request")?;
+    if text.len() > if request["op"] == "put" { 8192 } else { 4096 } {
+        bail!("Invalid request")
+    }
+    Ok(request)
+}
+
 /// `browser-relay-core --password-store SESSION_DIR`
 pub fn main(dir: &Path) -> Result<()> {
     let identity = dir
@@ -525,9 +698,7 @@ pub fn main(dir: &Path) -> Result<()> {
         .and_then(|n| n.to_str())
         .context("Invalid session directory")?
         .to_owned();
-    let mut input = Zeroizing::new(String::new());
-    std::io::stdin().take(4096).read_to_string(&mut input)?;
-    let request: V = serde_json::from_str(&input).context("Invalid request")?;
+    let request = request(std::io::stdin())?;
     let reply = match lock(dir).and_then(|held| Ok((held, store(dir)?))) {
         Ok((_held, store)) => handle(dir, &*store, &identity, &request),
         Err(e) => json!({"error":e.to_string()}),
@@ -662,6 +833,15 @@ mod tests {
         fn create(&self, _: &Entry, _: &str) -> Result<()> {
             Ok(())
         }
+        fn read_backend(&self, _: &Backend) -> Result<Option<Zeroizing<String>>> {
+            Ok(None)
+        }
+        fn put_backend(&self, _: &Backend, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn delete_backend(&self, _: &Backend) -> Result<()> {
+            Ok(())
+        }
     }
     #[test]
     fn a_store_that_does_not_keep_the_password_fails() {
@@ -676,8 +856,112 @@ mod tests {
             reply,
             json!({"error":"The password store did not keep the password"})
         );
+        let put = json!({"op":"put","backend":"url","secret":"wss://x.test"});
+        assert_eq!(
+            handle(&dir, &Forgetful, "demo", &put),
+            json!({"error":"The password store did not keep the secret"})
+        );
         assert!(!dir.join(CHOICE).exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a page at any origin could ask for, against backend secrets kept in
+    /// the same store, and the other way round.
+    fn keeps_backend_secrets_apart(dir: &Path, store: &dyn Store, id: &str) {
+        let run = |v: V| handle(dir, store, id, &v);
+        let url = "wss://browser.test/?token=backend-secret";
+        let read = || run(json!({"op":"read","backend":"url"}));
+        assert_eq!(read(), json!({"missing":true}));
+        let put = |secret: &str| run(json!({"op":"put","backend":"url","secret":secret}));
+        assert_eq!(put("wss://old.test"), json!({"stored":store.name()}));
+        assert_eq!(put(url), json!({"stored":store.name()}));
+        assert_eq!(read(), json!({"secret":url}));
+        assert_eq!(
+            run(json!({"op":"read","backend":"key"})),
+            json!({"missing":true})
+        );
+        // A hosts file can give a page any of these origins.
+        for origin in [
+            "https://backend.relay.invalid",
+            "https://backend",
+            "https://url",
+        ] {
+            for account in ["url", "backend url", "backend"] {
+                let page = |op: &str| json!({"op":op,"origin":origin,"account":account});
+                assert_eq!(run(page("read")), json!({"missing":true}), "{origin}");
+                // Passwords cannot be replaced or deleted.
+                for op in ["put", "delete"] {
+                    let mut v = page(op);
+                    v["secret"] = json!("Correct-Horse-9-Battery");
+                    assert_eq!(run(v), json!({"error":"Unknown password store operation"}));
+                }
+                // Naming both is refused, whichever is meant.
+                let mut both = page("read");
+                both["backend"] = json!("url");
+                assert_eq!(run(both), json!({"error":"Invalid backend entry"}));
+            }
+        }
+        let page = json!({"origin":"https://backend.relay.invalid","account":"url"});
+        let mut create = page.clone();
+        create["op"] = json!("create");
+        create["secret"] = json!("Correct-Horse-9-Battery");
+        assert_eq!(run(create), json!({"stored":store.name()}));
+        assert_eq!(read(), json!({"secret":url}));
+        for _ in 0..2 {
+            assert_eq!(
+                run(json!({"op":"delete","backend":"url"})),
+                json!({"deleted":true})
+            );
+            assert_eq!(read(), json!({"missing":true}));
+        }
+        let mut again = page;
+        again["op"] = json!("read");
+        assert_eq!(run(again), json!({"secret":"Correct-Horse-9-Battery"}));
+    }
+    #[test]
+    fn no_page_reaches_a_backend_secret() -> Result<()> {
+        let dir = temp();
+        keeps_backend_secrets_apart(&dir, &sealed(&dir), "demo");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn checks_backend_secrets_and_request_sizes() -> Result<()> {
+        let dir = temp();
+        let store = sealed(&dir);
+        let put = |name: &str, secret: &str| {
+            handle(
+                &dir,
+                &store,
+                "demo",
+                &json!({"op":"put","backend":name,"secret":secret}),
+            )
+        };
+        for (name, secret) in [
+            ("url", ""),
+            ("url", "two words"),
+            ("url", "line\nbreak"),
+            ("url", &"x".repeat(2049)),
+            ("", "x"),
+            ("UPPER", "x"),
+            ("a b", "x"),
+        ] {
+            assert!(put(name, secret)["error"].is_string(), "{name:?}");
+        }
+        assert!(!dir.join(FILE).exists());
+        let long = "x".repeat(2048);
+        assert_eq!(put("url", &long), json!({"stored":"credential"}));
+        assert!(!fs::read_to_string(dir.join(FILE))?.contains("xxxx"));
+        // Only a put may be longer than a password request.
+        let sized = |op: &str, n: usize| {
+            let v = json!({"op":op,"pad":"x".repeat(n)}).to_string();
+            super::request(v.as_bytes()).is_ok()
+        };
+        assert!(sized("read", 4000) && !sized("read", 4096) && !sized("create", 4096));
+        assert!(sized("put", 8000) && !sized("put", 8192));
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     /// Overlapping helpers, as a retry or a second driver would start them:
@@ -740,6 +1024,8 @@ mod tests {
             handle(&dir, &store, "ci", &read),
             json!({"secret":"Correct-Horse-9-Battery"})
         );
+        let id = format!("ci-{}", uuid::Uuid::new_v4());
+        keeps_backend_secrets_apart(&dir, &store, &id);
         fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -95,6 +95,8 @@ The driver saves through `browser-relay-core --password-store SESSION_DIR`, one 
 
 On Linux the first saved password records its store in the session directory's `password-store` file (a keyring before its first item, the sealed file once written), and later requests use only that store: if it becomes unreachable they refuse rather than switch, and a sealed file that has gone missing refuses rather than start empty. The file store is chosen only when there is no session bus at all or the bus says no Secret Service runs or can be started; a bus that does not answer refuses. Relay never answers a keyring's prompts, so a save that would need one is refused. Saves never overwrite: the Keychain and Secret Service add an item only if none exists, and the file store takes a lock, writes a new file and renames it into place.
 
+The same store can hold secrets of the Identity's browser backend, a connection URL or a provider key, for a browser Relay does not launch (not wired in yet). They sit apart from passwords: Keychain service `Browser Relay backend (IDENTITY)`, keyring attributes `application=browser-relay-backend`, `identity`, `name`, and their own keys in `passwords.enc`. A request names either `origin` and `account` or a `backend` secret, and one naming both is refused, so filling a password can never read one, whatever origin a page has. They can be replaced (`put`) and deleted (`delete`); a saved password cannot.
+
 The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so tests never reach an OS store. A person can still read a saved password in Keychain Access or the keyring. Relay has no operation that returns one.
 
 ### Grants and leases (built-in)
@@ -299,6 +301,73 @@ end
 return "done"
 ```
 
+## Browser action policy (recording only)
+
+**Nothing is blocked yet.** SEAM C3's consequence policy is not enforced: Relay
+only counts what it would have decided about each action an agent sends to a
+page, including each step of a workflow, and each request the page makes by
+itself. Grants, leases, tickets and the
+password guards are enforced as before. `status` carries `"policy":"recording"`,
+and on the command line `status` (on stderr) and `doctor` say so.
+
+`browser-relay policy` prints the report, per session and agent: counts by
+class and by what the `default` level would do with nothing granted yet, and
+for `unknown` the reason it could not be classified. Those reasons are the
+codes in `classify.ts`. The classifier goes by the page's markup, so a script
+behind an ordinary link can do more than its class says; when it is in doubt it
+says `unknown`. `unreadable` means the control could not be read before the
+action went ahead, because nothing waits for the recorder.
+
+The counts are in `policy-seen.json` in the session directory (mode 0600), by
+day, for 30 days. They hold no URL, site, selector, name or page text; sites
+are only counted, and one is counted again after the service restarts. If an
+action could not be recorded, or the service stopped without closing the
+record, the report says INCOMPLETE and how often. A record that cannot be read
+is reported and left alone. A session outside `~/.browser-relay` has no named
+agents and records nothing.
+
+Page requests are watched, never paused, and counted by who drove last, not
+who drives now:
+
+- An agent, connected or not: judged as its own while its lease and grant are
+  good, and refused once either ends.
+- An agent whose handoff waits for a person: judged as its own until its grant
+  ends, even if its lease has.
+- A person, through the viewer or an approval: not counted, as they are let
+  through, until an agent inspects again. A person using a visible browser window
+  directly is not seen, so what they do in a tab an agent drove last counts as
+  the agent's. The report says on how many days the window was visible.
+- Nobody, in a profile no one has driven: not counted, as they are let through.
+- Not known, in a profile used before Relay kept the record, or one whose
+  record cannot be read: `cannot_tell`, until someone drives.
+
+Who drove last is saved in `drove.json` in the session directory (mode 0600),
+so a restart keeps it: a worker an agent left in the profile outlives one. It
+holds the agent's name, its grant's ID and when its lease ends, or that a
+person drove.
+
+To stop watching page requests, `touch ~/.browser-relay/page-requests-off` on
+the browser host. Every session stops within about 5 seconds, with no restart,
+and actions are still counted. Remove the file to start again.
+
+ A reading request is `read`, a main-frame navigation `navigate`, one
+that can change something `unknown: page_write`, and a WebSocket
+`unknown: page_socket`.
+
+An agent's action often causes requests, such as a form's POST after a click
+on Submit. Those to the action's own site within 10 seconds, before the
+agent's next action, are listed apart as `with_action`: the decision on the
+action covers them. A scroll or a change of tab covers nothing.
+
+Some requests are not counted, and the report says so:
+
+- Those from workers and from tabs the driver is not on, and the first ones of
+  a new tab or cross-site frame, before the driver is on it. A tab no agent
+  touched is let through anyway, but a popup an agent's page opened is not, so
+  its refusals are missing here.
+- Around a change of control, up to a tenth of a second of them can be counted
+  on the wrong side of it.
+
 ## Driver protocol v1
 
 Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted executable. It receives three arguments in order, session directory, optional upload directory and optional Chromium executable (empty strings when absent). Drivers can include a nonempty `keys` array in their greeting to limit the MCP key enum. Each implementation owns its own profile folder. The service owns the session lock. Communicate using one JSON object per line over stdin and stdout. Log only non-sensitive diagnostics to stderr. Close the browser on EOF.
@@ -308,6 +377,7 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 3. Emit `{"changed":true}` for an unsolicited tab change. An explicit tab action rotates the epoch on success. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
 5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
-6. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
+6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy-recording-only)) and gets no answer; an action without one counts as not recorded. At any time it can send `{"requests":[{"class":"read","site":"https://shop.example","count":3}],"missed":0}` for requests a page made by itself, with `missed` for how many it could not classify.
+7. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
 
 The [reader example](../examples/reader.ts) exposes only inspect and goto to agents. Set BROWSER_RELAY_CHROMIUM to a Chromium executable and BROWSER_RELAY_DRIVER to the absolute path of dist/examples/reader.js in a development build.

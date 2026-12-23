@@ -341,3 +341,35 @@ test('requests to a detached session fail at once', { timeout: 5000 }, async () 
   replies.write(JSON.stringify({ id: 2, sessionId: 'B', result: {} }) + '\0')
   await kept
 })
+
+test('unused Network events cost nothing, whatever their size', async () => {
+  const { transport, commands, replies } = fakePipe()
+  let lost = 0
+  const { session, events } = connect(transport, () => lost++)
+  commands.on('data', (chunk: string) => {
+    const { id } = JSON.parse(chunk.slice(0, -1))
+    replies.write(JSON.stringify({ id, result: {} }) + '\0')
+  })
+  const got: string[] = []
+  for (const name of ['requestWillBeSent', 'webSocketCreated', 'webSocketFrameReceived', 'dataReceived'])
+    events.on('Network.' + name, () => got.push(name))
+  const send = (name: string, data = '') =>
+    replies.write(JSON.stringify({ method: 'Network.' + name, params: { data } }) + '\0')
+  send('dataReceived')
+  send('requestWillBeSent')
+  // Over the limit in one piece, then split across chunks with the next message.
+  const big = 'x'.repeat(MAX_MESSAGE + 10)
+  send('webSocketFrameReceived', big)
+  const whole = JSON.stringify({ method: 'Network.requestWillBeSent', params: { big } }) + '\0'
+  replies.write(whole.slice(0, -5))
+  replies.write(whole.slice(-5) + JSON.stringify({ method: 'Network.webSocketCreated', params: {} }) + '\0')
+  await session()('Browser.getVersion')
+  // The one that came whole in a chunk is still read; the split one is not.
+  assert.deepEqual(got.at(0), 'requestWillBeSent')
+  assert.deepEqual(got.at(-1), 'webSocketCreated')
+  assert.ok(!got.includes('webSocketFrameReceived') && !got.includes('dataReceived'))
+  assert.equal(lost, 0)
+  replies.write('{"method":"Page.other","params":"' + big)
+  await new Promise((r) => setTimeout(r, 50))
+  assert.ok(lost > 0, 'any other oversized message still ends the channel')
+})

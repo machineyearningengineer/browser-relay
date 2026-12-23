@@ -31,7 +31,7 @@ use tokio_tungstenite::{
     },
 };
 use uuid::Uuid;
-// Used by the built-in provider.
+// Used by the built-in provider and the recorder.
 #[cfg_attr(not(test), allow(dead_code))]
 mod policy;
 // The built-in provider. The next lane G change wires it into admission;
@@ -39,6 +39,11 @@ mod policy;
 #[cfg(not(fuzzing))]
 #[allow(dead_code)]
 mod provider;
+// Counts what the policy would decide. Nothing is enforced yet.
+#[cfg(not(fuzzing))]
+mod drove;
+#[cfg(not(fuzzing))]
+mod record;
 // Built-in grants and the lease channel (SEAM C0, C1). Not part of the fuzzed actor.
 #[cfg(not(fuzzing))]
 mod grants;
@@ -262,7 +267,19 @@ struct Session {
     // How many times the epoch rotated: SEAM's `welcome` carries the epoch
     // as a number, and the epoch itself is a UUID. Only read outside.
     epochs: Arc<AtomicU64>,
+    // Counts what the policy would decide; set by `serve`.
+    #[cfg(not(fuzzing))]
+    record: Option<record::Recorder>,
+    // Who drove last, connected or not: whose the page's requests are.
+    // Saved, so a restart keeps it. Only the recorder uses it.
+    #[cfg(not(fuzzing))]
+    drove: drove::Drove,
+    // Whether the driver has classified the action now in flight.
+    classed: bool,
 }
+/// What enforces the browser action policy (SEAM C3). The one place its
+/// default is set.
+const POLICY: &str = "recording";
 fn fresh() -> String {
     Uuid::new_v4().to_string()
 }
@@ -316,6 +333,11 @@ impl Session {
             history: VecDeque::from([json!({"eventId":fresh()})]),
             preview: false,
             epochs: Arc::default(),
+            #[cfg(not(fuzzing))]
+            record: None,
+            #[cfg(not(fuzzing))]
+            drove: Default::default(),
+            classed: false,
         })
     }
     /// Nothing a person or agent holds would be lost by a restart: agent control with no
@@ -337,7 +359,7 @@ impl Session {
         // The session name is the browser identity a remote agent sees through duplex.
         // Bump protocol only for a change older peers cannot read.
         let identity = self.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops})
+        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":POLICY})
     }
     /// The receipt as clients read it: an action not yet dispatched is pending.
     fn reported(&self) -> V {
@@ -409,6 +431,16 @@ impl Session {
         }
         self.control = control;
         self.preview = reason == "handoff";
+        #[cfg(not(fuzzing))]
+        if matches!(control, Control::Human(_)) {
+            self.drove(drove::Drove::Person);
+        } else if let drove::Drove::Agent { bound, .. } = &self.drove {
+            let bound = bound.clone();
+            self.drove(drove::Drove::Agent {
+                bound,
+                handoff: reason == "handoff",
+            });
+        }
         self.driver = None;
         self.rotate()?;
         // Retain 64 transitions plus the preceding cursor. No page data or authority.
@@ -608,7 +640,7 @@ impl Session {
                     self.reply(id, key, self.status());
                 }
                 if let Some((owner, request)) = self.parked.take() {
-                    self.driver = Some(owner);
+                    self.drive(owner);
                     self.reply(owner, &request, self.status());
                 }
                 return Ok(());
@@ -668,7 +700,7 @@ impl Session {
                 self.reject(id, key, "Only a human may hand back");
                 return Ok(());
             }
-            self.driver = Some(id);
+            self.drive(id);
             if !matches!(op, "inspect" | "screenshot") {
                 // A one-use ticket makes a stale command unrepeatable even if its reply was lost.
                 if a["ticket"] != self.last["next"] || !a["ticket"].is_string() {
@@ -683,6 +715,7 @@ impl Session {
                 self.record(if self.dispatch { "admitted" } else { "pending" })?;
             }
         }
+        self.classed = false;
         self.pending = Some(Pending {
             peer: id,
             human,
@@ -734,6 +767,10 @@ impl Session {
                 self.record("pending")?;
             }
             self.pipe.try_send(json!({"dispatch":op,"ok":ok}))?;
+        } else if let Some(said) = v.get("policy") {
+            self.see(said);
+        } else if let Some(requests) = v.get("requests") {
+            self.saw(requests, v["missed"].as_u64().unwrap_or(0));
         } else {
             let pending = self.pending.take().context("Unexpected driver event")?;
             let id = pending.peer;
@@ -758,6 +795,14 @@ impl Session {
                     _ => "unknown",
                 };
                 self.record(outcome)?;
+                // It was dispatched, and the record does not say what it was.
+                #[cfg(not(fuzzing))]
+                if outcome != "refused"
+                    && !self.classed
+                    && let Some(record) = &self.record
+                {
+                    record.miss(1);
+                }
                 // The caller hears what the log says: a refusal only if
                 // nothing was dispatched, and never success for `unknown`.
                 if outcome != "refused" {
@@ -812,6 +857,59 @@ impl Session {
             }
         }
         Ok(())
+    }
+    /// Counts how the driver classified the agent action it is dispatching.
+    /// Never fails and never waits: it only records.
+    fn see(&mut self, said: &V) {
+        #[cfg(not(fuzzing))]
+        if let Some(record) = &self.record
+            && let Some(p) = self.pending.as_ref().filter(|p| !p.human)
+            && said["operation"].is_string()
+            && said["operation"] == self.last["operation_id"]
+            && let Some(bound) = self.peers.get(&p.peer).and_then(|p| p.bound.as_ref())
+        {
+            record.see(record::Action::new(&bound.agent, said));
+            self.classed = true;
+        }
+        #[cfg(fuzzing)]
+        let _ = said;
+    }
+    /// Counts the requests a page made by itself, by who drove it last. After
+    /// a person, or when nobody has, none: they would be let through without asking.
+    /// Never fails and never waits: the recorder checks the agent's lease.
+    fn saw(&self, requests: &V, missed: u64) {
+        #[cfg(not(fuzzing))]
+        if let Some(record) = &self.record
+            && !matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody)
+        {
+            for said in requests.as_array().into_iter().flatten() {
+                record.see(record::Action::page(self.drove.clone(), said));
+            }
+            if missed > 0 {
+                record.miss(missed);
+            }
+        }
+        #[cfg(fuzzing)]
+        let _ = (requests, missed);
+    }
+    /// Makes this agent the one that drives, and so drove last.
+    fn drive(&mut self, id: Id) {
+        self.driver = Some(id);
+        #[cfg(not(fuzzing))]
+        if let Some(bound) = self.peers.get(&id).and_then(|p| p.bound.clone()) {
+            self.drove(drove::Drove::Agent {
+                bound,
+                handoff: false,
+            });
+        }
+    }
+    /// Changes who drove last, on disk before anything they do is sent.
+    #[cfg(not(fuzzing))]
+    fn drove(&mut self, now: drove::Drove) {
+        if self.drove != now {
+            drove::save(&self.dir, &now);
+            self.drove = now;
+        }
     }
     fn event(&mut self, e: Event) -> Result<()> {
         match e {
@@ -933,6 +1031,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .filter(|base| base.ends_with(".browser-relay"))
         .map(reserve)
         .transpose()?;
+    #[cfg(not(fuzzing))]
+    let used = drove::used(&dir);
     let mut child = Command::new(&args[1])
         .args([&args[0], &args[2], &args[3]])
         .stdin(Stdio::piped())
@@ -967,6 +1067,18 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     state.dispatch = hello["dispatch"] == true;
     state.engine = hello["engine"].as_str().unwrap_or("custom").into();
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
+    #[cfg(not(fuzzing))]
+    {
+        state.drove = drove::load(&session_dir, used);
+    }
+    // Only sessions in an account directory have named agents to count.
+    #[cfg(not(fuzzing))]
+    if lease.is_some() {
+        state.record = Some(record::Recorder::start(
+            &session_dir,
+            hello["visible"] == true,
+        ));
+    }
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;
     // Watch stdin on a plain thread. Tokio's stdin reader blocks runtime shutdown
@@ -1293,6 +1405,56 @@ mod tests {
         )?;
         assert_eq!(s.last["state"], "admitted");
         Ok((account, s, driver, replies))
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_page_belongs_to_who_drove_it_last() -> Result<()> {
+        let (account, mut s, _driver, _replies) = admitted()?;
+        fn drove(s: &Session) -> &'static str {
+            match &s.drove {
+                drove::Drove::Unknown | drove::Drove::Nobody => "nobody",
+                drove::Drove::Agent { handoff: false, .. } => "agent",
+                drove::Drove::Agent { handoff: true, .. } => "handoff",
+                drove::Drove::Person => "person",
+            }
+        }
+        fn ask(s: &mut Session, id: Id, op: &str) -> Result<()> {
+            let epoch = s.epoch.clone();
+            s.request(id, json!({"op":op,"epoch":epoch,"id":9}))
+        }
+        s.driver_event(json!({"error":true}))?;
+        assert_eq!(drove(&s), "agent");
+        ask(&mut s, 1, "handoff")?;
+        assert_eq!(drove(&s), "handoff");
+        let (tx, _viewer) = mpsc::channel(64);
+        s.event(Event::Join(
+            2,
+            Peer {
+                role: Role::Viewer,
+                tx,
+                sent: 0,
+                waiting: false,
+                watch: false,
+                bound: None,
+            },
+        ))?;
+        assert_eq!(drove(&s), "handoff", "watching is not driving");
+        ask(&mut s, 2, "take")?;
+        assert_eq!(drove(&s), "person");
+        ask(&mut s, 2, "release")?;
+        assert_eq!(drove(&s), "person", "until an agent takes control");
+        ask(&mut s, 1, "inspect")?;
+        s.driver_event(json!({"result":{}}))?;
+        assert_eq!(drove(&s), "agent");
+        s.event(Event::Gone(1))?;
+        assert_eq!(drove(&s), "agent", "connected or not");
+        ask(&mut s, 2, "take")?;
+        s.event(Event::Gone(2))?;
+        assert_eq!(drove(&s), "person", "their viewer gone too");
+        assert_eq!(drove::load(&s.dir, true), s.drove, "saved");
+        fs::remove_dir_all(account)?;
+        Ok(())
     }
 
     #[test]

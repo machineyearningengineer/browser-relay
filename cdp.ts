@@ -20,6 +20,9 @@ import { media } from './media.js'
 import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
 import { guard } from './fetch.js'
+import { FACTS, classify, type Facts } from './classify.js'
+import { watch as overhear } from './watch.js'
+import { PAGE_REQUESTS_OFF } from './policy.js'
 import './fetch-handlers.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
@@ -160,6 +163,16 @@ const remote = new Map<
 // The driver's own sessions: the page's and its frames'. Interception (fetch.ts)
 // attaches to the same frames on sessions of its own, which say nothing here.
 const mine = new Set<string>()
+// The page each of the driver's page sessions shows.
+const shown = new Map<string, string>()
+// What pages ask the network for by themselves, for the core to count.
+const watching = overhear(
+  events,
+  (session) => (mine.has(session) ? { page: shown.get(session) } : undefined),
+  (target, url, method) => agentGoto(target, url, method, 'watch'),
+  (requests, missed) => emit({ requests, missed }),
+  join(dir, '..', PAGE_REQUESTS_OFF),
+)
 const follow = (send: Send) =>
   send('Target.setAutoAttach', {
     autoAttach: true,
@@ -176,6 +189,7 @@ const follows = (send: Send) =>
 events.on('Target.attachedToTarget', ({ sessionId, targetInfo: t }, parent) => {
   if (t.type !== 'iframe' || !parent || !mine.has(parent)) return
   mine.add(sessionId)
+  watching.start(browser.session(sessionId), sessionId)
   for (const [key, r] of remote)
     if (r.target === t.targetId && r.parent === parent) remote.delete(key)
   remote.set(sessionId, {
@@ -193,6 +207,7 @@ events.on('Target.detachedFromTarget', ({ sessionId }) => {
 // The frames inside a session that is gone. Not every one is reported.
 function forget(session: string) {
   mine.delete(session)
+  shown.delete(session)
   for (const [key, r] of remote)
     if (r.parent === session) {
       remote.delete(key)
@@ -203,19 +218,28 @@ function forget(session: string) {
 // The agent's goto in flight, by URL without its fragment (which never
 // reaches the network). Its first GET document request in the active tab's
 // main frame is the agent's; anything else, a POST, another tab, a redirect
-// or a viewer's goto, is the page's.
-let goto: string | undefined
+// or a viewer's goto, is the page's. Interception and the policy record each
+// ask once.
+let goto: { url: string; asked: Set<string> } | undefined
 const bare = (url: string) => url.split('#')[0]
-function agentGoto(target: string, url: string, method: string) {
+function agentGoto(
+  target: string,
+  url: string,
+  method: string,
+  by = 'fetch',
+) {
   if (goto === undefined || target !== page?.targetId) return false
-  if (method !== 'GET' || bare(url) !== goto) return false
-  goto = undefined
+  if (method !== 'GET' || bare(url) !== goto.url || goto.asked.has(by))
+    return false
+  goto.asked.add(by)
   return true
 }
 async function activate(targetId: string, notify = true) {
   const next = await browser.attach(targetId)
   mine.add(next)
   const nextSend = browser.session(next)
+  shown.set(next, targetId)
+  watching.start(nextSend, next)
   await nextSend('Page.enable')
   await Promise.all([
     nextSend('Page.setLifecycleEventsEnabled', { enabled: true }),
@@ -744,6 +768,61 @@ async function commit() {
   answers.delete(asked)
   if (!ok) throw new Refused('Control changed before acting')
   committed = true
+  tell(asked)
+}
+// How the policy would class the agent's action, for the core to count
+// (src/record.rs). Nothing waits for it and nothing depends on it: facts not
+// read by the time the action goes ahead are left out, as the page may change
+// from then on, and the action counts as unreadable.
+let about: { action: DriverAction; facts?: Facts } | undefined
+function tell(operation: string) {
+  try {
+    if (!about) return
+    const { action, facts } = about
+    const url = action.op === 'goto' ? action.url : pages.get(page.targetId)
+    emit({
+      policy: {
+        operation,
+        ...classify(action, facts),
+        site: URL.parse(url ?? '')?.origin,
+      },
+    })
+  } catch {}
+}
+// Starts reading the facts about a node, or about whatever has the focus, in a
+// world the page's own script cannot reach.
+function look(send: Send, frameId: string, backendNodeId?: number) {
+  const mine = about
+  if (!mine) return
+  const objectGroup = 'facts' + ++asked
+  void (async () => {
+    const { executionContextId } = await send('Page.createIsolatedWorld', {
+      frameId,
+      worldName: 'browser-relay-policy',
+    })
+    try {
+      const { result, exceptionDetails } = backendNodeId
+        ? await send('Runtime.callFunctionOn', {
+            objectId: (
+              await send('DOM.resolveNode', {
+                backendNodeId,
+                executionContextId,
+                objectGroup,
+              })
+            ).object.objectId,
+            functionDeclaration: FACTS,
+            returnByValue: true,
+          })
+        : await send('Runtime.evaluate', {
+            contextId: executionContextId,
+            expression: `{let e=document.activeElement;while(e?.shadowRoot?.activeElement)e=e.shadowRoot.activeElement;(${FACTS}).call(e??document.documentElement)}`,
+            returnByValue: true,
+          })
+      if (!exceptionDetails && result.value) mine.facts = result.value
+    } finally {
+      send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+    }
+  })().catch(() => {})
 }
 async function target(send: Send, selector: string) {
   if (selector.startsWith('@')) {
@@ -1880,7 +1959,7 @@ async function operate(a: DriverAction, human: boolean) {
     throw new Refused('Invalid URL')
   if (a.op === 'goto') {
     await commit()
-    if (!human) goto = bare(new URL(a.url).href)
+    if (!human) goto = { url: bare(new URL(a.url).href), asked: new Set() }
     try {
       return await navigate(events, send, id, a.url)
     } finally {
@@ -1896,6 +1975,7 @@ async function operate(a: DriverAction, human: boolean) {
       })
     return
   }
+  if (a.op === 'key' || a.op === 'text') look(send, page.targetId)
   if (a.op === 'key') return press(send, a)
   if (a.op === 'text') {
     if (!human) await unfocused(send)
@@ -1917,6 +1997,7 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (!('selector' in a)) throw Error('Unsupported')
   const { own, backendNodeId, frame } = await target(send, a.selector)
+  look(own, frame?.id ?? page.targetId, backendNodeId)
   if (a.op === 'password') return password(own, backendNodeId, a, !!frame)
   if (a.op === 'upload') {
     const lexical = root && !isAbsolute(a.file) && join(root, a.file)
@@ -1986,6 +2067,8 @@ emit({
     ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
   ],
   engine,
+  // A person can use the window itself, which Relay does not see.
+  visible: native || headed,
   operations: [
     'tab',
     'close',
@@ -2042,6 +2125,7 @@ async function act(msg: {
 }) {
   operation = typeof msg.operation === 'string' ? msg.operation : undefined
   committed = false
+  about = operation ? { action: msg.action } : undefined
   try {
     const result = await operate(msg.action, msg.human)
     // An action that touched nothing still asks, so its success is recorded
@@ -2061,6 +2145,7 @@ async function act(msg: {
   } finally {
     operation = undefined
     using = undefined
+    about = undefined
     // Field edits keep node identity, so refs survive them; anything that can
     // open, close or navigate needs a fresh look. Navigation also clears refs.
     if (

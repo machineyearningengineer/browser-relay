@@ -20,6 +20,9 @@ export interface Status {
   epoch: string
   engine: string
   operations: string[]
+  // Whether the browser action policy blocks anything (latch docs/SEAM.md C3):
+  // `recording` counts what it would decide and blocks nothing.
+  policy?: 'recording'
   keys?: string[]
   slot?: number | null
   last: {

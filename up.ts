@@ -30,6 +30,7 @@ import {
   passwordManagers,
   validName,
 } from './layout.js'
+import { RECORDING } from './policy.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -995,6 +996,8 @@ export function doctor(host: Host, live: Set<string>) {
     'ok',
     'Password managers installed: ' + (managers.sort().join(', ') || 'none'),
   )
+
+  add('ok', RECORDING + '. See browser-relay policy')
 
   let unit
   try {

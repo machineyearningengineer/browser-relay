@@ -15,4 +15,20 @@ CI covers a fresh Linux VM with a software device and a synthetic site. These ch
 | Password manager in a profile: a vault answers a passkey and locks | Machine with a screen and Google Chrome; a test account limited to one test vault | Follow [the setup and sign-in steps](HANDOFF.md#a-password-manager-in-the-profile) with a new session and a test site such as `https://webauthn.io`. Pass: `doctor` names the session, the site accepts the passkey, and after locking a second sign-in asks to unlock |
 | Publish the release and the Homebrew formula | Checkout at the release commit; a checkout of the tap | `sh scripts/live/publish.sh v0.1.0 ~/src/homebrew-tap` (asks before pushing the tag; you push the tap) |
 
+## Page-request recording
+
+After an install, `browser-relay policy` counts what the browser action policy would have decided. Nothing is blocked. To count the requests pages make by themselves, Relay also listens to the browser's network events, which costs some CPU on a busy page.
+
+If browsing feels slower, or you suspect the recording for any reason, switch that part off on the browser host:
+
+```sh
+touch ~/.browser-relay/page-requests-off
+```
+
+- Every session on that host stops listening within about 5 seconds. Nothing restarts and no tab closes.
+- Agents' own actions are still counted, and `browser-relay policy` says page requests are switched off and since when.
+- To start again: `rm ~/.browser-relay/page-requests-off`.
+
+## Afterwards
+
 Run `browser-relay down` (and `down --session mac-chrome` on the Mac) afterwards to remove the services.

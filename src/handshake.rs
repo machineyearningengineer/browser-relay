@@ -66,7 +66,7 @@ impl Hello {
 }
 
 /// The agent a welcomed connection speaks for, and what it may do.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Bound {
     pub agent: String,
     /// The lease's scope is `act`; otherwise only `status` (and its events).
@@ -85,6 +85,20 @@ impl Bound {
             lease_expires_at_ms: expires,
             ends_ms: uptime_ms() + expires.saturating_sub(now),
         }
+    }
+    /// What a later start needs to check the lease and grant again.
+    pub fn saved(&self) -> V {
+        json!({"agent":self.agent,"act":self.act,"grant_id":self.grant_id,
+            "expires_at_ms":self.lease_expires_at_ms})
+    }
+    pub fn restore(v: &V) -> Option<Self> {
+        Some(Self::new(
+            v["agent"].as_str()?.into(),
+            v["act"].as_bool()?,
+            v["grant_id"].as_str()?.into(),
+            v["expires_at_ms"].as_u64()?,
+            grants::now_ms(),
+        ))
     }
     /// Whether the agent may still act: its lease has not expired, by the
     /// host's clock or by the time passed since it connected, and the grant

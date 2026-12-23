@@ -10,6 +10,8 @@ dist/auth/approval.js
 dist/auth/client.js
 dist/cdp.js
 dist/cdp.d.ts
+dist/classify.js
+dist/classify.d.ts
 dist/cli.js
 dist/cli.d.ts
 dist/client.js
@@ -38,6 +40,8 @@ dist/passwords.js
 dist/passwords.d.ts
 dist/pipe.js
 dist/pipe.d.ts
+dist/policy.js
+dist/policy.d.ts
 dist/protocol.js
 dist/protocol.d.ts
 dist/relay.js
@@ -50,6 +54,8 @@ dist/terminal.js
 dist/terminal.d.ts
 dist/tools.js
 dist/tools.d.ts
+dist/watch.js
+dist/watch.d.ts
 dist/view.js
 dist/view.d.ts
 dist/viewer.js
