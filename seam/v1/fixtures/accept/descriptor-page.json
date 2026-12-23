@@ -1,5 +1,5 @@
 {
-  "description": "A page-initiated request, carrying the ticket of the epoch's current driver.",
+  "description": "A page-initiated request, carrying the ticket the relay host last issued or is now running.",
   "expect": {
     "accept": true
   },

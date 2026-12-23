@@ -57,7 +57,8 @@ impl Stage {
 /// [`JAR_PLAINTEXT_LIMIT`](crate::recipe::JAR_PLAINTEXT_LIMIT) bytes), a
 /// descriptor's `url` is at its
 /// `origin`, including a descriptor a provider-channel `describe` carries,
-/// and a sync reply's state is one a host can hold.
+/// a session lease's parent outlives it, and a sync reply's state is one a
+/// host can hold.
 pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
     if matches!(target, Target::JarContents) && bytes.len() > crate::recipe::JAR_PLAINTEXT_LIMIT {
         return Err(ErrorTag::ParseTooLarge);
@@ -80,6 +81,9 @@ pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
             return Err(ErrorTag::SchemaInvalid);
         }
     }
+    if matches!(target, Target::SessionLease) && !parent_outlives(&value) {
+        return Err(ErrorTag::SchemaInvalid);
+    }
     if matches!(target, Target::SyncReply) && !sync_state_consistent(&value["state"]) {
         return Err(ErrorTag::SchemaInvalid);
     }
@@ -89,6 +93,17 @@ pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
         return Err(ErrorTag::SchemaInvalid);
     }
     Ok(value)
+}
+
+/// A session lease that gives its parent's expiry names that parent and does
+/// not outlive it.
+fn parent_outlives(lease: &Value) -> bool {
+    lease["parent_expires_at_ms"].as_u64().is_none_or(|parent| {
+        lease["parent_lease_id"].is_string()
+            && lease["expires_at_ms"]
+                .as_u64()
+                .is_some_and(|own| own <= parent)
+    })
 }
 
 /// A sync state a relay host can hold: a locked switch is off, and each

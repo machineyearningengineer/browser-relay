@@ -1,0 +1,26 @@
+{
+  "context": {
+    "consumed": [],
+    "held": {
+      "class": "submit",
+      "decision_id": "dec-2",
+      "driver_since": 4,
+      "epoch": 5,
+      "operation_id": "op-8",
+      "origin": "https://api.shop.example",
+      "request_id": "req-2",
+      "ticket": "t-4-19"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000,
+    "payload_type": "decision"
+  },
+  "description": "The agent only disconnected since, so a decision for the page-initiated request still counts.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJjbGFzcyI6InN1Ym1pdCIsImRlY2lzaW9uX2lkIjoiZGVjLTIiLCJlcG9jaCI6NCwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDAzMDAwMCwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJvcGVyYXRpb25faWQiOiJvcC04Iiwib3JpZ2luIjoiaHR0cHM6Ly9hcGkuc2hvcC5leGFtcGxlIiwidGlja2V0IjoidC00LTE5IiwidHlwZSI6ImRlY2lzaW9uIiwidmVyZGljdCI6eyJraW5kIjoiYXNrIiwicmVxdWVzdF9pZCI6InJlcS0yIiwidHlwZSI6ImdhdGUifX0\",\"payload_type\":\"decision\",\"sig\":\"7qb8h2KJSbDe2y3U3Gfw4p1pOUispUI4VOrQasidCT04GdXBF9VFom64ohblKVS3O5cu092gMEeihrSAYqJtCg\"}",
+  "message": "Envelope"
+}

@@ -4,11 +4,12 @@
     "held": {
       "class": "submit",
       "decision_id": "dec-2",
-      "epoch": 4,
+      "driver_since": 5,
+      "epoch": 5,
       "operation_id": "op-8",
       "origin": "https://api.shop.example",
       "request_id": "req-2",
-      "ticket": "t-4-20"
+      "ticket": "t-4-19"
     },
     "keys": [
       "provider"
@@ -16,9 +17,9 @@
     "now_ms": 1800000000000,
     "payload_type": "decision"
   },
-  "description": "A gate for a page-initiated request is void once the driver changes.",
+  "description": "A gate for a page-initiated request is void once another agent or a person takes control, or the lease is revoked.",
   "expect": {
-    "error": "meaning.stale_ticket",
+    "error": "meaning.stale_epoch",
     "stage": "meaning",
     "state": "operation_refused"
   },

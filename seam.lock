@@ -2,5 +2,5 @@
 # .github/workflows/seam.yml rebuilds the export at this commit and fails on any changed byte.
 # Bump with: cargo xtask seam export --out <dir> in latch at the new commit, then replace seam/ and both lines below.
 repository machineyearningengineer/latch
-commit d8a629bbb72b0c8b0b33560329bb5e548a6582eb
-digest 18ee09fd47aca1d6c6affb29bc16bca5f98177445f7980ef72d6d22394c44114
+commit dcd33da0b5bac9795b887abbef4abda6f9c0605c
+digest 1713151edc5ec9d570777bf177c445f609e7689df02ff1b2baa0d43dbe3805fa

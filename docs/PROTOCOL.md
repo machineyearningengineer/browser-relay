@@ -169,6 +169,9 @@ from the session directory's owner only (peer credentials). The request names
 the agent and carries the client's own session public key; the key never
 leaves the client. The reply is a `session_lease` envelope delegated to that
 key, for the scopes asked, lasting an hour at most and never past the grant.
+It also carries the grant's own end (`parent_expires_at_ms`): requests from a
+page the agent left for a person can count under the lease until then, while
+the agent itself can do nothing past the lease.
 Every refusal about authority is `not_granted`: an unknown agent, a revoked or
 expired grant, or a scope or Identity the grant does not cover, so a caller
 learns nothing about which agents exist. A provider key that cannot be read is

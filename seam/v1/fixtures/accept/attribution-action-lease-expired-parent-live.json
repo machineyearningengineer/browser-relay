@@ -1,0 +1,21 @@
+{
+  "context": {
+    "deny": "not_granted",
+    "issued_leases": {
+      "lease-1": {
+        "expires_at_ms": 1799999999999,
+        "identities": [
+          "work"
+        ],
+        "parent_expires_at_ms": 1800000000001,
+        "revoked": false
+      }
+    }
+  },
+  "description": "The same lease never lets the agent act.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"at_ms\":1800000000000,\"class\":\"pay\",\"epoch\":4,\"evidence\":{\"account\":\"card ending 4242\",\"adapter\":\"stripe-checkout\",\"amount\":\"4999\",\"currency\":\"USD\",\"destination\":\"Example Shop LLC\"},\"field_names\":[\"card-number\",\"email\"],\"identity\":\"work\",\"lease_id\":\"lease-1\",\"op\":\"click\",\"operation_id\":\"op-7\",\"origin\":\"https://shop.example\",\"target\":{\"name\":\"Place order\",\"role\":\"button\"},\"ticket\":\"t-4-19\",\"type\":\"action\",\"url\":\"https://shop.example/checkout/pay\"}",
+  "message": "Descriptor"
+}
