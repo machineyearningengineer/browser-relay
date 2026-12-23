@@ -20,6 +20,7 @@ import { media } from './media.js'
 import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
 import { guard } from './fetch.js'
+import { FACTS, classify, type Facts } from './classify.js'
 import './fetch-handlers.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
@@ -647,6 +648,61 @@ async function commit() {
   answers.delete(asked)
   if (!ok) throw new Refused('Control changed before acting')
   committed = true
+  tell(asked)
+}
+// How the policy would class the agent's action, for the core to count
+// (src/record.rs). Nothing waits for it and nothing depends on it: facts not
+// read by the time the action goes ahead are left out, as the page may change
+// from then on, and the action counts as unreadable.
+let about: { action: DriverAction; facts?: Facts } | undefined
+function tell(operation: string) {
+  try {
+    if (!about) return
+    const { action, facts } = about
+    const url = action.op === 'goto' ? action.url : pages.get(page.targetId)
+    emit({
+      policy: {
+        operation,
+        ...classify(action, facts),
+        site: URL.parse(url ?? '')?.origin,
+      },
+    })
+  } catch {}
+}
+// Starts reading the facts about a node, or about whatever has the focus, in a
+// world the page's own script cannot reach.
+function look(send: Send, frameId: string, backendNodeId?: number) {
+  const mine = about
+  if (!mine) return
+  const objectGroup = 'facts' + ++asked
+  void (async () => {
+    const { executionContextId } = await send('Page.createIsolatedWorld', {
+      frameId,
+      worldName: 'browser-relay-policy',
+    })
+    try {
+      const { result, exceptionDetails } = backendNodeId
+        ? await send('Runtime.callFunctionOn', {
+            objectId: (
+              await send('DOM.resolveNode', {
+                backendNodeId,
+                executionContextId,
+                objectGroup,
+              })
+            ).object.objectId,
+            functionDeclaration: FACTS,
+            returnByValue: true,
+          })
+        : await send('Runtime.evaluate', {
+            contextId: executionContextId,
+            expression: `{let e=document.activeElement;while(e?.shadowRoot?.activeElement)e=e.shadowRoot.activeElement;(${FACTS}).call(e??document.documentElement)}`,
+            returnByValue: true,
+          })
+      if (!exceptionDetails && result.value) mine.facts = result.value
+    } finally {
+      send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+    }
+  })().catch(() => {})
 }
 async function target(send: Send, selector: string) {
   if (selector.startsWith('@')) {
@@ -1780,6 +1836,7 @@ async function operate(a: DriverAction, human: boolean) {
       })
     return
   }
+  if (a.op === 'key' || a.op === 'text') look(send, page.targetId)
   if (a.op === 'key') return press(send, a)
   if (a.op === 'text') {
     await commit()
@@ -1800,6 +1857,7 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (!('selector' in a)) throw Error('Unsupported')
   const { own, backendNodeId, frame } = await target(send, a.selector)
+  look(own, frame?.id ?? page.targetId, backendNodeId)
   if (a.op === 'password') return password(own, backendNodeId, a, !!frame)
   if (a.op === 'upload') {
     const lexical = root && !isAbsolute(a.file) && join(root, a.file)
@@ -1925,6 +1983,7 @@ async function act(msg: {
 }) {
   operation = typeof msg.operation === 'string' ? msg.operation : undefined
   committed = false
+  about = operation ? { action: msg.action } : undefined
   try {
     const result = await operate(msg.action, msg.human)
     // An action that touched nothing still asks, so its success is recorded
@@ -1943,6 +2002,7 @@ async function act(msg: {
     )
   } finally {
     operation = undefined
+    about = undefined
     // Field edits keep node identity, so refs survive them; anything that can
     // open, close or navigate needs a fresh look. Navigation also clears refs.
     if (

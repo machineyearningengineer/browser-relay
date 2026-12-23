@@ -297,6 +297,31 @@ end
 return "done"
 ```
 
+## Browser action policy (recording only)
+
+**Nothing is blocked yet.** SEAM C3's consequence policy is not enforced: Relay
+only counts what it would have decided about each action an agent sends to a
+page, including each step of a workflow. Grants, leases, tickets and the
+password guards are enforced as before. `status` carries `"policy":"recording"`,
+and on the command line `status` (on stderr) and `doctor` say so.
+
+`browser-relay policy` prints the report, per session and agent: counts by
+class and by what the `default` level would do with nothing granted yet, and
+for `unknown` the reason it could not be classified. Those reasons are the
+codes in `classify.ts`. The classifier goes by the page's markup, so a script
+behind an ordinary link can do more than its class says; when it is in doubt it
+says `unknown`. `unreadable` means the control could not be read before the
+action went ahead, because nothing waits for the recorder.
+
+The counts are in `policy-seen.json` in the session directory (mode 0600), by
+day, for 30 days. They hold no URL, site, selector, name or page text; sites
+are only counted, and one is counted again after the service restarts. If an
+action could not be recorded, or the service stopped without closing the
+record, the report says INCOMPLETE and how often. A record that cannot be read
+is reported and left alone. A session outside `~/.browser-relay` has no named
+agents and records nothing. Requests a page makes by itself are not counted
+yet.
+
 ## Driver protocol v1
 
 Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted executable. It receives three arguments in order, session directory, optional upload directory and optional Chromium executable (empty strings when absent). Drivers can include a nonempty `keys` array in their greeting to limit the MCP key enum. Each implementation owns its own profile folder. The service owns the session lock. Communicate using one JSON object per line over stdin and stdout. Log only non-sensitive diagnostics to stderr. Close the browser on EOF.
@@ -306,6 +331,7 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 3. Emit `{"changed":true}` for an unsolicited tab change. An explicit tab action rotates the epoch on success. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
 5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
-6. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
+6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy-recording-only)) and gets no answer; an action without one counts as not recorded.
+7. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
 
 The [reader example](../examples/reader.ts) exposes only inspect and goto to agents. Set BROWSER_RELAY_CHROMIUM to a Chromium executable and BROWSER_RELAY_DRIVER to the absolute path of dist/examples/reader.js in a development build.

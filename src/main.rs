@@ -31,7 +31,7 @@ use tokio_tungstenite::{
     },
 };
 use uuid::Uuid;
-// Used by the built-in provider.
+// Used by the built-in provider and the recorder.
 #[cfg_attr(not(test), allow(dead_code))]
 mod policy;
 // The built-in provider. The next lane G change wires it into admission;
@@ -39,6 +39,9 @@ mod policy;
 #[cfg(not(fuzzing))]
 #[allow(dead_code)]
 mod provider;
+// Counts what the policy would decide. Nothing is enforced yet.
+#[cfg(not(fuzzing))]
+mod record;
 // Built-in grants and the lease channel (SEAM C0, C1). Not part of the fuzzed actor.
 #[cfg(not(fuzzing))]
 mod grants;
@@ -262,7 +265,15 @@ struct Session {
     // How many times the epoch rotated: SEAM's `welcome` carries the epoch
     // as a number, and the epoch itself is a UUID. Only read outside.
     epochs: Arc<AtomicU64>,
+    // Counts what the policy would decide; set by `serve`.
+    #[cfg(not(fuzzing))]
+    record: Option<record::Recorder>,
+    // Whether the driver has classified the action now in flight.
+    classed: bool,
 }
+/// What enforces the browser action policy (SEAM C3). The one place its
+/// default is set.
+const POLICY: &str = "recording";
 fn fresh() -> String {
     Uuid::new_v4().to_string()
 }
@@ -316,6 +327,9 @@ impl Session {
             history: VecDeque::from([json!({"eventId":fresh()})]),
             preview: false,
             epochs: Arc::default(),
+            #[cfg(not(fuzzing))]
+            record: None,
+            classed: false,
         })
     }
     /// Nothing a person or agent holds would be lost by a restart: agent control with no
@@ -337,7 +351,7 @@ impl Session {
         // The session name is the browser identity a remote agent sees through duplex.
         // Bump protocol only for a change older peers cannot read.
         let identity = self.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops})
+        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":POLICY})
     }
     /// The receipt as clients read it: an action not yet dispatched is pending.
     fn reported(&self) -> V {
@@ -683,6 +697,7 @@ impl Session {
                 self.record(if self.dispatch { "admitted" } else { "pending" })?;
             }
         }
+        self.classed = false;
         self.pending = Some(Pending {
             peer: id,
             human,
@@ -734,6 +749,8 @@ impl Session {
                 self.record("pending")?;
             }
             self.pipe.try_send(json!({"dispatch":op,"ok":ok}))?;
+        } else if let Some(said) = v.get("policy") {
+            self.see(said);
         } else {
             let pending = self.pending.take().context("Unexpected driver event")?;
             let id = pending.peer;
@@ -758,6 +775,14 @@ impl Session {
                     _ => "unknown",
                 };
                 self.record(outcome)?;
+                // It was dispatched, and the record does not say what it was.
+                #[cfg(not(fuzzing))]
+                if outcome != "refused"
+                    && !self.classed
+                    && let Some(record) = &self.record
+                {
+                    record.miss();
+                }
                 // The caller hears what the log says: a refusal only if
                 // nothing was dispatched, and never success for `unknown`.
                 if outcome != "refused" {
@@ -812,6 +837,22 @@ impl Session {
             }
         }
         Ok(())
+    }
+    /// Counts how the driver classified the agent action it is dispatching.
+    /// Never fails and never waits: it only records.
+    fn see(&mut self, said: &V) {
+        #[cfg(not(fuzzing))]
+        if let Some(record) = &self.record
+            && let Some(p) = self.pending.as_ref().filter(|p| !p.human)
+            && said["operation"].is_string()
+            && said["operation"] == self.last["operation_id"]
+            && let Some(bound) = self.peers.get(&p.peer).and_then(|p| p.bound.as_ref())
+        {
+            record.see(record::Action::new(&bound.agent, said));
+            self.classed = true;
+        }
+        #[cfg(fuzzing)]
+        let _ = said;
     }
     fn event(&mut self, e: Event) -> Result<()> {
         match e {
@@ -967,6 +1008,11 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     state.dispatch = hello["dispatch"] == true;
     state.engine = hello["engine"].as_str().unwrap_or("custom").into();
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
+    // Only sessions in an account directory have named agents to count.
+    #[cfg(not(fuzzing))]
+    if lease.is_some() {
+        state.record = Some(record::Recorder::start(&session_dir));
+    }
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;
     // Watch stdin on a plain thread. Tokio's stdin reader blocks runtime shutdown
