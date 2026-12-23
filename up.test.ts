@@ -353,6 +353,41 @@ test('doctor reports open session directories, two profiles and a missing servic
   }
 })
 
+test('doctor names the sessions with a password manager and opens nothing of it', () => {
+  const { host, cleanup } = fake('linux', () => 0, [])
+  const line = () =>
+    doctor(host, new Set()).filter((c) => c.text.startsWith('Password managers'))
+  try {
+    assert.deepEqual(line(), [{ level: 'ok', text: 'Password managers installed: none' }])
+    const add = (session: string, profile: string, id: string) => {
+      const root = join(host.home, '.browser-relay', session, profile, 'Default')
+      const extension = join(root, 'Extensions', id)
+      const vault = join(root, 'Local Extension Settings', id)
+      for (const dir of [extension, vault]) {
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        // Reading any of it would throw.
+        chmodSync(dir, 0)
+      }
+      writeFileSync(join(root, 'Preferences'), 'not JSON', { mode: 0 })
+      return [extension, vault]
+    }
+    const closed = [
+      add('work', 'profile', 'nngceckbapebfimnlniiiahkandclblb'),
+      add('login', 'native-profile', 'aeblfdkhhhdcdjpifhhbdiojplfjncoa'),
+      add('other', 'profile', 'abcdefghijklmnopabcdefghijklmnop'),
+    ].flat()
+    try {
+      assert.deepEqual(line(), [
+        { level: 'ok', text: 'Password managers installed: 1Password in login, Bitwarden in work' },
+      ])
+    } finally {
+      for (const dir of closed) chmodSync(dir, 0o700)
+    }
+  } finally {
+    cleanup()
+  }
+})
+
 test('doctor and up flag service-manager directories that belong to someone else', () => {
   const { host, lines, cleanup } = fake('linux', () => 0, ['systemctl'])
   try {

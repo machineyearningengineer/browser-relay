@@ -57,7 +57,7 @@ Homebrew owns that copy. The install script refuses to replace a `browser-relay`
 
 `browser-relay down` stops the service and removes it. Session data in `~/.browser-relay/NAME` and agent settings stay.
 
-`browser-relay doctor` checks Node, the browser, session folder permissions, profiles, the service and Tailscale, and exits with status 1 when something needs fixing. On a Linux server without a desktop login, run `sudo loginctl enable-linger $USER` once so the service keeps running after you log out.
+`browser-relay doctor` checks Node, the browser, session folder permissions, profiles, the service and Tailscale, and exits with status 1 when something needs fixing. It also lists the sessions with [a password manager](HANDOFF.md#a-password-manager-in-the-profile) installed, without reading the vault. On a Linux server without a desktop login, run `sudo loginctl enable-linger $USER` once so the service keeps running after you log out.
 
 ## Try a session
 

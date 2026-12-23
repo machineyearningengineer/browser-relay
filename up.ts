@@ -23,7 +23,13 @@ import {
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { browsers, checkNewSession, inspect, validName } from './layout.js'
+import {
+  browsers,
+  checkNewSession,
+  inspect,
+  passwordManagers,
+  validName,
+} from './layout.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -970,8 +976,11 @@ export function doctor(host: Host, live: Set<string>) {
     : []
   if (existsSync(base) && statSync(base).mode & 0o077)
     add('fail', `${base} is readable by others. Run: chmod 700 ${base}`)
+  const managers: string[] = []
   for (const { name } of sessions) {
     const dir = join(base, name)
+    for (const manager of passwordManagers(dir))
+      managers.push(`${manager} in ${name}`)
     if (statSync(dir).mode & 0o077)
       add('fail', `${dir} is readable by others. Run: chmod 700 ${dir}`)
     for (const problem of inspect(dir))
@@ -982,6 +991,10 @@ export function doctor(host: Host, live: Set<string>) {
         `Session ${name}: its socket path is too long; use a shorter home or name`,
       )
   }
+  add(
+    'ok',
+    'Password managers installed: ' + (managers.sort().join(', ') || 'none'),
+  )
 
   let unit
   try {
