@@ -6,6 +6,7 @@ import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { dirname, join } from 'node:path'
 import { socket } from './client.js'
+import { setTimeout as delay } from 'node:timers/promises'
 import { chrome, until } from './probes.js'
 import type { Status } from './protocol.js'
 import { serve } from './relay.js'
@@ -28,6 +29,8 @@ test('an agent uses only web pages', { timeout: 60000 }, async (t) => {
       name: 'Vault',
       version: '1',
       background: { service_worker: 'worker.js' },
+      content_scripts: [{ matches: ['http://*/*'], js: ['menu.js'] }],
+      web_accessible_resources: [{ resources: ['vault.html'], matches: ['http://*/*'] }],
     }),
   )
   writeFileSync(
@@ -36,7 +39,20 @@ test('an agent uses only web pages', { timeout: 60000 }, async (t) => {
   )
   writeFileSync(
     join(extension, 'vault.html'),
-    '<title>Vault</title><button>Unlock the vault</button>',
+    '<title>Vault</title><button style="position:fixed;inset:0">Unlock the vault</button><script src="vault.js"></script>',
+  )
+  // Every click and key that reaches the extension shows.
+  writeFileSync(
+    join(extension, 'vault.js'),
+    `for (const type of ['click', 'keydown', 'input']) addEventListener(type, () => top.postMessage('reached', '*'), true)`,
+  )
+  // Its menu, in a closed shadow root as password managers do, over the page.
+  writeFileSync(
+    join(extension, 'menu.js'),
+    `const host = document.createElement('div')
+host.attachShadow({ mode: 'closed' }).innerHTML = '<iframe style="position:fixed;left:200px;top:200px;width:200px;height:100px" src="' + chrome.runtime.getURL('vault.html') + '"></iframe>'
+document.body.append(host)
+addEventListener('focus-menu', () => chrome.dom.openOrClosedShadowRoot(host).querySelector('iframe').focus())`,
   )
   writeFileSync(
     browser,
@@ -44,7 +60,9 @@ test('an agent uses only web pages', { timeout: 60000 }, async (t) => {
   )
   chmodSync(browser, 0o700)
   const site = createServer((_, res) =>
-    res.writeHead(200, { 'Content-Type': 'text/html' }).end('<button>On the web</button>'),
+    res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<body style="height:3000px"><button onclick="window.dispatchEvent(new Event('focus-menu'))">On the web</button><p id=said>Untouched</p><input aria-label=Name><script>
+onmessage = (e) => e.data === 'reached' && (said.textContent = 'Reached')
+</script>`),
   ).listen(0, '127.0.0.1')
   await once(site, 'listening')
   const url = `http://127.0.0.1:${(site.address() as AddressInfo).port}/`
@@ -85,6 +103,28 @@ test('an agent uses only web pages', { timeout: 60000 }, async (t) => {
   await a.act(seen, 'goto', { url })
   seen = await a.inspect()
   assert.match(seen.tree!, /On the web/)
+  // Its menu inside the page is a person's too, and the rest still works.
+  const look = async () => (seen = await a!.inspect())
+  const ref = (name: string) => seen.tree!.match(new RegExp(`(@e\\d+) \\w+ "${name}"`))![1]
+  await until(async () => /Iframe/.test((await look()).tree!), 'menu', 10000)
+  await delay(1000)
+  await look()
+  assert.doesNotMatch(seen.tree!, /vault/i)
+  const theirs = /belongs to a browser extension/
+  await assert.rejects(a.act(await look(), 'point', { x: 300, y: 250 }), theirs)
+  await a.act(await look(), 'scroll', { dy: 50 })
+  await assert.rejects(a.act(await look(), 'point', { x: 300, y: 250 }), theirs)
+  await a.act(await look(), 'point', { x: 600, y: 600 })
+  await a.act(await look(), 'scroll', { dy: -50 })
+  await a.act(await look(), 'fill', { selector: ref('Name'), text: 'Alex' })
+  await a.act(await look(), 'key', { key: 'End' })
+  // The button moves the focus into the menu.
+  await a.act(await look(), 'click', { selector: ref('On the web') })
+  await assert.rejects(a.act(await look(), 'key', { key: 'Enter' }), theirs)
+  await assert.rejects(a.act(await look(), 'text', { text: 'x' }), theirs)
+  await look()
+  assert.match(seen.tree!, /Untouched/)
+  assert.match(seen.tree!, /Alex/)
   const refused = /only a person can use it/
   const closed = seen.tabs!.flatMap((tab, i) => (tab.host === 'Not a web page' ? [i] : []))
   assert.equal(closed.length, 2)

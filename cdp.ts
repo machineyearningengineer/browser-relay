@@ -245,15 +245,28 @@ async function activate(targetId: string, notify = true) {
     forget(previous)
   }
 }
+// Frames an extension put in a page, such as a password manager's menu. Each has
+// a process, and so a target, of its own. Chromium's PDF viewer is one as well,
+// but it shows what the page holds.
+const foreign = new Set<string>()
+const extension = (url: string) =>
+  /^chrome-extension:\/\/(?!mhjfbmdgcfjbbpaeojofohoefgiehjai\/)/.test(url)
+function sort(t: Protocol.Target.TargetInfo) {
+  if (t.type === 'iframe' && extension(t.url)) foreign.add(t.targetId)
+  else foreign.delete(t.targetId)
+}
 events.on('Target.targetInfoChanged', ({ targetInfo: t }) => {
+  sort(t)
   if (pages.has(t.targetId)) pages.set(t.targetId, t.url)
 })
 events.on('Target.targetCreated', ({ targetInfo: t }) => {
+  sort(t)
   if (t.type !== 'page') return
   pages.set(t.targetId, t.url)
   if (page) emit({ changed: true })
 })
 events.on('Target.targetDestroyed', ({ targetId }) => {
+  foreign.delete(targetId)
   if (!pages.delete(targetId) || !page) return
   if (targetId === closing) closing = undefined
   else if (targetId === page.targetId) {
@@ -289,7 +302,7 @@ async function fallback(tried: Set<string>) {
 await guard(browser, agentGoto, (line) => process.stderr.write(line))
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
-  filter: [{ type: 'page' }],
+  filter: [{ type: 'page' }, { type: 'iframe' }],
 })
 const initial = [...pages.keys()][0]
 requireThat(initial, 'No browser page')
@@ -465,12 +478,68 @@ async function frames(top: Send, session: string) {
   await visit(session, own)
   return { all: [...found.values()], whole }
 }
+// Whether a frame is an extension's, or inside one that is.
+const owned = (frame?: Frame): boolean =>
+  !!frame && (foreign.has(frame.id) || owned(frame.owner?.frame))
+// The extension frames in the page. All must be found: one that is not could be
+// where the agent's input is about to land.
+async function extensions(send: Send) {
+  const held = [...remote.values()].filter((r) => foreign.has(r.target))
+  if (!held.length) return
+  const { all } = await frames(send, id)
+  if (held.some((r) => foreign.has(r.target) && !all.some((f) => f.id === r.target)))
+    throw new Refused('A frame an extension added to the page did not answer')
+  return all
+}
+const NOT_YOURS =
+  'That part of the page belongs to a browser extension, so only a person can use it'
+// Refuses a click that would land in an extension's frame.
+async function clear(send: Send, x: number, y: number) {
+  const all = await extensions(send)
+  if (!all) return
+  // It takes a place in the document, not in the view.
+  const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
+  const { backendNodeId } = await send('DOM.getNodeForLocation', {
+    x: Math.round(x + view.pageX),
+    y: Math.round(y + view.pageY),
+  })
+  const at = all.find(
+    (f) => f.owner?.frame.send === send && f.owner.node === backendNodeId,
+  )
+  // Of another site's frame only the edge is known here, so one that holds an
+  // extension's frame is refused whole.
+  const within = (f?: Frame): boolean => !!f && (f === at || within(f.owner?.frame))
+  if (at && all.some((f) => foreign.has(f.id) && within(f))) throw new Refused(NOT_YOURS)
+}
+// Refuses keys and text while an extension's frame has the focus. Asked of the
+// element that holds it, where the page's own script cannot answer.
+async function unfocused(send: Send) {
+  for (const { id: frame, owner } of (await extensions(send)) ?? []) {
+    if (!foreign.has(frame) || !owner) continue
+    const own = owner.frame.send
+    const { executionContextId } = await own('Page.createIsolatedWorld', {
+      frameId: owner.frame.id,
+      worldName: 'browser-relay-focus',
+    })
+    const { object } = await own('DOM.resolveNode', {
+      backendNodeId: owner.node,
+      executionContextId,
+    })
+    const { result } = await own('Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      functionDeclaration: 'function(){return this.getRootNode().activeElement===this}',
+      returnByValue: true,
+    })
+    if (result.value !== false) throw new Refused(NOT_YOURS)
+  }
+}
 // The accessibility nodes of the page, then of each frame it shows.
 async function* trees(send: Send, missed = { any: false }) {
   type Nodes = Protocol.Accessibility.AXNode[]
   type Read = { frame: Frame; nodes: Nodes; inside: Promise<Read>[] }
   const start = Date.now()
-  const { all, whole } = await frames(send, id)
+  const { all: found, whole } = await frames(send, id)
+  const all = found.filter((frame) => !owned(frame))
   missed.any = !whole
   // Shared with the search for frames, so hangs in both do not add up.
   const patience = Math.max(1500, start + 3000 - Date.now())
@@ -716,6 +785,7 @@ async function target(send: Send, selector: string) {
 async function point(send: Send, x: number, y: number) {
   if (!(x >= 0 && x < width && y >= 0 && y < height))
     throw new Refused('Bounds')
+  if (using) await clear(send, x, y)
   await commit()
   for (const type of ['mousePressed', 'mouseReleased'] as const)
     await send('Input.dispatchMouseEvent', {
@@ -1545,6 +1615,7 @@ async function click(
   const seen = await find(false).catch((e) => {
     if (!(e instanceof Away)) throw e
   })
+  if (seen && using) await clear(input, seen.x, seen.y)
   await commit()
   if (!seen) await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
   const { x, y } = await find(true)
@@ -1684,6 +1755,7 @@ async function press(
   // (A viewer always says its platform; its code is empty for some keyboards.)
   if (a.mac === undefined && !agentKeys.test(a.key))
     throw new Refused('Unknown key')
+  if (using) await unfocused(send)
   const code = a.code || a.key,
     vk = /^(Key[A-Z]|Digit[0-9])$/.test(code)
       ? code.charCodeAt(code.length - 1)
@@ -1826,6 +1898,7 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (a.op === 'key') return press(send, a)
   if (a.op === 'text') {
+    if (!human) await unfocused(send)
     await commit()
     await send('Input.insertText', { text: a.text })
     return
