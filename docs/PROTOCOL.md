@@ -301,7 +301,8 @@ return "done"
 
 **Nothing is blocked yet.** SEAM C3's consequence policy is not enforced: Relay
 only counts what it would have decided about each action an agent sends to a
-page, including each step of a workflow. Grants, leases, tickets and the
+page, including each step of a workflow, and each request the page makes by
+itself. Grants, leases, tickets and the
 password guards are enforced as before. `status` carries `"policy":"recording"`,
 and on the command line `status` (on stderr) and `doctor` say so.
 
@@ -319,8 +320,43 @@ are only counted, and one is counted again after the service restarts. If an
 action could not be recorded, or the service stopped without closing the
 record, the report says INCOMPLETE and how often. A record that cannot be read
 is reported and left alone. A session outside `~/.browser-relay` has no named
-agents and records nothing. Requests a page makes by itself are not counted
-yet.
+agents and records nothing.
+
+Page requests are watched, never paused, and counted by who drove last, not
+who drives now:
+
+- An agent, connected or not: judged as its own while its lease and grant are
+  good, and refused once either ends.
+- An agent whose handoff waits for a person: judged as its own until its grant
+  ends, even if its lease has.
+- A person, through the viewer or an approval: not counted, as they are let
+  through, until an agent inspects again. A person using a visible browser window
+  directly is not seen, so what they do in a tab an agent drove last counts as
+  the agent's. The report says on how many days the window was visible.
+- Nobody since the service started: `cannot_tell`. Who drove before is not
+  saved, and a worker an agent left in the profile outlives a restart.
+
+To stop watching page requests, `touch ~/.browser-relay/page-requests-off` on
+the browser host. Every session stops within about 5 seconds, with no restart,
+and actions are still counted. Remove the file to start again.
+
+ A reading request is `read`, a main-frame navigation `navigate`, one
+that can change something `unknown: page_write`, and a WebSocket
+`unknown: page_socket`.
+
+An agent's action often causes requests, such as a form's POST after a click
+on Submit. Those to the action's own site within 10 seconds, before the
+agent's next action, are listed apart as `with_action`: the decision on the
+action covers them. A scroll or a change of tab covers nothing.
+
+Some requests are not counted, and the report says so:
+
+- Those from workers and from tabs the driver is not on, and the first ones of
+  a new tab or cross-site frame, before the driver is on it. A tab no agent
+  touched is let through anyway, but a popup an agent's page opened is not, so
+  its refusals are missing here.
+- Around a change of control, up to a tenth of a second of them can be counted
+  on the wrong side of it.
 
 ## Driver protocol v1
 
@@ -331,7 +367,7 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 3. Emit `{"changed":true}` for an unsolicited tab change. An explicit tab action rotates the epoch on success. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
 5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
-6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy-recording-only)) and gets no answer; an action without one counts as not recorded.
+6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy-recording-only)) and gets no answer; an action without one counts as not recorded. At any time it can send `{"requests":[{"class":"read","site":"https://shop.example","count":3}],"missed":0}` for requests a page made by itself, with `missed` for how many it could not classify.
 7. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
 
 The [reader example](../examples/reader.ts) exposes only inspect and goto to agents. Set BROWSER_RELAY_CHROMIUM to a Chromium executable and BROWSER_RELAY_DRIVER to the absolute path of dist/examples/reader.js in a development build.

@@ -268,6 +268,10 @@ struct Session {
     // Counts what the policy would decide; set by `serve`.
     #[cfg(not(fuzzing))]
     record: Option<record::Recorder>,
+    // Who drove last, connected or not: whose the page's requests are.
+    // Only the recorder uses it.
+    #[cfg(not(fuzzing))]
+    drove: record::Drove,
     // Whether the driver has classified the action now in flight.
     classed: bool,
 }
@@ -329,6 +333,8 @@ impl Session {
             epochs: Arc::default(),
             #[cfg(not(fuzzing))]
             record: None,
+            #[cfg(not(fuzzing))]
+            drove: Default::default(),
             classed: false,
         })
     }
@@ -423,6 +429,12 @@ impl Session {
         }
         self.control = control;
         self.preview = reason == "handoff";
+        #[cfg(not(fuzzing))]
+        if matches!(control, Control::Human(_)) {
+            self.drove = record::Drove::Person;
+        } else if let record::Drove::Agent { handoff, .. } = &mut self.drove {
+            *handoff = reason == "handoff";
+        }
         self.driver = None;
         self.rotate()?;
         // Retain 64 transitions plus the preceding cursor. No page data or authority.
@@ -622,7 +634,7 @@ impl Session {
                     self.reply(id, key, self.status());
                 }
                 if let Some((owner, request)) = self.parked.take() {
-                    self.driver = Some(owner);
+                    self.drive(owner);
                     self.reply(owner, &request, self.status());
                 }
                 return Ok(());
@@ -682,7 +694,7 @@ impl Session {
                 self.reject(id, key, "Only a human may hand back");
                 return Ok(());
             }
-            self.driver = Some(id);
+            self.drive(id);
             if !matches!(op, "inspect" | "screenshot") {
                 // A one-use ticket makes a stale command unrepeatable even if its reply was lost.
                 if a["ticket"] != self.last["next"] || !a["ticket"].is_string() {
@@ -751,6 +763,8 @@ impl Session {
             self.pipe.try_send(json!({"dispatch":op,"ok":ok}))?;
         } else if let Some(said) = v.get("policy") {
             self.see(said);
+        } else if let Some(requests) = v.get("requests") {
+            self.saw(requests, v["missed"].as_u64().unwrap_or(0));
         } else {
             let pending = self.pending.take().context("Unexpected driver event")?;
             let id = pending.peer;
@@ -781,7 +795,7 @@ impl Session {
                     && !self.classed
                     && let Some(record) = &self.record
                 {
-                    record.miss();
+                    record.miss(1);
                 }
                 // The caller hears what the log says: a refusal only if
                 // nothing was dispatched, and never success for `unknown`.
@@ -853,6 +867,35 @@ impl Session {
         }
         #[cfg(fuzzing)]
         let _ = said;
+    }
+    /// Counts the requests a page made by itself, by who drove it last. After
+    /// a person, none: they would be let through without asking.
+    /// Never fails and never waits: the recorder checks the agent's lease.
+    fn saw(&self, requests: &V, missed: u64) {
+        #[cfg(not(fuzzing))]
+        if let Some(record) = &self.record
+            && !matches!(self.drove, record::Drove::Person)
+        {
+            for said in requests.as_array().into_iter().flatten() {
+                record.see(record::Action::page(self.drove.clone(), said));
+            }
+            if missed > 0 {
+                record.miss(missed);
+            }
+        }
+        #[cfg(fuzzing)]
+        let _ = (requests, missed);
+    }
+    /// Makes this agent the one that drives, and so drove last.
+    fn drive(&mut self, id: Id) {
+        self.driver = Some(id);
+        #[cfg(not(fuzzing))]
+        if let Some(bound) = self.peers.get(&id).and_then(|p| p.bound.clone()) {
+            self.drove = record::Drove::Agent {
+                bound,
+                handoff: false,
+            };
+        }
     }
     fn event(&mut self, e: Event) -> Result<()> {
         match e {
@@ -1011,7 +1054,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     // Only sessions in an account directory have named agents to count.
     #[cfg(not(fuzzing))]
     if lease.is_some() {
-        state.record = Some(record::Recorder::start(&session_dir));
+        state.record = Some(record::Recorder::start(
+            &session_dir,
+            hello["visible"] == true,
+        ));
     }
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;
@@ -1339,6 +1385,55 @@ mod tests {
         )?;
         assert_eq!(s.last["state"], "admitted");
         Ok((account, s, driver, replies))
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_page_belongs_to_who_drove_it_last() -> Result<()> {
+        let (account, mut s, _driver, _replies) = admitted()?;
+        fn drove(s: &Session) -> &'static str {
+            match &s.drove {
+                record::Drove::Nobody => "nobody",
+                record::Drove::Agent { handoff: false, .. } => "agent",
+                record::Drove::Agent { handoff: true, .. } => "handoff",
+                record::Drove::Person => "person",
+            }
+        }
+        fn ask(s: &mut Session, id: Id, op: &str) -> Result<()> {
+            let epoch = s.epoch.clone();
+            s.request(id, json!({"op":op,"epoch":epoch,"id":9}))
+        }
+        s.driver_event(json!({"error":true}))?;
+        assert_eq!(drove(&s), "agent");
+        ask(&mut s, 1, "handoff")?;
+        assert_eq!(drove(&s), "handoff");
+        let (tx, _viewer) = mpsc::channel(64);
+        s.event(Event::Join(
+            2,
+            Peer {
+                role: Role::Viewer,
+                tx,
+                sent: 0,
+                waiting: false,
+                watch: false,
+                bound: None,
+            },
+        ))?;
+        assert_eq!(drove(&s), "handoff", "watching is not driving");
+        ask(&mut s, 2, "take")?;
+        assert_eq!(drove(&s), "person");
+        ask(&mut s, 2, "release")?;
+        assert_eq!(drove(&s), "person", "until an agent takes control");
+        ask(&mut s, 1, "inspect")?;
+        s.driver_event(json!({"result":{}}))?;
+        assert_eq!(drove(&s), "agent");
+        s.event(Event::Gone(1))?;
+        assert_eq!(drove(&s), "agent", "connected or not");
+        ask(&mut s, 2, "take")?;
+        s.event(Event::Gone(2))?;
+        assert_eq!(drove(&s), "person", "their viewer gone too");
+        fs::remove_dir_all(account)?;
+        Ok(())
     }
 
     #[test]

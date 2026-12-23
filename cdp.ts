@@ -21,6 +21,8 @@ import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
 import { guard } from './fetch.js'
 import { FACTS, classify, type Facts } from './classify.js'
+import { watch as overhear } from './watch.js'
+import { PAGE_REQUESTS_OFF } from './policy.js'
 import './fetch-handlers.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
@@ -137,6 +139,16 @@ const remote = new Map<
 // The driver's own sessions: the page's and its frames'. Interception (fetch.ts)
 // attaches to the same frames on sessions of its own, which say nothing here.
 const mine = new Set<string>()
+// The page each of the driver's page sessions shows.
+const shown = new Map<string, string>()
+// What pages ask the network for by themselves, for the core to count.
+const watching = overhear(
+  events,
+  (session) => (mine.has(session) ? { page: shown.get(session) } : undefined),
+  (target, url, method) => agentGoto(target, url, method, 'watch'),
+  (requests, missed) => emit({ requests, missed }),
+  join(dir, '..', PAGE_REQUESTS_OFF),
+)
 const follow = (send: Send) =>
   send('Target.setAutoAttach', {
     autoAttach: true,
@@ -153,6 +165,7 @@ const follows = (send: Send) =>
 events.on('Target.attachedToTarget', ({ sessionId, targetInfo: t }, parent) => {
   if (t.type !== 'iframe' || !parent || !mine.has(parent)) return
   mine.add(sessionId)
+  watching.start(browser.session(sessionId), sessionId)
   for (const [key, r] of remote)
     if (r.target === t.targetId && r.parent === parent) remote.delete(key)
   remote.set(sessionId, {
@@ -170,6 +183,7 @@ events.on('Target.detachedFromTarget', ({ sessionId }) => {
 // The frames inside a session that is gone. Not every one is reported.
 function forget(session: string) {
   mine.delete(session)
+  shown.delete(session)
   for (const [key, r] of remote)
     if (r.parent === session) {
       remote.delete(key)
@@ -180,19 +194,28 @@ function forget(session: string) {
 // The agent's goto in flight, by URL without its fragment (which never
 // reaches the network). Its first GET document request in the active tab's
 // main frame is the agent's; anything else, a POST, another tab, a redirect
-// or a viewer's goto, is the page's.
-let goto: string | undefined
+// or a viewer's goto, is the page's. Interception and the policy record each
+// ask once.
+let goto: { url: string; asked: Set<string> } | undefined
 const bare = (url: string) => url.split('#')[0]
-function agentGoto(target: string, url: string, method: string) {
+function agentGoto(
+  target: string,
+  url: string,
+  method: string,
+  by = 'fetch',
+) {
   if (goto === undefined || target !== page?.targetId) return false
-  if (method !== 'GET' || bare(url) !== goto) return false
-  goto = undefined
+  if (method !== 'GET' || bare(url) !== goto.url || goto.asked.has(by))
+    return false
+  goto.asked.add(by)
   return true
 }
 async function activate(targetId: string, notify = true) {
   const next = await browser.attach(targetId)
   mine.add(next)
   const nextSend = browser.session(next)
+  shown.set(next, targetId)
+  watching.start(nextSend, next)
   await nextSend('Page.enable')
   await Promise.all([
     nextSend('Page.setLifecycleEventsEnabled', { enabled: true }),
@@ -1820,7 +1843,7 @@ async function operate(a: DriverAction, human: boolean) {
     throw new Refused('Invalid URL')
   if (a.op === 'goto') {
     await commit()
-    if (!human) goto = bare(new URL(a.url).href)
+    if (!human) goto = { url: bare(new URL(a.url).href), asked: new Set() }
     try {
       return await navigate(events, send, id, a.url)
     } finally {
@@ -1927,6 +1950,8 @@ emit({
     ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
   ],
   engine,
+  // A person can use the window itself, which Relay does not see.
+  visible: native || headed,
   operations: [
     'tab',
     'close',

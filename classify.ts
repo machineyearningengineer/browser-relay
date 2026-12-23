@@ -31,6 +31,7 @@ export type Why =
   | 'generic_submit' // a submit button whose name does not say what it does
   | 'key' // a key with no field focused: the page's own shortcut, perhaps
   | 'other_control' // a role, or an element with no meaning of its own
+  | 'page_socket' // a WebSocket a page opens, which can carry anything
   | 'page_write' // a page's request that can change something
   | 'password_form' // a form with a password that is not plainly a sign-in
   | 'point' // a place on the screen, not an element

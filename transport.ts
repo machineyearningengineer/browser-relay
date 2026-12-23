@@ -23,6 +23,16 @@ type Commands = ProtocolMapping.Commands
 // the pipe and bytes for the WebSocket.
 export const MAX_MESSAGE = 32 * 1024 * 1024
 
+// Network events the driver does not use (watch.ts). A page decides how many
+// there are and how large, so they are dropped unparsed, whatever their size,
+// and an oversized Network event is no loss of the channel.
+const NETWORK = '{"method":"Network.'
+const ignored = (message: string) =>
+  message.startsWith(NETWORK) &&
+  !/^(requestWillBeSent|webSocketCreated)"/.test(
+    message.slice(NETWORK.length, NETWORK.length + 20),
+  )
+
 export interface Transport {
   // Sends one CDP message. Never throws: a failed write closes the transport.
   send(message: string): void
@@ -48,15 +58,34 @@ export interface Transport {
 export function pipeTransport(input: Writable, output: Readable): Transport {
   let receive: (message: string) => void = () => {},
     lost: (error?: Error) => void = () => {},
-    buffer = ''
+    buffer = '',
+    // Inside an oversized Network event, up to its end.
+    skipping = false
   input.on('error', (error) => lost(error))
   output.on('error', (error) => lost(error))
   output.setEncoding('utf8')
   output.on('data', (chunk: string) => {
+    // Only the new part can hold an end, so a large message is not searched
+    // again with every chunk.
+    if (!chunk.includes('\0')) {
+      if (skipping) return
+      buffer += chunk
+      if (buffer.length <= MAX_MESSAGE) return
+      if (!buffer.startsWith(NETWORK))
+        return lost(Error('CDP message too large'))
+      buffer = ''
+      skipping = true
+      return
+    }
+    if (skipping) {
+      chunk = chunk.slice(chunk.indexOf('\0') + 1)
+      skipping = false
+    }
     buffer += chunk
     // Reports the loss but keeps framing, so a reply still arriving while
     // the owner closes the browser is parsed whole, as before the split.
-    if (buffer.length > MAX_MESSAGE) lost(Error('CDP message too large'))
+    if (buffer.length > MAX_MESSAGE && !buffer.startsWith(NETWORK))
+      lost(Error('CDP message too large'))
     let end
     while ((end = buffer.indexOf('\0')) !== -1) {
       const message = buffer.slice(0, end)
@@ -214,6 +243,7 @@ export function connect(transport: Transport, onLost: () => void) {
     onLost()
   })
   transport.onMessage((message) => {
+    if (ignored(message)) return
     const packet = JSON.parse(message)
     if (!packet.id) {
       if (packet.method === 'Target.detachedFromTarget')
