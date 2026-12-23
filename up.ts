@@ -24,6 +24,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { browsers, checkNewSession, inspect, validName } from './layout.js'
+import { RECORDING } from './policy.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -982,6 +983,8 @@ export function doctor(host: Host, live: Set<string>) {
         `Session ${name}: its socket path is too long; use a shorter home or name`,
       )
   }
+
+  add('ok', RECORDING + '. See browser-relay policy')
 
   let unit
   try {

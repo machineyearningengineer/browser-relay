@@ -28,6 +28,7 @@ import {
   validAgent,
 } from './layout.js'
 import { admit, doctor, down, localHost, up } from './up.js'
+import { RECORDING, policyReport } from './policy.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -140,7 +141,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -153,6 +154,7 @@ async function main() {
       'revoke',
       'grant',
       'grants',
+      'policy',
       'serve',
       'list',
       'terminal',
@@ -192,6 +194,16 @@ async function main() {
       throw Error('list takes no arguments')
     const { sessions } = await import('./sdk.js')
     return console.log(JSON.stringify(await sessions()))
+  }
+  if (cmd === 'policy') {
+    if (
+      Object.keys(v).some((k) => k !== 'session') ||
+      process.argv.length !== 3
+    )
+      throw Error('policy takes no arguments')
+    return console.log(
+      policyReport(join(homedir(), '.browser-relay')).join('\n'),
+    )
   }
   if (cmd === 'up' || cmd === 'down' || cmd === 'doctor') {
     if (Object.keys(v).some((k) => k !== 'session'))
@@ -777,8 +789,10 @@ async function main() {
     await stop()
   } else {
     const c = await client(path)
-    console.log(JSON.stringify(await c.call({ op: 'status' })))
+    const status = await c.call({ op: 'status' })
+    console.log(JSON.stringify(status))
     c.close()
+    if (status.policy === 'recording') console.error(RECORDING)
     // On the browser host, what needs a person's attention about grants. A
     // duplex session's socket leads to a browser on another host.
     if (!network && !v.ssh && !duplex)
