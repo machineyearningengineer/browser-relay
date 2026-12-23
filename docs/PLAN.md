@@ -365,21 +365,19 @@ The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
   vault. The vault answers WebAuthn itself, so no key is exported. Docs
   cover unlock and user verification, and `doctor` shows which Identities
   have one.
-- **Agent passkey (experimental, opt-in).** Relay creates a separate passkey
-  per Identity and site with CDP's virtual authenticator (CTAP2, `internal`
-  or cross-platform transport, user verification on), and the person adds
-  it to their account once during live sign-in. The private key is stored
-  encrypted with that Identity's secrets and loaded only for an approved
-  ceremony, bound to challenge, RP ID, origin, account, agent, epoch and
-  expiry (one inbox, C4). Ceremonies are serialized, the signature counter
-  is persisted, and the authenticator is removed afterwards. Receipts hold
-  an opaque credential reference, RP ID, approval ID and outcome, never the
-  `credentialAsserted` event, which carries the private key; raw CDP
-  traffic is excluded from diagnostics and recordings. Never loaded into a
-  third-party browser. Limit: sites that require hardware attestation refuse
-  it. Lane I1 first runs SEAM's agent-passkey feasibility gate; only a
-  passing result starts I2. If no mechanism enforces one assertion per
-  approval, the agent passkey stays off, and that is a valid finish.
+- **Agent passkey (experimental, opt-in; off until I2).** Lane I1's gate
+  passed for one mechanism ([result](spikes/agent-passkey.md)): Relay holds a
+  separate passkey per Identity and site and signs outside Chrome, and a
+  Relay extension passes requests to it through `webAuthenticationProxy`.
+  CDP's virtual authenticator failed the gate and is not used. The person
+  adds the passkey to their account once during live sign-in. The private key
+  is stored encrypted with that Identity's secrets, never enters a browser,
+  and signs only for an approved ceremony, bound to request, challenge, RP
+  ID, origin, account, agent, epoch and expiry (one inbox, C4). The approval
+  is durably consumed and the signature counter persisted before signing.
+  Receipts hold an opaque credential reference, RP ID, approval ID and
+  outcome. Never used with a third-party browser. Limits: full Chrome only,
+  and sites that require hardware attestation refuse it.
 - **Export** (Bitwarden JSON or CLI, FIDO CXF) hands over the private key:
   a one-off migration a person runs, never routine signing.
 - **Forward to your own Chrome (separate spike).** `webAuthenticationProxy`
