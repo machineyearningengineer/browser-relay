@@ -9,7 +9,13 @@ import {
 import { eventChannel } from './events.js'
 import type { Action, Result } from './protocol.js'
 import { executable } from './relay.js'
-import { SEAM_HEADER, frames, handshake, type Welcome } from './handshake.js'
+import {
+  PROVIDER_HEADER,
+  SEAM_HEADER,
+  frames,
+  handshake,
+  type Welcome,
+} from './handshake.js'
 import { WebSocket, WebSocketServer } from 'ws'
 import { createInterface } from 'node:readline'
 import { setTimeout } from 'node:timers/promises'
@@ -47,7 +53,11 @@ export async function client(
   ws.once('close', () => signal?.removeEventListener('abort', abort))
   // A host that runs the handshake says so before it opens.
   let seam = false
-  ws.once('upgrade', (res) => (seam = !!res.headers[SEAM_HEADER]))
+  let provider: unknown
+  ws.once('upgrade', (res) => {
+    seam = !!res.headers[SEAM_HEADER]
+    provider = res.headers[PROVIDER_HEADER]
+  })
   // Collected from the start: hello may arrive with the upgrade response.
   const read = frames(ws)
   // From the start: an error during the handshake must close, not throw.
@@ -55,7 +65,7 @@ export async function client(
   let welcome: Welcome | undefined
   try {
     await once(ws, 'open')
-    if (seam) welcome = await handshake(ws, read, path, agent, signal)
+    if (seam) welcome = await handshake(ws, read, path, agent, provider, signal)
   } catch (e) {
     // A refusal already closing sends its error frame first.
     if (ws.readyState !== WebSocket.CLOSING) ws.terminate()

@@ -58,6 +58,7 @@ const { positionals, values: v } = parseArgs({
     strict: { type: 'boolean' },
     key: { type: 'string' },
     socket: { type: 'string' },
+    'lease-fd': { type: 'string' },
     ready: { type: 'boolean' },
     days: { type: 'string' },
     port: { type: 'string' },
@@ -152,7 +153,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|latch|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off] [--strict] [--key LATCH_KEY] [--socket PATH] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|latch|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off] [--strict] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -180,8 +181,9 @@ async function main() {
       'duplex',
     ].includes(cmd) ||
     positionals.length !==
-      (/^(policy|latch)$/.test(cmd) &&
-      /^(on|off)$/.test(positionals[1] ?? '') ? 2 : 1)
+      (/^(policy|latch)$/.test(cmd) && /^(on|off)$/.test(positionals[1] ?? '')
+        ? 2
+        : 1)
   )
     throw Error('Unknown command')
   if (v.strict && !(cmd === 'policy' && positionals[1] === 'on'))
@@ -191,6 +193,18 @@ async function main() {
     !(cmd === 'latch' && positionals[1] === 'on')
   )
     throw Error('Use --key and --socket with latch on')
+  if (v['lease-fd'] !== undefined) {
+    // latch started this adapter and issues its leases on that descriptor.
+    if (cmd !== 'mcp' || v['lease-fd'] !== '3')
+      throw Error('Use --lease-fd 3 with mcp. Only latch passes it')
+    const { leaseChannel } = await import('./lease.js')
+    const { useLeaseChannel } = await import('./handshake.js')
+    useLeaseChannel(leaseChannel(3), () => {
+      console.error('latch ended this adapter')
+      process.exitCode = 1
+      void stop().then(() => process.exit())
+    })
+  }
   if (
     (cmd === 'duplex' && !v.ssh) ||
     (cmd === 'serve' && v.ssh) ||
@@ -857,7 +871,7 @@ async function main() {
     if (status.policy === 'recording') console.error(RECORDING)
     if (status.provider === 'latch')
       console.error(
-        'latch issues agents\' leases here' +
+        "latch issues agents' leases here" +
           (status.blocked ? `. Now ${status.blocked}` : ''),
       )
     if (status.policy === 'enforced')

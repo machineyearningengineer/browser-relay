@@ -340,8 +340,14 @@ The upgrade response then also carries `x-browser-relay-provider: latch`, and
 `"provider":"latch"`, and for a person `blocked`, saying why agents are allowed
 nothing now.
 
-**Not yet:** Relay's own client does not ask latch for a lease, and the host does
-not ask latch for decisions. The action policy below stays the switch; while it
+Relay's client, seeing that header, asks latch on its own machine for a lease, at
+`lease.sock` beside `provider.sock`, naming `BROWSER_RELAY_AGENT`. When latch
+itself starts the adapter it passes `mcp --lease-fd 3`: every lease then comes
+from that descriptor, which must be a Unix stream socket, and names no agent.
+Once latch closes it, the adapter opens no new connection and exits when its last
+lease runs out. Neither way falls back to the other or to built-in grants.
+
+**Not yet:** the host does not ask latch for decisions. The action policy below stays the switch; while it
 is on in such a session, agents are allowed nothing.
 
 ## Browser action policy

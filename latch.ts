@@ -35,9 +35,14 @@ function ask(dir: string, request: object) {
   return reply
 }
 
-/** Where latch listens for relay hosts, beside its lease socket. */
+const latchHome = (env: NodeJS.ProcessEnv) =>
+  env.LATCH_HOME || join(homedir(), '.latch')
+/** Where latch listens for relay hosts. */
 export const latchSocket = (env = process.env) =>
-  join(env.LATCH_HOME || join(homedir(), '.latch'), 'provider.sock')
+  join(latchHome(env), 'provider.sock')
+/** Where latch issues leases to agents it did not start. */
+export const latchLeases = (env = process.env) =>
+  join(latchHome(env), 'lease.sock')
 
 /** Whether latch decides for the session in `dir`, and if so what to say. */
 export function latchDecides(
