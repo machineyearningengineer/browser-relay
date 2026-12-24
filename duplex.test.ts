@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import {
@@ -128,6 +128,39 @@ test(
     assert.equal(status.identity, 'mac')
     assert.equal(status.protocol, 1)
     c.close()
+    // On the agent host, a person's list and doctor leave this browser alone
+    // and say so: asking without a name would count as a nameless client.
+    const cli = fileURLToPath(new URL('./cli.js', import.meta.url))
+    const ask = (command: string, agent?: string) => {
+      const { BROWSER_RELAY_AGENT: _, ...rest } = process.env
+      return new Promise<string[]>((resolve) =>
+        execFile(
+          process.execPath,
+          [cli, command],
+          {
+            timeout: 20000,
+            env: { ...rest, HOME: remote, ...(agent && { BROWSER_RELAY_AGENT: agent }) },
+          },
+          (_, out, err) => resolve([out, err]),
+        ),
+      )
+    }
+    const skipped = /Session mac: its browser is on another host, not checked/
+    const [listed, note] = await ask('list')
+    assert.deepEqual(JSON.parse(listed), [])
+    assert.match(note, skipped)
+    assert.match((await ask('doctor'))[0], skipped)
+    assert.deepEqual(
+      grantStore(join(local, '.browser-relay')).list().ungranted.unnamed,
+      [],
+    )
+    // A granted agent's list still finds it.
+    const [found, quiet] = await ask('list', TEST_AGENT)
+    assert.deepEqual(
+      JSON.parse(found).map((s: { name: string }) => s.name),
+      ['mac'],
+    )
+    assert.equal(quiet, '')
     assert.deepEqual(
       openRoutes(join(local, '.browser-relay')).map((r) => [r.session, r.agents]),
       [['mac', ['remote-agent', TEST_AGENT]]],
@@ -137,16 +170,16 @@ test(
     const store = grantStore(join(local, '.browser-relay'))
     store.grant('remote-agent', ['act'], { days: 1 })
     store.grant('host-only', ['act', 'observe'], { days: 1 })
-    const ask = (agent: string) =>
+    const lease = (agent: string) =>
       leaseFromSocket(
         join(named, 'lease.sock'),
         sessionKey(),
         { agent, scopes: ['act'] },
         '0.0.0',
       )
-    assert.match((await ask('remote-agent')).leaseId, /^lease-/)
+    assert.match((await lease('remote-agent')).leaseId, /^lease-/)
     await assert.rejects(
-      ask('host-only'),
+      lease('host-only'),
       (e) => e instanceof LeaseRefused && e.reason === 'not_granted',
     )
     run.child.kill('SIGTERM')
