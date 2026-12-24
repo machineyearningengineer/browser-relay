@@ -5,8 +5,9 @@
 # names with __ are refused, that an offline session fails closed, and that
 # software devices pair, revoke each other, recover and sign in once on a
 # synthetic site through the phone viewer, a sign-in that survives a restart,
-# and that a newer install waits for an agent and a person to finish, then
-# keeps the sign-in, pairing, grants and action policy setting. Set
+# that a risky step waits for a paired device's yes and then happens exactly
+# once, and that a newer install waits for an agent and a person to finish,
+# then keeps the sign-in, pairing, grants and action policy setting. Set
 # BROWSER_RELAY_FULL to a Chromium the test may copy and use. Run it as root on
 # a disposable Linux VM only: it creates and deletes a user.
 #
@@ -190,12 +191,37 @@ as systemctl --user restart browser-relay-default.service
 for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && break; sleep 0.5; done
 device signed "http://127.0.0.1:$site_port/" fresh
 
+# The first risky step. With the action policy on, an agent's submit waits for
+# a person: unanswered or refused nothing is sent, allowed it is sent once.
+at_terminal() { printf 'y\n' | as script -qec "$1" /dev/null; }
+saves() { grep -c '^saved fresh$' "$dev/site.log" || true; }
+at_terminal 'browser-relay policy on' || fail "The policy could not be switched on"
+bg "$dev/refused" submit "http://127.0.0.1:$site_port/"
+held=$!
+device answer "$dev/key-c" navigate yes
+device asked "$dev/key-c" submit
+sleep 5
+[ "$(saves)" = 0 ] || fail "The step happened before anyone allowed it"
+device answer "$dev/key-c" submit no
+wait "$held" || true
+grep -q '^failed: .*a person said no' "$dev/refused" || { cat "$dev/refused"; fail "The agent was not told a person said no"; }
+sleep 2
+[ "$(saves)" = 0 ] || fail "The step happened after a person refused it"
+bg "$dev/allowed" submit "http://127.0.0.1:$site_port/"
+held=$!
+device answer "$dev/key-c" submit yes
+wait "$held" || true
+held=
+grep -q '^done$' "$dev/allowed" || { cat "$dev/allowed"; fail "The allowed step failed"; }
+sleep 5
+[ "$(saves)" = 1 ] || fail "The allowed step happened $(saves) times, not once"
+echo "First risky step passed"
+
 # A newer install, made by the installer a person would run, while an agent
 # works and then a person watches. The service takes it only once both are done.
 main_pid() { as systemctl --user show -p MainPID --value browser-relay-default.service; }
 restarts() { as systemctl --user show -p NRestarts --value browser-relay-default.service; }
 answering() { for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && return; sleep 0.5; done; fail "The service does not answer"; }
-at_terminal() { printf 'y\n' | as script -qec "$1" /dev/null; }
 mkdir "$work/next" "$work/next-release"
 tar -xzf "$work/release/browser-relay-$platform.tar.gz" -C "$work/next"
 sed -i 's/"version": "[^"]*"/"version": "99.0.0"/' "$work/next/browser-relay/package.json"
@@ -205,7 +231,6 @@ chmod -R a+rX "$work/next-release"
 as systemctl --user set-environment BROWSER_RELAY_IDLE_SECONDS=10
 as systemctl --user restart browser-relay-default.service
 answering
-at_terminal 'browser-relay policy on' || fail "The policy could not be switched on"
 before=$(main_pid)
 count=$(restarts)
 bg "$dev/busy" busy 35
