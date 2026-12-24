@@ -16,6 +16,7 @@
 //   submit URL                    as an agent: open URL, press Save, say how it went
 //   asked TOKEN_FILE CLASS        wait until the agent needs this device's yes
 //   answer TOKEN_FILE CLASS yes|no  answer that question
+//   drive TOKEN_FILE              take control and hand it back
 //   busy SECONDS                  as an agent's adapter: look at the page every 3 seconds
 import { createServer } from 'node:http'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
@@ -208,6 +209,13 @@ if (cmd === 'site') {
       }
       console.log(status.asks.agent + ' asked to ' + kind)
       d.ws.close()
+    } else if (cmd === 'drive') {
+      const d = await device(args[0])
+      d.send('take', await d.next((m) => m.mode && m.mode !== 'human'))
+      d.send('release', await d.next((m) => m.mode === 'human' && m.mine))
+      await d.next((m) => m.mode === 'agent')
+      d.ws.close()
+      console.log('Took control and handed it back')
     } else if (cmd === 'signin') {
       const [file, url, name] = args
       const d = await device(file)
