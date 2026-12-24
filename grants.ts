@@ -124,7 +124,7 @@ export function notices({ grants, ungranted, ineligible }: Listing): string[] {
     )
   for (const u of ungranted.unnamed)
     out.push(
-      `A client on ${u.session} named no agent (last ${day(u.last_seen_ms)}). Set BROWSER_RELAY_AGENT in its launch config, then grant that name. This entry clears on ${day(u.last_seen_ms + RECENT_MS)} if no client connects there without a name again.`,
+      `A client on ${u.session} named no agent (last ${day(u.last_seen_ms)}). Set BROWSER_RELAY_AGENT in its launch config, then grant that name. Three hours after it last connected without a name, clear this entry: browser-relay grants --forget-unnamed ${u.session}. Otherwise it clears on ${day(u.last_seen_ms + RECENT_MS)} if no client connects there without a name again.`,
     )
   if (ungranted.error)
     out.push(
@@ -177,6 +177,10 @@ export function grantStore(account: string) {
         ...(days === undefined ? {} : { days }),
         ...(identity === undefined ? {} : { identity }),
       }).granted,
+    /** Forgets a session's unnamed client, once it has been gone a while. */
+    forgetUnnamed: (session: string) => {
+      ask({ op: 'forget_unnamed', session })
+    },
     revoke: (agent: string): boolean => ask({ op: 'revoke', agent }).revoked,
     list: (): Listing => {
       const { grants, ungranted, ineligible } = ask({ op: 'list' })

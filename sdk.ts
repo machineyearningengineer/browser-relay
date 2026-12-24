@@ -3,7 +3,7 @@ import { readdir, lstat } from 'node:fs/promises'
 import type { Result, Purpose, Status } from './protocol.js'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { client } from './client.js'
+import { agentName, client } from './client.js'
 import { checkName, validName } from './layout.js'
 
 export async function connect(name = 'default') {
@@ -118,7 +118,8 @@ export async function run<T>(
 }
 
 // Discovery deliberately omits page titles, URLs, tickets and profile data.
-export async function sessions() {
+// `skipped` gets the name of each session only a named agent can ask about.
+export async function sessions(skipped: (name: string) => void = () => {}) {
   const base = join(homedir(), '.browser-relay')
   const entries = await readdir(base, { withFileTypes: true }).catch(
     (e: NodeJS.ErrnoException) => {
@@ -140,14 +141,18 @@ export async function sessions() {
       dirs.slice(i, i + 8).map(async ({ name }) => {
         // Discovery is a person's as much as an agent's, so it asks the
         // approval endpoint, which needs no grant and only answers status.
-        // A duplex session has the agent socket alone.
+        // A duplex session has the agent socket alone. Opening that without a
+        // name would count on the browser's host as a client that has none.
         const found = async (file: string) => {
           const path = join(base, name, file)
           const socket = (await lstat(path).catch(() => null))?.isSocket()
           return socket ? path : undefined
         }
-        const path =
-          (await found('approval.sock')) ?? (await found('agent.sock'))
+        let path = await found('approval.sock')
+        if (!path) {
+          path = await found('agent.sock')
+          if (path && !agentName()) return skipped(name)
+        }
         if (!path) return
         const controller = AbortSignal.timeout(1200)
         const c = await client(path, undefined, controller).catch(() => null)

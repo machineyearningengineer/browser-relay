@@ -55,6 +55,7 @@ const { positionals, values: v } = parseArgs({
     observe: { type: 'boolean' },
     strict: { type: 'boolean' },
     ready: { type: 'boolean' },
+    'forget-unnamed': { type: 'string' },
     days: { type: 'string' },
     port: { type: 'string' },
     'exit-on-close': { type: 'boolean' },
@@ -86,6 +87,9 @@ async function prompt(question: string) {
   terminal.close()
   return answer ?? ''
 }
+// A duplex session, whose browser host only answers a named agent.
+const unasked = (name: string) =>
+  `Session ${name}: its browser is on another host, not checked. To check it, set BROWSER_RELAY_AGENT to an agent granted there`
 const WAITING =
   'a newer Browser Relay is installed. The service starts it once no agent or person has used the session for ten minutes; restarting the service starts it now and closes open tabs'
 async function showPair(dir: string, given?: string) {
@@ -150,7 +154,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off] [--strict] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off] [--strict] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -205,7 +209,10 @@ async function main() {
     )
       throw Error('list takes no arguments')
     const { sessions } = await import('./sdk.js')
-    return console.log(JSON.stringify(await sessions()))
+    const skipped: string[] = []
+    console.log(JSON.stringify(await sessions((name) => skipped.push(name))))
+    for (const name of skipped.sort()) console.error(unasked(name))
+    return
   }
   if (cmd === 'policy' && positionals[1]) {
     if (Object.keys(v).some((k) => !['session', 'strict'].includes(k)))
@@ -266,8 +273,11 @@ async function main() {
       return
     }
     const { sessions } = await import('./sdk.js')
-    const found = await sessions()
+    const skipped: string[] = []
+    const found = await sessions((name) => skipped.push(name))
     const checks = doctor(host, new Set(found.map((s) => s.name)))
+    for (const name of skipped.sort())
+      checks.push({ level: 'ok', text: unasked(name) })
     for (const s of found.filter((s) => s.new_build))
       checks.push({ level: 'warn', text: `Session ${s.name}: ${WAITING}` })
     for (const c of checks) console.log(c.level.padEnd(5) + c.text)
@@ -295,7 +305,7 @@ async function main() {
   ) {
     const allowed: string[] = {
       grant: ['session', 'agent', 'observe', 'days'],
-      grants: ['ready'],
+      grants: ['ready', 'forget-unnamed'],
       revoke: ['agent'],
     }[cmd]
     if (
@@ -303,10 +313,11 @@ async function main() {
       (!allowed.includes('session') &&
         process.argv.some((a) => a.startsWith('--session'))) ||
       (cmd !== 'grants' && agents.length !== 1) ||
+      (v.ready && v['forget-unnamed'] !== undefined) ||
       (v.days !== undefined && !/^[1-9][0-9]{0,2}$/.test(v.days))
     )
       throw Error(
-        'Use grant --agent NAME [--observe] [--days N] [--session NAME], revoke --agent NAME, or grants [--ready]',
+        'Use grant --agent NAME [--observe] [--days N] [--session NAME], revoke --agent NAME, or grants [--ready | --forget-unnamed SESSION]',
       )
     const base = join(homedir(), '.browser-relay')
     mkdirSync(base, { recursive: true, mode: 0o700 })
@@ -343,6 +354,25 @@ async function main() {
           ? `Revoked ${agents[0]}. It gets no new lease; grant it again to let it back.`
           : `${agents[0]} has no grant.`,
       )
+    const forget = v['forget-unnamed']
+    if (forget !== undefined) {
+      checkName(forget)
+      if (agentName())
+        throw Error(
+          'Only a person can forget a client without a name. Run this without BROWSER_RELAY_AGENT',
+        )
+      const entry = store
+        .list()
+        .ungranted.unnamed.find((u) => u.session === forget)
+      if (entry)
+        console.log(
+          `A client without a name last used ${forget} at ${until(entry.last_seen_ms)}.`,
+        )
+      store.forgetUnnamed(forget)
+      return console.log(
+        'Forgot it. If it connects without a name again, it is recorded again.',
+      )
+    }
     const listing = store.list()
     // The installer asks before switching to a build that enforces grants.
     if (v.ready) {
