@@ -11,7 +11,8 @@ import { chrome, launchViewer, visible } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
 import { client, socket } from './client.js'
-import { enforced, enforcing, policyReport, setPolicy } from './policy.js'
+import { grantStore } from './grants.js'
+import { enforced, enforcing, policyReport, setPolicy, setSite } from './policy.js'
 import { viewer } from './view.js'
 import { grantTestAgent, TEST_AGENT } from './testing.js'
 
@@ -468,9 +469,44 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   assert.equal(now().asks ?? null, null)
   await setPolicy(dir, 'judge', undefined, person)
   await until(async () => (await a.status()).policy === 'recording')
-  // Nobody could use `strict` before a person can grant a site.
-  await assert.rejects(setPolicy(dir, 'judge', 'strict', person), /no way to grant one/)
-  assert.equal(enforced(dir), undefined)
+
+  // At `strict` an agent has only the sites a person allowed it.
+  const store = grantStore(join(dir, '..'))
+  await setPolicy(dir, 'judge', 'strict', person)
+  assert.match(said, /only on the sites you allowed them/)
+  await until(async () => (await a.status()).policy === 'enforced')
+  await assert.rejects(a.inspect(), /a person has been asked whether you may read this site/)
+  const site = { agent: TEST_AGENT, address: url + '/some/page?q=1', allow: true }
+  await assert.rejects(setSite(dir, 'judge', site, { say: person.say }, store), /Only a person can allow a site/)
+  await assert.rejects(setSite(dir, 'judge', { ...site, address: 'shop' }, person, store), /Name a site by its address/)
+  await assert.rejects(setSite(dir, 'judge', { ...site, agent: 'stranger' }, person, store), /stranger has no grant for judge/)
+  for (const agent of ['', TEST_AGENT]) {
+    const ran = spawnSync(process.execPath, ['cli.js', 'policy', 'allow', url, '--agent', TEST_AGENT, '--session', 'judge'], {
+      env: { ...process.env, BROWSER_RELAY_AGENT: agent },
+      encoding: 'utf8',
+    })
+    assert.equal(ran.status, 1)
+    assert.match(ran.stderr, /Only a person can allow a site/)
+  }
+  reply = 'n'
+  assert.equal(await setSite(dir, 'judge', site, person, store), false)
+  assert.deepEqual(store.sites('judge'), [])
+  reply = 'y'
+  assert.equal(await setSite(dir, 'judge', site, person, store), true)
+  assert.deepEqual(store.sites('judge'), [{ agent: TEST_AGENT, site: url }])
+  assert.ok(policyReport(join(dir, '..'), store.sites).includes(`In judge, you allowed ${TEST_AGENT} on: ${url}.`))
+  assert.match((await a.inspect()).tree!, /Shop/)
+  await a.act(await a.inspect(), 'goto', { url })
+  assert.match((await a.inspect()).tree!, /Shop/)
+  // Another site still waits for a yes, and what is taken back ends at once.
+  const away = assert.rejects(a.act(await a.inspect(), 'goto', { url: `http://localhost:${port}` }), /a person said no/)
+  await until(() => now().asks?.op === 'goto')
+  await answer(false)
+  await away
+  await setSite(dir, 'judge', { ...site, allow: false }, person, store)
+  await assert.rejects(a.inspect(), /a person has been asked whether you may read this site/)
+  await setPolicy(dir, 'judge', undefined, person)
+  await until(async () => (await a.status()).policy === 'recording')
 
   // Where it could not be kept to, it is refused, and says why.
   enforce(false)

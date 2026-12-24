@@ -187,6 +187,21 @@ impl Provider {
         self.standing.push(grant);
     }
 
+    /// Replaces the sites a person granted this agent there: those are the
+    /// standing grants with no class.
+    pub fn sites(&mut self, agent: &str, identity: &str, origins: impl Iterator<Item = String>) {
+        self.standing
+            .retain(|s| s.class.is_some() || s.agent != agent || s.identity != identity);
+        self.standing.extend(origins.map(|origin| Standing {
+            agent: agent.into(),
+            identity: identity.into(),
+            origin,
+            class: None,
+            // It ends with the agent's grant, which the host checks.
+            expires_at_ms: u64::MAX,
+        }));
+    }
+
     /// What stands now, for whoever keeps it across restarts.
     pub fn standing(&self) -> &[Standing] {
         &self.standing

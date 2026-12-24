@@ -24,6 +24,7 @@
 //!   asked, and lasts at most an hour and never past its grant. Every refusal
 //!   about authority is `not_granted`, so a caller learns nothing about which
 //!   agents exist or were revoked.
+use crate::sites;
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::SigningKey;
 use latch_seam::{
@@ -623,6 +624,26 @@ pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
         Some("forget_unnamed") => {
             let session = request["session"].as_str().context("Name the session")?;
             Ok(json!({"last_seen_ms": forget_unnamed(dir, session, now)?}))
+        }
+        Some(op @ ("allow_site" | "disallow_site")) => {
+            let text = |k: &str| request[k].as_str().with_context(|| format!("Name the {k}"));
+            let what = (&*agent()?, text("site")?);
+            let changed = sites::set(
+                dir,
+                text("session")?,
+                &grants,
+                what,
+                op == "allow_site",
+                now,
+            )?;
+            Ok(json!({"changed": changed}))
+        }
+        Some("sites") => {
+            let session = request["session"].as_str().context("Name the session")?;
+            let sites = sites::list(dir, session, &grants, now)?;
+            Ok(
+                json!({"sites": sites.iter().map(|s| json!({"agent": s.agent, "site": s.origin})).collect::<Vec<_>>()}),
+            )
         }
         Some("list") => {
             let mut latest: Vec<&Grant> = Vec::new();

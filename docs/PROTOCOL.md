@@ -381,12 +381,20 @@ Some requests are not counted, and the report says so:
 
 `browser-relay policy on --session NAME`, in a terminal on the browser host, says
 what will and won't be stopped and asks. `policy off` switches back to counting.
-`--strict` is refused for now: that level allows an agent only on sites a person
-granted, and nothing can grant one yet (#130). It is off for every session, new ones
+It is off for every session, new ones
 too, until someone does this. No socket, tool or API offers it, so an agent
 cannot do it through Relay, and the command refuses without a terminal or where
 `BROWSER_RELAY_AGENT` is set. A process that already runs as your user on the
 browser host could still write the file.
+
+With `--strict` an agent opens, reads and types only on sites a person allowed it.
+`browser-relay policy allow https://shop.example --agent NAME --session NAME` allows
+one, under the same conditions as the switch, and `policy disallow` takes it back.
+Both count at once. The whole site is allowed, for that agent and session, until its
+grant is revoked, replaced or expires. Submitting a form there still asks each time.
+At `default` it saves the question a new site would raise. The sites are in
+`sites.json` (mode 0600) in the session directory, and `browser-relay policy` lists
+them. While that file cannot be read, agents are allowed nothing.
 
 It counts within a second, with no restart, and what was approved before stays
 approved. `status` then carries `"policy":"enforced"`, and `status`, `doctor` and
