@@ -414,7 +414,7 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
 })
 
 test('only a person at the browser host switches the policy', { skip: !chrome, timeout: 90000 }, async (t) => {
-  const { a, dir, port, enforce, until, now, asked, answer, inspect } = await bench(t, 'default', () => '<p>Shop</p>')
+  const { a, dir, port, enforce, said: heard, until, now, send, asked, answer, inspect } = await bench(t, 'default', () => '<p>Shop</p>')
   const url = `http://127.0.0.1:${port}`
   const going = a.act(await inspect(), 'goto', { url })
   await asked()
@@ -432,7 +432,13 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   assert.equal((await status()).policy, 'recording')
 
   // Nothing an agent, a viewer or an approving device can send does it.
-  for (const name of ['agent', 'viewer', 'approval']) {
+  for (const op of ['policy', 'enforce', 'guard']) {
+    // Not through `client`, which cannot read the page's pictures.
+    const from = heard.length
+    send(op, { on: true, enforced: true, level: 'default' })
+    await until(() => heard.slice(from).some((m) => m.error))
+  }
+  for (const name of ['agent', 'approval']) {
     const c = await client(join(dir, name + '.sock')).catch(() => undefined)
     if (!c) continue
     const { epoch } = await c.call({ op: 'status' })
