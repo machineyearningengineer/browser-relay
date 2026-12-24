@@ -373,6 +373,10 @@ struct Session {
     // What it was last told: whether to, and whether an agent drove last.
     #[cfg(not(fuzzing))]
     guarded: Option<(bool, bool)>,
+    // The last action of the agent that drove last, which covers what its tab
+    // then asks of that site.
+    #[cfg(not(fuzzing))]
+    acted: Option<latch_seam::page::LastAction>,
     // The setting could not be read when last looked at.
     #[cfg(not(fuzzing))]
     damaged: bool,
@@ -476,6 +480,8 @@ impl Session {
             visible: false,
             #[cfg(not(fuzzing))]
             guarded: None,
+            #[cfg(not(fuzzing))]
+            acted: None,
             #[cfg(not(fuzzing))]
             damaged: false,
             ops,
@@ -920,6 +926,7 @@ impl Session {
         self.preview = reason == "handoff";
         #[cfg(not(fuzzing))]
         if matches!(control, Control::Human(_)) {
+            self.acted = None;
             self.drove(drove::Drove::Person);
         } else if let drove::Drove::Agent { bound, .. } = &self.drove {
             let bound = bound.clone();
@@ -1307,6 +1314,10 @@ impl Session {
             match judged {
                 Judged::Yes => {
                     self.record("pending")?;
+                    #[cfg(not(fuzzing))]
+                    {
+                        self.acted = acted(&v);
+                    }
                     self.pipe.try_send(json!({"dispatch":op,"ok":true}))?;
                 }
                 Judged::Wait => {
@@ -1334,9 +1345,12 @@ impl Session {
             #[cfg(not(fuzzing))]
             {
                 let mut answer = json!({"request":v["request"],"ok":true});
-                if let Err(why) = self.page(&v) {
-                    answer["ok"] = json!(false);
-                    answer["why"] = json!(why);
+                match self.page(&v) {
+                    Ok(covered) => answer["covered"] = json!(covered),
+                    Err(why) => {
+                        answer["ok"] = json!(false);
+                        answer["why"] = json!(why);
+                    }
                 }
                 self.pipe.try_send(answer)?;
             }
@@ -1491,9 +1505,11 @@ impl Session {
         if let Some(bound) = self.peers.get(&id).and_then(|p| p.bound.clone()) {
             // What another agent's page asked for is void now.
             if !matches!(&self.drove, drove::Drove::Agent { bound: was, .. } if was.lease_id() == bound.lease_id())
-                && let Some(judge) = &mut self.judge
             {
-                judge.forget_reads();
+                self.acted = None;
+                if let Some(judge) = &mut self.judge {
+                    judge.forget_reads();
+                }
             }
             self.drove(drove::Drove::Agent {
                 bound,
@@ -1531,18 +1547,26 @@ impl Session {
                 .try_send(json!({"guard":{"on":now.is_some(),"judge":judge,"live":live}}))?;
             self.guarded = now;
         }
+        if now.is_none()
+            && let Some(judge) = &mut self.judge
+            && judge.waiting() > 0
+        {
+            // Nothing waits for these answers any more.
+            judge.forget_reads();
+            self.notify();
+        }
         Ok(())
     }
     /// Whether a request a page made by itself may go ahead (SEAM C3). A
     /// person takes minutes to answer and the browser gives seconds, so one
     /// that needs a person fails now, and approving it helps the next.
     #[cfg(not(fuzzing))]
-    fn page(&mut self, said: &V) -> Result<(), &'static str> {
+    fn page(&mut self, said: &V) -> Result<bool, &'static str> {
         let Some(level) = self.enforced() else {
-            return Ok(());
+            return Ok(false);
         };
         if matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody) {
-            return Ok(());
+            return Ok(false);
         }
         let level = level?;
         let now = now_ms();
@@ -1551,15 +1575,19 @@ impl Session {
             .drove
             .asks(&self.dir, now)
             .ok_or("the agent's grant or lease ended")?;
-        // Part of an action that was allowed.
-        if said["covered"] == true {
-            return Ok(());
-        }
+        let handoff = matches!(self.drove, drove::Drove::Agent { handoff: true, .. });
+        let last = self.acted.clone();
         let ticket = self.ticket();
         let epoch = self.epochs.load(Ordering::SeqCst);
         let judge = self.opened().ok_or("the action policy cannot start")?;
         let before = judge.waiting();
-        let ruling = judge.page(said, &ticket, epoch, (&bound, level), now);
+        let ruling = judge.page(
+            said,
+            (&ticket, epoch),
+            (&bound, level),
+            (handoff, last.as_ref()),
+            now,
+        );
         if judge.waiting() != before {
             self.notify();
         }
@@ -1620,6 +1648,16 @@ impl Session {
         }
         Ok(())
     }
+}
+/// The action a `dispatch` line describes, or none if it says too little.
+#[cfg(not(fuzzing))]
+fn acted(v: &V) -> Option<latch_seam::page::LastAction> {
+    Some(latch_seam::page::LastAction {
+        tab: v["tab"].as_str()?.into(),
+        class: serde_json::from_value(v["policy"]["class"].clone()).ok()?,
+        origin: v["policy"]["site"].as_str()?.into(),
+        dispatched_at_ms: now_ms(),
+    })
 }
 // Reserve before spawning a browser. The kernel releases the slot on exit,
 // including crashes. Keep locks in the account directory, outside profiles.
@@ -2247,11 +2285,17 @@ mod tests {
         let (account, mut s, mut driver, _replies) = admitted()?;
         s.driver_event(json!({"error":true,"refused":"x"}))?;
         let dir = account.join("work");
-        let mut may = |s: &mut Session, class: &str, covered: bool| -> Result<bool> {
+        let mut may = |s: &mut Session, class: &str, acted: bool| -> Result<bool> {
+            s.acted = acted.then(|| latch_seam::page::LastAction {
+                tab: "t".into(),
+                class: latch_seam::types::ConsequenceClass::Submit,
+                origin: "https://s.example".into(),
+                dispatched_at_ms: now_ms(),
+            });
             while driver.try_recv().is_ok() {}
             s.driver_event(
                 json!({"request":"1","class":class,"site":"https://s.example",
-                "method":"GET","navigation":false,"covered":covered}),
+                "method":"GET","navigation":false,"tab":"t"}),
             )?;
             Ok(driver.try_recv()?["ok"] == true)
         };
@@ -2269,6 +2313,7 @@ mod tests {
             panic!("an agent drove");
         };
         s.event(Event::Gone(1))?;
+        assert!(may(&mut s, "unknown", true)?);
         assert!(may(&mut s, "read", false)?);
         assert!(!may(&mut s, "unknown", false)?);
         // Its lease over, nothing goes, unless its handoff waits for a person.

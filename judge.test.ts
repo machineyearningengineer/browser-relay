@@ -22,7 +22,7 @@ setInterval(async()=>{const name=await(await fetch('/name')).text();if(name)save
 
 type Test = import('node:test').TestContext
 // A session that enforces the policy, an agent, a viewer's socket and a site.
-async function bench(t: Test, level: string, answer: (req: IncomingMessage) => string) {
+async function bench(t: Test, level: string, answer: (req: IncomingMessage) => string | undefined) {
   const home = mkdtempSync('/tmp/br-judge-'),
     base = join(home, '.browser-relay'),
     dir = join(base, 'judge')
@@ -32,7 +32,9 @@ async function bench(t: Test, level: string, answer: (req: IncomingMessage) => s
   enforce(true, level)
   const old = process.env.HOME
   const site = createServer((req, res) => {
-    res.setHeader('content-type', req.url!.endsWith('.js') ? 'text/javascript' : 'text/html').end(answer(req))
+    const body = answer(req)
+    if (body === undefined) return
+    res.setHeader('content-type', req.url!.endsWith('.js') ? 'text/javascript' : 'text/html').end(body)
   }).listen(0, '127.0.0.1')
   await once(site, 'listening')
   grantTestAgent(base)
@@ -201,10 +203,12 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
     else assert.equal(e, undefined)
   }
   await until(() => hits.length === 2)
-  await person.waitForSelector('#asks', { hidden: true })
+  // What is left is the page's own question: at `strict` even its polling asks.
+  await until(() => now().asks?.op === 'request')
 
-  // Switched off, it takes effect at once.
+  // Switched off, it takes effect at once, and nothing is asked any more.
   enforce(false)
+  await person.waitForSelector('#asks', { hidden: true })
   await click('Mystery')
   await until(() => hits.length === 3)
 
@@ -305,6 +309,10 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   let word = ''
   const { a, site, port, enforce, until, now, send, answer, asked, inspect } = await bench(t, 'default', (req) => {
     const path = req.url!
+    if (path.startsWith('/slow?')) {
+      hits.push(`${req.method} 127.0.0.1/slow`)
+      return
+    }
     if (path === '/word') {
       const say = word
       word = ''
@@ -313,6 +321,11 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
     hits.push(`${req.method} ${req.headers.host!.split(':')[0]}${path}`)
     if (path === '/worker.js') return `new WebSocket('ws://' + location.host + '/worker-socket').onerror = () => fetch('/worker-barred')`
     return planted
+  })
+  // Answers late with a redirect, to this site or the other.
+  site.prependListener('request', (req, res) => {
+    const to = /^\/slow\?(.+)/.exec(req.url!)?.[1]
+    if (to) setTimeout(() => res.writeHead(307, { location: decodeURIComponent(to), 'access-control-allow-origin': '*' }).end(), 1000)
   })
   site.on('upgrade', (req, socket) => {
     hits.push('socket ' + req.url)
@@ -343,8 +356,16 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   await says(/posted/)
   const sockets = () => hits.filter((h) => h === 'socket /socket').length
   await until(() => sockets() === 1)
+  // A redirect of it is too, even one that comes once that has ended, but not
+  // to another site.
+  await plant(`for (const to of ['/moved', '${other}/moved']) void fetch('/slow?' + encodeURIComponent(to), { method: 'POST' })`)
+  await until(() => hits.filter((h) => h.startsWith('POST 127.0.0.1/slow')).length === 2)
   // The agent's next action ends that; a scroll covers nothing.
   await a.act(await inspect(), 'scroll', { dy: 1 })
+  assert.ok(!hits.some((h) => h.includes('/moved')))
+  await until(() => hits.includes('POST 127.0.0.1/moved'))
+  await new Promise((r) => setTimeout(r, 300))
+  assert.ok(!hits.some((h) => h.includes('localhost/moved')))
   const sent = hits.filter((h) => h.startsWith('POST')).length
   await plant('post()')
   const tree = await says(/stopped/)

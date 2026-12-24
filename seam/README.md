@@ -124,6 +124,11 @@ when policy decides). `read_approved` (`readApproved`) says whether an
 approval covers a read; its fixtures have a `read_approval` and whether it is
 `approved`.
 
+`page_outcome` (`pageOutcome`) is what the relay host does with a request a
+page makes by itself: let it through, use up an approval, ask the provider or
+refuse. A `Descriptor` fixture for it has `page_host` (the host's state),
+`page_source` (the tab) and the `outcome` in its context.
+
 ## Signatures
 
 Ed25519. A key ID is the unpadded base64url of SHA-256 over the 32-byte
