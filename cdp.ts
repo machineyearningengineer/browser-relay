@@ -926,9 +926,9 @@ async function commit() {
     })
   try {
     const said = judged ? await describe() : undefined
-    let answer = await next({ dispatch: asked, policy: said })
+    let answer = await next({ dispatch: asked, policy: said, tab: page.targetId })
     if (answer.wait) {
-      const page = await seen()
+      const before = await seen()
       waiting = true
       for (const change of [...changes]) change()
       answer = await next()
@@ -939,9 +939,9 @@ async function commit() {
         await about?.clear?.()
         about?.again?.()
         const now = await describe()
-        const same = page !== undefined && page === (await seen())
+        const same = before !== undefined && before === (await seen())
         answer = same
-          ? await next({ dispatch: asked, policy: now })
+          ? await next({ dispatch: asked, policy: now, tab: page.targetId })
           : { why: 'the page changed while a person was asked' }
       }
     }

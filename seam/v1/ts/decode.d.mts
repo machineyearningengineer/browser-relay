@@ -211,6 +211,70 @@ export interface ReadApproval {
 }
 /** Whether it covers one origin of this read, so the host uses it up instead of asking again. */
 export function readApproved(descriptor: Descriptor, approval: ReadApproval, nowMs: number): boolean
+/** How long after its dispatch an action covers the requests it causes. */
+export const ACTION_WINDOW_MS: number
+/** What the relay host knows when a page makes a request by itself. */
+export interface PageHost {
+  /** Who drove last; nobody on an unused profile, unknown when the host cannot tell. */
+  driver:
+    | {
+        type: 'agent'
+        agent: string
+        lease_id: string
+        revoked: boolean
+        expires_at_ms: number
+        parent_expires_at_ms?: number
+        handoff_unresolved: boolean
+      }
+    | { type: 'person' }
+    | { type: 'nobody' }
+    | { type: 'unknown' }
+  /** Channel up, heartbeat recent, revocation log synced. */
+  provider_current: boolean
+  /**
+   * The last action dispatched for that agent. A read is not one; a scroll or
+   * tab is, but its class is read, so it covers no request.
+   */
+  last_action?: { tab: string; class: string; origin: string; dispatched_at_ms: number }
+  /** Decisions that allowed an earlier page request. */
+  allows: {
+    lease_id: string
+    identity: string
+    op: string
+    class: string
+    origin: string
+    initiator?: string
+    expires_at_ms: number
+  }[]
+  open_gates: { agent: string; identity: string; origin: string; class: string }[]
+  /** Unused approvals that left no standing grant. */
+  approvals: {
+    lease_id: string
+    identity: string
+    op: string
+    class: string
+    origin: string
+    url: string
+    method?: string
+    expires_at_ms: number
+  }[]
+}
+export interface PageSource {
+  /** Absent for a worker the host cannot give a tab. */
+  tab?: string
+  /** Also true when the host cannot trace the request to an untouched tab. */
+  touched: boolean
+  /** For a redirect of a request an action covered: that action's origin. */
+  redirect_covered_by?: string
+}
+export type PageOutcome = 'let_through' | 'use_approval' | 'ask' | 'refuse'
+/** What the host does with the request, or null if the descriptor is not a page's. */
+export function pageOutcome(
+  descriptor: Descriptor,
+  source: PageSource,
+  host: PageHost,
+  nowMs: number,
+): PageOutcome | null
 export interface LeaseGrant {
   agent: string
   identities: string[]

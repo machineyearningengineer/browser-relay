@@ -26,6 +26,9 @@ export interface PausedRequest {
   navigation: boolean
   // Caused by a redirect response, not by the page or the agent directly.
   redirect: boolean
+  // Tells this request from every other, and the one that redirected to it.
+  id?: string
+  redirectOf?: string
   // The agent's own goto (the first request of it), or anything else.
   initiator: 'agent' | 'page'
   // The tab it came from, or none for a worker that no one tab owns.
@@ -221,6 +224,10 @@ export async function guard(
         frameId: event.frameId,
         navigation: main,
         redirect,
+        id: `${source} ${event.requestId}`,
+        ...(redirect && {
+          redirectOf: `${source} ${event.redirectedRequestId}`,
+        }),
         initiator:
           main &&
           !redirect &&

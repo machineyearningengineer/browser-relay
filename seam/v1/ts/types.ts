@@ -295,7 +295,7 @@ export type FieldNames = FieldName[];
  */
 export type ObserveOp = "status" | "events";
 /**
- * Something the page does by itself. A WebSocket is reported when seen and may already be connected.
+ * Something the page does by itself. A WebSocket may already be connected if the browser cannot block it first.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "PageOp".
