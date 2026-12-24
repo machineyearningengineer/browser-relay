@@ -68,5 +68,24 @@ test('a link to a step shows that step, and does nothing else', { skip: !chrome,
   await visible(page, 'needs you to pay')
   await page.click('#close')
   assert.equal(await shown(), false)
+  // No step can replace the token, whatever stands where its ID should.
+  const token = () => page.evaluate(() => [localStorage.relay, sessionStorage.relay])
+  const [kept] = await token()
+  assert.match(kept, /^[\w-]{20,}$/)
+  for (const bad of ['', '<b>x</b>', 'a b']) {
+    page = await browser.newPage()
+    await page.send('Page.navigate', { url: `${origin}/#step=${encodeURI(bad)}` })
+    await visible(page, 'Agent has control')
+    assert.equal(await shown(), false)
+    assert.deepEqual(await token(), [kept, kept])
+  }
+  // A browser with no token gets no further than it did. On a paired phone's
+  // address it is told to pair (view.test.ts).
+  await page.evaluate(() => localStorage.clear())
+  page = await browser.newPage()
+  await page.send('Page.navigate', { url: `${origin}/#step=r-pay` })
+  await visible(page, 'Connection lost')
+  assert.equal(await shown(), false)
+  assert.deepEqual(await token(), [null, null])
   assert.deepEqual(got.filter((m) => m.op !== 'ack'), ['r-pay', 'r-ask', 'gone', 'r-pay'].map((step) => ({ op: 'step', id: 'step', step })))
 })

@@ -210,7 +210,7 @@ struct Step {
     bound: Bound,
 }
 /// How many of these are remembered, newest kept.
-const STEPS: usize = 64;
+const STEPS: usize = 32;
 
 /// A descriptor latch has yet to decide.
 struct Described {
@@ -1103,6 +1103,12 @@ impl Judge {
     pub fn last_step(&self) -> Option<String> {
         let last = self.steps.back()?;
         Some(last.question.request_id.clone())
+    }
+
+    /// A step whose agent was revoked, or whose gate ended, waits no more.
+    pub fn forget_steps(&mut self, now: u64) {
+        self.steps
+            .retain(|s| now < s.question.until_ms && !s.bound.revoked());
     }
 
     /// A person had control and gave it back: what waited for them to do has
