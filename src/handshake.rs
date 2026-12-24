@@ -2,24 +2,31 @@
 //! says it runs it in its upgrade response (`HEADER`), sends `hello`, and
 //! checks the client's `auth`: a session lease this Identity's provider key
 //! signed, the session key's proof over this connection's transcript, and a
-//! grant that still allows it. `welcome` then binds the connection to the
+//! grant that still allows it. Where a person had latch decide
+//! (src/latch.rs), the key is latch's and its revocation log stands in for
+//! the grant. `welcome` then binds the connection to the
 //! lease's agent and scope. Not part of the fuzzed actor.
-use crate::grants;
+use crate::{
+    grants,
+    latch::{Latch, Leased},
+};
 use anyhow::Result;
 use latch_seam::{
     GENERATION,
     decode::{b64url_encode, decode_value},
     meaning::negotiate,
-    sign::{AuthContext, verify_auth},
+    sign::{AuthContext, key_id, verify_auth},
     types::{Capability, ChannelBinding, Envelope, ErrorTag, Scope},
 };
 use serde::Deserialize;
 use serde_json::{Value as V, json};
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 /// Set on the upgrade response of a host that runs the handshake; its value
 /// is the generation.
 pub const HEADER: &str = "x-browser-relay-seam";
+/// Set beside it where latch issues the leases, so a client asks latch.
+pub const PROVIDER: &str = "x-browser-relay-provider";
 const OFFERED: [&str; 1] = ["seam.core"];
 /// What a client from before the handshake hears in reply to its first
 /// request.
@@ -86,9 +93,18 @@ pub struct Bound {
     parent_expires_at_ms: Option<u64>,
     /// The same moment on `uptime_ms`, a clock nobody can set back.
     ends_ms: u64,
+    /// Whose log says the lease was revoked; none for built-in grants.
+    latch: Option<Arc<Latch>>,
 }
 impl Bound {
-    fn new(agent: String, act: bool, grant_id: String, lease: Issued, now: u64) -> Self {
+    fn new(
+        agent: String,
+        act: bool,
+        grant_id: String,
+        lease: Issued,
+        now: u64,
+        latch: Option<&Arc<Latch>>,
+    ) -> Self {
         let expires = lease.expires_at_ms;
         Self {
             agent,
@@ -98,26 +114,33 @@ impl Bound {
             lease_expires_at_ms: expires,
             parent_expires_at_ms: lease.parent_expires_at_ms,
             ends_ms: uptime_ms() + expires.saturating_sub(now),
+            latch: latch.cloned(),
         }
     }
     /// What a later start needs to check the lease and grant again.
     pub fn saved(&self) -> V {
         json!({"agent":self.agent,"act":self.act,"grant_id":self.grant_id,
             "lease_id":self.lease_id,"expires_at_ms":self.lease_expires_at_ms,
-            "parent_expires_at_ms":self.parent_expires_at_ms})
+            "parent_expires_at_ms":self.parent_expires_at_ms,
+            "provider":source(self.latch.as_ref())})
     }
-    pub fn restore(v: &V) -> Option<Self> {
+    /// One from a provider that no longer decides here has ended.
+    pub fn restore(v: &V, latch: Option<&Arc<Latch>>) -> Option<Self> {
+        let ours = v["provider"].as_str() == source(latch).as_deref();
+        let until = |ms: &V| ms.as_u64().map(|ms| if ours { ms } else { 0 });
+        let grant = v["grant_id"].as_str()?;
         Some(Self::new(
             v["agent"].as_str()?.into(),
             v["act"].as_bool()?,
-            v["grant_id"].as_str()?.into(),
+            if ours { grant.into() } else { String::new() },
             Issued {
                 // Not in a record from before leases were judged.
                 id: v["lease_id"].as_str().unwrap_or_default().into(),
-                expires_at_ms: v["expires_at_ms"].as_u64()?,
-                parent_expires_at_ms: v["parent_expires_at_ms"].as_u64(),
+                expires_at_ms: until(&v["expires_at_ms"])?,
+                parent_expires_at_ms: until(&v["parent_expires_at_ms"]),
             },
             grants::now_ms(),
+            latch,
         ))
     }
     pub fn grant_id(&self) -> &str {
@@ -146,18 +169,44 @@ impl Bound {
     /// `holds`, with the grants locked against a revoke until the result is
     /// dropped.
     pub fn hold(&self, dir: &Path) -> Option<Option<fs::File>> {
-        let lock = grants::hold(dir.parent()?)?;
-        self.holds(dir).then_some(Some(lock))
+        let lock = self.lock(dir)?;
+        self.holds(dir).then_some(lock)
+    }
+    /// The grants lock. latch's revokes reach the actor as events, between
+    /// two things it does, so they need none.
+    pub fn lock(&self, dir: &Path) -> Option<Option<fs::File>> {
+        match self.latch {
+            Some(_) => Some(None),
+            None => grants::hold(dir.parent()?).map(Some),
+        }
     }
     /// Whether the grant alone is still live, whatever became of the lease.
+    /// latch's lease says when that ends; one that does not has no grant left.
     pub fn grant_live(&self, dir: &Path) -> bool {
-        self.live_at(dir, grants::now_ms())
+        let now = grants::now_ms();
+        let ended = || self.parent_expires_at_ms.is_none_or(|end| now >= end);
+        self.live_at(dir, now) && !(self.latch.is_some() && ended())
     }
     fn live_at(&self, dir: &Path, now: u64) -> bool {
+        if let Some(latch) = &self.latch {
+            return !latch.revoked(&self.leased());
+        }
         dir.parent()
             .and_then(|account| grants::load(account).ok())
             .and_then(|g| g.of(&self.agent).cloned())
             .is_some_and(|g| g.grant_id == self.grant_id && g.valid(now))
+    }
+    /// Whether latch's revocation log covers it.
+    pub fn revoked(&self) -> bool {
+        let latch = self.latch.as_ref();
+        latch.is_some_and(|l| l.revoked(&self.leased()))
+    }
+    fn leased(&self) -> Leased<'_> {
+        Leased {
+            agent: &self.agent,
+            lease_id: &self.lease_id,
+            parent: &self.grant_id,
+        }
     }
     /// The same binding with its lease run out.
     #[cfg(test)]
@@ -173,10 +222,16 @@ impl Bound {
     }
 }
 
+/// Which provider issued a lease, as saved: latch by its key, and nothing for
+/// the built-in one, as in records from before there was another.
+fn source(latch: Option<&Arc<Latch>>) -> Option<String> {
+    latch.map(|l| key_id(&l.key()))
+}
+
 /// Milliseconds since boot, asleep or awake. `Instant` stops while the
 /// machine sleeps, on macOS and Linux, so a clock set back before a sleep
 /// would have stretched a lease by the time asleep.
-fn uptime_ms() -> u64 {
+pub fn uptime_ms() -> u64 {
     use rustix::time::{ClockId, clock_gettime};
     #[cfg(target_os = "linux")]
     let now = clock_gettime(ClockId::Boottime);
@@ -201,7 +256,13 @@ fn error(tag: ErrorTag, message: Option<&str>) -> V {
 /// agent and its `welcome` (without `connection_id` and `epoch`, which the
 /// caller adds), or the error frame to send; `None` when the client itself
 /// sent an error, which needs no answer.
-pub fn auth(dir: &Path, hello: &Hello, frame: &[u8], now: u64) -> Result<(Bound, V), Option<V>> {
+pub fn auth(
+    dir: &Path,
+    latch: Option<&Arc<Latch>>,
+    hello: &Hello,
+    frame: &[u8],
+    now: u64,
+) -> Result<(Bound, V), Option<V>> {
     let value = decode_value(latch_seam::validate::Target::Handshake, frame)
         .map_err(|tag| Some(error(tag, None)))?;
     match value["type"].as_str() {
@@ -211,10 +272,14 @@ pub fn auth(dir: &Path, hello: &Hello, frame: &[u8], now: u64) -> Result<(Bound,
     }
     let auth: Auth =
         serde_json::from_value(value).map_err(|_| Some(error(ErrorTag::SchemaInvalid, None)))?;
-    // The provider key signs every lease for this Identity (src/grants.rs).
-    let key = grants::provider_key(dir)
-        .map_err(|_| Some(error(ErrorTag::AuthUnknownKey, None)))?
-        .verifying_key();
+    // The provider key signs every lease for this Identity (src/grants.rs),
+    // or latch's does.
+    let key = match latch {
+        Some(latch) => latch.key(),
+        None => grants::provider_key(dir)
+            .map_err(|_| Some(error(ErrorTag::AuthUnknownKey, None)))?
+            .verifying_key(),
+    };
     let ctx = AuthContext {
         provider_keys: &[key],
         nonce: &hello.nonce,
@@ -250,26 +315,35 @@ pub fn auth(dir: &Path, hello: &Hello, frame: &[u8], now: u64) -> Result<(Bound,
     // what to run, not who else is granted.
     let agent = lease.agent.to_string();
     let fix = format!(
-        "{agent}'s grant does not cover this browser now. On the browser host, run browser-relay grants"
+        "{agent}'s grant does not cover this browser now. On the browser host, {}",
+        match latch {
+            Some(_) => "check its grant in latch",
+            None => "run browser-relay grants",
+        }
     );
     let identity =
         grants::identity(dir).map_err(|_| Some(error(ErrorTag::AuthScope, Some(&fix))))?;
     if !lease.identities.0.iter().any(|i| i.as_str() == identity) {
         return Err(Some(error(ErrorTag::AuthScope, Some(&fix))));
     }
-    let grant = dir
-        .parent()
-        .and_then(|account| grants::load(account).ok())
-        .and_then(|g| g.of(&agent).cloned())
-        .filter(|g| {
-            lease.parent_lease_id.as_deref().map(|p| p.as_str()) == Some(g.grant_id.as_str())
-        });
-    let Some(grant) = grant.filter(|g| g.valid(now)) else {
-        return Err(Some(error(ErrorTag::AuthExpired, Some(&fix))));
+    let parent = lease.parent_lease_id.as_deref().map(|p| p.as_str());
+    let grant_id = match latch {
+        Some(_) => parent.unwrap_or_default().to_owned(),
+        None => {
+            let grant = dir
+                .parent()
+                .and_then(|account| grants::load(account).ok())
+                .and_then(|g| g.of(&agent).cloned())
+                .filter(|g| parent == Some(g.grant_id.as_str()));
+            let Some(grant) = grant.filter(|g| g.valid(now)) else {
+                return Err(Some(error(ErrorTag::AuthExpired, Some(&fix))));
+            };
+            if !grant.covers(&identity) || !grant.scopes.contains(&auth.scope) {
+                return Err(Some(error(ErrorTag::AuthScope, Some(&fix))));
+            }
+            grant.grant_id
+        }
     };
-    if !grant.covers(&identity) || !grant.scopes.contains(&auth.scope) {
-        return Err(Some(error(ErrorTag::AuthScope, Some(&fix))));
-    }
     let welcome = json!({
         "type": "welcome",
         "agent": agent,
@@ -277,20 +351,22 @@ pub fn auth(dir: &Path, hello: &Hello, frame: &[u8], now: u64) -> Result<(Bound,
         "scope": auth.scope,
         "capabilities": capabilities,
     });
-    Ok((
-        Bound::new(
-            agent,
-            auth.scope == Scope::Act,
-            grant.grant_id,
-            Issued {
-                id: lease.lease_id.to_string(),
-                expires_at_ms: *lease.expires_at_ms,
-                parent_expires_at_ms: lease.parent_expires_at_ms.map(|t| *t),
-            },
-            now,
-        ),
-        welcome,
-    ))
+    let bound = Bound::new(
+        agent,
+        auth.scope == Scope::Act,
+        grant_id,
+        Issued {
+            id: lease.lease_id.to_string(),
+            expires_at_ms: *lease.expires_at_ms,
+            parent_expires_at_ms: lease.parent_expires_at_ms.map(|t| *t),
+        },
+        now,
+        latch,
+    );
+    if latch.is_some_and(|l| l.revoked(&bound.leased())) {
+        return Err(Some(error(ErrorTag::AuthExpired, Some(&fix))));
+    }
+    Ok((bound, welcome))
 }
 
 /// Grants `agent` in `account` and binds it, as a welcomed connection is.
@@ -309,6 +385,7 @@ pub fn granted(account: &Path, agent: &str) -> Result<Bound> {
             parent_expires_at_ms: Some(grant.expires_at_ms),
         },
         now,
+        None,
     ))
 }
 
@@ -405,7 +482,7 @@ mod tests {
             reply["lease"].clone()
         };
         let hello = Hello::new()?;
-        let tag = |dir: &Path, frame: &[u8], now: u64| match auth(dir, &hello, frame, now) {
+        let tag = |dir: &Path, frame: &[u8], now: u64| match auth(dir, None, &hello, frame, now) {
             Ok((bound, welcome)) => {
                 assert_eq!((bound.agent.as_str(), bound.act), ("a", true));
                 assert_eq!(welcome["agent"], "a");
@@ -433,7 +510,10 @@ mod tests {
         assert_eq!(tag(&dir, &replayed, now), "auth.bad_signature");
         // A client on another generation hears which one this host speaks.
         let newer = auth_frame(&hello, &first, &key, "seam/v2");
-        let answer = auth(&dir, &hello, &newer, now).err().flatten().unwrap();
+        let answer = auth(&dir, None, &hello, &newer, now)
+            .err()
+            .flatten()
+            .unwrap();
         assert_eq!(answer["tag"], "meaning.version_mismatch");
         assert_eq!(answer["supported"], json!([GENERATION]));
         // Grants that cannot be read admit nobody.

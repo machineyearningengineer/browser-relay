@@ -32,6 +32,9 @@ jobs:
       - run: cargo build --locked --example provider
       - name: Shared suite against the built-in provider
         run: node --test --test-reporter=spec suite/builtin.test.ts
+      - run: cargo build --locked
+      - name: Relay takes its leases and revokes from the reference provider
+        run: node --test --test-reporter=spec suite/client.test.ts
 
   # Build the package a release would ship, plus the contract's fixtures as
   # separate test data.

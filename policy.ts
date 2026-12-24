@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { latchDecides } from './latch.js'
 import type { Status } from './protocol.js'
 
 export const RECORDING =
@@ -163,9 +164,15 @@ export function policyReport(base: string): string[] {
         .sort()
     : []
   const held = names.flatMap((name) => {
+    const latch = latchDecides(join(base, name))
     const level = enforced(join(base, name))
-    if (level === 'damaged') return [`Session ${name}: ${DAMAGED}.`]
-    return level ? [`Session ${name}: ${enforcing(level)}`] : []
+    return [
+      ...(latch ? [`Session ${name}: ${latch.text}.`] : []),
+      ...(level === 'damaged' ? [`Session ${name}: ${DAMAGED}.`] : []),
+      ...(level && level !== 'damaged'
+        ? [`Session ${name}: ${enforcing(level)}`]
+        : []),
+    ]
   })
   const out = [
     ...held,

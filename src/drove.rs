@@ -5,7 +5,7 @@
 //!
 //! `drove.json` in the session directory, beside the one profile it is about,
 //! is on disk before the first operation of whoever takes over is sent.
-use crate::{grants, handshake::Bound};
+use crate::{handshake::Bound, latch::Latch};
 use anyhow::Result;
 use serde_json::{Value as V, json};
 use std::{
@@ -13,6 +13,7 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    sync::Arc,
 };
 
 pub const FILE: &str = "drove.json";
@@ -45,11 +46,11 @@ impl Drove {
         if let Some(hold) = bound.hold(dir) {
             return Some((bound.clone(), hold));
         }
-        let hold = grants::hold(dir.parent()?)?;
+        let hold = bound.lock(dir)?;
         (*handoff && bound.parent_expires_at_ms().is_some_and(|end| now < end))
             .then_some(())
             .filter(|()| bound.grant_live(dir))
-            .map(|()| (bound.clone(), Some(hold)))
+            .map(|()| (bound.clone(), hold))
     }
 }
 
@@ -66,11 +67,11 @@ pub fn used(dir: &Path) -> bool {
 }
 
 /// The saved record. A new profile gets one that says nobody.
-pub fn load(dir: &Path, used: bool) -> Drove {
+pub fn load(dir: &Path, used: bool, latch: Option<&Arc<Latch>>) -> Drove {
     match fs::read(dir.join(FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .ok()
-            .and_then(|v| read(&v))
+            .and_then(|v| read(&v, latch))
             .unwrap_or_default(),
         Err(e) if e.kind() == ErrorKind::NotFound && !used => {
             save(dir, &Drove::Nobody);
@@ -80,12 +81,12 @@ pub fn load(dir: &Path, used: bool) -> Drove {
     }
 }
 
-fn read(v: &V) -> Option<Drove> {
+fn read(v: &V, latch: Option<&Arc<Latch>>) -> Option<Drove> {
     Some(match v["by"].as_str()? {
         "nobody" => Drove::Nobody,
         "person" => Drove::Person,
         "agent" => Drove::Agent {
-            bound: Bound::restore(&v["lease"])?,
+            bound: Bound::restore(&v["lease"], latch)?,
             handoff: v["handoff"].as_bool()?,
         },
         _ => return None,
@@ -135,11 +136,11 @@ mod tests {
         let dir = account.join("work");
         fs::create_dir_all(&dir).unwrap();
         assert!(!used(&dir));
-        assert_eq!(load(&dir, false), Drove::Nobody);
+        assert_eq!(load(&dir, false, None), Drove::Nobody);
         // The profile exists from here on, and the record still says nobody.
         fs::create_dir(dir.join("profile")).unwrap();
         assert!(used(&dir));
-        assert_eq!(load(&dir, true), Drove::Nobody);
+        assert_eq!(load(&dir, true, None), Drove::Nobody);
         let bound = handshake::granted(&account, "a").unwrap();
         for handoff in [false, true] {
             let bound = bound.clone();
@@ -147,7 +148,7 @@ mod tests {
             let Drove::Agent {
                 bound: back,
                 handoff: h,
-            } = load(&dir, true)
+            } = load(&dir, true, None)
             else {
                 panic!("not an agent");
             };
@@ -155,14 +156,14 @@ mod tests {
             assert!(back.holds(&dir), "its lease still runs");
         }
         save(&dir, &Drove::Person);
-        assert_eq!(load(&dir, true), Drove::Person);
+        assert_eq!(load(&dir, true, None), Drove::Person);
         // Damaged, or missing from a used profile: unknown, never nobody.
         for bad in ["{", "{}", r#"{"by":"agent"}"#, r#"{"by":"x"}"#] {
             fs::write(dir.join(FILE), bad).unwrap();
-            assert_eq!(load(&dir, false), Drove::Unknown, "{bad}");
+            assert_eq!(load(&dir, false, None), Drove::Unknown, "{bad}");
         }
         fs::remove_file(dir.join(FILE)).unwrap();
-        assert_eq!(load(&dir, true), Drove::Unknown);
+        assert_eq!(load(&dir, true, None), Drove::Unknown);
         assert!(!dir.join(FILE).exists());
         // Not saved: the old record goes, so it cannot mislead.
         save(&dir, &Drove::Person);
@@ -174,7 +175,7 @@ mod tests {
                 handoff: false,
             },
         );
-        assert_eq!(load(&dir, true), Drove::Unknown);
+        assert_eq!(load(&dir, true, None), Drove::Unknown);
         fs::remove_dir_all(account).unwrap();
     }
 }
