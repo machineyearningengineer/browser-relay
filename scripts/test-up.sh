@@ -4,7 +4,9 @@
 # checks browser-relay up (twice), status, doctor and down, that Identity
 # names with __ are refused, that an offline session fails closed, and that
 # software devices pair, revoke each other, recover and sign in once on a
-# synthetic site through the phone viewer, a sign-in that survives a restart. Set
+# synthetic site through the phone viewer, a sign-in that survives a restart,
+# and that a newer install waits for an agent and a person to finish, then
+# keeps the sign-in, pairing, grants and action policy setting. Set
 # BROWSER_RELAY_FULL to a Chromium the test may copy and use. Run it as root on
 # a disposable Linux VM only: it creates and deletes a user.
 #
@@ -131,7 +133,8 @@ bg() { # OUT ARGS...: run a fresh-device command in the background, output to OU
   out=$1
   shift
   sudo -u "$user" env -i HOME="$home" PKG="$home/.local/share/browser-relay/current" \
-    ORIGIN=https://relay.test PORT="$port" "$node" "$work/fresh-device.mjs" "$@" > "$out" 2>&1 &
+    ORIGIN=https://relay.test PORT="$port" BROWSER_RELAY_AGENT=fresh-agent \
+    "$node" "$work/fresh-device.mjs" "$@" > "$out" 2>&1 &
 }
 pair() {
   as sh -c 'umask 077; browser-relay pair | grep "^https://relay.test/#" > "$1"' _ "$dev/invite-$1" || true
@@ -186,6 +189,60 @@ device signed "http://127.0.0.1:$site_port/" fresh
 as systemctl --user restart browser-relay-default.service
 for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && break; sleep 0.5; done
 device signed "http://127.0.0.1:$site_port/" fresh
+
+# A newer install, made by the installer a person would run, while an agent
+# works and then a person watches. The service takes it only once both are done.
+main_pid() { as systemctl --user show -p MainPID --value browser-relay-default.service; }
+restarts() { as systemctl --user show -p NRestarts --value browser-relay-default.service; }
+answering() { for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && return; sleep 0.5; done; fail "The service does not answer"; }
+at_terminal() { printf 'y\n' | as script -qec "$1" /dev/null; }
+mkdir "$work/next" "$work/next-release"
+tar -xzf "$work/release/browser-relay-$platform.tar.gz" -C "$work/next"
+sed -i 's/"version": "[^"]*"/"version": "99.0.0"/' "$work/next/browser-relay/package.json"
+tar -czf "$work/next-release/browser-relay-$platform.tar.gz" -C "$work/next" browser-relay
+(cd "$work/next-release" && sha256sum "browser-relay-$platform.tar.gz" > SHA256SUMS.txt)
+chmod -R a+rX "$work/next-release"
+as systemctl --user set-environment BROWSER_RELAY_IDLE_SECONDS=10
+as systemctl --user restart browser-relay-default.service
+answering
+at_terminal 'browser-relay policy on' || fail "The policy could not be switched on"
+before=$(main_pid)
+count=$(restarts)
+bg "$dev/busy" busy 35
+held=$!
+for _ in $(seq 40); do grep -q '^working$' "$dev/busy" && break; sleep 0.25; done
+as env BROWSER_RELAY_TARBALL="$work/next-release/browser-relay-$platform.tar.gz" \
+  BROWSER_RELAY_SUMS="$work/next-release/SHA256SUMS.txt" sh "$work/install.sh"
+[ "$(as browser-relay --version)" = "browser-relay 99.0.0" ] || fail "The newer install is not in use"
+wait "$held" || { cat "$dev/busy"; fail "The agent was cut off"; }
+bg "$dev/hold-c" hold "$dev/key-c"
+held=$!
+opened "$dev/hold-c"
+sleep 25
+case $(as browser-relay status 2>&1) in *'a newer Browser Relay is installed'*) ;; *) fail "status did not say that a newer install waits" ;; esac
+case $(as browser-relay doctor 2>&1 || true) in *'Session default: a newer Browser Relay is installed'*) ;; *) fail "doctor did not say that a newer install waits" ;; esac
+[ "$(main_pid)" = "$before" ] || fail "The upgrade did not wait for the agent and the person"
+kill "$held"; wait "$held" 2>/dev/null || true
+held=
+for _ in $(seq 90); do
+  now=$(main_pid)
+  [ "$now" != "$before" ] && [ "$now" != 0 ] && break
+  sleep 0.5
+done
+[ "$now" != "$before" ] && [ "$now" != 0 ] || fail "The service never took the newer install"
+answering
+sleep 3
+case $(readlink "/proc/$(main_pid)/exe") in */versions/99.0.0/*) ;; *) fail "The service does not run the newer install" ;; esac
+[ "$(restarts)" = $((count + 1)) ] || {
+  journalctl _UID="$uid" --no-pager -n 40
+  fail "The first start after the switch did not hold"
+}
+case $(as browser-relay status 2>/dev/null) in *'"policy":"enforced"'*) ;; *) fail "The upgrade lost the action policy setting" ;; esac
+[ "$(device devices "$dev/key-c")" = "$c" ] || fail "The upgrade lost the pairing"
+as browser-relay grants | grep -q '^fresh-agent .*  live  ' || fail "The upgrade lost the grant"
+at_terminal 'browser-relay policy off' || fail "The policy could not be switched off"
+device signed "http://127.0.0.1:$site_port/" fresh
+echo "Idle upgrade passed"
 kill "$site"; wait "$site" 2>/dev/null || true
 site=
 
