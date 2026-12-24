@@ -12,6 +12,7 @@
 //   rejected TOKEN_FILE           succeed only if the viewer refuses this key
 //   signin TOKEN_FILE URL NAME    take control, sign in on URL as NAME, hand back
 //   signed URL NAME               as an agent: open URL and see NAME signed in
+//   busy SECONDS                  as an agent's adapter: look at the page every 3 seconds
 import { createServer } from 'node:http'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -56,7 +57,21 @@ if (cmd === 'site') {
   const pkg = process.env.PKG ?? fail('Set PKG')
   const origin = process.env.ORIGIN ?? fail('Set ORIGIN')
   const port = process.env.PORT ?? fail('Set PORT')
-  if (cmd === 'signed') {
+  if (cmd === 'busy') {
+    const { client } = await import(join(pkg, 'dist', 'client.js'))
+    const c = await client(
+      join(process.env.HOME, '.browser-relay', 'default', 'agent.sock'),
+    )
+    // Subscribed, as the MCP adapter is, so only its calls show that it works.
+    let state = await c.call({ op: 'status', watch: true })
+    console.log('working')
+    for (const end = Date.now() + args[0] * 1000; Date.now() < end; ) {
+      state = await c.call({ op: 'inspect', epoch: state.epoch })
+      await new Promise((r) => setTimeout(r, 3000))
+    }
+    c.close()
+    console.log('done')
+  } else if (cmd === 'signed') {
     const [url, name] = args
     const { connect } = await import(join(pkg, 'dist', 'sdk.js'))
     const b = await connect()
