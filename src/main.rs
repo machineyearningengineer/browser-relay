@@ -902,6 +902,22 @@ impl Session {
         self.notify();
         Ok(())
     }
+    /// What waits for a person under this handle, `null` if nothing does.
+    #[cfg(not(fuzzing))]
+    fn step(&self, id: &str) -> V {
+        let now = now_ms();
+        let asked = self.question();
+        let mut step = if !id.is_empty() && asked["step"] == id {
+            asked
+        } else {
+            let judge = self.judge.as_ref();
+            judge.and_then(|j| j.step(id, now)).unwrap_or_default()
+        };
+        if step.is_object() {
+            step["identity"] = json!(self.dir.file_name().map(|n| n.to_string_lossy()));
+        }
+        step
+    }
     /// A person answers the question an action waits on. An approval lets the
     /// driver look again and ask once more; it dispatches nothing itself.
     fn answer(&mut self, id: Id, a: &V) -> Result<()> {
@@ -1117,6 +1133,10 @@ impl Session {
         self.driver = None;
         if let Some(judge) = &mut self.judge {
             judge.forget_reads();
+            #[cfg(not(fuzzing))]
+            if control == Control::Agent {
+                judge.handed_back();
+            }
         }
         self.rotate()?;
         // Retain 64 transitions plus the preceding cursor. No page data or authority.
@@ -1273,6 +1293,13 @@ impl Session {
                 }
             }
             self.reply(id, key, status);
+            return Ok(());
+        }
+        // Which step a link from latch's inbox means. Only told, never done.
+        #[cfg(not(fuzzing))]
+        if op == "step" && human && !approver {
+            let step = self.step(a["step"].as_str().unwrap_or(""));
+            self.reply(id, key, json!({"step":step}));
             return Ok(());
         }
         // Held to the end, so what this admits is recorded and sent first.
@@ -2955,6 +2982,86 @@ mod tests {
             far.connect(&mut s)?;
             while driver.try_recv().is_ok() {}
         }
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_step_is_shown_by_its_handle_while_it_waits_and_to_a_person_only() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        let (tx, mut viewer) = mpsc::channel(64);
+        let peer = Peer {
+            role: Role::Viewer,
+            tx,
+            sent: 0,
+            waiting: false,
+            watch: false,
+            bound: None,
+        };
+        s.event(Event::Join(2, peer))?;
+        // By the last gate latch gave, which it links to.
+        let gate = |s: &Session| -> Result<String> {
+            let judge = s.judge.as_ref().context("judge")?;
+            judge.last_step().context("a step")
+        };
+        let mut look = |s: &mut Session, from: Id, step: &str| -> Result<V> {
+            while viewer.try_recv().is_ok() {}
+            s.request(from, json!({"op":"step","id":"s","step":step}))?;
+            let said = std::iter::from_fn(|| viewer.try_recv().ok())
+                .filter_map(|m| serde_json::from_str::<V>(&m.into_text().ok()?).ok());
+            let mut said = said.filter(|m| m["id"] == "s");
+            Ok(said.next().map_or(V::Null, |m| m["result"]["step"].clone()))
+        };
+        let refused = json!({"error":true,"refused":"x"});
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused.clone())?;
+        let pay = gate(&s)?;
+        let (epoch, mode) = (s.epoch.clone(), s.mode());
+        let step = look(&mut s, 2, &pay)?;
+        assert_eq!(
+            [&step["identity"], &step["class"], &step["site"]],
+            ["work", "pay", "https://shop.example"]
+        );
+        assert_eq!(step["person"], true);
+        // Looking changes nothing, and no other name finds it.
+        assert_eq!((s.epoch.clone(), s.mode()), (epoch, mode));
+        assert!(
+            driver
+                .try_recv()
+                .is_ok_and(|v| v.get("ok") == Some(&json!(false)))
+        );
+        for other in ["", "gone"] {
+            assert_eq!(look(&mut s, 2, other)?, V::Null);
+        }
+        // An agent cannot ask.
+        assert_eq!(look(&mut s, 1, &pay)?, V::Null);
+        // Still there when the person has taken over to do it, and gone once
+        // they hand back.
+        s.change(Control::Human(2), "take")?;
+        assert_eq!(look(&mut s, 2, &pay)?["class"], "pay");
+        s.change(Control::Agent, "release")?;
+        assert_eq!(look(&mut s, 2, &pay)?, V::Null);
+        // A question latch asks, until it is over.
+        click(&mut s, &mut driver, "submit")?;
+        far.settle(&mut s)?;
+        let id = s.question()["step"].as_str().context("asked")?.to_owned();
+        assert_eq!(look(&mut s, 2, &id)?["identity"], "work");
+        far.answer(&mut s, &json!(id), false)?;
+        assert_eq!(look(&mut s, 2, &id)?, V::Null);
+        s.driver_event(refused.clone())?;
+        // Revoked, its agent waits for nothing.
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused)?;
+        let pay = gate(&s)?;
+        assert_eq!(look(&mut s, 2, &pay)?["class"], "pay");
+        let lease = s.peers[&1].bound.as_ref().context("an agent")?.lease_id();
+        let lease = serde_json::from_value(json!({"type":"lease","lease_id":lease}))?;
+        let out = far.provider.revoke(&lease, now_ms()).expect("signed");
+        far.pump(&mut s, out)?;
+        assert_eq!(look(&mut s, 2, &pay)?, V::Null);
         fs::remove_dir_all(account)?;
         Ok(())
     }
