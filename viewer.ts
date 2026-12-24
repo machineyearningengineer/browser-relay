@@ -163,9 +163,12 @@ function ask(asks?: Asks | null) {
   if (!asks) return
   $('#question').textContent =
     `${asks.agent ?? 'The agent'} wants to ${DOES[asks.class] ?? asks.class + ' on'} ${asks.site}`
-  $('#stands').textContent = asks.stands
-    ? 'Allowing this also allows it to do the same kind of thing on this site for 90 days.'
-    : 'This allows it once.'
+  $('#allow').hidden = $('#refuse').hidden = !!asks.latch
+  $('#stands').textContent = asks.latch
+    ? 'Answer it in latch, or take over.'
+    : asks.stands
+      ? 'Allowing this also allows it to do the same kind of thing on this site for 90 days.'
+      : 'This allows it once.'
   // A click meant for something else must not answer a question just shown.
   for (const [id, approve] of [
     ['#allow', true],

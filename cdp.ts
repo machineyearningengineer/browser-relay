@@ -934,10 +934,12 @@ async function commit() {
     const said = judged ? await describe() : undefined
     let answer = await next({ dispatch: asked, policy: said, tab: page.targetId })
     if (answer.wait) {
+      // Listened for before looking: the next answer may come at once.
+      const decided = next()
       const before = await seen()
       waiting = true
       for (const change of [...changes]) change()
-      answer = await next()
+      answer = await decided
       waiting = false
       if (answer.again) {
         // Minutes may have passed. It must be the same page and control.

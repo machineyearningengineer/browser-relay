@@ -19,9 +19,22 @@ import { b64, envelope, newKeys, seam, unb64, type Keys } from './wire.ts'
 import { emptyWorld } from './world.ts'
 
 const CORE = join(import.meta.dirname, '../target/debug/browser-relay-core')
+// Reads one page on https://shop.example, and says a click's class is its
+// selector. It keeps to the driver protocol: it asks, waits, and asks again.
 const DRIVER = `#!/usr/bin/env node
-process.stdin.on('end', () => process.exit()).resume()
-console.log('{"protocol":1,"dispatch":true,"guard":true,"operations":["inspect"]}')`
+import { createInterface } from 'node:readline'
+const say = (o) => console.log(JSON.stringify(o))
+const site = 'https://shop.example'
+let ask
+createInterface({ input: process.stdin }).on('close', () => process.exit()).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.action?.op === 'inspect') say(m.judged ? { read: [{ site, needed: true }] } : { result: { page: 'tree' } })
+  else if (m.action) say((ask = { dispatch: m.operation, tab: 't', policy: { class: m.action.selector, site } }))
+  else if (m.read !== undefined) say(m.read ? { result: { page: 'tree' } } : { error: true, refused: m.why })
+  else if (m.again) say(ask)
+  else if (m.dispatch && !m.wait) say(m.ok ? { result: { clicked: true } } : { error: true, refused: m.why })
+})
+say({ protocol: 1, dispatch: true, guard: true, operations: ['inspect', 'click'] })`
 
 async function until<T>(what: string, check: () => Promise<T | undefined | false>): Promise<T> {
   for (let i = 0; i < 200; i++) {
@@ -140,7 +153,17 @@ async function agent(dir: string, held: Envelope) {
   )
   const tool = { name: 'browser-relay', version: '0' }
   c.ws.send(JSON.stringify({ type: 'auth', generation: seam.GENERATION, tool, capabilities, scope: 'act', lease: held, proof: b64(proof) }))
-  return { ...c, answer: await c.next() }
+  const answer = await c.next()
+  let id = 100
+  /** One operation, by its reply: `result`, or `error`. */
+  const call = async (op: object) => {
+    c.ws.send(JSON.stringify({ ...op, id: ++id }))
+    for (;;) {
+      const got = await c.next()
+      if (got.id === id) return got
+    }
+  }
+  return { ...c, answer, call }
 }
 
 /** `provider` behind a Unix socket, where latch would listen. */
@@ -192,13 +215,9 @@ test('a session set to latch takes its leases and revokes from it alone', { time
   const other = await agent(dir, lease(keys, { lease_id: 'l-2', agent: 'codex', parent_lease_id: 'grant-2' }))
   assert.equal(other.answer.type, 'welcome')
 
-  // This version asks latch for no decision, so it allows nothing.
-  one.ws.send(JSON.stringify({ op: 'inspect', id: 5, epoch: one.answer.epoch }))
-  const refused = await until('a refusal', async () => {
-    const got = await one.next()
-    return got.error && got
-  })
-  assert.ok(refused.error)
+  // The action policy is off, so nothing needs latch's decision.
+  const read = await one.call({ op: 'inspect', epoch: (await status(dir)).epoch })
+  assert.equal(read.result?.page, 'tree', JSON.stringify(read))
 
   // A revoke ends the connections it covers at once, and only those.
   await provider.revoke({ type: 'agent', agent: 'claude-code' })
@@ -217,10 +236,69 @@ test('a session set to latch takes its leases and revokes from it alone', { time
   const secret = readFileSync(join(a.base, 'host.key'), 'utf8').trim()
   assert.ok(secret.length > 20)
   assert.equal(lstatSync(join(a.base, 'host.key')).mode & 0o777, 0o600)
-  const seen = JSON.stringify([a.said, await status(dir), refused, one.answer])
+  const seen = JSON.stringify([a.said, await status(dir), read, one.answer])
   for (const kept of [secret, held.payload, held.sig, path, b64(provider.key)]) assert.ok(!seen.includes(kept), kept)
   assert.match(a.said.log, /latch is connected/)
   assert.match(a.said.log, /cannot be reached now/)
+})
+
+test('latch decides what an agent does, and nothing is done without it', { timeout: 60_000 }, async (t) => {
+  const a = account(t)
+  const provider = new ReferenceProvider()
+  const keys = (provider as unknown as { keys: Keys }).keys
+  const path = join(a.home, 'provider.sock')
+  const { host_key } = a.latch('work', { op: 'on', key: b64(provider.key), socket: path })
+  const world = { ...emptyWorld(), leases: [{ lease_id: 'l-1', agent: 'claude-code', identities: ['work'] }] }
+  await provider.start({ ...world, levels: { work: 'default' } }, unb64(host_key))
+  writeFileSync(join(a.base, 'work', 'action-policy.json'), '{"enforced":true,"level":"default"}')
+  const server = await listen(path, provider)
+  a.stops.push(async () => {
+    await provider.stop()
+    if (server.listening) await new Promise((done) => server.close(done))
+  })
+  const { dir } = (await a.start('work'))!
+  await until('admitted', async () => {
+    await provider.heartbeat()
+    return !(await status(dir)).blocked
+  })
+  const c = await agent(dir, lease(keys))
+  assert.equal(c.answer.type, 'welcome', JSON.stringify(c.answer))
+  const epoch = (await status(dir)).epoch
+  const inspect = async () => {
+    const got = await c.call({ op: 'inspect', epoch })
+    assert.equal(got.result?.page, 'tree', JSON.stringify(got))
+    return got.result.last.next
+  }
+  const click = async (selector: string) => c.call({ op: 'click', selector, epoch, ticket: await inspect() })
+  const asked = () => until('asked', async () => (await status(dir)).asks)
+
+  assert.equal((await click('read')).result?.clicked, true)
+  assert.match((await click('pay')).error, /a person must do this step/)
+  for (const yes of [false, true]) {
+    const waits = click('submit')
+    const q = await asked()
+    assert.deepEqual([q.latch, q.class, q.agent], [true, 'submit', 'claude-code'])
+    await provider.answer(q.step, yes)
+    const got = await waits
+    if (yes) assert.equal(got.result?.clicked, true, JSON.stringify(got))
+    else assert.match(got.error, /a person did not allow it/)
+  }
+  // latch goes while its question is open: refused at once, and an answer to
+  // it later, or the reconnect, does nothing.
+  const waits = click('navigate')
+  const q = await asked()
+  await provider.stop()
+  assert.match((await waits).error, /latch, which cannot be reached now/)
+  await provider.answer(q.step, true)
+  await until('blocked', async () => (await status(dir)).blocked)
+  assert.match((await c.call({ op: 'inspect', epoch })).error, /cannot be reached now/)
+  await until('admitted', async () => {
+    await provider.heartbeat()
+    return !(await status(dir)).blocked
+  })
+  const log = readFileSync(join(dir, 'operations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(log.filter((l) => l.state === 'dispatching').length, 2)
+  assert.equal(log.at(-1).state, 'refused')
 })
 
 test('without that setting nothing changes, and a damaged one never means that', { timeout: 60_000 }, async (t) => {
