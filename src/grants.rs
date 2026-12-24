@@ -63,6 +63,11 @@ pub const SEEN: &str = "agents-seen.json";
 pub const RECENT_MS: u64 = 30 * DAY_MS;
 /// A sighting younger than this is not written again.
 const SEEN_REFRESH_MS: u64 = 60 * 60 * 1000;
+/// How long after its last sighting an unnamed entry can be forgotten. A
+/// client that stays connected is written again at most two hours apart (the
+/// hourly look can fall just inside SEEN_REFRESH_MS and skip one), so past
+/// this none is still connected and hidden by forgetting it.
+const SEEN_QUIET_MS: u64 = 3 * SEEN_REFRESH_MS;
 /// Names are the client's to choose: keep the newest few agents, and the
 /// newest sessions of each.
 const SEEN_MAX: usize = 256;
@@ -404,6 +409,28 @@ pub fn saw(
     durable_write(account, SEEN, &serde_json::to_vec_pretty(&seen)?)
 }
 
+/// Forgets that a client connected to `session` without a name, returning when
+/// it last did. The rest of the history stays: what it covers, since when, and
+/// whether it is complete.
+fn forget_unnamed(account: &Path, session: &str, now: u64) -> Result<u64> {
+    let seen = load_seen(account)?;
+    let Some((mut seen, last)) = seen.and_then(|s| {
+        let last = s.unnamed.get(session).copied()?;
+        Some((s, last))
+    }) else {
+        bail!("No client without a name is recorded on {session}")
+    };
+    if now.saturating_sub(last) < SEEN_QUIET_MS {
+        let left = (last + SEEN_QUIET_MS - now).div_ceil(60_000);
+        bail!(
+            "A client without a name used {session} in the last 3 hours and may still be connected. Name it or stop it, then run this again in {left} minutes"
+        )
+    }
+    seen.unnamed.remove(session);
+    durable_write(account, SEEN, &serde_json::to_vec_pretty(&seen)?)?;
+    Ok(last)
+}
+
 /// What a person types to renew or widen a grant, keeping its limits.
 pub fn grant_command(agent: &str, scopes: &[Scope], identities: Option<&[String]>) -> String {
     let mut out = format!("browser-relay grant --agent {agent}");
@@ -528,7 +555,7 @@ fn scopes(request: &V) -> Result<Vec<Scope>> {
     Ok(scopes)
 }
 
-/// One request from `browser-relay grant`: grant, revoke or list, on the
+/// One request from `browser-relay grant` or `grants`: grant, revoke, forget_unnamed or list, on the
 /// account directory's grants.
 pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
     let agent = || -> Result<String> {
@@ -598,6 +625,10 @@ pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
                 save(dir, &grants)?
             }
             Ok(json!({"revoked": revoked}))
+        }
+        Some("forget_unnamed") => {
+            let session = request["session"].as_str().context("Name the session")?;
+            Ok(json!({"last_seen_ms": forget_unnamed(dir, session, now)?}))
         }
         Some("list") => {
             let mut latest: Vec<&Grant> = Vec::new();
@@ -1299,6 +1330,64 @@ mod tests {
         assert_eq!(listed["grants"][0]["expiring"], false);
         let listed = handle(account, &json!({"op":"list"}), now + DAY_MS - 1).unwrap();
         assert_eq!(listed["grants"][1]["expiring"], true);
+    }
+
+    #[test]
+    fn a_fixed_unnamed_client_can_be_forgotten_and_counts_again_if_it_returns() {
+        let (_base, dir) = session();
+        let account = acct(&dir);
+        let start = 1_800_000_000_000;
+        let forget = |session: &str, now| {
+            handle(
+                account,
+                &json!({"op":"forget_unnamed","session":session}),
+                now,
+            )
+        };
+        assert!(forget("work", start).is_err(), "nothing recorded yet");
+        saw(account, "work", None, true, start).unwrap();
+        saw(account, "other", None, false, start).unwrap();
+        saw(account, "work", Some("jh"), true, start).unwrap();
+        let before = load_seen(account).unwrap().unwrap();
+
+        // A client that stays connected is seen hourly. The write can skip one
+        // look, never two, so the entry never gets old enough to forget.
+        let hour = SEEN_REFRESH_MS;
+        for looks in 1..=6 {
+            let now = start + looks * (hour - 1);
+            assert!(forget("work", now).is_err(), "look {looks}");
+            saw(account, "work", None, false, now).unwrap();
+        }
+        let last = load_seen(account).unwrap().unwrap().unnamed["work"];
+        let now = last + SEEN_QUIET_MS;
+        assert!(forget("work", now - 1).is_err());
+        assert!(forget("missing", now).is_err());
+        assert_eq!(forget("work", now).unwrap(), json!({"last_seen_ms": last}));
+
+        // Only that entry went.
+        let after = load_seen(account).unwrap().unwrap();
+        assert_eq!(after.unnamed.keys().collect::<Vec<_>>(), ["other"]);
+        assert_eq!(
+            Seen {
+                unnamed: before.unnamed.clone(),
+                ..after
+            },
+            before
+        );
+        assert!(forget("work", now).is_err(), "already forgotten");
+
+        // It is back, unnamed: recorded at once, and blocks again.
+        saw(account, "work", None, false, now + 1).unwrap();
+        let gaps = ungranted(
+            &load(account).unwrap(),
+            load_seen(account).unwrap().as_ref(),
+            now + 1,
+        );
+        assert_eq!(
+            gaps["unnamed"][1],
+            json!({"session":"work","last_seen_ms":now + 1})
+        );
+        assert!(forget("work", now + 2).is_err());
     }
 
     #[test]
