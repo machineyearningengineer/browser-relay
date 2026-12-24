@@ -18,6 +18,10 @@ use latch_seam::{
     GENERATION,
     decode::{b64url_decode, b64url_encode, decode_value},
     meaning::{Clock, Held, ReadApproval, check_approval, check_decision, read_approved},
+    page::{
+        Driver, LastAction, OpenGate, PageAllow, PageApproval, PageHost, PageOutcome, PageSource,
+        page_outcome,
+    },
     sign::{
         ProviderTranscript, Role, key_id, open_as, sign_provider_transcript,
         verify_provider_welcome,
@@ -40,7 +44,7 @@ use std::{
 const READS: usize = 16;
 /// Questions open at once about what pages do by themselves.
 const PAGES: usize = 8;
-/// What a page may do without asking again: sites, methods and classes.
+/// Decisions kept that let what a page asks for next through unasked.
 const ALLOWED: usize = 256;
 
 /// What a person set for the session's Identity.
@@ -104,7 +108,8 @@ pub struct Captured<'a> {
 }
 
 /// A read a person was asked about: open, or approved and not used up. The
-/// approval covers one later read with the same operation, lease and site.
+/// approval covers one later read with the same operation, lease and site. For
+/// what a page asked for by itself, one later request that matches it.
 struct Read {
     question: Question,
     id: String,
@@ -129,6 +134,7 @@ const NOT_ALLOWED: &str = "this browser's policy does not allow it";
 const PAGE_ASKED: &str =
     "a person has been asked whether it may. Wait, then repeat the step that led here";
 const PAGE_PERSON: &str = "only a person may do that. Hand off, saying what is needed";
+const ENDED: &str = "the agent's grant or lease ended";
 pub const ASKED: &str =
     "a person has been asked whether you may read this site. Wait, then try again";
 const UNKNOWN: &str = "the browser host could not decide whether to allow it";
@@ -141,11 +147,11 @@ pub struct Judge {
     /// The grant each agent's standing approvals were given under.
     grants: BTreeMap<String, String>,
     used: VecDeque<String>,
-    /// The same for what pages asked for by themselves, as `request`. An
-    /// approval of one of those stands for the next, so it is not kept here.
+    /// The same for what pages asked for by themselves, as `request`.
+    /// Approving one that leaves a standing grant is not kept here.
     reads: Vec<Read>,
-    /// What the provider allowed pages, by who, what and where, until when.
-    allowed: BTreeMap<String, u64>,
+    /// What the provider allowed pages, oldest first, and at which level.
+    allowed: (Option<Level>, VecDeque<PageAllow>),
 }
 
 fn capabilities(v: &V) -> Result<Vec<Capability>> {
@@ -181,6 +187,15 @@ fn named(op: &str) -> &'static str {
     }
 }
 
+/// SEAM's name for what a page does by itself.
+fn asks_for(said: &V) -> &'static str {
+    if said["navigation"] == true {
+        "navigation"
+    } else {
+        "request"
+    }
+}
+
 impl Judge {
     /// Starts the built-in provider for the session in `dir` and opens its
     /// channel, each side proving its key as over a socket.
@@ -206,7 +221,7 @@ impl Judge {
             grants: BTreeMap::new(),
             used: VecDeque::new(),
             reads: vec![],
-            allowed: BTreeMap::new(),
+            allowed: Default::default(),
         };
         judge.restore()?;
         Ok(judge)
@@ -385,11 +400,7 @@ impl Judge {
         });
         if o.op == "request" {
             d["type"] = json!("page");
-            d["op"] = json!(if o.said["navigation"] == true {
-                "navigation"
-            } else {
-                "request"
-            });
+            d["op"] = json!(asks_for(o.said));
             d["method"] = o.said["method"].clone();
             if o.said["from"].is_string() {
                 d["initiator"] = o.said["from"].clone();
@@ -399,28 +410,16 @@ impl Judge {
     }
 
     /// Whether a page may send a request it makes by itself, and if not, what
-    /// to tell the agent. One question at a time for each site and class.
+    /// to tell the agent. `page_outcome` decides, from what is known here. True
+    /// if it is part of the agent's last action, as a redirect of it then is.
     pub fn page(
         &mut self,
         said: &V,
-        ticket: &str,
-        epoch: u64,
+        (ticket, epoch): (&str, u64),
         (bound, level): (&Bound, Level),
+        (handoff, last): (bool, Option<&LastAction>),
         now: u64,
-    ) -> Result<(), &'static str> {
-        let text = |k: &str| said[k].as_str().unwrap_or_default();
-        let (class, site) = (text("class"), text("site"));
-        let key = format!("{} {level:?} {class} {site}", bound.lease_id());
-        if self.allowed.get(&key).is_some_and(|&until| now < until) {
-            return Ok(());
-        }
-        self.reads.retain(|r| now < r.question.until_ms);
-        let mut open = self.reads.iter().filter(|r| r.op == "request");
-        if open.any(|r| {
-            r.lease_id == bound.lease_id() && r.said["class"] == class && r.said["site"] == site
-        }) {
-            return Err(PAGE_ASKED);
-        }
+    ) -> Result<bool, &'static str> {
         let id = uuid::Uuid::new_v4().to_string();
         let o = Operation {
             id: &id,
@@ -429,18 +428,124 @@ impl Judge {
             op: "request",
             said,
         };
+        let text = |k: &str| said[k].as_str().map(String::from);
+        let (Some(class), Some(site)) = (text("class"), text("site")) else {
+            return Err(PAGE_PERSON);
+        };
+        let descriptor = self.describe(&o, bound, &class, &site, now);
+        let Ok(descriptor) = serde_json::from_value::<Descriptor>(descriptor) else {
+            return Err(PAGE_PERSON);
+        };
+        let Descriptor::Page {
+            op,
+            class,
+            initiator,
+            ..
+        } = &descriptor
+        else {
+            return Err(PAGE_PERSON);
+        };
+        if self.allowed.0 != Some(level) {
+            self.allowed = (Some(level), VecDeque::new());
+        }
+        self.allowed.1.retain(|a| now < a.expires_at_ms);
+        self.reads.retain(|r| now < r.question.until_ms);
+        let source = PageSource {
+            tab: text("tab"),
+            // The driver asks about no other.
+            touched: true,
+            redirect_covered_by: text("redirect_of"),
+        };
+        let mut host = PageHost {
+            driver: Driver::Agent {
+                agent: bound.agent.clone(),
+                lease_id: bound.lease_id().into(),
+                // The caller holds revokes back until this has been answered.
+                revoked: false,
+                expires_at_ms: bound.expires_at_ms(),
+                parent_expires_at_ms: bound.parent_expires_at_ms(),
+                handoff_unresolved: handoff,
+            },
+            // It runs in this process.
+            provider_current: true,
+            last_action: last.cloned(),
+            allows: vec![],
+            open_gates: vec![],
+            approvals: vec![],
+        };
+        // With nothing else to go by, only an action lets it through.
+        if page_outcome(&descriptor, &source, &host, now) == Some(PageOutcome::LetThrough) {
+            return Ok(true);
+        }
+        let here = |r: &&Read| r.op == "request" && r.said["site"] == *site;
+        host.allows = self
+            .allowed
+            .1
+            .iter()
+            .filter(|a| a.origin == site)
+            .cloned()
+            .collect();
+        host.open_gates = self
+            .reads
+            .iter()
+            .filter(|r| here(r) && !r.approved)
+            .filter_map(|r| {
+                Some(OpenGate {
+                    agent: r.agent.clone(),
+                    identity: self.identity.clone(),
+                    origin: site.clone(),
+                    class: serde_json::from_value(r.said["class"].clone()).ok()?,
+                })
+            })
+            .collect();
+        let approvals: Vec<(String, PageApproval)> = self
+            .reads
+            .iter()
+            .filter(|r| here(r) && r.approved)
+            .filter_map(|r| Some((r.id.clone(), self.approval(r)?)))
+            .collect();
+        host.approvals = approvals.iter().map(|(_, a)| a.clone()).collect();
+        match page_outcome(&descriptor, &source, &host, now) {
+            Some(PageOutcome::LetThrough) => return Ok(false),
+            Some(PageOutcome::UseApproval) => {
+                // The one it matches, found by asking about each alone.
+                let used = approvals.into_iter().find(|(_, a)| {
+                    host.approvals = vec![a.clone()];
+                    page_outcome(&descriptor, &source, &host, now) == Some(PageOutcome::UseApproval)
+                });
+                let (used, _) = used.ok_or(PAGE_PERSON)?;
+                self.reads.retain(|r| r.id != used);
+                return Ok(false);
+            }
+            Some(PageOutcome::Ask) => {}
+            Some(PageOutcome::Refuse) if host.open_gates.iter().any(|g| g.class == *class) => {
+                return Err(PAGE_ASKED);
+            }
+            _ => return Err(ENDED),
+        }
         match self.ask(&o, bound, level, now) {
             Ruling::Allow => {
-                if self.allowed.len() >= ALLOWED {
-                    self.allowed.clear();
+                if self.allowed.1.len() == ALLOWED {
+                    self.allowed.1.pop_front();
                 }
-                self.allowed.insert(key, now + ALLOW_MS);
-                Ok(())
+                self.allowed.1.push_back(PageAllow {
+                    lease_id: bound.lease_id().into(),
+                    identity: self.identity.clone(),
+                    op: *op,
+                    class: *class,
+                    origin: site.clone(),
+                    initiator: initiator.as_ref().map(|i| i.to_string()),
+                    expires_at_ms: now + ALLOW_MS,
+                });
+                Ok(false)
             }
-            // Approving it helps only where that stands for the next one.
             Ruling::Ask(question)
-                if question.stands
-                    && self.reads.iter().filter(|r| r.op == "request").count() < PAGES =>
+                if self
+                    .reads
+                    .iter()
+                    .filter(|r| r.op == "request" && !r.approved)
+                    .count()
+                    < PAGES =>
             {
                 self.reads.push(Read {
                     question,
@@ -457,6 +562,22 @@ impl Judge {
             }
             _ => Err(PAGE_PERSON),
         }
+    }
+
+    /// A person's yes to what a page asked for, as the contract matches it.
+    fn approval(&self, r: &Read) -> Option<PageApproval> {
+        let of = |k: &str| r.said[k].clone();
+        let site = of("site").as_str()?.to_string();
+        Some(PageApproval {
+            lease_id: r.lease_id.clone(),
+            identity: self.identity.clone(),
+            op: serde_json::from_value(json!(asks_for(&r.said))).ok()?,
+            class: serde_json::from_value(of("class")).ok()?,
+            url: format!("{site}/"),
+            origin: site,
+            method: serde_json::from_value(of("method")).ok()?,
+            expires_at_ms: r.question.until_ms,
+        })
     }
 
     /// How many questions about reads and pages are open.
@@ -507,13 +628,21 @@ impl Judge {
                 seen.insert(site, true);
                 continue;
             }
+            if self.reads.iter().any(|r| !r.approved && mine(r)) {
+                // One question at a time.
+                seen.insert(site, false);
+                if c.needed {
+                    refused = Some(ASKED);
+                }
+                continue;
+            }
             let ruling = self.ask(&o, bound, level, now);
             seen.insert(site, matches!(ruling, Ruling::Allow));
             match ruling {
                 Ruling::Allow => {}
                 Ruling::Ask(question) if c.needed => {
                     refused = Some(ASKED);
-                    if !self.reads.iter().any(mine) && self.reads.len() < READS {
+                    if self.reads.len() < READS {
                         self.reads.push(Read {
                             question,
                             id: id.clone(),
@@ -588,7 +717,16 @@ impl Judge {
         };
         r.approved = self.answer(&o, &r.question, yes, now);
         let approved = r.approved;
-        if approved && r.op != "request" {
+        // One that left a standing grant covers what the page asks for next.
+        let stands = r.op == "request"
+            && self.provider.standing().iter().any(|s| {
+                s.agent == r.agent
+                    && s.identity == self.identity
+                    && s.origin == r.said["site"]
+                    && s.class.as_ref().is_none_or(|c| r.said["class"] == **c)
+                    && now < s.expires_at_ms
+            });
+        if approved && !stands {
             self.reads.push(r);
         }
         Some(approved)
@@ -597,7 +735,7 @@ impl Judge {
     /// Someone else took control: nothing asked about before still counts.
     pub fn forget_reads(&mut self) {
         self.reads.clear();
-        self.allowed.clear();
+        self.allowed.1.clear();
     }
 
     fn spend(&mut self, id: String) {
@@ -905,22 +1043,17 @@ mod tests {
         let (b, bound) = Bench::new();
         let mut j = Judge::open(&b.dir).unwrap();
         let now = grants::now_ms();
-        let page = |j: &mut Judge, class: &str, site: &str, level| {
+        let page = |j: &mut Judge, class: &str, site: &str| {
             let said = json!({"class":class,"site":site,"method":"GET","from":SITE,
                 "navigation":class == "navigate"});
-            j.page(&said, "t-1", 3, (&bound, level), now)
+            let level = Level::Default;
+            j.page(&said, ("t-1", 3), (&bound, level), (false, None), now)
         };
         let new = "https://new.example";
-        assert_eq!(page(&mut j, "read", new, Level::Default), Ok(()));
-        assert_eq!(
-            page(&mut j, "unknown", SITE, Level::Default),
-            Err(PAGE_PERSON)
-        );
+        assert_eq!(page(&mut j, "read", new), Ok(false));
+        assert_eq!(page(&mut j, "unknown", SITE), Err(PAGE_PERSON));
         for _ in 0..3 {
-            assert_eq!(
-                page(&mut j, "navigate", new, Level::Default),
-                Err(PAGE_ASKED)
-            );
+            assert_eq!(page(&mut j, "navigate", new), Err(PAGE_ASKED));
         }
         assert_eq!(j.waiting(), 1, "one question, however often it tries");
         let asked = j.reading(now).unwrap();
@@ -930,22 +1063,116 @@ mod tests {
         );
         let step = asked["step"].as_str().unwrap();
         assert_eq!(j.answer_read(step, true, now), Some(true));
-        assert_eq!(page(&mut j, "navigate", new, Level::Default), Ok(()));
-        // At `strict` a yes would not reach the next one, so none is asked for.
-        assert_eq!(page(&mut j, "read", new, Level::Strict), Err(PAGE_PERSON));
+        // It left a standing grant, so nothing is kept to use up.
+        assert!(j.reads.is_empty());
+        for _ in 0..3 {
+            assert_eq!(page(&mut j, "navigate", new), Ok(false));
+        }
         assert_eq!(j.waiting(), 0);
         // A page cannot fill the person's list, or outlast a change of control.
         for i in 0..20 {
             let site = format!("https://s{i}.example");
-            assert!(page(&mut j, "navigate", &site, Level::Default).is_err());
+            assert!(page(&mut j, "navigate", &site).is_err());
         }
         assert_eq!(j.waiting(), PAGES);
         j.forget_reads();
         assert_eq!(j.waiting(), 0);
+        assert_eq!(page(&mut j, "nonsense", SITE), Err(PAGE_PERSON));
+    }
+
+    #[test]
+    fn a_yes_that_leaves_nothing_standing_covers_one_matching_request() {
+        let (b, bound) = Bench::new();
+        let mut j = Judge::open(&b.dir).unwrap();
+        let now = grants::now_ms();
+        let page = |j: &mut Judge, method: &str| {
+            let said = json!({"class":"read","site":SITE,"method":method,"navigation":false});
+            let level = Level::Strict;
+            j.page(&said, ("t-1", 3), (&bound, level), (false, None), now)
+        };
+        let ask = |j: &mut Judge, yes| {
+            assert_eq!(page(j, "GET"), Err(PAGE_ASKED));
+            assert_eq!(page(j, "GET"), Err(PAGE_ASKED));
+            assert_eq!(j.waiting(), 1);
+            let step = j.reading(now).unwrap()["step"].as_str().unwrap().to_owned();
+            assert_eq!(j.answer_read(&step, yes, now), Some(yes));
+            assert_eq!(j.waiting(), 0);
+        };
+        ask(&mut j, true);
+        // Another method is another question, and leaves the approval alone.
+        assert_eq!(page(&mut j, "HEAD"), Err(PAGE_ASKED));
+        let step = j.reading(now).unwrap()["step"].as_str().unwrap().to_owned();
+        assert_eq!(j.answer_read(&step, false, now), Some(false));
+        assert_eq!(page(&mut j, "GET"), Ok(false));
+        // Used up; a no gives nothing; nor does one from before a change.
+        ask(&mut j, false);
+        ask(&mut j, true);
+        j.forget_reads();
+        assert_eq!(page(&mut j, "GET"), Err(PAGE_ASKED));
+    }
+
+    #[test]
+    fn an_action_covers_its_tab_and_site_and_an_allow_only_its_like() {
+        let (b, bound) = Bench::new();
+        let mut j = Judge::open(&b.dir).unwrap();
+        let now = grants::now_ms();
+        let last = |class: &str, ago: u64| LastAction {
+            tab: "t1".into(),
+            class: serde_json::from_value(json!(class)).unwrap(),
+            origin: SITE.into(),
+            dispatched_at_ms: now - ago,
+        };
+        let post =
+            json!({"class":"unknown","site":SITE,"method":"POST","navigation":false,"tab":"t1"});
+        let page = |j: &mut Judge, said: &V, last: Option<LastAction>| {
+            let who = (&bound, Level::Default);
+            j.page(said, ("t-1", 3), who, (false, last.as_ref()), now)
+        };
+        let with = |key: &str, value: V| {
+            let mut said = post.clone();
+            said[key] = value;
+            said
+        };
+        assert_eq!(page(&mut j, &post, Some(last("submit", 9_999))), Ok(true));
         assert_eq!(
-            page(&mut j, "nonsense", SITE, Level::Default),
+            page(&mut j, &post, Some(last("submit", 10_000))),
             Err(PAGE_PERSON)
         );
+        assert_eq!(page(&mut j, &post, Some(last("read", 0))), Err(PAGE_PERSON));
+        for other in [
+            with("tab", json!("t2")),
+            with("tab", V::Null),
+            with("site", json!("https://b.example")),
+        ] {
+            assert_eq!(
+                page(&mut j, &other, Some(last("submit", 0))),
+                Err(PAGE_PERSON)
+            );
+        }
+        // A redirect of what an action covered, after the window too, and only
+        // on that site.
+        assert_eq!(
+            page(&mut j, &with("redirect_of", json!(SITE)), None),
+            Ok(true)
+        );
+        assert_eq!(
+            page(
+                &mut j,
+                &with("redirect_of", json!("https://b.example")),
+                None
+            ),
+            Err(PAGE_PERSON)
+        );
+        // An `allow` is kept for the same initiator and operation only.
+        let read = |from: &str| json!({"class":"read","site":SITE,"method":"GET","navigation":false,"from":from});
+        for (from, kept) in [
+            ("https://a.example", 1),
+            ("https://a.example", 1),
+            ("https://c.example", 2),
+        ] {
+            assert_eq!(page(&mut j, &read(from), None), Ok(false));
+            assert_eq!(j.allowed.1.len(), kept);
+        }
     }
 
     #[test]

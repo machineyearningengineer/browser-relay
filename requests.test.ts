@@ -23,9 +23,10 @@ const go = { continue: true }
 test('only what an agent could have caused is asked about', async () => {
   const asked: any[] = []
   let ok = true
+  let covered = false
   requests.begin(false, (line: any) => {
     asked.push(line)
-    queueMicrotask(() => requests.answer({ request: line.request, ok, why: 'no' }))
+    queueMicrotask(() => requests.answer({ request: line.request, ok, covered, why: 'no' }))
   })
   // Whether this was asked about.
   const held = async (more?: Partial<PausedRequest>) => {
@@ -74,25 +75,36 @@ test('only what an agent could have caused is asked about', async () => {
     from: 'https://a.example',
     method: 'POST',
     navigation: false,
-    covered: false,
+    tab: 'agent-tab',
+    redirect_of: undefined,
   })
-  // An allowed action covers its own tab and site, until the next one.
-  const covered = async (more?: Partial<PausedRequest>) => (await held(more), asked[0].covered)
+  // A redirect is said to belong to an action's request, and so on down the
+  // chain, but only while the core says that request was part of one.
+  const redirectOf = async (id: string, of?: string) => {
+    await held({ id, redirect: !!of, redirectOf: of })
+    return asked[0].redirect_of
+  }
+  assert.equal(await redirectOf('1'), undefined)
+  assert.equal(await redirectOf('2', '1'), undefined)
+  covered = true
+  assert.equal(await redirectOf('3'), undefined)
+  assert.equal(await redirectOf('4', '3'), 'https://shop.example')
+  covered = false
+  assert.equal(await redirectOf('5', '4'), 'https://shop.example')
+  assert.equal(await redirectOf('6', '5'), undefined)
+  // An allowed action covers WebSockets from its own tab to its site, set
+  // before one is tried, until the next one.
   requests.cover('agent-tab', 'https://shop.example')
-  assert.equal(await covered(), true)
-  assert.equal(await covered({ page: 'old' }), false)
-  assert.equal(await covered({ url: 'https://other.example/' }), false)
-  // Its WebSockets go by the same rule, set before one is tried.
   assert.deepEqual(requests.sockets({ page: 'agent-tab' }), { except: ['https://shop.example'] })
   assert.deepEqual(requests.sockets({ page: 'old' }), { except: [] })
   assert.deepEqual(requests.sockets({}), { except: [] })
   requests.cover('agent-tab')
-  assert.equal(await covered(), false)
   assert.deepEqual(requests.sockets({ page: 'agent-tab' }), { except: [] })
   // Nor does one outlast the agent's lease.
   requests.cover('agent-tab', 'https://shop.example')
   requests.set({ on: true, judge: true, live: false })
-  assert.equal(await covered(), false)
+  assert.deepEqual(requests.sockets({ page: 'agent-tab' }), { except: [] })
+  assert.equal(await redirectOf('7', '4'), undefined)
   // A refusal blocks, and is told once unless it was only a read.
   ok = false
   assert.deepEqual(await decide(request()), { block: 'policy' })

@@ -1,0 +1,24 @@
+{
+  "context": {
+    "outcome": "refuse",
+    "page_host": {
+      "allows": [],
+      "approvals": [],
+      "driver": {
+        "type": "unknown"
+      },
+      "open_gates": [],
+      "provider_current": true
+    },
+    "page_source": {
+      "tab": "tab-1",
+      "touched": true
+    }
+  },
+  "description": "The host cannot tell who drove last.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"at_ms\":1800000000000,\"class\":\"submit\",\"epoch\":4,\"identity\":\"work\",\"initiator\":\"https://shop.example\",\"lease_id\":\"lease-1\",\"method\":\"POST\",\"op\":\"request\",\"operation_id\":\"op-8\",\"origin\":\"https://api.shop.example\",\"ticket\":\"t-4-19\",\"type\":\"page\",\"url\":\"https://api.shop.example/v1/cart\"}",
+  "message": "Descriptor"
+}

@@ -916,7 +916,7 @@
       "description": "A P-256 point, SEC1 uncompressed (65 bytes, first byte 0x04), canonical unpadded base64url."
     },
     "PageOp": {
-      "description": "Something the page does by itself. A WebSocket is reported when seen and may already be connected.",
+      "description": "Something the page does by itself. A WebSocket may already be connected if the browser cannot block it first.",
       "enum": [
         "navigation",
         "request",

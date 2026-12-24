@@ -11,11 +11,20 @@ import {
   type Verdict,
 } from './fetch.js'
 
-type Answer = { request: string; ok: boolean; why?: string }
+type Answer = {
+  request: string
+  ok: boolean
+  why?: string
+  // It is part of the agent's last action, and so are redirects of it.
+  covered?: boolean
+}
 
 // How long an action the agent was allowed also covers what its tab then asks
 // of the action's site.
 export const COVERS = 10_000
+// Requests of an action remembered for a redirect that may follow, newest kept.
+// The redirect of a forgotten one is judged like any other request.
+const CHAINS = 1000
 // Questions at the core at once. More wait their turn.
 const ASKING = 32
 
@@ -29,6 +38,8 @@ let started = false
 const untouched = new Set<string>()
 const opened = new Set<string>()
 let cover: { page: string; site: string; until: number } | undefined
+// Covered requests, with the site of the action each is part of.
+const chains = new Map<string, string>()
 let stopped: string | undefined
 let next = 0
 const asking = new Map<string, (answer: Answer) => void>()
@@ -45,12 +56,7 @@ async function ask(r: PausedRequest): Promise<Verdict | undefined> {
     return
   if (!to || !/^https?:$/.test(to.protocol)) return { block: 'scheme' }
   const { class: said } = classifyRequest(r)
-  const covered =
-    r.initiator === 'agent' ||
-    (cover !== undefined &&
-      cover.page === r.page &&
-      cover.site === to.origin &&
-      Date.now() < cover.until)
+  const of = r.redirectOf && chains.get(r.redirectOf)
   while (asking.size >= ASKING) await new Promise<void>((go) => queue.push(go))
   const request = String(++next)
   const answer = await new Promise<Answer>((resolve) => {
@@ -62,10 +68,17 @@ async function ask(r: PausedRequest): Promise<Verdict | undefined> {
       from: r.from,
       method: r.method,
       navigation: r.navigation,
-      covered,
+      tab: r.page,
+      redirect_of: of || undefined,
     })
   })
-  if (answer.ok) return
+  if (answer.ok) {
+    if (answer.covered && r.id) {
+      if (chains.size >= CHAINS) chains.delete(chains.keys().next().value!)
+      chains.set(r.id, to.origin)
+    }
+    return
+  }
   // An image or script left out is too common to tell the agent about.
   if (said !== 'read') stopped = answer.why ?? 'not allowed'
   return { block: 'policy' }
@@ -87,7 +100,10 @@ export const requests = {
     on = guard.on
     judging = guard.judge
     // Its lease over, nothing is part of an agent's action.
-    if (!guard.live) cover = undefined
+    if (!guard.live) {
+      cover = undefined
+      chains.clear()
+    }
   },
   answer(answer: Answer) {
     asking.get(answer.request)?.(answer)
@@ -105,7 +121,8 @@ export const requests = {
   },
   // The agent acts on this tab or reads it. True the first time.
   touch: (page: string) => untouched.delete(page),
-  // An action was allowed: what the page does next on that site is part of it.
+  // An action was allowed: WebSockets to that site are part of it. The core
+  // keeps the same for requests.
   cover(page: string, site?: string) {
     cover = site ? { page, site, until: Date.now() + COVERS } : undefined
   },

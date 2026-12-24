@@ -704,6 +704,51 @@ export function leaseDenies(descriptor, lease, nowMs) {
   return nowMs >= ends || !lease.identities.includes(descriptor.identity) ? 'not_granted' : null
 }
 
+/** How long after its dispatch an action covers the requests it causes. */
+export const ACTION_WINDOW_MS = 10_000
+
+/**
+ * What the relay host does with a request a page makes by itself (SEAM C3),
+ * in the order written here; null for any descriptor but a page's.
+ * `let_through` and `refuse` do not ask the provider, `use_approval` uses up
+ * the approval that matches, and `ask` sends the descriptor. If the answer to
+ * that is a gate, the request fails at once.
+ */
+export function pageOutcome(descriptor, source, host, nowMs) {
+  if (descriptor.type !== 'page') return null
+  if (!source.touched) return 'let_through'
+  const { driver } = host
+  if (driver.type === 'person' || driver.type === 'nobody') return 'let_through'
+  if (driver.type !== 'agent' || driver.revoked) return 'refuse'
+  const ends = (driver.handoff_unresolved ? driver.parent_expires_at_ms : undefined) ?? driver.expires_at_ms
+  if (nowMs >= ends || !host.provider_current) return 'refuse'
+  const action = host.last_action
+  const inWindow =
+    action !== undefined &&
+    source.tab === action.tab &&
+    action.class !== 'read' &&
+    action.origin === descriptor.origin &&
+    nowMs < action.dispatched_at_ms + ACTION_WINDOW_MS
+  if (inWindow || source.redirect_covered_by === descriptor.origin) return 'let_through'
+  const same = (a, keys) => keys.every((k) => a[k] === descriptor[k])
+  const allowed = host.allows.some(
+    (a) =>
+      nowMs < a.expires_at_ms &&
+      a.lease_id === driver.lease_id &&
+      same(a, ['identity', 'op', 'class', 'origin', 'initiator']),
+  )
+  if (allowed) return 'let_through'
+  const approved = host.approvals.some(
+    (a) =>
+      nowMs < a.expires_at_ms &&
+      a.lease_id === driver.lease_id &&
+      same(a, ['identity', 'op', 'class', 'origin', 'url', 'method']),
+  )
+  if (approved) return 'use_approval'
+  const waiting = host.open_gates.some((g) => g.agent === driver.agent && same(g, ['identity', 'origin', 'class']))
+  return waiting ? 'refuse' : 'ask'
+}
+
 /**
  * Whether an unused approval of a read covers one origin of this read, so the
  * relay host uses it up instead of asking again: the same op, lease, Identity
