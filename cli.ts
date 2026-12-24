@@ -90,6 +90,8 @@ async function prompt(question: string) {
 // A duplex session, whose browser host only answers a named agent.
 const unasked = (name: string) =>
   `Session ${name}: its browser is on another host, not checked. To check it, set BROWSER_RELAY_AGENT to an agent granted there`
+const WAITING =
+  'a newer Browser Relay is installed. The service starts it once no agent or person has used the session for ten minutes; restarting the service starts it now and closes open tabs'
 async function showPair(dir: string, given?: string) {
   const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
   const origin = pairOrigin(dir, given)
@@ -276,6 +278,8 @@ async function main() {
     const checks = doctor(host, new Set(found.map((s) => s.name)))
     for (const name of skipped.sort())
       checks.push({ level: 'ok', text: unasked(name) })
+    for (const s of found.filter((s) => s.new_build))
+      checks.push({ level: 'warn', text: `Session ${s.name}: ${WAITING}` })
     for (const c of checks) console.log(c.level.padEnd(5) + c.text)
     if (checks.some((c) => c.level === 'fail')) process.exitCode = 1
     return
@@ -857,6 +861,7 @@ async function main() {
     const status = await c.call({ op: 'status' })
     console.log(JSON.stringify(status))
     c.close()
+    if (status.new_build) console.error(WAITING)
     if (status.policy === 'recording') console.error(RECORDING)
     if (status.policy === 'enforced')
       console.error(
