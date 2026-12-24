@@ -414,7 +414,7 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
 })
 
 test('only a person at the browser host switches the policy', { skip: !chrome, timeout: 90000 }, async (t) => {
-  const { a, dir, port, enforce, until, now, asked, answer, inspect } = await bench(t, 'default', () => '<p>Shop</p>')
+  const { a, dir, port, enforce, said: heard, until, now, send, asked, answer, inspect } = await bench(t, 'default', () => '<p>Shop</p>')
   const url = `http://127.0.0.1:${port}`
   const going = a.act(await inspect(), 'goto', { url })
   await asked()
@@ -432,12 +432,18 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   assert.equal((await status()).policy, 'recording')
 
   // Nothing an agent, a viewer or an approving device can send does it.
-  for (const name of ['agent', 'viewer', 'approval']) {
+  const ops = ['policy', 'enforce', 'guard']
+  const asks = { on: true, enforced: true, level: 'default' }
+  // The viewer's socket also carries frames, which client() cannot read.
+  const refused = () => heard.filter((m) => m.error).length
+  const before = refused()
+  for (const op of ops) send(op, asks)
+  await until(() => refused() === before + ops.length)
+  for (const name of ['agent', 'approval']) {
     const c = await client(join(dir, name + '.sock')).catch(() => undefined)
     if (!c) continue
     const { epoch } = await c.call({ op: 'status' })
-    for (const op of ['policy', 'enforce', 'guard'])
-      await assert.rejects(c.call({ op, epoch, on: true, enforced: true, level: 'default' } as any), name)
+    for (const op of ops) await assert.rejects(c.call({ op, epoch, ...asks } as any), name)
     c.close()
   }
   // Nor the command, for an agent's shell or for any without a terminal.
