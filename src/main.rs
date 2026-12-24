@@ -2769,24 +2769,27 @@ mod tests {
             far.settle(&mut s)?;
             let q = s.question();
             assert_eq!((&q["latch"], &q["stands"]), (&json!(true), &json!(false)));
-            let (tx, mut viewer) = mpsc::channel(64);
-            let peer = Peer {
-                role: Role::Viewer,
-                tx,
-                sent: 0,
-                waiting: false,
-                watch: false,
-                bound: None,
-            };
-            s.event(Event::Join(2, peer))?;
-            let here =
-                json!({"op":"answer","id":"v","epoch":s.epoch,"step":q["step"],"approve":true});
-            s.request(2, here)?;
-            let said = std::iter::from_fn(|| viewer.try_recv().ok())
-                .filter_map(|m| m.into_text().ok())
-                .find(|m| m.contains("error"))
-                .context("refused")?;
-            assert!(said.contains("Answer it there"), "{said}");
+            // Nobody can answer it here: not a viewer, nor an approval client.
+            for (id, role) in [(2, Role::Viewer), (3, Role::Approver)] {
+                let (tx, mut person) = mpsc::channel(64);
+                let peer = Peer {
+                    role,
+                    tx,
+                    sent: 0,
+                    waiting: false,
+                    watch: false,
+                    bound: None,
+                };
+                s.event(Event::Join(id, peer))?;
+                let here =
+                    json!({"op":"answer","id":"v","epoch":s.epoch,"step":q["step"],"approve":true});
+                s.request(id, here)?;
+                let said = std::iter::from_fn(|| person.try_recv().ok())
+                    .filter_map(|m| m.into_text().ok())
+                    .find(|m| m.contains("error"))
+                    .context("refused")?;
+                assert!(said.contains("Answer it there"), "{said}");
+            }
             assert_eq!(last(&mut driver, "dispatch"), V::Null);
             far.answer(&mut s, &q["step"], yes)?;
             let said = last(&mut driver, "dispatch");
