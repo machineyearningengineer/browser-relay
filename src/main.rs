@@ -378,6 +378,8 @@ struct Session {
     judge: Option<host::Judge>,
     // The question the action in flight waits on.
     asked: Option<Asked>,
+    // When an agent or a person last did something here.
+    touched: Option<std::time::Instant>,
 }
 /// Whether an action may be dispatched.
 enum Judged {
@@ -464,12 +466,16 @@ impl Session {
             classed: false,
             judge: None,
             asked: None,
+            touched: None,
         })
     }
     /// Nothing a person or agent holds would be lost by a restart: agent control with no
-    /// action in flight and nobody connected but watchers, who reconnect.
-    fn idle(&self) -> bool {
-        self.control == Control::Agent
+    /// action in flight, nobody connected but watchers, who reconnect, and nothing done
+    /// for `quiet`. An agent's adapter watches while it works, so between two of its
+    /// calls only the time since the last tells it from one that is done.
+    fn idle(&self, quiet: Duration) -> bool {
+        self.touched.is_none_or(|t| t.elapsed() >= quiet)
+            && self.control == Control::Agent
             && self.pending.is_none()
             && self.parked.is_none()
             && self.peers.values().all(|p| p.watch)
@@ -1456,6 +1462,9 @@ impl Session {
                     .peers
                     .remove(&id)
                     .is_some_and(|p| p.role == Role::Viewer);
+                if human {
+                    self.touched = Some(std::time::Instant::now());
+                }
                 if self.parked.as_ref().is_some_and(|(peer, _)| *peer == id) {
                     self.parked = None;
                     if let Control::Human(owner) = self.control
@@ -1479,7 +1488,12 @@ impl Session {
                     self.stream()?
                 }
             }
-            Event::Request(id, a) => self.request(id, a)?,
+            Event::Request(id, a) => {
+                if !matches!(a["op"].as_str(), Some("status" | "ack")) {
+                    self.touched = Some(std::time::Instant::now());
+                }
+                self.request(id, a)?
+            }
         }
         Ok(())
     }
@@ -1515,6 +1529,16 @@ fn current_link(exe: &Path) -> Option<PathBuf> {
     let versions = exe.parent()?.parent()?.parent()?;
     let current = versions.parent()?.join("current");
     (versions.file_name()? == "versions").then_some(current)
+}
+
+/// How long nothing must happen before an idle service makes way for a newer
+/// install: ten minutes, or BROWSER_RELAY_IDLE_SECONDS.
+fn quiet(set: Option<&str>) -> Result<Duration> {
+    let seconds = match set {
+        None | Some("") => 600,
+        Some(n) => n.parse().context("Invalid BROWSER_RELAY_IDLE_SECONDS")?,
+    };
+    Ok(Duration::from_secs(seconds))
 }
 
 /// Exit status asking the supervisor to start the build `current` now names.
@@ -1628,7 +1652,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .and_then(|_| std::env::current_exe().ok()?.canonicalize().ok())
         .and_then(|exe| current_link(&exe))
         .map(|current| (fs::canonicalize(&current).ok(), current));
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let quiet = quiet(std::env::var("BROWSER_RELAY_IDLE_SECONDS").ok().as_deref())?;
+    let mut tick =
+        tokio::time::interval(quiet.clamp(Duration::from_secs(1), Duration::from_secs(60)));
     let mut lapse = tokio::time::interval(Duration::from_secs(1));
     let mut switching = false;
     println!("Ready");
@@ -1638,7 +1664,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             _=tick.tick(), if install.is_some() => {
                 // Only a change after start counts, so a service run from an older package never loops.
                 let (started, current) = install.as_ref().unwrap();
-                if state.idle() && fs::canonicalize(current).is_ok_and(|now| Some(now) != *started) {
+                if state.idle(quiet) && fs::canonicalize(current).is_ok_and(|now| Some(now) != *started) {
                     eprintln!("Browser Relay: a new build is installed; stopping for it");
                     switching = true;
                     break;
@@ -1900,19 +1926,41 @@ mod tests {
             watch,
             bound: None,
         };
-        assert!(s.idle());
+        let quiet = Duration::from_secs(600);
+        assert!(s.idle(quiet));
         s.event(Event::Join(1, peer(Role::Viewer, true)))?;
-        assert!(s.idle(), "a watcher reconnects");
+        assert!(s.idle(quiet), "a watcher reconnects");
         s.event(Event::Join(2, peer(Role::Agent, false)))?;
-        assert!(!s.idle(), "an agent is connected");
+        assert!(!s.idle(quiet), "an agent is connected");
         s.event(Event::Gone(2))?;
-        assert!(s.idle());
+        assert!(s.idle(quiet));
+        // An adapter that only watches may be between two calls of its agent.
+        s.event(Event::Join(3, peer(Role::Agent, true)))?;
+        s.event(Event::Request(3, json!({"op":"status","id":1})))?;
+        assert!(s.idle(quiet), "asking for status is no work");
+        s.event(Event::Request(
+            3,
+            json!({"op":"inspect","epoch":"old","id":2}),
+        ))?;
+        assert!(!s.idle(quiet), "an agent is working");
+        assert!(s.idle(Duration::ZERO), "and later is done");
+        s.touched = None;
+        // A person who has just left may come back to what they were doing.
+        s.event(Event::Join(4, peer(Role::Viewer, false)))?;
+        assert!(!s.idle(quiet), "a person is watching");
+        s.event(Event::Gone(4))?;
+        assert!(!s.idle(quiet), "a person was just here");
+        s.touched = None;
+        assert!(s.idle(quiet));
         s.parked = Some((2, json!(1)));
-        assert!(!s.idle(), "an action is parked");
+        assert!(!s.idle(quiet), "an action is parked");
         s.parked = None;
         s.change(Control::Paused, "handoff")?;
-        assert!(!s.idle(), "a person holds the page");
+        assert!(!s.idle(quiet), "a person holds the page");
         fs::remove_dir_all(dir)?;
+        assert_eq!(super::quiet(None)?, quiet);
+        assert_eq!(super::quiet(Some("20"))?, Duration::from_secs(20));
+        assert!(super::quiet(Some("soon")).is_err());
         Ok(())
     }
 
