@@ -87,12 +87,17 @@ export async function launch(
     async close() {
       const request = root('Browser.close')
       cdp.close()
-      const timeout = setTimeout(() => child.kill(), 3000)
+      // Whoever starts next needs the profile, so one that hangs is killed
+      // rather than left behind. The core waits a little longer than this.
+      const timers = [
+        setTimeout(() => child.kill(), 3000),
+        setTimeout(() => child.kill('SIGKILL'), 15000),
+      ]
       try {
         await request.catch(() => {})
         await exited
       } finally {
-        clearTimeout(timeout)
+        for (const timer of timers) clearTimeout(timer)
       }
     },
   }

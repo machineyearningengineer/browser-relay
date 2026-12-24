@@ -1674,7 +1674,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     drop(state);
     writer.await??;
-    timeout(Duration::from_secs(6), child.wait()).await??;
+    // The driver ends once the browser has let go of the profile, and kills one
+    // that hangs after 15 seconds (pipe.ts).
+    timeout(Duration::from_secs(18), child.wait()).await??;
     if switching {
         drop(lock);
         drop(lease);
