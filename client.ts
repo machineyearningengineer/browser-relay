@@ -20,11 +20,16 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-export function socket(path: string, agent?: string) {
-  return new WebSocket(
-    'ws+unix:' + path + ':/',
-    agent ? { headers: { 'x-browser-relay-agent': agent } } : {},
-  )
+export function socket(
+  path: string,
+  { agent, device }: { agent?: string; device?: string } = {},
+) {
+  return new WebSocket('ws+unix:' + path + ':/', {
+    headers: {
+      ...(agent ? { 'x-browser-relay-agent': agent } : {}),
+      ...(device ? { 'x-browser-relay-device': device } : {}),
+    },
+  })
 }
 /** BROWSER_RELAY_AGENT, when it is a name SEAM accepts. */
 export function agentName() {
@@ -41,7 +46,7 @@ export async function client(
   signal?.throwIfAborted()
   // The agent this process speaks for, as granted on the browser host.
   const agent = agentName()
-  const ws = socket(path, agent)
+  const ws = socket(path, { agent })
   const abort = () => ws.terminate()
   signal?.addEventListener('abort', abort, { once: true })
   ws.once('close', () => signal?.removeEventListener('abort', abort))

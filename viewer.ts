@@ -327,6 +327,13 @@ function connect() {
       )
       if (!msg.devices.length) $('#devices').textContent = 'None'
       $('#revoke').hidden = !local
+      $('#removed').hidden = !msg.removed
+      if (msg.removed)
+        $('#removed').textContent =
+          'Removed. What it approved for agents may still stand. To see it, run this on the browser host: browser-relay revoke --device ' +
+          msg.removed +
+          (msg.session === 'default' ? '' : ' --session ' + msg.session) +
+          '. Add --approvals to end it.'
       if (!$('dialog').open) $('dialog').showModal()
     }
     if (msg.qr) {

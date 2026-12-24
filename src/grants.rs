@@ -24,7 +24,7 @@
 //!   asked, and lasts at most an hour and never past its grant. Every refusal
 //!   about authority is `not_granted`, so a caller learns nothing about which
 //!   agents exist or were revoked.
-use crate::sites;
+use crate::{devices, sites};
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::SigningKey;
 use latch_seam::{
@@ -637,6 +637,10 @@ pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
                 now,
             )?;
             Ok(json!({"changed": changed}))
+        }
+        Some("approvals") => {
+            let session = request["session"].as_str().context("Name the session")?;
+            Ok(json!({"approvals": devices::standing(dir, session, &grants, now)?}))
         }
         Some("sites") => {
             let session = request["session"].as_str().context("Name the session")?;

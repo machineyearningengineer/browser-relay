@@ -38,6 +38,8 @@ mod policy;
 // session with nobody to revoke by hand and no page requests yet leaves some
 // of the provider to its tests and the shared suite.
 #[cfg(not(fuzzing))]
+mod devices;
+#[cfg(not(fuzzing))]
 mod host;
 #[cfg(not(fuzzing))]
 #[allow(dead_code)]
@@ -73,6 +75,12 @@ mod host {
     #[derive(Clone, Copy)]
     pub struct Level;
     pub struct Judge;
+    pub fn answers(_: &Path, _: Option<&str>) -> bool {
+        true
+    }
+    pub fn origin(_: &str) -> Option<String> {
+        None
+    }
     pub fn enforced(_: &Path) -> Option<Result<Level, &'static str>> {
         Some(Ok(Level))
     }
@@ -92,7 +100,14 @@ mod host {
                 _ => Ruling::Refuse("no"),
             }
         }
-        pub fn answer(&mut self, _: &Operation<'_>, _: &Question, yes: bool, _: u64) -> bool {
+        pub fn answer(
+            &mut self,
+            _: &Operation<'_>,
+            _: &Question,
+            yes: bool,
+            _: Option<&str>,
+            _: u64,
+        ) -> bool {
             yes
         }
         pub fn read(
@@ -112,7 +127,13 @@ mod host {
         pub fn reading(&self, _: u64) -> Option<V> {
             None
         }
-        pub fn answer_read(&mut self, _: &str, _: bool, _: u64) -> Option<bool> {
+        pub fn answer_read(
+            &mut self,
+            _: &str,
+            _: bool,
+            _: Option<&str>,
+            _: u64,
+        ) -> Option<bool> {
             None
         }
         pub fn forget_reads(&mut self) {}
@@ -152,6 +173,9 @@ struct Peer {
     watch: bool,
     // The lease and grant an agent proved; none outside an account directory.
     bound: Option<Bound>,
+    // The paired device a viewer connection is for, or that it is for none;
+    // nothing if it did not say.
+    from: Option<String>,
 }
 enum Event {
     Join(Id, Peer),
@@ -167,6 +191,8 @@ const NOT_GRANTED: &str = "Not granted now: this agent's grant or lease ended. C
 /// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`: a
 /// label, only recorded. The lease names the agent (src/handshake.rs).
 const AGENT_HEADER: &str = "x-browser-relay-agent";
+/// Which paired device a viewer connection is for, as view.ts checked it.
+const DEVICE_HEADER: &str = "x-browser-relay-device";
 async fn connection(
     stream: UnixStream,
     id: Id,
@@ -179,16 +205,20 @@ async fn connection(
         .max_message_size(Some(131072))
         .max_frame_size(Some(131072));
     let mut agent = None;
+    let mut from = None;
     // Grants live in the account directory: a session outside one, such as
     // a test's or an embedder's, has none to check and no handshake.
     let enforced =
         role == Role::Agent && dir.parent().is_some_and(|a| a.ends_with(".browser-relay"));
     let named = |request: &Request, mut response: Response| {
-        agent = request
-            .headers()
-            .get(AGENT_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
+        let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
+        agent = header(AGENT_HEADER).map(String::from);
+        from = match role {
+            Role::Agent => None,
+            Role::Viewer => header(DEVICE_HEADER).and_then(host::origin),
+            // It never serves a paired device.
+            Role::Approver => host::origin("viewer"),
+        };
         // A client that knows the handshake waits for hello.
         if enforced {
             response
@@ -237,6 +267,7 @@ async fn connection(
                 waiting: false,
                 watch: false,
                 bound: bound.clone(),
+                from,
             },
         ))
         .await?;
@@ -315,6 +346,8 @@ struct Asked {
     /// What the driver said the action is. It must say the same again.
     said: V,
     approved: bool,
+    // Where it was approved.
+    from: Option<String>,
 }
 struct Pending {
     peer: Id,
@@ -639,6 +672,11 @@ impl Session {
     /// driver look again and ask once more; it dispatches nothing itself.
     fn answer(&mut self, id: Id, a: &V) -> Result<()> {
         let key = &a["id"];
+        let from = self.peers.get(&id).and_then(|p| p.from.clone());
+        if !host::answers(&self.dir, from.as_deref()) {
+            self.reject(id, key, "This device is no longer paired");
+            return Ok(());
+        }
         let (Some(asked), Some(pending), Some(yes)) = (
             self.asked
                 .as_mut()
@@ -647,7 +685,9 @@ impl Session {
             a["approve"].as_bool(),
         ) else {
             let read = match (&mut self.judge, a["step"].as_str(), a["approve"].as_bool()) {
-                (Some(j), Some(step), Some(yes)) => j.answer_read(step, yes, now_ms()),
+                (Some(j), Some(step), Some(yes)) => {
+                    j.answer_read(step, yes, from.as_deref(), now_ms())
+                },
                 _ => None,
             };
             match read {
@@ -669,9 +709,10 @@ impl Session {
         let approved = self
             .judge
             .as_mut()
-            .is_some_and(|j| j.answer(&operation, &asked.question, yes, now_ms()));
+            .is_some_and(|j| j.answer(&operation, &asked.question, yes, from.as_deref(), now_ms()));
         if approved {
             asked.approved = true;
+            asked.from = from;
             self.pipe
                 .try_send(json!({"dispatch":self.last["operation_id"],"again":true}))?;
         } else {
@@ -699,6 +740,9 @@ impl Session {
             Some(Ok(level)) => level,
         };
         if let Some(asked) = asked {
+            if asked.approved && !host::answers(&self.dir, asked.from.as_deref()) {
+                return Ok(Judged::No(Some("the device that approved it was removed")));
+            }
             // The approval is for what was described then, and is used up here.
             return Ok(
                 if asked.approved && asked.said == *said && now_ms() < asked.question.until_ms {
@@ -737,6 +781,7 @@ impl Session {
                     question,
                     said: said.clone(),
                     approved: false,
+                    from: None,
                 });
                 Judged::Wait
             }
@@ -1976,6 +2021,7 @@ mod tests {
             waiting: false,
             watch,
             bound: None,
+            from: None,
         };
         let quiet = Duration::from_secs(600);
         assert!(s.idle(quiet));
@@ -2233,6 +2279,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: None,
+            from: None,
             },
         ))?;
         assert_eq!(drove(&s), "handoff", "watching is not driving");
@@ -2397,6 +2444,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
+            from: None,
                 },
             ))?;
         }
@@ -2432,6 +2480,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
+            from: None,
                 },
             ))?;
         }
@@ -2472,6 +2521,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: None,
+            from: None,
             },
         ))?;
         let epoch = s.epoch.clone();
@@ -2526,6 +2576,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(1, peer(Role::Agent)))?;
         s.event(Event::Join(2, peer(Role::Viewer)))?;

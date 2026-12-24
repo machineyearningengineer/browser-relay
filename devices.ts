@@ -12,12 +12,18 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import type { Approval } from './grants.js'
 
 export type Device = { id: string; label: string; paired: number }
 type Store = {
   devices: Array<Device & { hash: string }>
   invites: Array<{ hash: string; expires: number }>
+  // Devices gone whose standing approvals still count (src/devices.rs). An
+  // approval from an ID in neither list does not.
+  removed?: Array<{ id: string; label: string; removed: number }>
 }
+// The longest an approval stands (src/provider.rs), and a day.
+const STANDS = 91 * 24 * 60 * 60_000
 
 const hash = (secret: string) =>
   createHash('sha256').update(secret).digest('hex')
@@ -58,7 +64,11 @@ export function deviceStore(
       throw e
     }
     const store = JSON.parse(text) as Store
-    if (!Array.isArray(store.devices) || !Array.isArray(store.invites))
+    if (
+      !Array.isArray(store.devices) ||
+      !Array.isArray(store.invites) ||
+      !Array.isArray(store.removed ?? [])
+    )
       throw Error(`${file} is damaged. Remove it, then pair your devices again`)
     return store
   }
@@ -171,10 +181,24 @@ export function deviceStore(
         paired,
       }))
     },
-    // Revokes one device, or every device and invite when id is undefined.
-    revoke(id?: string) {
+    // Whether this device was removed and what it approved still stands.
+    gone(id: string) {
+      return (read().removed ?? []).some((d) => d.id === id)
+    },
+    // Revokes one device, or every device and invite when id is undefined. What
+    // it approved for later stands, unless its approvals end with it. They can
+    // also be ended once it is gone.
+    revoke(id?: string, approvals = false) {
       return change((s) => {
         const before = s.devices.length
+        const one = (d: { id: string }) => id === undefined || d.id === id
+        const gone = s.devices.filter(one)
+        s.removed = (s.removed ?? []).filter(
+          (d) => now() - d.removed < STANDS && !(approvals && one(d)),
+        )
+        if (!approvals)
+          for (const { id, label } of gone)
+            s.removed.push({ id, label, removed: now() })
         if (id === undefined) {
           s.devices = []
           s.invites = []
@@ -183,6 +207,62 @@ export function deviceStore(
       })
     },
   }
+}
+
+// Removes a device, or every device for `all`, and says what a person approved
+// on it that still stands, or with `approvals` ends that too. A device removed
+// before can be named again for either.
+export function removeDevice(
+  store: ReturnType<typeof deviceStore>,
+  id: string,
+  approvals: boolean,
+  {
+    session,
+    standing,
+    say,
+  }: { session: string; standing: () => Approval[]; say: (l: string) => void },
+) {
+  const all = id === 'all'
+  const known = all || store.gone(id)
+  // Read before they end, and never in the way of removing the device.
+  const read = () => {
+    try {
+      return standing()
+    } catch (e) {
+      say('Could not read the approvals: ' + (e as Error).message)
+    }
+  }
+  const before = approvals ? read() : undefined
+  const n = store.revoke(all ? undefined : id, approvals)
+  if (!n && !known) throw Error('No device ' + id)
+  say(
+    `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`,
+  )
+  const found = approvals ? before : read()
+  const line = (a: Approval) =>
+    `  ${a.agent}  ${a.class}  ${a.site}  until ${new Date(a.expires_at_ms).toISOString()}`
+  const its = (found ?? []).filter((a) =>
+    all ? a.from !== null && a.from !== 'viewer' : a.from === id,
+  )
+  const where = all ? 'a paired device' : 'this device'
+  if (approvals) {
+    say(`No approval given on ${where} counts any more.`)
+    if (its.length) say('Ended:\n' + its.map(line).join('\n'))
+  } else if (its.length)
+    say(
+      `Approvals given on ${where} that still stand:\n${its.map(line).join('\n')}\n` +
+        `End them: browser-relay revoke --device ${id} --approvals` +
+        (session === 'default' ? '' : ' --session ' + session),
+    )
+  const unknown = (found ?? []).filter((a) => a.from === null)
+  if (unknown.length)
+    say(
+      `Approvals that still stand, device not recorded:\n${unknown.map(line).join('\n')}\n` +
+        "Only ending the agent's access ends these. Grant it again after:\n" +
+        [...new Set(unknown.map((a) => a.agent))]
+          .map((a) => '  browser-relay revoke --agent ' + a)
+          .join('\n'),
+    )
 }
 
 // The phone origin for pair: the one given, or the one browser-relay up set for this session.

@@ -101,6 +101,7 @@ impl Harness {
                     waiting: false,
                     watch: false,
                     bound: None,
+                    from: None,
                 };
                 self.slots.insert(slot, self.next);
                 self.session
