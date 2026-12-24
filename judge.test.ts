@@ -4,12 +4,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createServer } from 'node:http'
+import { createServer, type IncomingMessage } from 'node:http'
 import { once } from 'node:events'
+import { spawnSync } from 'node:child_process'
 import { chrome, launchViewer, visible } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
-import { socket } from './client.js'
+import { client, socket } from './client.js'
+import { enforced, enforcing, policyReport, setPolicy } from './policy.js'
 import { viewer } from './view.js'
 import { grantTestAgent, TEST_AGENT } from './testing.js'
 
@@ -18,31 +20,26 @@ const page = `<title>Shop</title><form onsubmit="hit('saved');return false"><but
 <script>const hit=(what)=>fetch('/hit?'+what)
 setInterval(async()=>{const name=await(await fetch('/name')).text();if(name)save.textContent=name},50)</script>`
 
-test('an enforced policy asks a person before acting', { skip: !chrome, timeout: 90000 }, async (t) => {
+type Test = import('node:test').TestContext
+// A session that enforces the policy, an agent, a viewer's socket and a site.
+async function bench(t: Test, level: string, answer: (req: IncomingMessage) => string) {
   const home = mkdtempSync('/tmp/br-judge-'),
     base = join(home, '.browser-relay'),
     dir = join(base, 'judge')
   mkdirSync(dir, { recursive: true })
   const enforce = (on: boolean, level = 'default') =>
     writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: on, level }))
-  enforce(true)
+  enforce(true, level)
   const old = process.env.HOME
-  const hits: string[] = []
-  let name = ''
   const site = createServer((req, res) => {
-    if (req.url!.startsWith('/hit?')) hits.push(req.url!.slice(5))
-    res.setHeader('content-type', 'text/html').end(req.url === '/name' ? name : page)
+    res.setHeader('content-type', req.url!.endsWith('.js') ? 'text/javascript' : 'text/html').end(answer(req))
   }).listen(0, '127.0.0.1')
   await once(site, 'listening')
   grantTestAgent(base)
   let stop: (() => Promise<unknown>) | undefined
-  let a!: Awaited<ReturnType<typeof connect>>
+  let a: Awaited<ReturnType<typeof connect>> | undefined
   let ws: ReturnType<typeof socket> | undefined
-  let ui: Awaited<ReturnType<typeof viewer>> | undefined
-  let browser: Awaited<ReturnType<typeof launchViewer>> | undefined
   t.after(async () => {
-    await browser?.close()
-    ui?.close()
     a?.close()
     ws?.terminate()
     await stop?.()
@@ -55,7 +52,6 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   stop = await serve(dir, { executablePath: chrome })
   process.env.HOME = home
   a = await connect('judge')
-  assert.equal((await a.status()).policy, 'enforced')
 
   const said: any[] = []
   let frames = 0
@@ -68,7 +64,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   watch()
   const until = async (ok: () => unknown) => {
     for (let i = 0; i < 400; i++) {
-      if (ok()) return
+      if (await ok()) return
       await new Promise((r) => setTimeout(r, 25))
     }
     assert.fail('timed out: ' + ok)
@@ -76,7 +72,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   const now = () => said.findLast((m) => m.mode)
   let n = 0
   const send = (op: string, more = {}) => ws!.send(JSON.stringify({ id: ++n, op, epoch: now().epoch, ...more }))
-  const answer = async (approve: boolean, step = now().asks.step) => {
+  const answered = async (approve: boolean, step = now().asks.step) => {
     send('answer', { step, approve })
     const id = n
     await until(() => said.some((m) => m.id === id))
@@ -84,9 +80,36 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   }
   const asked = () => until(() => now()?.asks)
   await until(() => now())
+  // Where every read is asked about, the person says yes to each.
+  const inspect = async () => {
+    for (;;)
+      try {
+        return await a!.inspect()
+      } catch (e) {
+        if (!/has been asked whether you may read/.test(String(e))) throw e
+        await until(() => now()?.asks?.class === 'read')
+        await answered(true)
+      }
+  }
+  const port = (site.address() as import('node:net').AddressInfo).port
+  return { a, dir, site, port, enforce, said, until, now, send, answer: answered, asked, watch, inspect, frames: () => frames }
+}
+
+test('an enforced policy asks a person before acting', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const hits: string[] = []
+  let name = ''
+  const { a, dir, port, enforce, until, now, send, answer, asked, watch, inspect, frames } = await bench(
+    t,
+    'default',
+    (req) => {
+      if (req.url!.startsWith('/hit?')) hits.push(req.url!.slice(5))
+      return req.url === '/name' ? name : page
+    },
+  )
+  assert.equal((await a.status()).policy, 'enforced')
 
   // A new site: the agent waits, and nothing is loaded until a person says so.
-  const url = 'http://127.0.0.1:' + (site.address() as import('node:net').AddressInfo).port
+  const url = 'http://127.0.0.1:' + port
   const going = a.act(await a.inspect(), 'goto', { url })
   await asked()
   const { until: end, step, ...shown } = now().asks
@@ -101,7 +124,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   const click = async (name: string) => {
     // A page just loaded renames its button a moment later.
     for (let i = 0; ; i++) {
-      const s = await a.inspect()
+      const s = await inspect()
       const selector = s.tree!.match(new RegExp(`(@e\\d+) \\w+ "${name}"`))?.[1]
       if (selector) return a.act(s, 'click', { selector })
       if (i === 40) throw Error('No ' + name)
@@ -114,7 +137,7 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   let act = assert.rejects(click('Save'), /Refused before acting: a person said no/)
   await asked()
   watch()
-  await until(() => frames && now()?.asks)
+  await until(() => frames() && now()?.asks)
   await answer(false)
   await act
 
@@ -136,10 +159,13 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   await click('Next page')
   await a.act(await a.inspect(), 'scroll', { dy: 5 })
 
+  // At `strict` the new page could no longer ask for its button's name.
+  await until(async () => /Save draft/.test((await a.inspect()).tree!))
+
   // Asked every time at the strictest level; a takeover ends the question.
   enforce(true, 'strict')
   act = assert.rejects(click('Save draft'), /Outcome uncertain|Refused before acting/)
-  await asked()
+  await until(() => now()?.asks?.class === 'submit')
   assert.equal(now().asks.stands, false)
   send('take')
   await act
@@ -149,8 +175,10 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
   assert.deepEqual(hits, ['saved'])
 
   // The same from the viewer's page: what is asked, and the answer.
-  ui = await viewer(join(dir, 'viewer.sock'))
-  browser = await launchViewer()
+  const ui = await viewer(join(dir, 'viewer.sock'))
+  t.after(() => ui.close())
+  const browser = await launchViewer()
+  t.after(() => browser.close())
   const person = await browser.newPage()
   person.setDefaultTimeout(6000)
   await person.goto('file://' + ui.file)
@@ -188,4 +216,292 @@ test('an enforced policy asks a person before acting', { skip: !chrome, timeout:
     [TEST_AGENT, 'navigate', url],
     [TEST_AGENT, 'submit', url],
   ])
+})
+
+test('content is returned only where a person lets the agent read', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const { a, port, enforce, until, now, answer, asked } = await bench(t, 'default', (req) =>
+    req.url === '/framed'
+      ? '<p>Framed secret</p>'
+      : `<title>Private title</title><p>Own words</p><select aria-label=Size><option>Tiny<option>Huge</select>
+         <iframe srcdoc="<p>Inline words</p>"></iframe><iframe src="http://localhost:${port}/framed"></iframe>`,
+  )
+  const url = `http://127.0.0.1:${port}`
+  // A blank tab has nothing to ask about.
+  const going = a.act(await a.inspect(), 'goto', { url })
+  await asked()
+  await answer(true)
+  await going
+  await until(async () => /Framed secret/.test((await a.inspect()).tree!))
+  enforce(true, 'strict')
+
+  const refused = /Refused before acting: a person has been asked whether you may read this site/
+  const read = async (op: 'inspect' | 'screenshot') => {
+    const state = await a.status()
+    // No ticket: a read never needs one.
+    return op === 'inspect' ? a.inspect() : a.act({ epoch: state.epoch } as typeof state, op)
+  }
+  const e = await a.inspect().catch((e) => e)
+  assert.match(String(e), refused)
+  assert.ok(!/Private|words|secret/.test(String(e)))
+  await asked()
+  assert.deepEqual([now().asks.class, now().asks.site, now().asks.op], ['read', url, 'inspect'])
+  await answer(true)
+  const s = await a.inspect()
+  assert.match(s.tree!, /Own words/)
+  assert.match(s.tree!, /Inline words/)
+  assert.ok(!s.tree!.includes('Framed secret') && !s.tree!.includes('localhost'), s.tree)
+  assert.match(s.tree!, /an iframe from another site is left out/)
+  assert.deepEqual(s.tabs, [{ host: '127.0.0.1', active: true }])
+  // Used up: the next one is asked about again.
+  await assert.rejects(read('inspect'), refused)
+
+  await asked()
+  await answer(false)
+  await until(() => !now().asks)
+  await assert.rejects(a.inspect(), refused)
+  await asked()
+  await answer(true)
+  await a.inspect()
+
+  // A picture shows every frame, so each site in it is asked about.
+  await assert.rejects(read('screenshot'), refused)
+  const sites = new Set<string>()
+  for (let i = 0; i < 2; i++) {
+    await asked()
+    sites.add(now().asks.site)
+    const step = now().asks.step
+    await answer(true)
+    await until(() => now().asks?.step !== step)
+  }
+  assert.deepEqual(sites, new Set([url, `http://localhost:${port}`]))
+  assert.ok(((await read('screenshot')) as any).image)
+
+  // The default level lets an agent read what it reached.
+  enforce(true, 'default')
+  const all = await a.inspect()
+  assert.match(all.tree!, /Framed secret/)
+  // An error that quotes the page is a read of it too.
+  const size = all.tree!.match(/(@e\d+) combobox "Size"/)![1]
+  await assert.rejects(a.act(all, 'select', { selector: size, text: 'Middling' }), /Options: \["Tiny","Huge"\]/)
+  const again = await a.inspect()
+  enforce(true, 'strict')
+  const same = again.tree!.match(/(@e\d+) combobox "Size"/)![1]
+  await assert.rejects(a.act(again, 'select', { selector: same, text: 'Middling' }), (e) => {
+    assert.match(String(e), /The page did not accept that/)
+    assert.ok(!String(e).includes('Tiny'))
+    return true
+  })
+})
+
+test('what a page sends by itself goes by who drove last', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const hits: string[] = []
+  const planted = `<title>Planted</title><button>Plain</button><button onclick="window.open('/popup')">Open</button><p id=log></p>
+<script>
+const say = (word) => (log.textContent += word + ' ')
+const post = () => fetch('/post', { method: 'POST' }).then(() => say('posted'), () => say('stopped'))
+const socket = () => { const s = new WebSocket('ws://' + location.host + '/socket'); s.onopen = () => say('joined'); s.onerror = () => say('barred') }
+setInterval(async () => { const word = await (await fetch('/word')).text(); if (word) eval(word) }, 50)
+</script>`
+  let word = ''
+  const { a, site, port, enforce, until, now, send, answer, asked, inspect } = await bench(t, 'default', (req) => {
+    const path = req.url!
+    if (path === '/word') {
+      const say = word
+      word = ''
+      return say
+    }
+    hits.push(`${req.method} ${req.headers.host!.split(':')[0]}${path}`)
+    if (path === '/worker.js') return `new WebSocket('ws://' + location.host + '/worker-socket').onerror = () => fetch('/worker-barred')`
+    return planted
+  })
+  site.on('upgrade', (req, socket) => {
+    hits.push('socket ' + req.url)
+    socket.destroy()
+  })
+  const url = `http://127.0.0.1:${port}`
+  const other = `http://localhost:${port}`
+  // Has the page do something, once what an action covers has run out.
+  const plant = async (code: string) => {
+    word = code
+    await until(() => !word)
+  }
+  const says = async (want: RegExp) => {
+    for (let all = ''; ; ) {
+      const { tree } = await inspect()
+      all += tree
+      if (want.test(tree!)) return all
+      await new Promise((r) => setTimeout(r, 100))
+    }
+  }
+  const going = a.act(await inspect(), 'goto', { url })
+  await asked()
+  await answer(true)
+  await going
+
+  // What the page does at once on the site of an allowed action is part of it.
+  await plant('post(); socket()')
+  await says(/posted/)
+  const sockets = () => hits.filter((h) => h === 'socket /socket').length
+  await until(() => sockets() === 1)
+  // The agent's next action ends that; a scroll covers nothing.
+  await a.act(await inspect(), 'scroll', { dy: 1 })
+  const sent = hits.filter((h) => h.startsWith('POST')).length
+  await plant('post()')
+  const tree = await says(/stopped/)
+  assert.match(tree, /Note: this page was stopped from sending a request: only a person may do that/)
+  assert.equal(hits.filter((h) => h.startsWith('POST')).length, sent)
+
+  // A new site is asked about, once, and a yes lets the page try again.
+  await plant(`location = '${other}/away'`)
+  await asked()
+  assert.deepEqual([now().asks.op, now().asks.class, now().asks.site], ['request', 'navigate', other])
+  assert.ok(!hits.includes('GET localhost/away'))
+  await until(async () => /has been asked whether it may/.test((await inspect()).tree!))
+  const step = now().asks.step
+  await plant(`location = '${other}/away'`)
+  await new Promise((r) => setTimeout(r, 300))
+  assert.equal(now().asks.step, step)
+  await answer(true)
+  await plant(`location = '${other}/away'`)
+  await until(() => hits.includes('GET localhost/away'))
+
+  // Nor does a WebSocket no action covers, from the page or from a worker.
+  await says(/Plain/)
+  await plant('socket(); new Worker("/worker.js"); new SharedWorker("/worker.js")')
+  await says(/barred/)
+  await until(() => hits.filter((h) => h.includes('worker-barred')).length === 2)
+  assert.equal(sockets(), 1)
+
+  // Once a person drives, the page is theirs, until an agent drives again.
+  send('take')
+  await until(() => now().mode !== 'agent')
+  await plant('post(); socket()')
+  await until(() => hits.filter((h) => h.startsWith('POST')).length > sent)
+  await until(() => sockets() === 2)
+  assert.ok(!hits.includes('socket /worker-socket'))
+  send('release')
+  await until(() => now().mode === 'agent')
+  await a.inspect()
+
+  // Off: nothing is held.
+  enforce(false)
+  await new Promise((r) => setTimeout(r, 1500))
+  const before = hits.filter((h) => h.startsWith('POST')).length
+  await plant('post()')
+  await until(() => hits.filter((h) => h.startsWith('POST')).length > before)
+  assert.equal((await a.status()).policy, 'recording')
+})
+
+test('only a person at the browser host switches the policy', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const { a, dir, port, enforce, until, now, asked, answer, inspect } = await bench(t, 'default', () => '<p>Shop</p>')
+  const url = `http://127.0.0.1:${port}`
+  const going = a.act(await inspect(), 'goto', { url })
+  await asked()
+  await answer(true)
+  await going
+  rmSync(join(dir, 'action-policy.json'))
+  const status = async () => {
+    const c = await client(join(dir, 'approval.sock'))
+    try {
+      return await c.call({ op: 'status' })
+    } finally {
+      c.close()
+    }
+  }
+  assert.equal((await status()).policy, 'recording')
+
+  // Nothing an agent, a viewer or an approving device can send does it.
+  for (const name of ['agent', 'viewer', 'approval']) {
+    const c = await client(join(dir, name + '.sock')).catch(() => undefined)
+    if (!c) continue
+    const { epoch } = await c.call({ op: 'status' })
+    for (const op of ['policy', 'enforce', 'guard'])
+      await assert.rejects(c.call({ op, epoch, on: true, enforced: true, level: 'default' } as any), name)
+    c.close()
+  }
+  // Nor the command, for an agent's shell or for any without a terminal.
+  for (const [agent, on] of [['', 'on'], ['', 'off'], [TEST_AGENT, 'on']]) {
+    const ran = spawnSync(process.execPath, ['cli.js', 'policy', on, '--session', 'judge'], {
+      env: { ...process.env, BROWSER_RELAY_AGENT: agent },
+      encoding: 'utf8',
+    })
+    assert.equal(ran.status, 1)
+    assert.match(ran.stderr, /Only a person can switch the action policy/)
+  }
+  assert.equal(enforced(dir), undefined)
+
+  // A person: told what it does and does not stop, then asked.
+  let said = ''
+  let reply = 'n'
+  const person = { ask: async () => reply, say: (line: string) => void (said += line + '\n'), status }
+  assert.equal(await setPolicy(dir, 'judge', 'default', person), false)
+  assert.equal(enforced(dir), undefined)
+  assert.match(said, /One already open, WebRTC and WebTransport are not stopped/)
+  reply = 'y'
+  assert.equal(await setPolicy(dir, 'judge', 'default', person), true)
+  assert.equal((await a.status()).policy, 'enforced')
+  assert.ok(!('cannot_enforce' in (await a.status())))
+  assert.ok(policyReport(join(dir, '..'))[0].startsWith('Session judge: ' + enforcing('default')))
+  // What was approved before stays approved.
+  await a.act(await a.inspect(), 'goto', { url })
+  assert.equal(now().asks ?? null, null)
+  await setPolicy(dir, 'judge', undefined, person)
+  await until(async () => (await a.status()).policy === 'recording')
+  // Nobody could use `strict` before a person can grant a site.
+  await assert.rejects(setPolicy(dir, 'judge', 'strict', person), /no way to grant one/)
+  assert.equal(enforced(dir), undefined)
+
+  // Where it could not be kept to, it is refused, and says why.
+  enforce(false)
+  const base = await status()
+  for (const [why, says] of [
+    ['window', /visible browser window/],
+    ['driver', /does not ask before it acts/],
+  ] as const)
+    await assert.rejects(
+      setPolicy(dir, 'judge', 'default', { ...person, status: async () => ({ ...base, cannot_enforce: why }) as any }),
+      says,
+    )
+  await assert.rejects(setPolicy(join(dir, 'none'), 'none', 'default', { ...person, status: async () => undefined }), /No session none/)
+  assert.equal(enforced(dir), undefined)
+
+  // Once on, damage never means off: nothing is allowed, and both hear why.
+  await setPolicy(dir, 'judge', 'default', person)
+  for (const text of ['', '{', '{}', '{"enforced":"no","level":"default"}', '{"enforced":true,"level":"lax"}']) {
+    writeFileSync(join(dir, 'action-policy.json'), text)
+    assert.equal(enforced(dir), 'damaged', text)
+    await assert.rejects(a.inspect(), /action policy setting cannot be read, so nothing is allowed/, text)
+    const seen = await status()
+    assert.deepEqual([seen.policy, seen.policy_damaged], ['enforced', true])
+  }
+  assert.match(policyReport(join(dir, '..'))[0], /^Session judge: its action policy setting cannot be read/)
+  // Switching it again mends it.
+  await setPolicy(dir, 'judge', 'default', person)
+  await a.inspect()
+  assert.equal((await status()).policy_damaged, undefined)
+})
+
+test('a visible window does not start while the policy is on', { timeout: 30000 }, async (t) => {
+  const dir = mkdtempSync('/tmp/br-window-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const driver = join(dir, 'driver')
+  writeFileSync(
+    driver,
+    `#!/usr/bin/env node
+process.stdin.on('end', () => process.exit()).resume()
+console.log('{"protocol":1,"dispatch":true,"guard":true,"visible":true,"operations":["inspect"]}')`,
+    { mode: 0o700 },
+  )
+  const start = () => serve(dir, { driver })
+  const status = async () => {
+    const c = await client(join(dir, 'approval.sock'))
+    const s = await c.call({ op: 'status' })
+    c.close()
+    return s
+  }
+  const stop = await start()
+  assert.equal((await status()).cannot_enforce, 'window')
+  await stop()
+  writeFileSync(join(dir, 'action-policy.json'), '{"enforced":true,"level":"default"}')
+  await assert.rejects(start(), /failed to start/)
 })

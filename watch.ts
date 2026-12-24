@@ -55,6 +55,8 @@ export function watch(
     else missed++
     later()
   }
+  // WebSockets that are open, by request, and the tab each was seen in.
+  const open = new Map<string, { page?: string; site: string }>()
   const once = (key: string) => {
     if (recent.has(key)) return false
     recent.add(key)
@@ -80,12 +82,13 @@ export function watch(
   })
   events.on('Network.webSocketCreated', (e, session: string) => {
     const to = URL.parse(e.url)
-    if (!target(session) || !to || !once(e.requestId)) return
-    count(
-      { class: 'unknown', why: 'page_socket' },
-      to.origin.replace(/^ws/, 'http'),
-    )
+    const own = target(session)
+    if (!own || !to || !once(e.requestId)) return
+    const site = to.origin.replace(/^ws/, 'http')
+    if (open.size < RECENT) open.set(e.requestId, { page: own.page, site })
+    count({ class: 'unknown', why: 'page_socket' }, site)
   })
+  events.on('Network.webSocketClosed', (e) => open.delete(e.requestId))
   // The driver's sessions, and whether a person has switched this off.
   const sessions = new Map<string, Send>()
   let on = false
@@ -114,6 +117,17 @@ export function watch(
   void check()
   setInterval(check, CHECK).unref()
   return {
+    /**
+     * An agent begins to use this tab: counts the WebSockets already open in
+     * it, which nothing can stop now. A frame's are counted with any tab's.
+     */
+    used(page: string) {
+      for (const [id, socket] of open) {
+        if (socket.page && socket.page !== page) continue
+        open.delete(id)
+        count({ class: 'unknown', why: 'open_socket' }, socket.site)
+      }
+    },
     /** Starts watching one of the driver's sessions. Nothing waits for it. */
     start(send: Send, session: string) {
       for (const old of sessions.keys()) if (!target(old)) sessions.delete(old)

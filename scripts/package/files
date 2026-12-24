@@ -26,6 +26,8 @@ dist/fetch.js
 dist/fetch.d.ts
 dist/fetch-handlers.js
 dist/fetch-handlers.d.ts
+dist/requests.js
+dist/requests.d.ts
 dist/grants.js
 dist/grants.d.ts
 dist/handshake.js

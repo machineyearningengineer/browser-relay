@@ -5,7 +5,7 @@
 //!
 //! `drove.json` in the session directory, beside the one profile it is about,
 //! is on disk before the first operation of whoever takes over is sent.
-use crate::handshake::Bound;
+use crate::{grants, handshake::Bound};
 use anyhow::Result;
 use serde_json::{Value as V, json};
 use std::{
@@ -31,6 +31,26 @@ pub enum Drove {
         handoff: bool,
     },
     Person,
+}
+
+impl Drove {
+    /// The agent a page's own requests are judged as, or none once its lease
+    /// no longer covers them. A handoff that waits for a person keeps it past
+    /// its lease, until what the lease came from ends: a sign-in page polls
+    /// while someone approves on a phone. Revokes wait for what this returns.
+    pub fn asks(&self, dir: &Path, now: u64) -> Option<(Bound, Option<fs::File>)> {
+        let Drove::Agent { bound, handoff } = self else {
+            return None;
+        };
+        if let Some(hold) = bound.hold(dir) {
+            return Some((bound.clone(), hold));
+        }
+        let hold = grants::hold(dir.parent()?)?;
+        (*handoff && bound.parent_expires_at_ms().is_some_and(|end| now < end))
+            .then_some(())
+            .filter(|()| bound.grant_live(dir))
+            .map(|()| (bound.clone(), Some(hold)))
+    }
 }
 
 /// Whether the session was used before. Asked before the driver starts,

@@ -28,7 +28,13 @@ import {
   validAgent,
 } from './layout.js'
 import { admit, doctor, down, localHost, up } from './up.js'
-import { RECORDING, policyReport } from './policy.js'
+import {
+  DAMAGED,
+  RECORDING,
+  enforcing,
+  policyReport,
+  setPolicy,
+} from './policy.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -47,6 +53,7 @@ const { positionals, values: v } = parseArgs({
     device: { type: 'string' },
     agent: { type: 'string', multiple: true },
     observe: { type: 'boolean' },
+    strict: { type: 'boolean' },
     ready: { type: 'boolean' },
     days: { type: 'string' },
     port: { type: 'string' },
@@ -141,7 +148,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off] [--strict] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -167,9 +174,12 @@ async function main() {
       'luau',
       'duplex',
     ].includes(cmd) ||
-    positionals.length !== 1
+    positionals.length !==
+      (cmd === 'policy' && /^(on|off)$/.test(positionals[1] ?? '') ? 2 : 1)
   )
     throw Error('Unknown command')
+  if (v.strict && !(cmd === 'policy' && positionals[1] === 'on'))
+    throw Error('Use --strict with policy on')
   if (
     (cmd === 'duplex' && !v.ssh) ||
     (cmd === 'serve' && v.ssh) ||
@@ -194,6 +204,31 @@ async function main() {
       throw Error('list takes no arguments')
     const { sessions } = await import('./sdk.js')
     return console.log(JSON.stringify(await sessions()))
+  }
+  if (cmd === 'policy' && positionals[1]) {
+    if (Object.keys(v).some((k) => !['session', 'strict'].includes(k)))
+      throw Error('policy on and off take only --session and --strict')
+    const dir = join(homedir(), '.browser-relay', v.session)
+    const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
+    await setPolicy(
+      dir,
+      v.session,
+      positionals[1] === 'off' ? undefined : v.strict ? 'strict' : 'default',
+      {
+        ask: person ? prompt : undefined,
+        say: console.log,
+        status: async () => {
+          const path = join(dir, 'approval.sock')
+          const c = await client(path).catch(() => undefined)
+          try {
+            return await c?.call({ op: 'status' })
+          } finally {
+            c?.close()
+          }
+        },
+      },
+    )
+    return
   }
   if (cmd === 'policy') {
     if (
@@ -793,6 +828,10 @@ async function main() {
     console.log(JSON.stringify(status))
     c.close()
     if (status.policy === 'recording') console.error(RECORDING)
+    if (status.policy === 'enforced')
+      console.error(
+        status.policy_damaged ? `This session: ${DAMAGED}` : enforcing(),
+      )
     // On the browser host, what needs a person's attention about grants. A
     // duplex session's socket leads to a browser on another host.
     if (!network && !v.ssh && !duplex)

@@ -447,6 +447,9 @@ impl P4 {
             "refused" => json!({"error":true,"refused":"Target moved"}),
             other => bail!("Unknown outcome {other}"),
         };
+        // Whether a read may be returned is decided outside the model.
+        let dir = self.dir.as_deref().context("No directory")?;
+        fs::write(dir.join(crate::host::FILE), r#"{"enforced":false}"#)?;
         self.session()?.driver_event(v)
     }
     /// The driver asks to dispatch the action in flight, by its operation ID:

@@ -23,6 +23,10 @@ export interface Status {
   // Whether the browser action policy blocks anything (latch docs/SEAM.md C3):
   // `recording` counts what it would decide and blocks nothing.
   policy?: 'recording' | 'enforced'
+  // For a person only: why it cannot be enforced in this session.
+  cannot_enforce?: 'window' | 'driver'
+  // For a person only: its setting cannot be read, so nothing is allowed.
+  policy_damaged?: true
   keys?: string[]
   slot?: number | null
   last: {

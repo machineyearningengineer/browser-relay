@@ -502,3 +502,92 @@ test(
     )
   },
 )
+
+test(
+  'beacons and workers of every kind are held, WebSockets are stopped, and it can be switched off and on',
+  { skip: !chrome, timeout: 60000 },
+  async (t) => {
+    reset()
+    const hits: string[] = []
+    // Every script posts and opens a WebSocket. Two start another inside them,
+    // which only a page's own workers can.
+    const server = createServer((req, res) => {
+      const js = req.url!.match(/^\/(\w+)\.js$/)?.[1]
+      if (!js) hits.push(`${req.method} ${req.url}`)
+      res.setHeader('content-type', js ? 'text/javascript' : 'text/html').end(
+        js &&
+          `const s = new WebSocket('ws://' + location.host + '/socket-${js}')
+           s.onerror = () => fetch('/barred-${js}')
+           fetch('/post-${js}', { method: 'POST' }).catch(() => {})
+           ${js === 'own' || js === 'own_in' ? `new Worker('/${js}_in.js')` : ''}`,
+      )
+    }).listen(0, '127.0.0.1')
+    server.on('upgrade', (req, socket) => {
+      hits.push('socket ' + req.url)
+      socket.destroy()
+    })
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${(server.address() as any).port}/`
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    const browser = await launch(chrome!, profile, false)
+    t.after(async () => {
+      await browser.close()
+      server.close()
+      server.closeAllConnections()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    const held: string[] = []
+    register({
+      name: 'test',
+      decide: (r) => {
+        if (r.method !== 'POST') return
+        held.push(`${new URL(r.url).pathname} ${r.page ? 'tab' : 'none'}`)
+        assert.equal(r.from + '/', url)
+        return { block: 'test' }
+      },
+    })
+    const start = () => guard(browser, () => false, () => {}, () => ({ except: [] }))
+    const until = async (ok: () => boolean) => {
+      for (let i = 0; !ok(); i++) {
+        assert.ok(i < 400, 'timed out: ' + ok + JSON.stringify({ held, hits }))
+        await new Promise((r) => setTimeout(r, 25))
+      }
+    }
+    const stop = await start()
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
+    const send = browser.session(session)
+    await send('Page.enable')
+    await send('Page.setLifecycleEventsEnabled', { enabled: true })
+    await navigate(browser.events, send, session, url)
+    const run = (expression: string) => send('Runtime.evaluate', { expression })
+    await run(`new Worker('/own.js'); new SharedWorker('/shared.js')
+      navigator.serviceWorker.register('/service.js', { scope: '/none' })
+      navigator.sendBeacon('/post-beacon', 'x'); 0`)
+    const workers = ['own', 'own_in', 'own_in_in', 'shared', 'service']
+    await until(() => workers.every((w) => hits.includes(`GET /barred-${w}`)) && held.length > 5)
+    assert.deepEqual(
+      held.sort(),
+      [
+        '/post-beacon tab',
+        ...workers.map((w) => `/post-${w} ${w.startsWith('own') ? 'tab' : 'none'}`),
+      ].sort(),
+    )
+    const through = () => hits.filter((h) => /^(POST|socket)/.test(h))
+    assert.deepEqual(through(), [])
+    // Off: the page and its workers are as without it.
+    await stop()
+    const again = `fetch('/post-page', { method: 'POST' }).catch(() => {})
+      new WebSocket(location.origin.replace('http', 'ws') + '/socket-page').onerror = () => fetch('/barred-page'); 0`
+    await run(again)
+    await until(() => hits.includes('GET /barred-page'))
+    await until(() => through().length === 2)
+    // On again, for a page that is already open.
+    await start()
+    hits.length = held.length = 0
+    await run(again)
+    await until(() => hits.includes('GET /barred-page') && held.length === 1)
+    assert.deepEqual(through(), [])
+  },
+)

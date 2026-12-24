@@ -13,7 +13,7 @@ Both let an agent use a signed-in browser. Executor Browse ships its own Chromiu
 | Live sign-in | Delivered to an awake device | You open the viewer and sign in yourself; nothing is delivered for you |
 | Passkeys | Chromium WebAuthn patches | No fork: a passkey on your device approves through the site's own flow, or the host's browser uses its own |
 | Agent access | All current and future Identities | Each MCP entry names one Identity; `up` adds only the one it starts |
-| Approval per action | None | Handoff to a person for any step; no per-action policy yet |
+| Approval per action | None | Off until you switch it on for a session (`browser-relay policy on`). Then a new site or a form asks you in the viewer, and paying, sending or deleting is yours to do |
 | Hosted service | Yes | None. Relay runs on your machines only |
 
 Choose Executor Browse for one browser whose logins follow you between devices. Choose Browser Relay to keep an agent's browser on a host you control, separate from your daily browser, with a person able to step in at any point.

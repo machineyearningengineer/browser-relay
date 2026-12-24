@@ -30,7 +30,7 @@ import {
   passwordManagers,
   validName,
 } from './layout.js'
-import { RECORDING } from './policy.js'
+import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -997,7 +997,20 @@ export function doctor(host: Host, live: Set<string>) {
     'Password managers installed: ' + (managers.sort().join(', ') || 'none'),
   )
 
-  add('ok', RECORDING + '. See browser-relay policy')
+  const held = sessions.flatMap(({ name }) => {
+    const level = enforced(join(base, name))
+    return level ? [{ name, level }] : []
+  })
+  for (const { name, level } of held)
+    if (level === 'damaged') add('fail', `Session ${name}: ${DAMAGED}`)
+    else add('ok', `Session ${name}: ${enforcing(level)}`)
+  if (!held.length || held.length < sessions.length)
+    add(
+      'ok',
+      (held.length ? 'Other sessions: ' : '') +
+        RECORDING +
+        '. See browser-relay policy',
+    )
 
   let unit
   try {

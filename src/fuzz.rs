@@ -134,7 +134,7 @@ impl Harness {
                 // The lines the driver sends unasked, beside an action's answer.
                 let answers = !v["frame"].is_string()
                     && v["changed"] != true
-                    && ["dispatch", "policy", "requests"]
+                    && ["dispatch", "policy", "requests", "read"]
                         .iter()
                         .all(|k| v.get(k).is_none());
                 if answers && self.session.pending.is_none() {
@@ -176,7 +176,10 @@ impl Harness {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => unreachable!("the session owns the pipe"),
             };
-            if v.get("stream").is_some() || v.get("dispatch").is_some() {
+            if ["stream", "dispatch", "read"]
+                .iter()
+                .any(|k| v.get(k).is_some())
+            {
                 continue;
             }
             self.inflight += 1;

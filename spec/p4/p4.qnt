@@ -27,7 +27,9 @@
  * in order of first appearance. Peers are four fixed slots (two agents, one
  * viewer, one approver); a reconnect gets a new connection id, as in Rust.
  * Replies are compared by recipient and kind, not text. Status requests, acks,
- * frame delivery, history and the ACP tag are not modelled; property tests in
+ * frame delivery, history and the ACP tag are not modelled, nor whether the
+ * enforced policy lets a read be returned (Session::readable), which moves no
+ * control, epoch or ticket; property tests in
  * src/p4.rs cover the caps (128 queued keys, 65 history entries) and malformed
  * requests the model leaves out.
  *
@@ -313,7 +315,8 @@ module p4 {
           { ...record(st0, outcomeOf), misattributed: st0.misattributed or p.human }
         else st0
       val st2 =
-        if (refused) send({ ...st1, observed: false }, p.peer, Rejected(ERefused))
+        // A refused screenshot leaves the last snapshot's refs good.
+        if (refused) send({ ...st1, observed: st1.observed and p.op == "screenshot" }, p.peer, Rejected(ERefused))
         else if (failed or st1.epoch != p.epoch) send({ ...st1, observed: false }, p.peer, Rejected(EUncertain))
         else
           val st3 = if (human) st1 else {
