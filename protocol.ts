@@ -25,6 +25,8 @@ export interface Status {
   policy?: 'recording' | 'enforced'
   // For a person only: why it cannot be enforced in this session.
   cannot_enforce?: 'window' | 'driver'
+  // For a person only: a newer install waits until this session is idle.
+  new_build?: true
   // For a person only: its setting cannot be read, so nothing is allowed.
   policy_damaged?: true
   // Who decides, where that is not the built-in provider.
