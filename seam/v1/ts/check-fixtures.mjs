@@ -82,6 +82,9 @@ function run(f) {
       const refusal = seam.leaseRefusal(value, { channel: st.channel, channelAgent: st.channel_agent, grant: st.grant, unavailable: st.unavailable })
       if (refusal !== (ctx.refusal ?? null)) throw new Error(`lease refusal: got ${refusal}, expected ${ctx.refusal ?? null}`)
     }
+  } else if (f.message === 'Descriptor' && ctx.page_host) {
+    const outcome = seam.pageOutcome(value, ctx.page_source, ctx.page_host, nowMs)
+    if (outcome !== ctx.outcome) throw new Error(`page outcome: got ${outcome}, expected ${ctx.outcome}`)
   } else if (f.message === 'Descriptor' && ctx.read_approval) {
     const approved = seam.readApproved(value, ctx.read_approval, nowMs)
     if (approved !== ctx.approved) throw new Error(`read approved: got ${approved}, expected ${ctx.approved}`)
