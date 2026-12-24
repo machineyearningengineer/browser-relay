@@ -323,10 +323,11 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
     if (path === '/worker.js') return `new WebSocket('ws://' + location.host + '/worker-socket').onerror = () => fetch('/worker-barred')`
     return planted
   })
-  // Answers late with a redirect, to this site or the other.
+  // Answers with a redirect, to this site or the other, once let to.
+  const held: (() => void)[] = []
   site.prependListener('request', (req, res) => {
     const to = /^\/slow\?(.+)/.exec(req.url!)?.[1]
-    if (to) setTimeout(() => res.writeHead(307, { location: decodeURIComponent(to), 'access-control-allow-origin': '*' }).end(), 1000)
+    if (to) held.push(() => res.writeHead(307, { location: decodeURIComponent(to), 'access-control-allow-origin': '*' }).end())
   })
   site.on('upgrade', (req, socket) => {
     hits.push('socket ' + req.url)
@@ -363,7 +364,8 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   await until(() => hits.filter((h) => h.startsWith('POST 127.0.0.1/slow')).length === 2)
   // The agent's next action ends that; a scroll covers nothing.
   await a.act(await inspect(), 'scroll', { dy: 1 })
-  assert.ok(!hits.some((h) => h.includes('/moved')))
+  assert.equal(held.length, 2)
+  for (const go of held) go()
   await until(() => hits.includes('POST 127.0.0.1/moved'))
   await new Promise((r) => setTimeout(r, 300))
   assert.ok(!hits.some((h) => h.includes('localhost/moved')))

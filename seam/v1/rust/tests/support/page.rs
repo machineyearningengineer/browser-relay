@@ -6,6 +6,7 @@ use latch_seam::types::Descriptor;
 use latch_seam::validate::Target;
 use serde_json::{Value, json};
 
+use super::accept::websocket;
 use super::reject::with;
 use super::{Case, Input, NOW_MS, build};
 
@@ -430,5 +431,79 @@ pub fn cases() -> Vec<Case> {
         let host = on("allows", json!([with(allow(), &[key], value)]));
         cases.push(case(name, description, host, tab.clone(), outcome));
     }
+    cases.extend(sockets());
     cases
+}
+
+/// New WebSockets the host can stop, and ones it could not.
+fn sockets() -> Vec<Case> {
+    let tab = json!({ "tab": "tab-1", "touched": true });
+    let socket = |name, description, reported: bool, host, source, outcome| {
+        let mut descriptor = websocket("https");
+        if reported {
+            descriptor["reported_only"] = json!(true);
+        }
+        Case {
+            input: Input::json(&descriptor),
+            ..case(name, description, host, source, outcome)
+        }
+    };
+    let class = &websocket("https")["class"];
+    let asked = with(
+        host(),
+        &["open_gates"],
+        json!([with(gate(), &["class"], class.clone())]),
+    );
+    let revoked = with(host(), &["driver", "revoked"], json!(true));
+    let person = with(host(), &["driver"], json!({ "type": "person" }));
+    vec![
+        socket(
+            "page-websocket-new",
+            "The host stopped a new WebSocket, so it is judged like any other request.",
+            false,
+            host(),
+            tab.clone(),
+            "ask",
+        ),
+        socket(
+            "page-websocket-new-gate-open",
+            "The page tries the WebSocket again while a person decides.",
+            false,
+            asked.clone(),
+            tab.clone(),
+            "refuse",
+        ),
+        socket(
+            "page-websocket-reported",
+            "The host could not stop it: reported, even with that gate open.",
+            true,
+            asked,
+            tab.clone(),
+            "report",
+        ),
+        socket(
+            "page-websocket-reported-revoked",
+            "The lease is revoked, but the socket was not stopped, so it is not called refused.",
+            true,
+            revoked,
+            tab.clone(),
+            "report",
+        ),
+        socket(
+            "page-websocket-reported-person",
+            "A person drove last: their WebSockets are not reported.",
+            true,
+            person,
+            tab,
+            "let_through",
+        ),
+        socket(
+            "page-websocket-reported-untouched",
+            "No agent ever drove in this tab.",
+            true,
+            host(),
+            json!({ "tab": "tab-9", "touched": false }),
+            "let_through",
+        ),
+    ]
 }

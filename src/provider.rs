@@ -318,6 +318,9 @@ impl Provider {
         }
         Ok(match text(m, "type") {
             "describe" => match text(&m["descriptor"], "type") {
+                // A socket no decision could stop. The relay host counts it
+                // (src/record.rs).
+                "page" if m["descriptor"]["reported_only"] == true => None,
                 "action" | "page" => Some(self.decide(&m["descriptor"], now)?),
                 // An `observe` or `human` descriptor gets no decision.
                 _ => None,
@@ -733,6 +736,18 @@ mod tests {
             .unwrap();
         let v = verdict(&mut p, &page("op-5", "read"), NOW);
         assert_eq!(v, json!({"type": "deny", "reason": "revoked"}));
+    }
+
+    #[test]
+    fn a_socket_that_was_only_reported_gets_no_decision() {
+        let mut p = provider();
+        let mut d = page("op-1", "read");
+        d["op"] = "websocket".into();
+        d["method"] = "GET".into();
+        assert_eq!(verdict(&mut p, &d, NOW).to_string(), ALLOW);
+        d["reported_only"] = true.into();
+        let describe = json!({"type": "describe", "descriptor": d}).to_string();
+        assert_eq!(p.line(1, describe.as_bytes(), NOW), vec![]);
     }
 
     #[test]

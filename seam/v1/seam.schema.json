@@ -164,7 +164,7 @@
       "type": "string",
       "maxLength": 64,
       "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
-      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants)."
+      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request), seam.passkey (agent-passkey approvals), seam.websocket (the relay host stops each new WebSocket until its origin is allowed) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants)."
     },
     "ChannelBinding": {
       "description": "What the handshake proof binds besides the nonce: unix (a local or SSH-forwarded Unix socket; nothing else) or tls-exporter (the pinned TLS connection's exporter value).",
@@ -430,6 +430,10 @@
             },
             "ticket": {
               "$ref": "#/$defs/Ticket"
+            },
+            "reported_only": {
+              "$ref": "#/$defs/Flag",
+              "description": "Present and true only on a WebSocket the relay host did not stop before it could connect. It may be open; the provider records it and sends no decision."
             },
             "at_ms": {
               "$ref": "#/$defs/Uint53"
@@ -916,7 +920,7 @@
       "description": "A P-256 point, SEC1 uncompressed (65 bytes, first byte 0x04), canonical unpadded base64url."
     },
     "PageOp": {
-      "description": "Something the page does by itself. A WebSocket may already be connected if the browser cannot block it first.",
+      "description": "Something the page does by itself. A WebSocket the relay host could not stop first carries reported_only.",
       "enum": [
         "navigation",
         "request",
@@ -1087,7 +1091,8 @@
         "heartbeat",
         "sync",
         "sync_reply",
-        "member"
+        "member",
+        "passkey_approval"
       ]
     },
     "PolicyLevel": {
@@ -1366,6 +1371,23 @@
           }
         },
         {
+          "description": "A page asks to sign in with an agent passkey (seam.passkey); the provider asks the person, every time. Resent after every welcome until it is answered or its receipt is sent.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "ceremony"
+          ],
+          "properties": {
+            "type": {
+              "const": "passkey_request"
+            },
+            "ceremony": {
+              "$ref": "#/$defs/PasskeyCeremony"
+            }
+          }
+        },
+        {
           "description": "A message from the provider was refused. The connection stays open.",
           "type": "object",
           "additionalProperties": false,
@@ -1554,6 +1576,23 @@
               "const": "member"
             },
             "member": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "A signed passkey_approval envelope (seam.passkey).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "approval"
+          ],
+          "properties": {
+            "type": {
+              "const": "passkey_approval"
+            },
+            "approval": {
               "$ref": "#/$defs/Envelope"
             }
           }
@@ -2947,6 +2986,10 @@
         "parent_expires_at_ms": {
           "$ref": "#/$defs/Uint53",
           "description": "When the parent lease or grant expires: never earlier than expires_at_ms, and present only with parent_lease_id (schema.invalid otherwise). After the lease itself expires, the relay host keeps two kinds of connection open until this time, for status and events only (SEAM C1). Absent, it closes them when the lease expires."
+        },
+        "revocation_seq": {
+          "$ref": "#/$defs/Uint53",
+          "description": "The latest entry in the provider's revocation log when it issued this lease. An agent or identity revoke cuts a matching lease issued before it; absent, any such revoke does."
         }
       }
     },
@@ -3120,6 +3163,121 @@
       "maxLength": 1024,
       "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@/-]{0,1023}$",
       "description": "A URL path as the WHATWG URL standard serializes it: starts with /, no query, fragment, %, \\ or . or .. segment, so no spelling of a dot segment can hide the path the browser reports."
+    },
+    "PasskeyApproval": {
+      "description": "A person's single-use, signed answer to a passkey_request (seam.passkey). Carried as a signed envelope payload. It repeats the whole ceremony the person was shown and names the lease's agent. The relay host durably marks approval_id used before it signs, so one approval gives at most one assertion.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "approval_id",
+        "agent",
+        "ceremony",
+        "outcome",
+        "user_verified",
+        "issued_at_ms",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "passkey_approval"
+        },
+        "approval_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentName"
+        },
+        "ceremony": {
+          "$ref": "#/$defs/PasskeyCeremony"
+        },
+        "outcome": {
+          "$ref": "#/$defs/ApprovalOutcome"
+        },
+        "user_verified": {
+          "$ref": "#/$defs/Flag",
+          "description": "The person passed Touch ID, a passkey or an equal check for this answer. The assertion's user-verified flag is set only if this is true."
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        }
+      }
+    },
+    "PasskeyCeremony": {
+      "description": "One request a page made to sign in with an agent passkey (SEAM Passkeys and WebAuthn). browser_run and browser_request name it: another request with the same challenge, or one after a browser restart, is another ceremony. origin is the one the browser filled in, https at or below rp_id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation_id",
+        "identity",
+        "lease_id",
+        "epoch",
+        "browser_run",
+        "browser_request",
+        "challenge",
+        "rp_id",
+        "origin",
+        "account",
+        "credential",
+        "verification_required"
+      ],
+      "properties": {
+        "operation_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "identity": {
+          "$ref": "#/$defs/IdentityName"
+        },
+        "lease_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "epoch": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "browser_run": {
+          "$ref": "#/$defs/Id"
+        },
+        "browser_request": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "challenge": {
+          "$ref": "#/$defs/PasskeyChallenge"
+        },
+        "rp_id": {
+          "$ref": "#/$defs/RpId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "account": {
+          "$ref": "#/$defs/Party",
+          "description": "The account at the site the passkey signs in to, as the relay host recorded it when the passkey was created."
+        },
+        "credential": {
+          "$ref": "#/$defs/Id",
+          "description": "The relay host's opaque name for the one passkey it will sign with. Never the WebAuthn credential ID or key."
+        },
+        "verification_required": {
+          "$ref": "#/$defs/Flag",
+          "description": "The site's request sets userVerification to required."
+        }
+      }
+    },
+    "PasskeyChallenge": {
+      "type": "string",
+      "minLength": 22,
+      "maxLength": 1366,
+      "pattern": "^([A-Za-z0-9_-]{4})*([A-Za-z0-9_-]{2}[AEIMQUYcgkosw048]|[A-Za-z0-9_-][AQgw])?$",
+      "description": "The site's WebAuthn challenge, 16 to 1024 bytes, canonical unpadded base64url."
+    },
+    "RpId": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$",
+      "description": "A WebAuthn relying party ID: a lowercase domain."
     }
   }
 }
