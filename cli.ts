@@ -86,6 +86,8 @@ async function prompt(question: string) {
   terminal.close()
   return answer ?? ''
 }
+const WAITING =
+  'a newer Browser Relay is installed. The service starts it once no agent or person has used the session for ten minutes; restarting the service starts it now and closes open tabs'
 async function showPair(dir: string, given?: string) {
   const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
   const origin = pairOrigin(dir, given)
@@ -264,8 +266,10 @@ async function main() {
       return
     }
     const { sessions } = await import('./sdk.js')
-    const live = new Set((await sessions()).map((s) => s.name))
-    const checks = doctor(host, live)
+    const found = await sessions()
+    const checks = doctor(host, new Set(found.map((s) => s.name)))
+    for (const s of found.filter((s) => s.new_build))
+      checks.push({ level: 'warn', text: `Session ${s.name}: ${WAITING}` })
     for (const c of checks) console.log(c.level.padEnd(5) + c.text)
     if (checks.some((c) => c.level === 'fail')) process.exitCode = 1
     return
@@ -827,6 +831,7 @@ async function main() {
     const status = await c.call({ op: 'status' })
     console.log(JSON.stringify(status))
     c.close()
+    if (status.new_build) console.error(WAITING)
     if (status.policy === 'recording') console.error(RECORDING)
     if (status.policy === 'enforced')
       console.error(

@@ -219,6 +219,8 @@ bg "$dev/hold-c" hold "$dev/key-c"
 held=$!
 opened "$dev/hold-c"
 sleep 25
+case $(as browser-relay status 2>&1) in *'a newer Browser Relay is installed'*) ;; *) fail "status did not say that a newer install waits" ;; esac
+case $(as browser-relay doctor 2>&1 || true) in *'Session default: a newer Browser Relay is installed'*) ;; *) fail "doctor did not say that a newer install waits" ;; esac
 [ "$(main_pid)" = "$before" ] || fail "The upgrade did not wait for the agent and the person"
 kill "$held"; wait "$held" 2>/dev/null || true
 held=

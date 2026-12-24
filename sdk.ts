@@ -131,6 +131,8 @@ export async function sessions() {
     mode: Status['mode']
     busy: boolean
     engine: string
+    /** A newer install waits until the session is idle. */
+    new_build?: true
   }[] = []
   const dirs = entries.filter((d) => d.isDirectory() && validName(d.name))
   for (let i = 0; i < dirs.length; i += 8) {
@@ -151,8 +153,10 @@ export async function sessions() {
         const c = await client(path, undefined, controller).catch(() => null)
         if (!c) return
         try {
-          const { mode, busy, engine } = await c.call({ op: 'status' })
-          live.push({ name, mode, busy, engine })
+          const { mode, busy, engine, new_build } = await c.call({
+            op: 'status',
+          })
+          live.push({ name, mode, busy, engine, ...(new_build && { new_build }) })
         } catch {
           /* Session exited during discovery. */
         } finally {
