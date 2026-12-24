@@ -34,8 +34,7 @@ jobs:
       - name: Check sandboxed Chromium startup
         timeout-minutes: 2
         run: scripts/allow-chromium-userns.sh
-      - run: npm test -- --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
-        timeout-minutes: 4
+      - run: npm run build && npm run test:install && npx tsc -p tsconfig.test.json
       - name: Check standalone runtime
         run: |
           PROFILE=debug npm run package -- "$RUNNER_TEMP/relay"
@@ -65,6 +64,28 @@ jobs:
         run: |
           sudo apt-get install -y libnss3-tools
           scripts/test-https.sh
+
+  # The JS suite, by test file: `node --test` shares them out, those in
+  # subfolders too, so a new file needs nothing here.
+  js:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: cargo build --locked
+      - run: npm ci
+      - run: npm run browsers
+      - run: scripts/allow-chromium-userns.sh
+      - run: npm run build
+      - run: npm run test:suite -- --test-shard=${{ matrix.shard }}/2 --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
+        timeout-minutes: 5
 
   # A fresh VM: install the archive a release would ship, with no Node, Rust
   # or Cargo on PATH, then start a browser from the installed command.
