@@ -9,6 +9,10 @@
 //! On restart an operation in `dispatching` with no outcome becomes `unknown`,
 //! and one that stopped before `dispatching` becomes `refused`: nothing is
 //! ever dispatched twice.
+//!
+//! Where latch decides, a line also holds what the operation's receipt to
+//! latch needs, under `receipt`: latch's key ID, the epoch, once it finished a
+//! sequence number, and `acked` once latch has it. Built-in sessions write none.
 use anyhow::{Context, Result, bail};
 use serde_json::{Value as V, json};
 use std::collections::VecDeque;
@@ -24,6 +28,8 @@ const LEGACY: &str = "last.json";
 /// Lines kept when the log is compacted, and the length that triggers it.
 const KEEP: usize = 512;
 const LIMIT: usize = 4096;
+/// Receipts latch has not acked are kept beyond `KEEP`, up to this many.
+const UNACKED: usize = 2048;
 
 /// States after which nothing more happens to an operation in Relay.
 pub fn finished(state: &str) -> bool {
@@ -114,15 +120,72 @@ fn read(path: &Path) -> Result<(Vec<V>, u64)> {
 fn fold(lines: Vec<V>) -> VecDeque<V> {
     let mut latest: VecDeque<V> = VecDeque::new();
     for line in lines {
-        if let Some(i) = latest
-            .iter()
-            .position(|v| v["operation_id"] == line["operation_id"])
-        {
-            latest.remove(i);
-        }
-        latest.push_back(line);
+        place(&mut latest, line);
     }
     latest
+}
+
+/// Puts an operation's new line last. An ack is no news of the operation, so
+/// it stays where it was and `last` stays the operation done last.
+fn place(latest: &mut VecDeque<V>, line: V) {
+    let was = latest
+        .iter()
+        .position(|v| v["operation_id"] == line["operation_id"]);
+    match was {
+        Some(i) if line["receipt"]["acked"] == true => latest[i] = line,
+        Some(i) => {
+            latest.remove(i);
+            latest.push_back(line);
+        }
+        None => latest.push_back(line),
+    }
+}
+
+/// The next receipt's sequence number.
+fn next_seq<'a>(lines: impl Iterator<Item = &'a V>) -> u64 {
+    let seqs = lines.filter_map(|v| v["receipt"]["seq"].as_u64());
+    seqs.max().unwrap_or(0) + 1
+}
+
+/// A finished operation's receipt as latch takes it (SEAM Action lifecycle),
+/// if it was latch's to hear of.
+fn sealed(line: &V, latch: &str) -> Option<V> {
+    let r = &line["receipt"];
+    if r["latch"] != latch || r["seq"].is_null() {
+        return None;
+    }
+    let mut outcome = json!({"type": line["state"]});
+    if line["state"] == "refused" {
+        outcome["reason"] = r["reason"].clone();
+    }
+    let mut receipt = json!({"operation_id":line["operation_id"],"epoch":r["epoch"],
+        "seq":r["seq"],"outcome":outcome,"at_ms":line["time"]});
+    if r["approval_id"].is_string() {
+        receipt["approval_id"] = r["approval_id"].clone();
+    }
+    Some(receipt)
+}
+
+/// What logs say of the operations latch asks about, each named once.
+#[derive(Default)]
+pub struct Found {
+    pub receipts: Vec<V>,
+    pub pending: Vec<V>,
+}
+impl Found {
+    fn look<'a>(&mut self, lines: impl Iterator<Item = &'a V>, ids: &mut Vec<V>, latch: &str) {
+        for line in lines {
+            let Some(i) = ids.iter().position(|id| *id == line["operation_id"]) else {
+                continue;
+            };
+            if !finished(line["state"].as_str().unwrap_or("")) {
+                self.pending.push(ids.swap_remove(i));
+            } else if let Some(receipt) = sealed(line, latch) {
+                self.receipts.push(receipt);
+                ids.swap_remove(i);
+            }
+        }
+    }
 }
 
 impl Log {
@@ -178,10 +241,16 @@ impl Log {
                 "refused"
             };
             cut |= outcome == "unknown";
-            carried.push(
-                json!({"operation_id":v["operation_id"],"ticket":v["ticket"],
-                "state":outcome,"time":now()}),
-            );
+            let mut line = json!({"operation_id":v["operation_id"],"ticket":v["ticket"],
+                "state":outcome,"time":now()});
+            if v["receipt"].is_object() {
+                line["receipt"] = v["receipt"].clone();
+                line["receipt"]["seq"] = json!(next_seq(latest.iter().chain(carried.iter())));
+                if outcome == "refused" {
+                    line["receipt"]["reason"] = json!("epoch_changed");
+                }
+            }
+            carried.push(line);
         };
         for v in &latest {
             finish(v, &mut carried);
@@ -236,14 +305,7 @@ impl Log {
         self.file.write_all(&bytes)?;
         self.file.sync_data()?;
         for line in lines {
-            if let Some(i) = self
-                .latest
-                .iter()
-                .position(|v| v["operation_id"] == line["operation_id"])
-            {
-                self.latest.remove(i);
-            }
-            self.latest.push_back(line.clone());
+            place(&mut self.latest, line.clone());
         }
         self.lines += lines.len();
         if self.lines > LIMIT {
@@ -252,15 +314,81 @@ impl Log {
         Ok(())
     }
 
-    /// Records each state in order, for one operation.
-    pub fn record(&mut self, operation_id: &str, ticket: &V, states: &[&str]) -> Result<()> {
+    /// Records each state in order, for one operation. `add` is what its
+    /// receipt to latch needs besides what the log already holds.
+    pub fn record(
+        &mut self,
+        operation_id: &str,
+        ticket: &V,
+        states: &[&str],
+        add: &[(&str, V)],
+    ) -> Result<()> {
+        let mut was = self.latest.iter().rev();
+        let mut receipt = was
+            .find(|v| v["operation_id"] == operation_id)
+            .map_or(V::Null, |v| v["receipt"].clone());
+        for (key, value) in add {
+            receipt[*key] = value.clone();
+        }
         let lines: Vec<V> = states
             .iter()
             .map(|state| {
-                json!({"operation_id":operation_id,"ticket":ticket,"state":state,"time":now()})
+                let mut line = json!({"operation_id":operation_id,"ticket":ticket,
+                    "state":state,"time":now()});
+                if receipt.is_object() {
+                    line["receipt"] = receipt.clone();
+                    if finished(state) {
+                        line["receipt"]["seq"] = json!(next_seq(self.latest.iter()));
+                    }
+                }
+                line
             })
             .collect();
         self.write(&lines)
+    }
+
+    /// The receipts this latch has yet to ack, oldest first.
+    pub fn unacked(&self, latch: &str) -> Vec<V> {
+        let waiting = self.latest.iter().filter(|v| v["receipt"]["acked"] != true);
+        waiting.filter_map(|v| sealed(v, latch)).collect()
+    }
+
+    /// latch has this receipt. Whether it was one still being sent.
+    pub fn acked(&mut self, operation_id: &V, seq: &V, latch: &str) -> Result<bool> {
+        let Some(line) = self.latest.iter().find(|v| {
+            v["operation_id"] == *operation_id
+                && v["receipt"]["seq"] == *seq
+                && v["receipt"]["acked"] != true
+                && sealed(v, latch).is_some()
+        }) else {
+            return Ok(false);
+        };
+        let mut line = line.clone();
+        line["receipt"]["acked"] = json!(true);
+        self.write(&[line])?;
+        Ok(true)
+    }
+
+    /// What this account's logs say of these operations. Those in none can
+    /// never be dispatched, which takes every log to know: one that cannot be
+    /// read is an error.
+    pub fn find(&self, ids: &[V], latch: &str) -> Result<(Found, Vec<V>)> {
+        let mut found = Found::default();
+        let mut ids = ids.to_vec();
+        found.look(self.latest.iter(), &mut ids, latch);
+        let own = self.path.parent().context("Log without a directory")?;
+        let account = own.parent().context("No account directory")?;
+        for entry in fs::read_dir(account)? {
+            if ids.is_empty() {
+                break;
+            }
+            let dir = entry?.path();
+            if dir != own && dir.is_dir() {
+                let lines = fold(read(&dir.join(FILE))?.0);
+                found.look(lines.iter(), &mut ids, latch);
+            }
+        }
+        Ok((found, ids))
     }
 
     /// The latest operation's line, if any.
@@ -271,9 +399,20 @@ impl Log {
     /// Keeps the latest line of the newest operations: a new file, synced, then
     /// renamed over the old one.
     fn compact(&mut self) -> Result<()> {
-        while self.latest.len() > KEEP {
-            self.latest.pop_front();
+        let extra = self.latest.len().saturating_sub(KEEP);
+        let mut unacked = 0;
+        let latest = std::mem::take(&mut self.latest);
+        // Newest first, so of too many receipts the oldest go.
+        let mut kept: VecDeque<V> = VecDeque::new();
+        for (i, v) in latest.into_iter().enumerate().rev() {
+            let old = i < extra;
+            let owed = !v["receipt"]["seq"].is_null() && v["receipt"]["acked"] != true;
+            unacked += usize::from(old && owed);
+            if !old || (owed && unacked <= UNACKED) {
+                kept.push_front(v);
+            }
         }
+        self.latest = kept;
         let dir = self.path.parent().context("Log without a directory")?;
         let tmp = dir.join(format!(".{FILE}.{}.tmp", uuid::Uuid::new_v4()));
         let written = (|| -> Result<fs::File> {
@@ -334,9 +473,9 @@ mod tests {
         let dir = temp();
         let (mut log, cut) = open(&dir)?;
         assert!(!cut);
-        log.record("a", &json!("t1"), &["admitted", "dispatching", "done"])?;
-        log.record("b", &json!("t2"), &["admitted"])?;
-        log.record("c", &json!("t3"), &["admitted", "dispatching"])?;
+        log.record("a", &json!("t1"), &["admitted", "dispatching", "done"], &[])?;
+        log.record("b", &json!("t2"), &["admitted"], &[])?;
+        log.record("c", &json!("t3"), &["admitted", "dispatching"], &[])?;
         drop(log);
         // The review is made durable before the outcome is written.
         let (log, cut) = Log::open(&dir, || {
@@ -369,7 +508,7 @@ mod tests {
     fn a_review_that_fails_leaves_the_operation_to_finish_next_time() -> Result<()> {
         let dir = temp();
         let (mut log, _) = open(&dir)?;
-        log.record("a", &json!("t1"), &["admitted", "dispatching"])?;
+        log.record("a", &json!("t1"), &["admitted", "dispatching"], &[])?;
         drop(log);
         assert!(Log::open(&dir, || anyhow::bail!("disk full")).is_err());
         assert!(open(&dir)?.1, "still cut off, so still reviewed");
@@ -381,7 +520,7 @@ mod tests {
     fn a_torn_last_line_is_removed_and_a_damaged_log_refuses() -> Result<()> {
         let dir = temp();
         let (mut log, _) = open(&dir)?;
-        log.record("a", &json!("t1"), &["admitted", "dispatching"])?;
+        log.record("a", &json!("t1"), &["admitted", "dispatching"], &[])?;
         drop(log);
         for torn in [
             &br#"{"operation_id":"a","sta"#[..],
@@ -391,7 +530,7 @@ mod tests {
             f.write_all(torn)?;
             drop(f);
             let (mut log, _) = open(&dir)?;
-            log.record("b", &json!("t2"), &["admitted"])?;
+            log.record("b", &json!("t2"), &["admitted"], &[])?;
             drop(log);
             // Every later restart still reads the log.
             open(&dir)?;
@@ -419,10 +558,10 @@ mod tests {
             receipt(&dir)?,
             json!({"ticket":"t0","state":"completed","operation_id":log.last().unwrap()["operation_id"]})
         );
-        log.record("a", &json!("t1"), &["admitted", "dispatching", "done"])?;
+        log.record("a", &json!("t1"), &["admitted", "dispatching", "done"], &[])?;
         // Left admitted, then an older version ran and crashed mid-action:
         // its record is newest, after this log's own unfinished operation.
-        log.record("b", &json!("t2"), &["admitted"])?;
+        log.record("b", &json!("t2"), &["admitted"], &[])?;
         drop(log);
         fs::write(dir.join(LEGACY), r#"{"ticket":"t9","state":"pending"}"#)?;
         let (log, cut) = open(&dir)?;
@@ -454,6 +593,71 @@ mod tests {
     }
 
     #[test]
+    fn receipts_wait_for_an_ack_through_restarts_and_compaction() -> Result<()> {
+        let dir = temp().join("work");
+        fs::create_dir(&dir)?;
+        let latch = |epoch: u64| [("latch", json!("k")), ("epoch", json!(epoch))];
+        let (mut log, _) = open(&dir)?;
+        log.record("built-in", &json!("t"), &["admitted", "refused"], &[])?;
+        log.record("a", &json!("t1"), &["admitted"], &latch(4))?;
+        assert_eq!(log.unacked("k").len(), 0, "not finished");
+        let approval = [("approval_id", json!("ap"))];
+        log.record("a", &json!("t1"), &["dispatching"], &approval)?;
+        log.record("a", &json!("t1"), &["done"], &[])?;
+        let a = log.unacked("k").remove(0);
+        assert_eq!((&a["epoch"], &a["seq"]), (&json!(4), &json!(1)));
+        assert_eq!(a["outcome"], json!({"type":"done"}));
+        assert_eq!(a["approval_id"], "ap");
+        assert_eq!(log.unacked("other").len(), 0, "another latch's business");
+        // Cut off by a crash: one was on its way to the page, one was not.
+        log.record("b", &json!("t2"), &["admitted", "dispatching"], &latch(5))?;
+        log.record("c", &json!("t3"), &["admitted"], &latch(5))?;
+        drop(log);
+        let (mut log, _) = open(&dir)?;
+        let owed = log.unacked("k");
+        assert_eq!(owed[0], a, "the same receipt");
+        let said: Vec<_> = owed.iter().map(|r| (&r["seq"], &r["outcome"])).collect();
+        assert_eq!(said[1], (&json!(2), &json!({"type":"unknown"})));
+        let refused = json!({"type":"refused","reason":"epoch_changed"});
+        assert_eq!(said[2], (&json!(3), &refused));
+        // An ack is for one receipt, once, and moves nothing.
+        assert!(!log.acked(&json!("a"), &json!(2), "k")?);
+        assert!(!log.acked(&json!("a"), &json!(1), "other")?);
+        assert!(log.acked(&json!("a"), &json!(1), "k")?);
+        assert!(!log.acked(&json!("a"), &json!(1), "k")?);
+        assert_eq!(receipt(&dir)?["operation_id"], "c");
+        for i in 0..LIMIT {
+            log.record(
+                &format!("op{i}"),
+                &json!("t"),
+                &["admitted", "refused"],
+                &[],
+            )?;
+        }
+        drop(log);
+        let (log, _) = open(&dir)?;
+        assert_eq!(log.unacked("k"), owed[1..], "compacted");
+        assert!(log.latest.len() < LIMIT);
+
+        // What latch asks about: here, in a session beside this one, or gone.
+        let beside = dir.with_file_name("beside");
+        fs::create_dir(&beside)?;
+        let (mut other, _) = open(&beside)?;
+        other.record("d", &json!("t"), &["admitted", "dispatching"], &latch(1))?;
+        let asked = ["b", "d", "nowhere"].map(|id| json!(id));
+        let (found, missing) = log.find(&asked, "k")?;
+        assert_eq!(found.receipts, owed[1..2]);
+        assert_eq!(
+            (found.pending, missing),
+            (vec![json!("d")], vec![json!("nowhere")])
+        );
+        fs::write(beside.join(FILE), "damaged\n")?;
+        assert!(log.find(&asked, "k").is_err(), "it may have been in there");
+        fs::remove_dir_all(dir.parent().context("parent")?)?;
+        Ok(())
+    }
+
+    #[test]
     fn the_log_stays_bounded_and_keeps_the_latest() -> Result<()> {
         let dir = temp();
         let (mut log, _) = open(&dir)?;
@@ -462,6 +666,7 @@ mod tests {
                 &format!("op{i}"),
                 &json!(i),
                 &["admitted", "dispatching", "done"],
+                &[],
             )?;
         }
         let lines = read(&dir.join(FILE))?.0.len();

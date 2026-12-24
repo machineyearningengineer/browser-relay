@@ -223,17 +223,33 @@ const WAIT_MS: u64 = 5_000;
 const PAGE_WAIT_MS: u64 = 2_500;
 /// Why `read` and `page` have no answer yet.
 pub const LATER: &str = "latch has not answered yet";
-const SILENT: &str = "latch did not answer in time";
+pub const SAID_NO: &str = "a person said no";
+pub const UNANSWERED: &str = "nobody answered in time";
+pub const SILENT: &str = "latch did not answer in time";
 
 pub const PERSON: &str = "a person must do this step. Hand off, saying what is needed";
 const NOT_ALLOWED: &str = "this browser's policy does not allow it";
 const PAGE_ASKED: &str =
     "a person has been asked whether it may. Wait, then repeat the step that led here";
 const PAGE_PERSON: &str = "only a person may do that. Hand off, saying what is needed";
-const ENDED: &str = "the agent's grant or lease ended";
+pub const ENDED: &str = "the agent's grant or lease ended";
 pub const ASKED: &str =
     "a person has been asked whether you may read this site. Wait, then try again";
 const UNKNOWN: &str = "the browser host could not decide whether to allow it";
+
+/// The contract's reason for a refusal said as `why`, for its receipt.
+pub fn reason(why: Option<&str>) -> &'static str {
+    match why {
+        Some(ENDED) => "revoked",
+        Some(SAID_NO) => "approval_denied",
+        Some(UNANSWERED) => "approval_expired",
+        Some(SILENT) => "provider_unreachable",
+        Some(NOT_ALLOWED | PERSON | UNKNOWN) => "denied",
+        // The page or the control was not as described, or the driver found
+        // it could not act.
+        _ => "revalidation_failed",
+    }
+}
 
 pub struct Judge {
     source: Source,
