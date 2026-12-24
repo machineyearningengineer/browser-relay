@@ -111,6 +111,10 @@ if (engine === 'shell' || engine === 'full') {
 }
 
 const { events } = browser
+// Relay is closing the browser. Its tabs go one by one, so losing them is no
+// failure: the driver must outlive the browser, which holds the profile until
+// it exits (#76). Nor can the core answer any more, so every ask is a no.
+let closed = false
 const pages = new Map<string, string>()
 // A tab the agent asked to close: its destruction is expected, not a page change.
 let closing: string | undefined
@@ -305,11 +309,14 @@ events.on('Target.targetCreated', ({ targetInfo: t }) => {
 events.on('Target.targetDestroyed', ({ targetId }) => {
   requests.closed(targetId)
   foreign.delete(targetId)
-  if (!pages.delete(targetId) || !page) return
+  if (!pages.delete(targetId) || !page || closed) return
   if (targetId === closing) closing = undefined
   else if (targetId === page.targetId) {
     if (pages.size) void fallback(new Set())
-    else void browser.close().finally(() => process.exit())
+    else {
+      closed = true
+      void browser.close().finally(() => process.exit())
+    }
   } else emit({ changed: true })
 })
 // Missing, under a directory that really is inside the uploads root: wait.
@@ -327,6 +334,7 @@ function syncing(file: string) {
 }
 // The active tab closed: attach to the newest remaining tab, trying each once.
 async function fallback(tried: Set<string>) {
+  if (closed) return
   const next = [...pages.keys()].findLast((k) => !tried.has(k))
   if (!next) {
     process.stderr.write('No remaining tab could be attached\n')
@@ -902,8 +910,6 @@ let operation: string | undefined
 let committed = false
 // The tab an agent's action works in.
 let using: Send | undefined
-// Set when stdin closes: no answer can come, so every ask is a no.
-let closed = false
 type Answer = { ok?: boolean; wait?: true; again?: true; why?: string | null }
 const answers = new Map<string, (answer: Answer) => void>()
 // While the policy is enforced, the core judges each action from what is said
@@ -2376,6 +2382,7 @@ input.on('line', (line) => {
 // unrun; exit instead, as the old loop did, so the core sees the driver die.
 function fail(error: unknown) {
   console.error('Driver failed:', error instanceof Error ? error.name : 'error')
+  if (closed) return
   process.exit(1)
 }
 // Page text in an action's answer needs what a read of the page needs.

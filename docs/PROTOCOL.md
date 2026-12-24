@@ -136,6 +136,9 @@ which session and which connections named none: at connect, then hourly while
 connected, at most once an hour per agent and session. It keeps the newest 256
 agents, 64 sessions each and 64 nameless sessions; when it drops a recent one
 it marks the record incomplete. It is a label, never authority.
+`browser-relay grants --forget-unnamed SESSION` removes one session's nameless
+entry and nothing else. It refuses until three hours after the last sighting,
+since a client that stays connected is written again within that time.
 
 `browser-relay grants`, and `status` on the browser host (on stderr, not for
 a duplex session's agent host), list what enforcing grants would cut off: each
