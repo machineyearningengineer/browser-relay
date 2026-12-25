@@ -1,5 +1,5 @@
 // The real core with a provider on the other end of a Unix socket, as latch
-// will be: sessions set to latch take leases and revokes from it alone, and
+// is: sessions set to latch take leases and revokes from it alone, and
 // a session without that setting is as it was. The browser driver is a
 // stand-in, so nothing here opens a browser.
 import assert from 'node:assert/strict'
@@ -14,6 +14,7 @@ import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { WebSocket } from 'ws'
 import type { Envelope } from '../seam/v1/ts/types.js'
+import { LatchProvider } from './latch.ts'
 import { ReferenceProvider } from './reference.ts'
 import { b64, envelope, newKeys, seam, unb64, type Keys } from './wire.ts'
 import { emptyWorld } from './world.ts'
@@ -305,6 +306,28 @@ test('latch decides what an agent does, and nothing is done without it', { timeo
   const log = readFileSync(join(dir, 'operations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   assert.equal(log.filter((l) => l.state === 'dispatching').length, 2)
   assert.deepEqual([log.at(-1).state, log.at(-1).receipt.reason], ['refused', 'provider_unreachable'])
+})
+
+// latch signs no lease for this test to hold, so it covers the connection
+// alone, on latch's own timers.
+const noLatch = !process.env.LATCH_PROVIDER && 'needs LATCH_PROVIDER, a build of latch'
+test('a session set to latch keeps a connection to latch itself', { timeout: 60_000, skip: noLatch }, async (t) => {
+  const a = account(t)
+  const latch = new LatchProvider()
+  t.after(() => latch.stop())
+  // Its key is known once it runs, and the host's once the session is set.
+  const key = await latch.launch()
+  const path = join(a.home, 'provider.sock')
+  const { host_key } = a.latch('work', { op: 'on', key: b64(key), socket: path })
+  assert.equal(await latch.trust(emptyWorld(), unb64(host_key)), undefined)
+  const { dir } = (await a.start('work'))!
+  assert.match((await status(dir)).blocked, /latch, which cannot be reached now/)
+  for (let i = 0; i < 2; i++) {
+    await latch.listen(path)
+    await until('admitted', async () => !(await status(dir)).blocked)
+    await latch.hangup()
+    await until('blocked', async () => (await status(dir)).blocked)
+  }
 })
 
 test('without that setting nothing changes, and a damaged one never means that', { timeout: 60_000 }, async (t) => {
