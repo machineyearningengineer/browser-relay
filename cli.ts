@@ -18,9 +18,10 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
 import { agentName, client, mcp, run } from './client.js'
-import { viewer } from './view.js'
+import { phoneViewer, viewer } from './view.js'
 import { serve, executable } from './relay.js'
 import {
+  VIEWER_DOWN,
   checkName,
   checkNewSession,
   leaseSocket,
@@ -29,6 +30,7 @@ import {
   routeNotices,
   runningRoutes,
   validAgent,
+  viewerDown,
 } from './layout.js'
 import { PASSWORD_KEY, admit, doctor, down, localHost, passwordKey, up } from './up.js'
 import {
@@ -1007,15 +1009,9 @@ async function main() {
     try {
       view = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
     } catch {}
-    if (view?.origin) {
-      const ui = await viewer(join(dir, 'viewer.sock'), undefined, {
-        origin: view.origin,
-        port: view.port,
-        devices: dir,
-      })
-      clean.push(ui.close)
-      console.error('Phone viewer at ' + view.origin)
-    }
+    // Left behind if the last service was killed.
+    rmSync(join(dir, VIEWER_DOWN), { force: true })
+    if (view?.origin) clean.push(await phoneViewer(dir, view))
     console.error('Browser ready for session ' + v.session)
   } else if (cmd === 'terminal') {
     const { terminal } = await import('./terminal.js')
@@ -1051,6 +1047,8 @@ async function main() {
       console.error(
         status.policy_damaged ? `This session: ${DAMAGED}` : enforcing(),
       )
+    const why = !network && !v.ssh && !duplex && viewerDown(dir)
+    if (why) console.error('Phone viewer is not listening: ' + why)
     // On the browser host, what needs a person's attention about grants. A
     // duplex session's socket leads to a browser on another host.
     if (!network && !v.ssh && !duplex)

@@ -122,6 +122,10 @@ test('up installs and starts the unit once, then leaves a running service alone'
     assert.ok(!calls.includes('systemctl --user daemon-reload'))
     assert.ok(!calls.some((c) => c.includes('restart')))
     assert.ok(lines.includes('Service browser-relay-default.service unchanged, running'))
+    active = false
+    up(host, 'work')
+    const started = lines.indexOf('Started browser-relay-work.service')
+    assert.equal(lines[started + 1], 'Check that the browser answers with: browser-relay status --session work')
   } finally {
     cleanup()
   }
@@ -875,6 +879,23 @@ test('doctor fails when Serve no longer publishes the route up recorded', () => 
       c.text.startsWith('Phone viewer'),
     )
     assert.equal(gone?.level, 'fail')
+  } finally {
+    cleanup()
+  }
+})
+
+test('doctor fails when a running service could not start its phone viewer', () => {
+  const { host, cleanup } = tailscaleHost({})
+  try {
+    up(host, 'default')
+    writeFileSync(join(host.home, '.browser-relay', 'default', 'viewer.down'), 'port 41000 is in use')
+    const said = (live: string[]) =>
+      doctor(host, new Set(live)).filter((c) => /phone viewer/i.test(c.text))
+    assert.deepEqual(said(['default']), [
+      { level: 'fail', text: 'Session default: phone viewer is not listening: port 41000 is in use' },
+    ])
+    // Left behind by a service that is no longer running, it says nothing.
+    assert.deepEqual(said([]).map((c) => c.level), ['ok'])
   } finally {
     cleanup()
   }

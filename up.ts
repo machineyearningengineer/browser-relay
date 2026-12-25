@@ -29,6 +29,7 @@ import {
   inspect,
   passwordManagers,
   validName,
+  viewerDown,
 } from './layout.js'
 import { proxies } from './proxy.js'
 import { backends } from './backends/host.js'
@@ -439,6 +440,10 @@ export function up(host: Host, session: string) {
     unpublish(host, session)
     throw e
   }
+  host.log(
+    'Check that the browser answers with: browser-relay status' +
+      (session === 'default' ? '' : ' --session ' + session),
+  )
   if (viewer.changed && viewer.running)
     host.log(
       'The phone viewer starts after browser-relay down, then up (closes open tabs)',
@@ -991,6 +996,9 @@ export function doctor(host: Host, live: Set<string>) {
       add('fail', `${dir} is readable by others. Run: chmod 700 ${dir}`)
     for (const problem of inspect(dir))
       add('fail', `Session ${name}: ${problem}`)
+    const why = live.has(name) && viewerDown(dir)
+    if (why)
+      add('fail', `Session ${name}: phone viewer is not listening: ${why}`)
     if (Buffer.byteLength(join(dir, 'approval.sock')) >= 103)
       add(
         'fail',
@@ -1069,7 +1077,7 @@ export function doctor(host: Host, live: Set<string>) {
       'fail',
       `Phone viewer: Tailscale Serve no longer publishes ${kept.origin} for this session. Run: browser-relay up`,
     )
-  else
+  else if (!live.has('default') || !viewerDown(join(base, 'default')))
     add(
       kept.origin || net.dns ? 'ok' : 'warn',
       kept.origin

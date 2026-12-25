@@ -6,7 +6,8 @@ import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { WebSocket, WebSocketServer } from 'ws'
-import { viewer } from './view.js'
+import { phoneViewer, viewer } from './view.js'
+import { viewerDown } from './layout.js'
 import { CLI_INVITE, deviceStore } from './devices.js'
 
 test(
@@ -177,3 +178,59 @@ test(
     assert.equal(localSeen.find((m) => m.removed === dId)!.latch, true)
   },
 )
+
+test('the service waits for its phone viewer port, says so, and gives up when stopped', { timeout: 20000 }, async (t) => {
+  const dir = mkdtempSync('/tmp/br-view-')
+  const taken = createServer().listen(0, '127.0.0.1')
+  await once(taken, 'listening')
+  const { port } = taken.address() as import('node:net').AddressInfo
+  const origin = 'https://viewer.invalid'
+  const answers = () =>
+    fetch(`http://127.0.0.1:${port}/`).then((r) => r.ok, () => false)
+  t.after(() => {
+    taken.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const first = await phoneViewer(dir, { origin, port }, 20)
+  const second = await phoneViewer(dir, { origin, port }, 20)
+  assert.match(viewerDown(dir)!, new RegExp(`port ${port} is in use`))
+  second()
+  assert.equal(viewerDown(dir), undefined)
+  await new Promise((r) => taken.close(r))
+  while (!(await answers())) await new Promise((r) => setTimeout(r, 20))
+  assert.equal(viewerDown(dir), undefined)
+  first()
+  // Neither the stopped one nor the closed one listens afterwards.
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(await answers(), false)
+  // Settings that can never work still stop the service.
+  await assert.rejects(phoneViewer(dir, { origin: 'http://viewer.invalid', port }), /exact HTTPS origin/)
+  assert.equal(viewerDown(dir), undefined)
+})
+
+test('the service goes on when it cannot record that its phone viewer is down', { timeout: 20000 }, async (t) => {
+  const taken = createServer().listen(0, '127.0.0.1')
+  await once(taken, 'listening')
+  t.after(() => taken.close())
+  const { port } = taken.address() as import('node:net').AddressInfo
+  // A directory that is not there: nothing can be written in it.
+  const stop = await phoneViewer('/tmp/br-view-missing', { origin: 'https://viewer.invalid', port }, 20)
+  stop()
+})
+
+test('a viewer that cannot finish starting frees its port', { timeout: 20000 }, async (t) => {
+  const dir = mkdtempSync('/tmp/br-view-')
+  const free = createServer().listen(0, '127.0.0.1')
+  await once(free, 'listening')
+  const { port } = free.address() as import('node:net').AddressInfo
+  await new Promise((r) => free.close(r))
+  const old = process.env.TMPDIR
+  t.after(() => {
+    if (old === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = old
+    rmSync(dir, { recursive: true, force: true })
+  })
+  process.env.TMPDIR = join(dir, 'missing')
+  await assert.rejects(phoneViewer(dir, { origin: 'https://viewer.invalid', port }), /ENOENT/)
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`))
+})
