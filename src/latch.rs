@@ -26,8 +26,8 @@ use latch_seam::{
         verify_provider_welcome,
     },
     types::{
-        Capability, ChannelBinding, Envelope, ErrorTag, Heartbeat, PayloadType, Revoke,
-        RevokeTarget,
+        Approval, Capability, ChannelBinding, Decision, Envelope, ErrorTag, Heartbeat, PayloadType,
+        Revoke, RevokeTarget,
     },
     validate::Target,
 };
@@ -58,7 +58,6 @@ const SILENCE_MS: u64 = 15_000;
 const HANDSHAKE_MS: u64 = 10_000;
 
 pub const DAMAGED: &str = "this browser takes its decisions from latch, and that setting cannot be read, so nothing is allowed. Ask the person at the browser host to run browser-relay latch on again";
-pub const UNDECIDED: &str = "this browser's action policy is on and latch decides here, which this version of Browser Relay cannot ask yet, so nothing is allowed";
 pub const CHANGED: &str = "who decides for this browser changed after it started, so nothing is allowed. Ask the person at the browser host to restart the session";
 const AWAY: &str = "this browser takes its decisions from latch, which cannot be reached now, so nothing is allowed. Ask the person at the browser host to check that latch is running";
 
@@ -94,7 +93,7 @@ fn offered() -> Vec<Capability> {
         .collect()
 }
 
-fn failure(tag: ErrorTag) -> V {
+pub fn failure(tag: ErrorTag) -> V {
     let mut frame = json!({"type": "error", "tag": tag});
     if tag == ErrorTag::MeaningVersionMismatch {
         frame["supported"] = json!([GENERATION]);
@@ -103,18 +102,34 @@ fn failure(tag: ErrorTag) -> V {
 }
 
 /// What the actor does with a frame it passed in.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Out {
     pub send: Vec<V>,
     /// End the channel. `connect` opens another.
     pub close: bool,
     /// Entries of the revocation log were applied: end what they cover.
     pub revoked: bool,
+    /// Something for whoever asked latch to decide.
+    pub said: Option<Said>,
+}
+/// Signed by latch, but not checked against what was asked.
+#[derive(Debug)]
+pub enum Said {
+    Decision(Box<Decision>),
+    /// It refused to decide the operation with this ID.
+    Failed(String),
+    Approval(Box<Approval>),
 }
 impl Out {
     fn send(frame: V) -> Self {
         Self {
             send: vec![frame],
+            ..Self::default()
+        }
+    }
+    fn said(said: Option<Said>) -> Self {
+        Self {
+            said,
             ..Self::default()
         }
     }
@@ -218,6 +233,11 @@ impl Latch {
         })))
     }
 
+    #[cfg(test)]
+    pub fn host(&self) -> VerifyingKey {
+        self.host.verifying_key()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         // Nothing panics while it holds the lock.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -301,7 +321,7 @@ impl Latch {
                 // latch's own error needs no answer.
                 send: tag.map(failure).into_iter().collect(),
                 close: true,
-                revoked: false,
+                ..Out::default()
             }
         })
     }
@@ -437,19 +457,29 @@ impl Latch {
                 Ok(Out {
                     revoked,
                     send: sync(s).into_iter().collect(),
-                    close: false,
+                    ..Out::default()
                 })
             }
             // latch refused something this host sent. It stays open.
             "error" => {
                 eprintln!("Browser Relay: latch refused a message: {}", m["tag"]);
-                Ok(Out::default())
+                let failed = m["operation_id"].as_str();
+                Ok(Out::said(failed.map(|id| Said::Failed(id.into()))))
+            }
+            "decision" => {
+                let kind = PayloadType::Decision;
+                let d = self.signed(&m["decision"], kind, Target::Decision)?;
+                Ok(Out::said(Some(Said::Decision(Box::new(d)))))
+            }
+            // Approvals go to every session of this host (SEAM C1), so one
+            // for another session's operation is no error.
+            "approval" => {
+                let kind = PayloadType::Approval;
+                let a = self.signed(&m["approval"], kind, Target::Approval)?;
+                Ok(Out::said(Some(Said::Approval(Box::new(a)))))
             }
             // Needs a capability this host did not offer.
             "member" | "dispatch_ack" => Err(ErrorTag::MeaningNoCommonCapability),
-            // Approvals go to every session of this host (SEAM C1), so one
-            // for another session's operation is no error.
-            "approval" => Ok(Out::default()),
             // Nothing was asked that these could answer.
             _ => Err(ErrorTag::MeaningUnknownOperation),
         }
@@ -812,7 +842,7 @@ mod tests {
         let [Sent::Send(_, beat)] = &beats[..] else {
             panic!("{beats:?}")
         };
-        assert_eq!(b.tell(beat), Out::default());
+        assert!(b.tell(beat).send.is_empty());
         let again = b.latch.line(beat.to_string().as_bytes(), NOW, 9_000);
         assert_eq!(again.send[0]["tag"], "meaning.stale_sequence");
         assert!(!again.close, "a refused message leaves the channel open");

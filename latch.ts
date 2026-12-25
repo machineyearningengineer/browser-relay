@@ -87,7 +87,7 @@ export async function setLatch(
   }
   say(
     to
-      ? `In ${name}, latch will issue and revoke agents' leases, and grants made on this host will not count. Whenever latch cannot be reached, agents are allowed nothing. The action policy is still switched here, with browser-relay policy; this version of Browser Relay cannot ask latch for decisions yet, so while the policy is on, agents are allowed nothing.`
+      ? `In ${name}, latch will issue and revoke agents' leases, and grants made on this host will not count. Whenever latch cannot be reached, agents are allowed nothing. Its rules decide what agents may do, and it asks you there, only while the session's action policy is on. Switch that with browser-relay policy.`
       : `In ${name}, grants made on this host will count again, and latch's leases and revokes will not.`,
   )
   const answer = await question(

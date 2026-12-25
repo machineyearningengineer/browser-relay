@@ -54,6 +54,8 @@ export interface Asks {
   site: string
   // Allowing it also covers later ones of its class there, for this agent.
   stands: boolean
+  // latch asks the person. It cannot be answered here.
+  latch?: boolean
 }
 export interface Result extends Status {
   tabs?: Tab[]
