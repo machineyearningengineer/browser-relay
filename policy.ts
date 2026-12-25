@@ -68,14 +68,7 @@ export async function setPolicy(
     throw Error(
       'Only a person can switch the action policy. Run this in a terminal on the browser host',
     )
-  if (existsSync(join(dir, 'duplex')))
-    throw Error(
-      `The browser of ${name} is on another host. Switch its policy there`,
-    )
-  if (level === 'strict')
-    throw Error(
-      'strict cannot be switched on yet. It allows agents only on sites a person granted, and there is no way to grant one, so they could hardly open a page. Use policy on without --strict',
-    )
+  elsewhere(dir, name)
   if (!existsSync(dir)) throw Error(`No session ${name} on this host`)
   const before = await status()
   if (level && before?.cannot_enforce)
@@ -87,9 +80,11 @@ export async function setPolicy(
   if (level && before && !before.policy)
     throw Error(`${name} runs an older Browser Relay. Restart it first`)
   say(
-    level
-      ? `In ${name}, agents will need your yes in the viewer to open or type on a new site, or to submit a form there. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same.`
-      : `In ${name}, the policy will only count what agents do and stop none of it. Grants and the password rules still hold.`,
+    level === 'strict'
+      ? `In ${name}, agents will open, read and type only on the sites you allowed them (browser-relay policy allow). Anywhere else, and to submit any form, they will need your yes each time. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same, so a page that uses other sites asks about those too.`
+      : level
+        ? `In ${name}, agents will need your yes in the viewer to open or type on a new site, or to submit a form there. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same.`
+        : `In ${name}, the policy will only count what agents do and stop none of it. Grants and the password rules still hold.`,
   )
   if (level) say(SOCKETS)
   const answer = await ask(
@@ -116,6 +111,62 @@ export async function setPolicy(
     level
       ? `On (${level})${after ? '' : ', from when the session starts'}. Switch it off with: browser-relay policy off --session ${name}`
       : 'Off.',
+  )
+  return true
+}
+
+function elsewhere(dir: string, name: string) {
+  if (existsSync(join(dir, 'duplex')))
+    throw Error(
+      `The browser of ${name} is on another host. Switch its policy there`,
+    )
+}
+
+/** The part of the grant store that keeps the sites a person allowed. */
+export type Sites = {
+  allowSite: (agent: string, session: string, site: string) => boolean
+  disallowSite: (agent: string, session: string, site: string) => boolean
+}
+
+/**
+ * Lets an agent open, read and type on a site without asking, or takes that
+ * back. A person's to do, as the switch is, and it counts at once.
+ */
+export async function setSite(
+  dir: string,
+  name: string,
+  { agent, address, allow }: { agent: string; address: string; allow: boolean },
+  { ask, say }: Pick<Person, 'ask' | 'say'>,
+  store: Sites,
+) {
+  if (!ask)
+    throw Error(
+      'Only a person can allow a site or take it back. Run this in a terminal on the browser host',
+    )
+  elsewhere(dir, name)
+  const url = URL.parse(address)
+  if (!url || !/^https?:$/.test(url.protocol))
+    throw Error('Name a site by its address, such as https://shop.example')
+  const site = url.origin
+  if (!allow) {
+    say(
+      store.disallowSite(agent, name, site)
+        ? `${agent} is no longer allowed on ${site} in ${name}. What you approved there one at a time still stands.`
+        : `${agent} was not allowed on ${site} in ${name}.`,
+    )
+    return true
+  }
+  say(
+    `In ${name}, ${agent} will open, read and type on all of ${site} without asking you, until its grant ends. That counts only while the action policy is on.`,
+  )
+  if (!/^y(es)?$/i.test((await ask(`Allow it? [y/N] `)).trim())) {
+    say('Nothing changed.')
+    return false
+  }
+  say(
+    store.allowSite(agent, name, site)
+      ? `Allowed. Take it back with: browser-relay policy disallow ${site} --agent ${agent} --session ${name}`
+      : 'It was allowed already.',
   )
   return true
 }
@@ -155,7 +206,10 @@ const some = (n: number, one: string, many = one + 's') =>
   `${n} ${n === 1 ? one : many}`
 
 /** The report on every session in `base`, as lines to print. */
-export function policyReport(base: string): string[] {
+export function policyReport(
+  base: string,
+  sites: (session: string) => { agent: string; site: string }[] = () => [],
+): string[] {
   const names = existsSync(base)
     ? readdirSync(base, { withFileTypes: true })
         .filter((d) => d.isDirectory())
@@ -176,6 +230,23 @@ export function policyReport(base: string): string[] {
     "Page requests go by who drove last. Once an agent's lease or grant ends they would be refused. cannot_tell: no record says who drove last, so they may be an agent's from before.",
     'Not counted: any after a person drove or before anyone has, which would be let through, and requests from other tabs, from workers, or from a new tab or frame before Relay is on it.',
   ]
+  for (const name of names) {
+    if (!existsSync(join(base, name, 'sites.json'))) continue
+    let known: { agent: string; site: string }[]
+    try {
+      known = sites(name)
+    } catch {
+      out.push(
+        `Session ${name}: ${join(base, name, 'sites.json')} cannot be read, so while the policy is on agents are allowed nothing there. Move it away and allow the sites again.`,
+      )
+      continue
+    }
+    const allowed = Map.groupBy(known, (s) => s.agent)
+    for (const [agent, on] of [...allowed].sort())
+      out.push(
+        `In ${name}, you allowed ${agent} on: ${on.map((s) => s.site).join(', ')}.`,
+      )
+  }
   const off = statSync(join(base, PAGE_REQUESTS_OFF), {
     throwIfNoEntry: false,
   })
