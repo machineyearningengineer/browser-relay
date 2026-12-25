@@ -2,13 +2,14 @@ import { createServer } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
 import { latchDecides } from './latch.js'
 import { deviceStore, VIEWER_INVITE } from './devices.js'
+import { bridge } from './bridge.js'
 
 export async function viewer(
   path: string,
@@ -75,7 +76,9 @@ export async function viewer(
     )
   }
   function channel(req: import('node:http').IncomingMessage) {
-    if (req.url !== '/') return
+    if (req.url === '/') return served(req)
+  }
+  function served(req: import('node:http').IncomingMessage) {
     if (req.headers.host === host) return 'http://' + host
     if (origin && req.headers.host === new URL(origin).host) return origin
   }
@@ -109,7 +112,10 @@ export async function viewer(
       .end(html)
   })
   const wss = new WebSocketServer({ noServer: true, maxPayload: 65536 })
+  // Only where this serves the browser's own host: `path` can lead elsewhere.
+  const extensions = deviceDir ? bridge(dirname(path)) : undefined
   server.on('upgrade', (req, stream, head) => {
+    if (extensions?.take(req, stream, head, !!served(req))) return
     const address = channel(req)
     if (!address || req.headers.origin !== address || wss.clients.size >= 16)
       return stream.destroy()
@@ -227,7 +233,8 @@ export async function viewer(
     { mode: 0o600 },
   )
   function close() {
-    for (const ws of wss.clients) ws.terminate()
+    for (const ws of [...wss.clients, ...(extensions?.clients ?? [])])
+      ws.terminate()
     onIdle = undefined
     clearTimeout(idle)
     server.close()

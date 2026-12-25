@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   # The shared acceptance suite (suite/README.md) against every provider this
-  # repository has. Lane D2 adds latch.
+  # repository has. The latch job runs it against latch.
   suite:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -35,6 +35,50 @@ jobs:
       - run: cargo build --locked
       - name: Relay takes its leases and revokes from the reference provider
         run: node --test --test-reporter=spec suite/client.test.ts
+
+  # The same suite against latch, built from the commit seam.lock pins, and
+  # Relay's own core connecting to it.
+  latch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the pinned commit
+        id: lock
+        # seam.yml checks the whole file; this needs one line of it.
+        run: |
+          commit=$(awk '$1 == "commit" { print $2 }' seam.lock)
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "seam.lock: bad commit" >&2; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: machineyearningengineer/latch
+          ref: ${{ steps.lock.outputs.commit }}
+          path: latch
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the pin to be on latch main
+        # As in seam.yml: GitHub also serves a fork's commits by their SHA.
+        working-directory: latch
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: cargo build --locked
+      - name: Build latch's provider
+        working-directory: latch
+        run: cargo build --locked -p latch-cli --example provider
+      - name: Shared suite against latch, with exactly the skips listed
+        run: node suite/latch.check.ts
+        env:
+          LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
+      - name: Relay's core keeps a connection to latch
+        run: node --test --test-reporter=spec suite/client.test.ts
+        env:
+          LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
 
   # Build the package a release would ship, plus the contract's fixtures as
   # separate test data.

@@ -7,6 +7,9 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use tokio::sync::mpsc::Receiver;
 
+/// Login sync's model, against src/logins.rs.
+mod p5;
+
 const SPEC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/spec/p4/p4.qnt");
 const OPS: [&str; 6] = [
     "inspect",

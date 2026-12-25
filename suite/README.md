@@ -18,6 +18,9 @@ with the vendored validators in `../seam`.
 | `builtin.ts` | Relay's built-in provider (`src/provider.rs`), run in the test-only process `examples/provider.rs` |
 | `client.test.ts` | Relay's own core taking its leases and revokes from the reference provider over a Unix socket, with a stand-in for the browser driver |
 | `builtin.test.ts` | The suite against the built-in provider, which has no `seam.money` |
+| `latch.ts` | latch, run in its own test-only process (`crates/latch/examples/provider.rs` there) |
+| `latch.test.ts` | The suite against latch |
+| `latch.check.ts` | Runs `latch.test.ts` and fails unless latch skips exactly the cases in `latch.skips.json`, for the reasons there |
 
 Run it with Node 24, which runs the TypeScript directly:
 
@@ -25,12 +28,13 @@ Run it with Node 24, which runs the TypeScript directly:
 node --test suite/reference.test.ts
 cargo build --example provider && node --test suite/builtin.test.ts
 cargo build && node --test suite/client.test.ts
+# In a latch checkout: cargo build -p latch-cli --example provider
+LATCH_PROVIDER=<latch>/target/debug/examples/provider node suite/latch.check.ts
 npx tsc -p suite/tsconfig.json
 ```
 
 **Adding a provider.** Implement `ProviderUnderTest` and call
-`sharedSuite(() => new YourProvider())` from a `*.test.ts` here. Lane D2
-adds latch, run from the pinned commit.
+`sharedSuite(() => new YourProvider())` from a `*.test.ts` here.
 `start(world, hostKey)` maps `World` onto the provider's own records and
 pins the host key, as pairing would. `World` names each lease's agent,
 parent lease or grant and paired device (by key ID), so revoke scenarios can
@@ -40,6 +44,14 @@ its Identities. If the provider's records cannot hold a world, `start` returns
 why and the case is skipped with that reason. Cases that need a capability the provider does not offer are
 skipped: spend scenarios need `seam.money`, and each matrix case names what
 it needs in `requires` (adapter evidence travels only under `seam.money`).
+
+**latch.** CI builds it from the commit `seam.lock` pins and runs the suite on
+every PR. With `LATCH_PROVIDER` set, `client.test.ts` also connects Relay's
+core to it. Every night `.github/workflows/compat.yml` runs both against latch
+`main` and its last release, and latch runs its `main` against Relay's `main`
+and last release. There latch may cover more than `latch.skips.json` says, never
+less. A release from before the suite reached latch has nothing to run. A failed
+night opens an issue for lane S; a run started by hand does not.
 
 **C3 defaults.** Where the C3 table is silent, the matrix uses the stricter
 reading Owen decided on 2026-12-22, recorded in latch `docs/SEAM.md` C3.

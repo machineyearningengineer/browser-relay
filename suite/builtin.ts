@@ -9,12 +9,12 @@ import type { RevokeTarget } from '../seam/v1/ts/types.js'
 import { b64, unb64 } from './wire.ts'
 import type { ProviderUnderTest, World } from './world.ts'
 
-const BINARY = fileURLToPath(new URL('../target/debug/examples/provider', import.meta.url))
-
 export class BuiltinProvider implements ProviderUnderTest {
-  readonly name = 'built-in'
+  readonly name: string = 'built-in'
   // Spend caps exist only with latch (SEAM C3), so it offers no seam.money.
   readonly capabilities = ['seam.core', 'seam.provider']
+  protected readonly binary: string = fileURLToPath(new URL('../target/debug/examples/provider', import.meta.url))
+  protected readonly build: string = 'cargo build --example provider'
   private publicKey: Buffer = Buffer.alloc(0)
   private process?: ChildProcessWithoutNullStreams
   private streams = new Map<number, Duplex>()
@@ -27,7 +27,13 @@ export class BuiltinProvider implements ProviderUnderTest {
   }
 
   async start(world: World, hostKey: Buffer) {
-    const child = spawn(BINARY, { stdio: ['pipe', 'pipe', 'pipe'] })
+    await this.launch()
+    return this.trust(world, hostKey)
+  }
+
+  /** Runs the process, and returns the key it made. */
+  async launch() {
+    const child = spawn(this.binary, { stdio: ['pipe', 'pipe', 'pipe'] })
     this.process = child
     let stderr = ''
     child.stderr.on('data', (d) => (stderr += d))
@@ -40,8 +46,8 @@ export class BuiltinProvider implements ProviderUnderTest {
         this.pending.clear()
         for (const s of this.streams.values()) s.destroy()
       }
-      child.on('error', (e) => fail(new Error(`${BINARY}: ${e.message}. Run cargo build --example provider`)))
-      child.on('close', (code) => fail(new Error(`the built-in provider exited (${code}): ${stderr}`)))
+      child.on('error', (e) => fail(new Error(`${this.binary}: ${e.message}. Run ${this.build}`)))
+      child.on('close', (code) => fail(new Error(`the ${this.name} provider exited (${code}): ${stderr}`)))
       createInterface({ input: child.stdout }).on('line', (line) => {
         const m = JSON.parse(line)
         if (m.key) resolve(unb64(m.key))
@@ -53,12 +59,15 @@ export class BuiltinProvider implements ProviderUnderTest {
         }
       })
     })
-    this.publicKey = await key
+    return (this.publicKey = await key)
+  }
+
+  trust(world: World, hostKey: Buffer) {
     return this.run({ type: 'start', world, host: b64(hostKey) })
   }
 
   /** Sends one command; resolves once every frame it caused was delivered. */
-  private run(command: Record<string, unknown>) {
+  protected run(command: Record<string, unknown>) {
     return new Promise<string | void>((resolve, reject) => {
       if (this.failed) return reject(this.failed)
       const n = ++this.count
@@ -93,9 +102,17 @@ export class BuiltinProvider implements ProviderUnderTest {
 
   async stop() {
     const child = this.process
-    if (!child || child.exitCode !== null) return
-    const exited = new Promise((resolve) => child.on('close', resolve))
+    // A process a signal ended has no exit code, and has closed already.
+    if (!child || child.exitCode !== null || child.signalCode !== null) return
+    const closed = new Promise((resolve) => child.on('close', resolve))
+    let stuck = false
+    const kill = setTimeout(() => {
+      stuck = true
+      child.kill('SIGKILL')
+    }, 10_000)
     child.stdin.end()
-    await exited
+    await closed
+    clearTimeout(kill)
+    if (stuck) throw new Error(`the ${this.name} provider did not exit when its input closed`)
   }
 }
