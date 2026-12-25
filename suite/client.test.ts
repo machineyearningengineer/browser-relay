@@ -10,6 +10,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { WebSocket } from 'ws'
@@ -328,6 +329,61 @@ test('a session set to latch keeps a connection to latch itself', { timeout: 60_
     await latch.hangup()
     await until('blocked', async () => (await status(dir)).blocked)
   }
+})
+
+// The latch a person runs, in a home of its own: it issues the lease, decides,
+// and keeps the caller's tag and the receipt.
+const { LATCH_BIN } = process.env
+const noBinary = LATCH_BIN ? false : 'LATCH_BIN is not set'
+test('latch itself leases, decides and records whose call it was', { timeout: 60_000, skip: noBinary }, async (t) => {
+  const a = account(t)
+  const root = join(a.home, 'latch')
+  const env: NodeJS.ProcessEnv = { ...process.env, LATCH_HOME: root, LATCH_MASTER_KEY_FILE: join(a.home, 'key') }
+  delete env.LATCH_LEASE
+  delete env.ACP_SESSION_TAG
+  const latch = (...args: string[]) => {
+    const r = spawnSync(LATCH_BIN!, args, { env, encoding: 'utf8', timeout: 30_000 })
+    assert.equal(r.status, 0, `latch ${args.join(' ')}: ${r.stderr}`)
+    return r.stdout.trim()
+  }
+  a.stops.push(() => void latch('up', '--stop'))
+  latch('up')
+  const name = 'jobs-app-x'
+  const { host_key } = a.latch(name, { op: 'on', key: latch('browser', 'key'), socket: join(root, 'provider.sock') })
+  latch('browser', 'trust', host_key)
+  latch('browser', 'grant', 'claude-code', '--identity', 'jobs-*', '--direct')
+  writeFileSync(join(a.base, name, 'action-policy.json'), '{"enforced":true,"level":"default"}')
+  const { dir } = (await a.start(name))!
+  await until('admitted', async () => !(await status(dir)).blocked)
+
+  // Relay's own lease client, as built. A prefix covers only a name asked for.
+  const { leaseFromSocket } = await import(new URL('../dist/lease.js', import.meta.url).href)
+  const key = { publicKey: b64(session.public), privateKey: session.private }
+  const ask = (identities?: string[]) =>
+    leaseFromSocket(join(root, 'lease.sock'), key, { agent: 'claude-code', scopes: ['act', 'observe'], identities }, '0')
+  await assert.rejects(ask(), { reason: 'not_granted' })
+  await assert.rejects(ask(['work']), { reason: 'not_granted' })
+  const { lease: held } = await ask([name])
+  assert.deepEqual(JSON.parse(String(unb64(held.payload))).identities, [name])
+
+  const c = await agent(dir, held)
+  assert.equal(c.answer.type, 'welcome', JSON.stringify(c.answer))
+  const { epoch } = await status(dir)
+  for (const acpSession of ['acp:session-41', undefined]) {
+    const page = await c.call({ op: 'inspect', epoch, acpSession })
+    assert.equal(page.result?.page, 'tree', JSON.stringify(page))
+    const got = await c.call({ op: 'click', selector: 'read', epoch, ticket: page.result.last.next, acpSession })
+    assert.equal(got.result?.clicked, true, JSON.stringify(got))
+  }
+  const db = new DatabaseSync(join(root, 'state.db'), { readOnly: true })
+  a.stops.push(() => db.close())
+  const tags = (table: string) => db.prepare(`SELECT acp_session FROM ${table} ORDER BY rowid`).all().map((r) => r.acp_session)
+  await until('receipts', async () => tags('browser_receipts').length === 2)
+  assert.deepEqual(tags('browser_receipts'), ['acp:session-41', null])
+  // Each read and each click was decided, and reported as whose it was.
+  const decided = tags('browser_decisions')
+  assert.equal(decided.filter((tag) => tag === 'acp:session-41').length, 2, JSON.stringify(decided))
+  assert.equal(decided.filter((tag) => tag === null).length, 2, JSON.stringify(decided))
 })
 
 test('without that setting nothing changes, and a damaged one never means that', { timeout: 60_000 }, async (t) => {

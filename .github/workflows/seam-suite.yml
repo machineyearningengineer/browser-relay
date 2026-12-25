@@ -68,16 +68,19 @@ jobs:
           node-version: 24
       - run: npm ci
       - run: cargo build --locked
-      - name: Build latch's provider
+      - name: Build latch and its provider
         working-directory: latch
-        run: cargo build --locked -p latch-cli --example provider
+        run: cargo build --locked -p latch-cli --bin latch --example provider
       - name: Shared suite against latch, with exactly the skips listed
         run: node suite/latch.check.ts
         env:
           LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
-      - name: Relay's core keeps a connection to latch
-        run: node --test --test-reporter=spec suite/client.test.ts
+      - name: Relay's core works with latch
+        run: |
+          npm run build
+          node --test --test-reporter=spec suite/client.test.ts
         env:
+          LATCH_BIN: ${{ github.workspace }}/latch/target/debug/latch
           LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
 
   # Build the package a release would ship, plus the contract's fixtures as

@@ -47,7 +47,9 @@ it needs in `requires` (adapter evidence travels only under `seam.money`).
 
 **latch.** CI builds it from the commit `seam.lock` pins and runs the suite on
 every PR. With `LATCH_PROVIDER` set, `client.test.ts` also connects Relay's
-core to it. Every night `.github/workflows/compat.yml` runs both against latch
+core to it. With `LATCH_BIN` set to a build of latch, it also runs latch itself
+in a home of its own: a grant, a lease, decisions and receipts, end to end (this
+needs `npm run build`). Every night `.github/workflows/compat.yml` runs both against latch
 `main` and its last release, and latch runs its `main` against Relay's `main`
 and last release. There latch may cover more than `latch.skips.json` says, never
 less. A release from before the suite reached latch has nothing to run. A failed
