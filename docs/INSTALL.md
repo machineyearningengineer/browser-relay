@@ -152,6 +152,10 @@ Duplex prints MCP and Luau commands for the agent machine. Keep the tunnel runni
 
 A duplex session keeps its name on the agent host, so the name is the browser identity: `duplex --session mac-chrome --ssh user@host` appears there as `mac-chrome` in `browser-relay list` run as an agent granted on the browser host, and an agent pins it with `mcp --session mac-chrome`. The browser host answers only a named agent there, so without `BROWSER_RELAY_AGENT`, `list` and `doctor` name the session but do not check it. `get_status` reports it as `identity`. Cookies, passkeys and the profile stay in the browser's own storage on its host; only the agent socket, the lease endpoint for the named agents and the name cross. Duplex refuses a name the agent host already uses for its own browser, and reclaims the socket a dropped tunnel left behind. Run the browser (`serve`) and the tunnel (`duplex` without `--passkeys`) as two services so a dropped connection never closes the browser, and let the service manager restart the tunnel. Status carries a protocol number; the MCP adapter refuses a browser host on another protocol, so update both hosts together.
 
+### Use logins from your own Chrome
+
+See [Login sync](LOGIN-SYNC.md).
+
 ### A proxy for one identity
 
 Bring your own proxy; Relay sells and recommends none. In a terminal on the browser host:

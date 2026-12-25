@@ -54,6 +54,9 @@ export async function serve(
         .join(delimiter),
       BROWSER_RELAY_ENGINE: engine,
       BROWSER_RELAY_NATIVE: native ? '1' : '0',
+      // The sites whose logins may sync (src/sync.rs).
+      BROWSER_RELAY_RECIPES:
+        process.env.BROWSER_RELAY_RECIPES || local('../recipes'),
       // systemd or launchd starts it again, so it may stop for a newer install.
       ...((process.env.INVOCATION_ID || process.ppid === 1) && {
         BROWSER_RELAY_SWITCH: '1',

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width" />
+  <title>Browser Relay login sync</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --line: light-dark(#dcdde1, #35363b);
+      --quiet: light-dark(#5b5e66, #a2a5ad);
+    }
+    body {
+      margin: 0 auto;
+      padding: 48px 24px;
+      max-width: 560px;
+      font: 15px/1.5 system-ui, sans-serif;
+      background: light-dark(#fff, #0e0f11);
+      color: light-dark(#16171a, #ececee);
+    }
+    h1 {
+      margin: 0 0 4px;
+      font-size: 22px;
+    }
+    p {
+      margin: 0 0 16px;
+      color: var(--quiet);
+    }
+    form,
+    ul {
+      margin: 24px 0;
+      padding: 0;
+    }
+    label {
+      display: block;
+      margin-bottom: 12px;
+    }
+    input {
+      box-sizing: border-box;
+      display: block;
+      width: 100%;
+      margin-top: 4px;
+      padding: 8px 10px;
+      font: inherit;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: none;
+      color: inherit;
+    }
+    button {
+      padding: 6px 14px;
+      font: inherit;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: none;
+      color: inherit;
+      cursor: pointer;
+    }
+    button.main {
+      background: #0866d6;
+      border-color: #0866d6;
+      color: #fff;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    :focus-visible {
+      outline: 2px solid #4c9bff;
+      outline-offset: 2px;
+    }
+    li {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding: 14px 0;
+      border-top: 1px solid var(--line);
+      list-style: none;
+    }
+    li div {
+      flex: 1 1 220px;
+    }
+    li small {
+      display: block;
+      color: var(--quiet);
+    }
+    [role='alert'] {
+      color: light-dark(#b3261e, #ff8a80);
+    }
+    [hidden] {
+      display: none;
+    }
+  </style>
+  <h1>Login sync</h1>
+  <p id="state" role="status">…</p>
+  <p id="error" role="alert" hidden></p>
+  <form id="pair" hidden>
+    <p>
+      On the browser host, run <code>browser-relay sync pair</code>. Enter what it
+      shows.
+    </p>
+    <label>Address <input id="address" autocomplete="off" spellcheck="false" required /></label>
+    <label>
+      Code
+      <input id="code" autocomplete="off" inputmode="numeric" maxlength="7" required />
+    </label>
+    <button class="main">Pair</button>
+  </form>
+  <ul id="sites"></ul>
+  <div id="more" hidden>
+    <button id="sync">Check now</button>
+    <button id="unpair">Forget this host</button>
+  </div>
+  <script type="module" src="page.js"></script>
+</html>
