@@ -524,7 +524,12 @@ async function main() {
     }
     if (cmd === 'down') return down(host, v.session)
     if (cmd === 'up') {
-      const { origin, added } = up(host, v.session)
+      const { oldService } = await import('./devices.js')
+      const { origin, added } = up(
+        host,
+        v.session,
+        await oldService(join(homedir(), '.browser-relay', v.session)),
+      )
       const { grantStore } = await import('./grants.js')
       const base = join(homedir(), '.browser-relay')
       mkdirSync(base, { recursive: true, mode: 0o700 })

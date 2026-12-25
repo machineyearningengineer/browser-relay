@@ -232,6 +232,14 @@ export async function viewer(
   let answer: Server | undefined
   try {
     if (origin) {
+      // A pairing link is for the viewer it was made with.
+      try {
+        store?.dropInvites()
+      } catch (e) {
+        console.error(
+          'Could not drop unused pairing links: ' + (e as Error).message,
+        )
+      }
       // Left behind by a viewer that was killed: this one holds the port now.
       rmSync(viewerSocket(deviceDir!, port), { force: true })
       answer = createSocket((s) => s.on('error', () => {}).end(origin))
@@ -254,7 +262,6 @@ export async function viewer(
       ws.terminate()
     onIdle = undefined
     clearTimeout(idle)
-    // Before the port is anyone else's.
     answer?.close()
     server.close()
     if (dir) rmSync(dir, { recursive: true, force: true })

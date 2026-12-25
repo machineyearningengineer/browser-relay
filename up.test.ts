@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -24,6 +25,7 @@ import { WebSocketServer } from 'ws'
 import { deviceStore } from './devices.js'
 import type { Status } from './protocol.js'
 import { sync } from './sync.js'
+import { phoneViewer } from './view.js'
 import { admit, agents, checkUpLatch, doctor, down, localHost, service, up, upLatch, type Host } from './up.js'
 
 // Units run from enable to disable. Returns the status of a systemctl call.
@@ -1033,7 +1035,7 @@ test('up offers pairing only once the viewer listens', () => {
 })
 
 // A session whose service answers, and `pair` run on it.
-async function answering() {
+async function answering(also: Partial<Status> = {}) {
   const home = mkdtempSync('/tmp/br-pair-')
   const dir = join(home, '.browser-relay', 'default')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -1049,7 +1051,7 @@ async function answering() {
   const wss = new WebSocketServer({ server: http })
   wss.on('connection', (ws) =>
     ws.on('message', (raw) =>
-      ws.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { mode: 'idle', busy: false, engine: 'full' } })),
+      ws.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { mode: 'idle', busy: false, engine: 'full', ...also } })),
     ),
   )
   http.listen(join(dir, 'approval.sock'))
@@ -1128,7 +1130,7 @@ console.log('listening')`],
     child.kill('SIGKILL')
     await once(child, 'exit')
     rmSync(join(dir, 'devices.json'))
-    // Something else on its port is not the viewer.
+    // A viewer that has gone does not answer.
     other.listen(port, '127.0.0.1')
     await once(other, 'listening')
     const refused = await pair()
@@ -1144,6 +1146,174 @@ console.log('listening')`],
   } finally {
     child.kill('SIGKILL')
     other.close()
+    await cleanup()
+  }
+})
+
+// A loopback port nothing listens on.
+async function freePort() {
+  const probe = createServer().listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const { port } = probe.address() as import('node:net').AddressInfo
+  await new Promise((r) => probe.close(r))
+  return port
+}
+
+test('sync pair asks for a code only while the viewer listens', { timeout: 60000 }, async () => {
+  const home = mkdtempSync('/tmp/br-sync-')
+  const dir = join(home, '.browser-relay', 'default')
+  // A copy of the build whose core gives a code and notes that it was asked.
+  const asked = join(home, 'asked')
+  cpSync(fileURLToPath(new URL('.', import.meta.url)), join(home, 'dist'), { recursive: true })
+  cpSync(fileURLToPath(new URL('../package.json', import.meta.url)), join(home, 'package.json'))
+  for (const name of ['node_modules', 'seam'])
+    symlinkSync(fileURLToPath(new URL('../' + name, import.meta.url)), join(home, name))
+  mkdirSync(join(home, 'bin'))
+  writeFileSync(
+    join(home, 'bin', 'browser-relay-core'),
+    `#!/bin/sh\ntouch '${asked}'\necho '{"code":"some-code","until":0}'\necho '{"paired":"some-id","member":true}'\n`,
+    { mode: 0o755 },
+  )
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const view = { origin: 'https://viewer.invalid', port: await freePort() }
+  writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
+  let close: (() => void) | undefined
+  try {
+    const copy: { sync: typeof sync } = await import(new URL('file://' + join(home, 'dist', 'sync.js')).href)
+    const said: string[] = []
+    const pair = (origin?: string) =>
+      copy.sync(dir, 'default', 'pair', { origin }, { ask: async () => '', say: (line) => said.push(line) })
+    await assert.rejects(pair(), /Phone viewer is not listening yet\. /)
+    await assert.rejects(pair('viewer.invalid'), /exact HTTPS origin/)
+    assert.deepEqual(said, [])
+    assert.ok(!existsSync(asked))
+    close = await phoneViewer(dir, view)
+    await pair()
+    assert.ok(existsSync(asked))
+    assert.match(said[0], /Address: https:\/\/viewer\.invalid\n  Code:    some-code/)
+  } finally {
+    close?.()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an address of your own pairs again once up has run after its port changed', async () => {
+  const origin = 'https://relay.test'
+  const now = { policy: 'enforced', provider: 'latch' } as Status
+  for (const latch of [false, true]) {
+    const { host, lines, cleanup } = fake('linux')
+    host.env.BROWSER_RELAY_PAIR_ORIGIN = origin
+    const dir = join(host.home, '.browser-relay', 'default')
+    const view = () => JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+    const run = async () => {
+      lines.length = 0
+      if (!latch) return !!up(host, 'default').origin
+      const { pair, restart } = await upLatch(host, 'default', KEY, true, async () => now)
+      assert.equal(restart, false)
+      return !!pair
+    }
+    try {
+      // The first run changes settings, which wait for a restart anyway.
+      if (latch) await upLatch(host, 'default', KEY, true, async () => now)
+      assert.equal(await run(), true)
+      const { port } = view()
+      rmSync(join(dir, 'devices.json'), { force: true })
+      down(host, 'default')
+      host.free = (p) => p !== port
+      assert.equal(await run(), false)
+      assert.notEqual(view().port, port)
+      assert.ok(lines.some((l) => l.startsWith(`The phone viewer has a new port. Forward ${origin} to http://127.0.0.1:${view().port}, `)), lines.join('\n'))
+      assert.ok(!lines.some((l) => l.includes('Pair a device')))
+      assert.ok(!existsSync(join(dir, 'devices.json')))
+      // The person changed the proxy and runs it again. Nothing has to restart.
+      assert.equal(await run(), true)
+      assert.ok(!existsSync(join(dir, 'viewer.down')))
+      assert.equal(await run(), true)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+// The address given when the port changes, then the next one.
+for (const [what, second, third] of [
+  ['changes with its port', 'https://two.test', 'https://two.test'],
+  ['changes after its port', 'https://one.test', 'https://two.test'],
+])
+  test(`an address of your own that ${what} pairs once up has run again`, () => {
+    const { host, lines, cleanup } = fake('linux')
+    const run = (origin: string) => {
+      lines.length = 0
+      down(host, 'default')
+      return up({ ...host, env: { ...host.env, BROWSER_RELAY_PAIR_ORIGIN: origin } }, 'default').origin
+    }
+    const port = () =>
+      JSON.parse(readFileSync(join(host.home, '.browser-relay', 'default', 'view.json'), 'utf8')).port
+    const refused = (origin: string) => {
+      assert.equal(run(origin), undefined, origin)
+      assert.ok(lines.some((l) => l.startsWith(`The phone viewer has a new port. Forward ${origin} to http://127.0.0.1:${port()}, `)), lines.join('\n'))
+    }
+    try {
+      assert.ok(run('https://one.test'))
+      const first = port()
+      host.free = (p) => p !== first
+      refused(second)
+      assert.notEqual(port(), first)
+      if (third !== second) refused(third)
+      assert.equal(run(third), third)
+      // With the port the same, a new address needs no second run.
+      assert.equal(run('https://four.test'), 'https://four.test')
+    } finally {
+      cleanup()
+    }
+  })
+
+test('pair and sync pair wait for up to run again after the port changed', async () => {
+  const { dir, pair, cleanup } = await answering()
+  const view = { origin: 'https://viewer.invalid', port: await freePort() }
+  const close = await phoneViewer(dir, view)
+  try {
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ ...view, moved: true }))
+    const changed = /The phone viewer has a new port\. .* then run browser-relay up again/
+    const refused = await pair()
+    assert.equal(refused.stdout, '')
+    assert.match(refused.stderr, changed)
+    await assert.rejects(sync(dir, 'default', 'pair', {}, { ask: async () => '', say: () => {} }), changed)
+    assert.ok(!existsSync(join(dir, 'devices.json')))
+    writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
+    assert.match((await pair()).stdout, /https:\/\/viewer\.invalid\/#/)
+  } finally {
+    close()
+    await cleanup()
+  }
+})
+
+test('after an upgrade, what cannot pair yet says to restart the service', { timeout: 60000 }, async () => {
+  const says = /the service still runs the version from before an upgrade\. .* To start it, run browser-relay down, then up/
+  const { dir, pair, cleanup } = await answering({ new_build: true })
+  const { host, lines, cleanup: clean } = fake('linux')
+  host.env.BROWSER_RELAY_PAIR_ORIGIN = 'https://relay.test'
+  try {
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ origin: 'https://viewer.invalid', port: await freePort() }))
+    const refused = await pair()
+    assert.equal(refused.stdout, '')
+    assert.match(refused.stderr, says)
+    await assert.rejects(sync(dir, 'default', 'pair', {}, { ask: async () => '', say: () => {} }), says)
+    host.listens = () => false
+    assert.equal(up(host, 'default', true).origin, undefined)
+    assert.ok(lines.some((l) => says.test(l)), lines.join('\n'))
+    const now = { policy: 'enforced', provider: 'latch', new_build: true } as Status
+    const run = () => upLatch(host, 'default', KEY, true, async () => now)
+    await run() // the first run changes settings, which wait for a restart anyway
+    lines.length = 0
+    const { pair: link, restart } = await run()
+    assert.deepEqual({ link, restart }, { link: null, restart: true })
+    assert.match(lines.at(-1)!, /run browser-relay down, then this same command again$/)
+    // One that says its viewer listens needs no restart to pair.
+    host.listens = () => true
+    assert.ok((await run()).pair)
+  } finally {
+    clean()
     await cleanup()
   }
 })

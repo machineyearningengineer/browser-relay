@@ -56,7 +56,9 @@ import { passkeyState } from './passkeys.js'
 import {
   CLI_INVITE,
   deviceStore,
+  newPort,
   notListening,
+  OLD_SERVICE,
   pairOrigin,
 } from './devices.js'
 import type { grantStore } from './grants.js'
@@ -476,12 +478,14 @@ function prepare(host: Host, session: string, again: string) {
   return { systemctl, unit, old: ours(unit.path) }
 }
 
-export function up(host: Host, session: string) {
+/** `old` is whether the running service is from before an upgrade. */
+export function up(host: Host, session: string, old = false) {
   const { origin, listens } = bringUp(
     host,
     session,
     prepare(host, session, UP),
     UP,
+    old,
   )
   return {
     origin: listens ? origin : undefined,
@@ -494,6 +498,7 @@ function bringUp(
   session: string,
   { systemctl, unit, old }: ReturnType<typeof prepare>,
   again: string,
+  oldService: boolean,
 ) {
   const changed = old !== unit.text
   const viewer = phone(host, session, again)
@@ -512,15 +517,18 @@ function bringUp(
   const stale = !!(viewer.changed && viewer.running)
   const dir = join(host.home, '.browser-relay', session)
   let down = viewer.down
-  let listens = !!viewer.origin && !stale && !down
-  if (listens && !host.listens(dir, readView(host, session))) {
+  const view = readView(host, session)
+  let listens = !!viewer.origin && !stale && !down && !view.moved
+  if (listens && !host.listens(dir, view)) {
     listens = false
-    down = viewerDown(dir)
+    down = viewerDown(dir) ?? (oldService ? OLD_SERVICE : undefined)
   }
   if (stale && again === UP)
     host.log(
       'The phone viewer starts after browser-relay down, then up (closes open tabs)',
     )
+  else if (view.moved && !stale && !down)
+    host.log(newPort(view.origin!, view.port!, again))
   else if (down || (viewer.origin && !stale && !listens))
     host.log(
       again === UP
@@ -674,7 +682,13 @@ export async function upLatch(
     )
   let origin, listens, stale
   try {
-    ;({ origin, listens, stale } = bringUp(host, session, ready, SAME))
+    ;({ origin, listens, stale } = bringUp(
+      host,
+      session,
+      ready,
+      SAME,
+      !!now?.new_build,
+    ))
   } catch (e) {
     if (old) waits()
     host.log(
@@ -780,7 +794,13 @@ function served(host: Host, dns: string) {
   }
 }
 
-type View = { origin?: string; port?: number; served?: boolean }
+type View = {
+  origin?: string
+  port?: number
+  served?: boolean
+  // The person's own address has yet to forward to this port.
+  moved?: boolean
+}
 
 function viewFile(host: Host, session: string) {
   return join(host.home, '.browser-relay', session, 'view.json')
@@ -941,15 +961,20 @@ function phone(
   const view: View = { origin, port }
   if (published || (kept.served && kept.port === port && !custom))
     view.served = true
+  const same = kept.origin === origin && kept.port === port
+  if (custom && ((kept.port && kept.port !== port) || (kept.moved && !same)))
+    view.moved = true
   const text = JSON.stringify(view) + '\n'
-  const changed = text !== before
-  if (changed) {
+  // Running up again says the address forwards to the new port. The service
+  // does not read that.
+  const changed = text !== before && !(kept.moved && same)
+  if (text !== before) {
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       if (!writeAtomic(file, text, 0o600, before))
         throw Error(`${file} changed while up ran; run ${again} again`)
       // The running service read its settings when it started.
-      if (running)
+      if (changed && running)
         writeFileSync(join(dir, VIEWER_DOWN), 'its settings changed', {
           mode: 0o600,
         })

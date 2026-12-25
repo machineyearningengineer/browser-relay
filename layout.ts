@@ -151,8 +151,8 @@ export function viewerDown(dir: string) {
   } catch {}
 }
 
-// Where a viewer with a phone address says which one, only while it listens on
-// that loopback port (view.ts). So an answer shows that the port is its own.
+// Where a viewer with a phone address says which one, while it listens on that
+// loopback port (view.ts).
 export const viewerSocket = (dir: string, port: number) =>
   join(dir, `v${port}.sock`)
 
