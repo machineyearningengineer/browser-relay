@@ -59,6 +59,8 @@ impl Harness {
         let mut session = Session::new(dir.into(), tx, ops).expect("session");
         // As cdp.ts: the driver asks before an agent action's first input.
         session.dispatch = true;
+        // And before it returns what it read.
+        session.guards = true;
         (session, rx)
     }
     fn fill(&self, payload: &[u8]) -> Vec<u8> {
@@ -92,6 +94,14 @@ impl Harness {
                     b'v' => Role::Viewer,
                     _ => Role::Approver,
                 };
+                // The policy judges only a named agent.
+                #[cfg(fuzzing)]
+                let bound = (role == Role::Agent).then(|| Bound {
+                    agent: String::new(),
+                    act: true,
+                });
+                #[cfg(not(fuzzing))]
+                let bound = None;
                 // The receiver is dropped, as for a peer that stopped reading.
                 let (tx, _) = mpsc::channel(32);
                 let peer = Peer {
@@ -100,7 +110,7 @@ impl Harness {
                     sent: 0,
                     waiting: false,
                     watch: false,
-                    bound: None,
+                    bound,
                 };
                 self.slots.insert(slot, self.next);
                 self.session
@@ -242,6 +252,18 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Run once before fuzzing: panics unless the `mutation` seed's action completes. If every
+/// agent action were refused, the fuzzer would still pass while testing little.
+#[cfg(fuzzing)]
+pub fn ready() {
+    let mut harness = Harness::default();
+    harness.run(include_bytes!("../fuzz/seeds/actor/mutation"));
+    assert_eq!(
+        harness.session.last["state"], "completed",
+        "the mutation seed's action did not complete"
+    );
 }
 
 /// The cargo-fuzz entry point.

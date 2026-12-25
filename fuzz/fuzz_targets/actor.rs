@@ -5,4 +5,4 @@
 #[path = "../../src/main.rs"]
 mod actor;
 
-libfuzzer_sys::fuzz_target!(|script: &[u8]| actor::fuzz::run(script));
+libfuzzer_sys::fuzz_target!(init: actor::fuzz::ready(), |script: &[u8]| actor::fuzz::run(script));
