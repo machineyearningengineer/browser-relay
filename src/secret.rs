@@ -680,6 +680,38 @@ fn lock(dir: &Path) -> Result<fs::File> {
     }
 }
 
+/// The private key of one of the Identity's own passkeys (src/passkey.rs). Its
+/// name has a dot, which `handle_backend` takes from nobody, so the browser's
+/// driver cannot ask for it.
+fn with_passkey<T>(
+    dir: &Path,
+    credential: &str,
+    f: impl FnOnce(&dyn Store, &Backend) -> Result<T>,
+) -> Result<T> {
+    let identity = dir.file_name().and_then(|n| n.to_str());
+    let identity = identity.context("Invalid session directory")?;
+    let name = format!("passkey.{credential}");
+    let _held = lock(dir)?;
+    f(
+        &*store(dir)?,
+        &Backend {
+            identity,
+            name: &name,
+        },
+    )
+}
+pub fn passkey(dir: &Path, credential: &str) -> Result<Option<Zeroizing<String>>> {
+    with_passkey(dir, credential, |store, name| store.read_backend(name))
+}
+pub fn keep_passkey(dir: &Path, credential: &str, key: &str) -> Result<()> {
+    with_passkey(dir, credential, |store, name| {
+        put(dir, store, name, key).map(|_| ())
+    })
+}
+pub fn forget_passkey(dir: &Path, credential: &str) -> Result<()> {
+    with_passkey(dir, credential, |store, name| store.delete_backend(name))
+}
+
 /// Reads one request of at most 4 KiB, or 8 KiB to put a backend secret.
 fn request(input: impl Read) -> Result<V> {
     let mut text = Zeroizing::new(String::new());

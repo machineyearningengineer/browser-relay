@@ -26,12 +26,18 @@ import { watch as overhear } from './watch.js'
 import { PAGE_REQUESTS_OFF, enforced } from './policy.js'
 import './fetch-handlers.js'
 import { COVERS, requests } from './requests.js'
+import { extension as passkeyExtension, googleChrome, proxy } from './passkeys.js'
 import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
 }
-const emit = (msg: object) => process.stdout.write(JSON.stringify(msg) + '\n')
+// The core takes the first line as the greeting, so what happens before it waits.
+let early: object[] | undefined = []
+const emit = (msg: object) => {
+  if (early) early.push(msg)
+  else process.stdout.write(JSON.stringify(msg) + '\n')
+}
 const [dir, uploads, executablePath] = process.argv.slice(2)
 // A browser Relay does not start, if a person chose one for this Identity.
 const backend = checkBackend(
@@ -66,6 +72,9 @@ const { full, shell } = browsers()
 const marker = join(dir, 'engine')
 // One profile per Identity; refuses a browser that does not own it.
 const profileDir = backend ? '' : profile(dir, native)
+// A person turned agent passkeys on (passkeys.ts). Only for a browser Relay starts.
+let passkeys =
+  process.env.BROWSER_RELAY_AGENT_PASSKEYS === '1' && !native && !backend
 let engine = process.env.BROWSER_RELAY_ENGINE || 'auto'
 if (backend) engine = backend
 else if (native) engine = 'chrome'
@@ -79,7 +88,9 @@ else {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
   if (engine === 'auto')
-    engine = headed
+    // The headless shell has no extensions.
+    engine =
+      headed || (passkeys && !(process.platform === 'darwin' && previous))
       ? 'full'
       : (previous ??
         (!shell || root || /^jobs(?:-|$)/.test(basename(dir))
@@ -109,6 +120,8 @@ requireThat(
     ? 'Set BROWSER_RELAY_SHELL to the headless shell'
     : 'Install Chrome or Chromium, or set BROWSER_RELAY_FULL',
 )
+// Neither takes the extension, and the core then says so.
+if (engine === 'shell' || (binary && googleChrome(binary))) passkeys = false
 // Ctrl-C in a terminal reaches this process too. A borrowed browser is let go
 // of first, which happens as the core goes and stdin closes.
 if (backend) for (const signal of ['SIGINT', 'SIGHUP'] as const) process.on(signal, () => {})
@@ -120,7 +133,18 @@ const borrowed =
   backend &&
   (await borrow(dir, backend, (line) => process.stderr.write(line), { halt: halt.signal }))
 if (backend) process.stdin.pause().off('end', ended)
-const browser = borrowed || (await launch(realpathSync(binary!), profileDir, native || headed))
+const browser =
+  borrowed ||
+  (await launch(
+    realpathSync(binary!),
+    profileDir,
+    native || headed,
+    undefined,
+    passkeys ? passkeyExtension(dir) : undefined,
+  ))
+// For `passkey on`, whose own environment may name another browser.
+if (!backend)
+  writeFileSync(join(dir, 'browser'), realpathSync(binary!) + '\n', { mode: 0o600 })
 if (engine === 'shell' || engine === 'full') {
   writeFileSync(marker + '.tmp', engine + '\n', { mode: 0o600 })
   renameSync(marker + '.tmp', marker)
@@ -470,9 +494,14 @@ async function cover(site?: string) {
   if (site) lapse = setTimeout(sync, COVERS + 50).unref()
   await sync()
 }
+const webauthn = passkeys ? proxy(browser, emit) : undefined
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
-  filter: [{ type: 'page' }, { type: 'iframe' }],
+  filter: [
+    { type: 'page' },
+    { type: 'iframe' },
+    ...(passkeys ? [{ type: 'service_worker' }] : []),
+  ],
 })
 const initial = [...pages.keys()][0]
 requireThat(initial, 'No browser page')
@@ -2564,8 +2593,18 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (changed && !(await changed())) return { effect: 'none' }
 }
+// Without the extension, as in a browser that takes none, sites find no
+// passkey and the rest works.
+if (webauthn)
+  passkeys = await Promise.race([
+    webauthn.ready.then(() => true),
+    new Promise<boolean>((done) => setTimeout(done, 10000, false)),
+  ])
+const queued = early
+early = undefined
 emit({
   protocol: 1,
+  passkeys,
   dispatch: true,
   guard: true,
   keys: [
@@ -2598,6 +2637,7 @@ emit({
     'key',
   ],
 })
+queued?.forEach(emit)
 browser.ready()
 // A start that fails soon after this is still a failed one.
 if (borrowed) setTimeout(borrowed.steady, 10000).unref()
@@ -2618,6 +2658,10 @@ input.on('line', (line) => {
   if (msg.guard !== undefined) {
     requests.set(msg.guard)
     void sync()
+    return
+  }
+  if (msg.passkey !== undefined) {
+    void webauthn?.answer(msg.passkey)
     return
   }
   if (msg.dispatch !== undefined) {

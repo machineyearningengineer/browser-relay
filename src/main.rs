@@ -185,6 +185,9 @@ mod latch {
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
 mod oplog;
+// The Identity's own passkeys, which an agent signs in with.
+#[cfg(not(fuzzing))]
+mod passkey;
 #[cfg(not(fuzzing))]
 mod secret;
 type Id = u64;
@@ -212,6 +215,9 @@ enum Event {
     /// Its lease or grant no longer holds, as its heartbeat found.
     Ended(Id),
     Gone(Id),
+    /// The store of secrets answered about a passkey.
+    #[cfg(not(fuzzing))]
+    Passkey(passkey::Kept),
 }
 /// The grants lock, held shared while a revoke must wait; none without grants.
 type Hold = Option<fs::File>;
@@ -507,6 +513,8 @@ struct Session {
     told: Option<&'static str>,
     #[cfg(not(fuzzing))]
     owed: Owed,
+    #[cfg(not(fuzzing))]
+    passkeys: passkey::Desk,
     // When an agent or a person last did something here.
     touched: Option<std::time::Instant>,
     // What this install was at start, and its `current` link, when a
@@ -561,6 +569,8 @@ impl Session {
             Control::Agent
         };
         Ok(Self {
+            #[cfg(not(fuzzing))]
+            passkeys: passkey::Desk::new(&dir),
             dir,
             control,
             epoch: fresh(),
@@ -621,6 +631,10 @@ impl Session {
     /// and nothing done for `quiet`. An agent's adapter watches while it works, so between two of its
     /// calls only the time since the last tells it from one that is done.
     fn idle(&self, quiet: Duration) -> bool {
+        #[cfg(not(fuzzing))]
+        if self.passkeys.busy() {
+            return false;
+        }
         self.touched.is_none_or(|t| t.elapsed() >= quiet)
             && self.control == Control::Agent
             && self.pending.is_none()
@@ -649,6 +663,10 @@ impl Session {
         let mut status = json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":self.policy()});
         if self.latch.is_some() {
             status["provider"] = json!("latch");
+        }
+        #[cfg(not(fuzzing))]
+        if let Some(told) = self.passkeys.told() {
+            status["passkey"] = told;
         }
         if self.blind {
             status["no_view"] = json!(true);
@@ -693,6 +711,7 @@ impl Session {
             // One read before the channel was ended here.
             latch::Wire::Line(_) if self.wire.is_none() => {}
             latch::Wire::Line(line) => {
+                let was = latch.proven();
                 let out = latch.line(&line, now_ms(), handshake::uptime_ms());
                 for frame in out.send {
                     self.wire_out(frame);
@@ -700,11 +719,17 @@ impl Session {
                 if out.close {
                     self.unwire();
                 }
+                if !was && latch.proven() {
+                    self.ask_latch()?;
+                }
                 if out.revoked {
                     self.cut()?;
                 }
                 if let Some(said) = out.said {
                     self.heard(said)?;
+                }
+                if let Some(a) = self.early_passkey() {
+                    self.heard(latch::Said::Passkey(Box::new(a)))?;
                 }
             }
         }
@@ -780,6 +805,11 @@ impl Session {
     /// The question that waits for a person, as a viewer or an approval
     /// client shows it. Agents never see it.
     fn question(&self) -> V {
+        // First, since a page waits for it.
+        #[cfg(not(fuzzing))]
+        if let Some(passkey) = self.passkeys.question() {
+            return passkey;
+        }
         let open = |a: &&Asked| !a.approved && !a.undecided();
         let (Some(asked), Some(p)) = (self.asked.as_ref().filter(open), &self.pending) else {
             // A read does not wait, so its question can outlast it.
@@ -847,6 +877,8 @@ impl Session {
         self.observed = false;
         self.keys.clear();
         self.unask(None)?;
+        #[cfg(not(fuzzing))]
+        self.moved_passkey()?;
         self.notify();
         self.stream()
     }
@@ -934,6 +966,8 @@ impl Session {
     /// Checks a waiting question every second: its time runs out, or its
     /// agent's grant ends.
     fn lapse(&mut self) -> Result<()> {
+        #[cfg(not(fuzzing))]
+        self.lapse_passkey()?;
         let Some(asked) = &self.asked else {
             return Ok(());
         };
@@ -981,6 +1015,18 @@ impl Session {
         let from = self.peers.get(&id).and_then(|p| p.from.clone());
         if !host::answers(&self.dir, from.as_deref()) {
             self.reject(id, key, "This device is no longer paired");
+            return Ok(());
+        }
+        #[cfg(not(fuzzing))]
+        if let Some(yes) = a["approve"].as_bool()
+            && let Some(done) = self.answer_passkey(id, &a["step"], yes)
+        {
+            let approved = done?;
+            if yes && !approved {
+                self.reject(id, key, "Not approved: the question ran out or changed");
+            } else {
+                self.reply(id, key, json!({"approved":approved}));
+            }
             return Ok(());
         }
         let (Some(asked), Some(pending), Some(yes)) = (
@@ -1574,6 +1620,10 @@ impl Session {
         Ok(())
     }
     fn driven(&mut self, v: V) -> Result<()> {
+        #[cfg(not(fuzzing))]
+        if let Some(said) = v.get("passkey") {
+            return self.passkey(said);
+        }
         if let Some(data) = v["frame"].as_str() {
             if v["epoch"] != self.epoch {
                 return Ok(());
@@ -1918,7 +1968,15 @@ impl Session {
                     ),
                 }
             }
+            latch::Said::Passkey(a) => {
+                if let Some(tag) = self.approve_passkey(&a)? {
+                    let mut error = latch::failure(tag);
+                    error["operation_id"] = json!(a.ceremony.operation_id);
+                    self.wire_out(error);
+                }
+            }
             latch::Said::Failed(operation) => {
+                self.failed_passkey(&operation)?;
                 if let Some(judge) = &mut self.judge {
                     judge.failed(&operation);
                 }
@@ -2148,6 +2206,11 @@ impl Session {
                 }
                 self.request(id, a)?
             }
+            #[cfg(not(fuzzing))]
+            Event::Passkey(kept) => {
+                self.passkey_kept(kept)?;
+                self.receipts();
+            }
         }
         Ok(())
     }
@@ -2237,6 +2300,11 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[0] == "--latch" {
         return latch::main(Path::new(&args[1]));
     }
+    // `browser-relay passkey` (src/passkey.rs).
+    #[cfg(not(fuzzing))]
+    if args.len() == 2 && args[0] == "--passkeys" {
+        return passkey::main(Path::new(&args[1]));
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -2267,8 +2335,17 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     let guarded = host::enforced(&dir).map(|_| (true, false));
     #[cfg(fuzzing)]
     let guarded = None::<(bool, bool)>;
+    #[cfg(not(fuzzing))]
+    let passkeys = passkey::on(&dir);
+    #[cfg(fuzzing)]
+    let passkeys = false;
     let mut child = Command::new(&args[1])
         .args([&args[0], &args[2], &args[3]])
+        // The browser's WebAuthn requests come here instead (src/passkey.rs).
+        .env(
+            "BROWSER_RELAY_AGENT_PASSKEYS",
+            if passkeys { "1" } else { "0" },
+        )
         // So nothing a page asks for as the browser starts goes unseen.
         .env("BROWSER_RELAY_GUARD", guarded.map_or("0", |_| "1"))
         .stdin(Stdio::piped())
@@ -2348,6 +2425,13 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         drop(wires);
     }
     let (events, mut queue) = mpsc::channel(128);
+    #[cfg(not(fuzzing))]
+    {
+        state.passkeys.events = Some(events.clone());
+        if passkeys && hello["passkeys"] != true {
+            state.passkeys.unsupported();
+        }
+    }
     let mut next = 0;
     // Under a supervisor, an idle service starts a newer install in its place.
     state.install = std::env::var_os("BROWSER_RELAY_SWITCH")
@@ -2744,7 +2828,7 @@ mod tests {
     /// An agent with an action at the driver, waiting to dispatch, in a
     /// session of its own account.
     #[cfg(not(fuzzing))]
-    fn admitted() -> Result<(PathBuf, Session, mpsc::Receiver<V>, mpsc::Receiver<Message>)> {
+    pub fn admitted() -> Result<(PathBuf, Session, mpsc::Receiver<V>, mpsc::Receiver<Message>)> {
         let account = std::env::temp_dir().join(fresh());
         let dir = account.join("work");
         fs::create_dir_all(&dir)?;
@@ -2950,15 +3034,15 @@ mod tests {
 
     /// latch, played by the built-in provider on the session's own channel.
     #[cfg(not(fuzzing))]
-    struct Far {
+    pub struct Far {
         provider: provider::Provider,
         channel: u64,
-        rx: mpsc::Receiver<V>,
+        pub rx: mpsc::Receiver<V>,
         /// What the session sent, by type, and what latch holds back.
-        heard: Vec<V>,
+        pub heard: Vec<V>,
         held: Option<Vec<provider::Out>>,
-        /// It loses receipts on their way.
-        deaf: bool,
+        /// It loses receipts and passkey requests on their way.
+        pub deaf: bool,
     }
     #[cfg(not(fuzzing))]
     impl Far {
@@ -2987,13 +3071,20 @@ mod tests {
                 deaf: false,
             }
         }
-        fn connect(&mut self, s: &mut Session) -> Result<()> {
+        pub fn connect(&mut self, s: &mut Session) -> Result<()> {
+            self.greet(s)?;
+            self.beat(s)
+        }
+        /// The handshake alone: until a heartbeat, latch does not count as back.
+        pub fn greet(&mut self, s: &mut Session) -> Result<()> {
             let (tx, rx) = mpsc::channel(64);
             self.rx = rx;
             self.channel += 1;
             s.wired(latch::Wire::Up(tx))?;
             let hello = self.provider.open(self.channel).expect("randomness");
-            self.pump(s, hello)?;
+            self.pump(s, hello)
+        }
+        pub fn beat(&mut self, s: &mut Session) -> Result<()> {
             let beat = self.provider.heartbeat(now_ms()).expect("signed");
             self.pump(s, beat)?;
             assert_eq!(s.blocked(), None);
@@ -3009,7 +3100,7 @@ mod tests {
                     }
                 }
                 while let Ok(v) = self.rx.try_recv() {
-                    if self.deaf && v["type"] == "receipt" {
+                    if self.deaf && (v["type"] == "receipt" || v["type"] == "passkey_request") {
                         continue;
                     }
                     let line = v.to_string();
@@ -3047,7 +3138,7 @@ mod tests {
     /// An enforced session with latch connected, and the last line of each
     /// kind the driver got.
     #[cfg(not(fuzzing))]
-    fn latched() -> Result<(PathBuf, Session, mpsc::Receiver<V>, Far)> {
+    pub fn latched() -> Result<(PathBuf, Session, mpsc::Receiver<V>, Far)> {
         let (account, mut s, mut driver, _) = with_latch()?;
         s.guards = true;
         let on = r#"{"enforced":true,"level":"default"}"#;
@@ -3065,7 +3156,7 @@ mod tests {
         Ok((account, s, driver, far))
     }
     #[cfg(not(fuzzing))]
-    fn last(driver: &mut mpsc::Receiver<V>, kind: &str) -> V {
+    pub fn last(driver: &mut mpsc::Receiver<V>, kind: &str) -> V {
         std::iter::from_fn(|| driver.try_recv().ok())
             .filter(|v| v.get(kind).is_some())
             .last()
@@ -3485,7 +3576,7 @@ mod tests {
         let auth = far.heard.iter().find(|v| v["type"] == "auth");
         assert_eq!(
             auth.context("auth")?["capabilities"],
-            json!(provider::OFFERED)
+            json!(["seam.core", "seam.provider", "seam.passkey"])
         );
 
         // Agreed: on what the caller asked for and its receipt.

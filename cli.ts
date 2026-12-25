@@ -186,7 +186,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|latch|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|latch|passkey|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -203,6 +203,7 @@ async function main() {
       'proxy',
       'backend',
       'latch',
+      'passkey',
       'serve',
       'list',
       'terminal',
@@ -216,11 +217,12 @@ async function main() {
       'duplex',
     ].includes(cmd) ||
     positionals.length !==
-      (/^(policy|latch)$/.test(cmd) && /^(on|off)$/.test(positionals[1] ?? '')
+      (/^(policy|latch|passkey)$/.test(cmd) && /^(on|off)$/.test(positionals[1] ?? '')
         ? 2
         : /^(proxy|backend)$/.test(cmd) && positionals[1]
           ? 2
-        : cmd === 'policy' && /^(dis)?allow$/.test(positionals[1] ?? '')
+        : (cmd === 'policy' && /^(dis)?allow$/.test(positionals[1] ?? '')) ||
+            (cmd === 'passkey' && positionals[1] === 'remove')
           ? 3
           : 1)
   )
@@ -352,10 +354,10 @@ async function main() {
     return
   }
   if (positionals[1]) {
-    const taken = cmd === 'policy' ? ['strict'] : ['key', 'socket']
+    const taken = { policy: ['strict'], latch: ['key', 'socket'] }[cmd] ?? []
     if (Object.keys(v).some((k) => !['session', ...taken].includes(k)))
       throw Error(
-        `${cmd} on and off take only --session${taken.map((t) => ' and --' + t).join('')}`,
+        `${cmd} ${cmd === 'passkey' ? 'on, off and remove' : 'on and off'} take only --session${taken.map((t) => ' and --' + t).join('')}`,
       )
     const on = positionals[1] === 'on'
     const dir = join(homedir(), '.browser-relay', v.session)
@@ -373,6 +375,15 @@ async function main() {
         }
       },
     }
+    if (cmd === 'passkey') {
+      const { setPasskeys } = await import('./passkeys.js')
+      const to =
+        positionals[1] === 'remove'
+          ? { op: 'remove' as const, credential: positionals[2] }
+          : { op: on ? ('on' as const) : ('off' as const) }
+      await setPasskeys(dir, v.session, to, at)
+      return
+    }
     if (cmd === 'policy') {
       const level = v.strict ? 'strict' : 'default'
       await setPolicy(dir, v.session, on ? level : undefined, at)
@@ -383,6 +394,13 @@ async function main() {
     const to = { key: v.key!, socket: resolve(v.socket ?? latchSocket()) }
     await setLatch(dir, v.session, on ? to : undefined, at)
     return
+  }
+  if (cmd === 'passkey') {
+    if (Object.keys(v).some((k) => k !== 'session'))
+      throw Error('passkey takes only --session')
+    const { passkeyReport } = await import('./passkeys.js')
+    const dir = join(homedir(), '.browser-relay', v.session)
+    return console.log(passkeyReport(dir, v.session).join('\n'))
   }
   if (cmd === 'latch') {
     if (Object.keys(v).some((k) => k !== 'session'))
