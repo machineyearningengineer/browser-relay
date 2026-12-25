@@ -15,6 +15,7 @@
 //
 // The connection URL is a bearer secret. It never appears in an error or a log.
 import { EventEmitter } from 'node:events'
+import { sockets } from '../fetch.js'
 import { connect, webSocketTransport } from '../transport.js'
 
 // Where the connection comes from, and what ends with it. A borrowed browser
@@ -257,6 +258,18 @@ export async function attachBrowser(
         })
         if ((await within(5000, fetched)).result.value !== false) throw Error()
         await send('Fetch.disable')
+        // Fetch does not see WebSockets: fetch.ts stops them with this rule.
+        await send('Network.enable')
+        const rules = sockets({ except: [] })
+        const { ruleIds } = await send(
+          'Network.emulateNetworkConditionsByRule',
+          rules,
+        )
+        // One that answers without knowing the command names no rules.
+        if (ruleIds?.length !== rules.matchedNetworkConditions.length)
+          throw Error()
+        await send('Network.emulateNetworkConditionsByRule', sockets(undefined))
+        await send('Network.disable')
       } catch {
         throw new Refusal(
           'This browser cannot hold requests for Relay to check, so its policy could not be enforced.',
@@ -475,6 +488,29 @@ export async function attachBrowser(
     events,
     supports,
     attach,
+    // A session of its own for the viewer's frames, as launch() gives media.ts.
+    async newCDPSession(page: { targetId: string }) {
+      const other = await attach(page.targetId)
+      let frame: ((data: any, source?: string) => void) | undefined
+      return {
+        send: session(other),
+        on(
+          _: string,
+          receive: (data: { sessionId: number; data: string }) => void,
+        ) {
+          frame = (data, source) => {
+            if (source === other) receive(data)
+          }
+          events.on('Page.screencastFrame', frame)
+        },
+        async detach() {
+          if (frame) events.off('Page.screencastFrame', frame)
+          // One lost with its connection has nothing left to detach.
+          if (sessions.has(other))
+            await root('Target.detachFromTarget', { sessionId: other })
+        },
+      }
+    },
     // For a session that ended without its own event, as in transport.ts.
     gone(sessionId: string) {
       sessions.delete(sessionId)

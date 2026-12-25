@@ -12,6 +12,7 @@ import type { AddressInfo } from 'node:net'
 import WebSocket, { WebSocketServer } from 'ws'
 import { chrome, until } from '../probes.js'
 import { connect, webSocketTransport } from '../transport.js'
+import { guard, register, reset } from '../fetch.js'
 import { attachBrowser, Refusal, type Memory, type Source } from './attach.js'
 
 const TOKEN = 'secret-token'
@@ -346,6 +347,106 @@ test('gives up on a browser that stays away', { timeout: 30000 }, async (t) => {
   await assert.rejects(back!, /did not come back/)
 })
 
+test("the driver's interception holds Relay's tabs only, and starts again after a reconnect", { timeout: 60000 }, async (t) => {
+  const { url, owner, session } = await borrowed(t)
+  const web = await site(t)
+  const sockets: string[] = []
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(server, 'listening')
+  t.after(() => server.close())
+  server.on('connection', (_, req) => sockets.push(req.url!))
+  const ws = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/`
+  const wire = await proxy(t, url)
+  const b = await attachBrowser(source(wire.url), memory())
+  t.after(() => b.close())
+  register({
+    name: 'test',
+    decide: ({ url }) => (url.includes('/blocked') ? { block: 'test' } : undefined),
+  })
+  t.after(reset)
+  const start = () => guard(b, undefined, undefined, () => ({ except: [] }))
+  let stop = await start()
+  const [mine] = await pages(b)
+  let send = b.session(await b.attach(mine.targetId))
+  // What each kind of request from Relay's tab comes to.
+  const tries = async (name: string) => {
+    const { result } = await send('Runtime.evaluate', {
+      expression: `Promise.all([
+        fetch('/blocked-${name}').then(()=>'sent',()=>'blocked'),
+        fetch('/open-${name}').then(()=>'sent',()=>'blocked'),
+        new Promise(r=>{const s=new WebSocket('${ws}${name}');s.onopen=()=>r('open');s.onerror=()=>r('stopped')})
+      ])`,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    assert.deepEqual(result.value, ['blocked', 'sent', 'stopped'], name)
+  }
+  await send('Page.navigate', { url: web.url + '/mine' })
+  await until(async () => (await value(send, `document.readyState+location.pathname`)) === 'complete/mine', 'page', 5000)
+  await tries('first')
+  // Someone else's tab is none of its business, new or old.
+  const { targetId } = await owner('Target.createTarget', { url: web.url + '/theirs' })
+  await until(async () => web.hits.includes('/theirs'), "the owner's tab", 5000)
+  const { sessionId } = await owner('Target.attachToTarget', { targetId, flatten: true })
+  // Let go first, if Relay was given it for a moment.
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  await session(sessionId)('Runtime.evaluate', { expression: `fetch('/blocked-theirs').catch(()=>{})`, awaitPromise: true })
+
+  let back: Promise<number> | undefined
+  b.onLost((promise) => (back = promise))
+  wire.cut()
+  await until(async () => !!back, 'loss', 5000)
+  await stop()
+  await back
+  stop = await start()
+  send = b.session(await b.attach(mine.targetId))
+  await tries('again')
+  // One verdict each: nothing of the old interception is left to answer.
+  assert.equal(b.events.listenerCount('Fetch.requestPaused'), 1)
+  await stop()
+  assert.deepEqual(web.hits.filter((h) => /blocked|open/.test(h)), ['/open-first', '/blocked-theirs', '/open-again'])
+  assert.deepEqual(sockets, [])
+})
+
+test('shows live frames, and again after a reconnect', { timeout: 40000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const wire = await proxy(t, url)
+  const b = await attachBrowser(source(wire.url), memory())
+  t.after(() => b.close())
+  const [page] = await pages(b)
+  // Two at once, as when the viewer moves on: each hears only its own frames.
+  const watch = async () => {
+    const cdp = await b.newCDPSession(page)
+    const frames: string[] = []
+    cdp.on('Page.screencastFrame', ({ sessionId, data }) => {
+      frames.push(data)
+      cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
+    })
+    return { cdp, frames }
+  }
+  const start = { format: 'jpeg', quality: 65, maxWidth: 1280, maxHeight: 800 } as const
+  const [one, idle] = [await watch(), await watch()]
+  await one.cdp.send('Page.startScreencast', start)
+  await until(async () => one.frames.length > 0, 'frame', 5000)
+  assert.equal(Buffer.from(one.frames[0], 'base64').subarray(0, 2).toString('hex'), 'ffd8')
+  assert.deepEqual(idle.frames, [])
+  await idle.cdp.detach()
+  await assert.rejects(idle.cdp.send('Page.startScreencast', start), /detached/)
+
+  let back: Promise<number> | undefined
+  b.onLost((promise) => (back = promise))
+  wire.cut()
+  await until(async () => !!back, 'loss', 5000)
+  // media.ts lets go of the old one first, whether or not Relay is back.
+  await one.cdp.detach()
+  assert.equal(b.events.listenerCount('Page.screencastFrame'), 0)
+  await back
+  const again = await watch()
+  await again.cdp.send('Page.startScreencast', start)
+  await until(async () => again.frames.length > 0, 'frame after reconnect', 5000)
+  await again.cdp.detach()
+})
+
 test('a start after a crash finds its tabs again', { timeout: 30000 }, async (t) => {
   const { url, owner } = await borrowed(t)
   const wire = await proxy(t, url)
@@ -376,6 +477,8 @@ test('refuses a browser it cannot police or drive alone, and leaves nothing in i
     ['no Fetch', /policy could not be enforced/, (p) => (p.method === 'Fetch.enable' ? error : undefined)],
     // Accepts the command but holds nothing.
     ['Fetch in name only', /policy could not be enforced/, (p) => (p.method === 'Fetch.enable' ? { result: {} } : undefined)],
+    ['no WebSocket rule', /policy could not be enforced/, (p) => (p.method === 'Network.emulateNetworkConditionsByRule' ? error : undefined)],
+    ['WebSocket rule in name only', /policy could not be enforced/, (p) => (p.method === 'Network.emulateNetworkConditionsByRule' ? { result: {} } : undefined)],
     ['no auto-attach', /policy could not be enforced/, (p) => (p.method === 'Target.setAutoAttach' ? error : undefined)],
     ['input that never arrives', /does not accept input/, (p) => (p.method === 'Input.dispatchMouseEvent' ? { result: {} } : undefined)],
     // Made by a script in the page, as a proxy that imitates input would.
