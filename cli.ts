@@ -55,6 +55,7 @@ const { positionals, values: v } = parseArgs({
     identity: { type: 'string' },
     'pair-origin': { type: 'string' },
     device: { type: 'string' },
+    approvals: { type: 'boolean' },
     agent: { type: 'string', multiple: true },
     observe: { type: 'boolean' },
     strict: { type: 'boolean' },
@@ -470,19 +471,19 @@ async function main() {
     const allowed = {
       pair: ['session', 'pair-origin'],
       devices: ['session'],
-      revoke: ['session', 'device'],
+      revoke: ['session', 'device', 'approvals'],
     }[cmd]
     if (
       Object.keys(v).some((k) => !allowed.includes(k)) ||
       (cmd === 'revoke' && !/^([0-9a-f]{8}|all)$/.test(v.device ?? ''))
     )
       throw Error(
-        'Use pair [--pair-origin HTTPS_ORIGIN], devices, revoke --device ID|all, or revoke --agent NAME',
+        'Use pair [--pair-origin HTTPS_ORIGIN], devices, revoke --device ID|all [--approvals], or revoke --agent NAME',
       )
     const dir = join(homedir(), '.browser-relay', v.session)
     checkNewSession(dir, v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    const { deviceStore } = await import('./devices.js')
+    const { deviceStore, removeDevice } = await import('./devices.js')
     const store = deviceStore(dir)
     if (cmd === 'devices') {
       for (const d of store.list())
@@ -496,11 +497,14 @@ async function main() {
       return
     }
     if (cmd === 'revoke') {
-      const n = store.revoke(v.device === 'all' ? undefined : v.device)
-      if (!n && v.device !== 'all') throw Error('No device ' + v.device)
-      return console.log(
-        `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`,
-      )
+      const { grantStore } = await import('./grants.js')
+      return removeDevice(store, v.device!, !!v.approvals, {
+        session: v.session,
+        standing: () =>
+          grantStore(join(homedir(), '.browser-relay')).approvals(v.session),
+        latch: !!latchDecides(dir),
+        say: console.log,
+      })
     }
     return showPair(dir, v['pair-origin'])
   }
