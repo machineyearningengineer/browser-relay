@@ -113,6 +113,10 @@ export async function launch(
       try {
         await request.catch(() => {})
         await exited
+        // A process the browser left behind can hold its ends of the pipes
+        // open, which would keep this one from exiting.
+        child.stdio[3]!.destroy()
+        child.stdio[4]!.destroy()
       } finally {
         for (const timer of timers) clearTimeout(timer)
       }
