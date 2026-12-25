@@ -9,7 +9,6 @@ import {
   renameSync,
 } from 'node:fs'
 import { join, relative, isAbsolute, basename, dirname } from 'node:path'
-import { createInterface } from 'node:readline'
 import { randomInt } from 'node:crypto'
 
 import type { Protocol } from 'devtools-protocol'
@@ -26,6 +25,8 @@ import { PAGE_REQUESTS_OFF, enforced } from './policy.js'
 import './fetch-handlers.js'
 import { COVERS, requests } from './requests.js'
 import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
+import { logins } from './logins.js'
+import { lines } from './lines.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -112,6 +113,8 @@ if (engine === 'shell' || engine === 'full') {
 }
 
 const { events } = browser
+// Where the core moves a synced login in and out, in a tab of its own.
+const hidden = logins(browser)
 // Relay is closing the browser. Its tabs go one by one, so losing them is no
 // failure: the driver must outlive the browser, which holds the profile until
 // it exits (#76). Nor can the core answer any more, so every ask is a no.
@@ -304,12 +307,16 @@ events.on('Target.targetCreated', ({ targetInfo: t }) => {
   sort(t)
   if (t.type !== 'page') return
   requests.open(t)
-  pages.set(t.targetId, t.url)
-  if (page) emit({ changed: true })
+  const add = () => {
+    pages.set(t.targetId, t.url)
+    if (page) emit({ changed: true })
+  }
+  if (!hidden.owns(t.targetId, t.openerId, add)) add()
 })
 events.on('Target.targetDestroyed', ({ targetId }) => {
   requests.closed(targetId)
   foreign.delete(targetId)
+  hidden.gone(targetId)
   if (!pages.delete(targetId) || !page || closed) return
   if (targetId === closing) closing = undefined
   else if (targetId === page.targetId) {
@@ -2485,6 +2492,7 @@ emit({
   protocol: 1,
   dispatch: true,
   guard: true,
+  logins: true,
   keys: [
     ...Object.keys(virtual).filter((key) => agentKeys.test(key)),
     ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
@@ -2516,8 +2524,12 @@ browser.ready()
 // Lines are read while an action runs, so the core's answer to `dispatch`
 // reaches commit(); actions still run one at a time, in order.
 let queue = Promise.resolve()
-const input = createInterface({ input: process.stdin })
-input.on('line', (line) => {
+let signing = Promise.resolve()
+// Nothing may print a line that fails, as one can hold a login: Node would.
+const ended = (async () => {
+  for await (const line of lines(process.stdin)) received(line)
+})().catch(fail)
+function received(line: string) {
   const msg = JSON.parse(line)
   if (msg.read !== undefined) {
     reading?.(msg)
@@ -2525,6 +2537,15 @@ input.on('line', (line) => {
   }
   if (msg.request !== undefined) {
     requests.answer(msg)
+    return
+  }
+  // Not an action: the core asks while no agent may act (src/sync.rs), and a
+  // person's input need not wait for it.
+  if (msg.login !== undefined) {
+    signing = signing.then(async () => {
+      emit({ login: await hidden.run(msg.login) })
+    })
+    signing.catch(fail)
     return
   }
   if (msg.guard !== undefined) {
@@ -2548,7 +2569,7 @@ input.on('line', (line) => {
     return
   }
   queue = queue.then(() => act(msg)).catch(fail)
-})
+}
 // An action that throws past its own handling would leave every later one
 // unrun; exit instead, as the old loop did, so the core sees the driver die.
 function fail(error: unknown) {
@@ -2624,9 +2645,10 @@ async function act(msg: {
       refs.clear()
   }
 }
-await new Promise((resolve) => input.once('close', resolve))
+await ended
 closed = true
 for (const answer of answers.values()) answer({})
 reading?.({ read: null })
 await queue
+await signing
 await browser.close()

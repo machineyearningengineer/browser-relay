@@ -18,16 +18,16 @@ use latch_seam::{
     GENERATION, MAX_MESSAGE_BYTES,
     decode::{b64url_encode, decode_value},
     meaning::{
-        Channel, RevocationLog, check_heartbeat, check_revocations, check_revoke, check_welcome,
-        negotiate_for,
+        Channel, RevocationLog, check_heartbeat, check_member, check_revocations, check_revoke,
+        check_welcome, negotiate_for,
     },
     sign::{
         ProviderTranscript, Role, key_id, open_as, public_key, sign_provider_transcript,
         verify_provider_welcome,
     },
     types::{
-        Approval, Capability, ChannelBinding, Decision, Envelope, ErrorTag, Heartbeat, PayloadType,
-        Revoke, RevokeTarget,
+        Approval, Capability, ChannelBinding, Decision, Envelope, ErrorTag, Heartbeat, Member,
+        PayloadType, Revoke, RevokeTarget,
     },
     validate::Target,
 };
@@ -51,7 +51,9 @@ use tokio::{
 pub const FILE: &str = "provider.json";
 /// This host's key, one for the account: latch pins it once for every session.
 const HOST_KEY: &str = "host.key";
-const OFFERED: [&str; 2] = ["seam.core", "seam.provider"];
+const OFFERED: [&str; 3] = ["seam.core", "seam.provider", SYNC];
+/// Which devices may sync logins to this host (SEAM C2).
+const SYNC: &str = "seam.sync";
 /// Silence after which nothing is admitted (SEAM C5).
 const SILENCE_MS: u64 = 15_000;
 /// How long each side has to finish the handshake.
@@ -111,6 +113,9 @@ pub struct Out {
     pub revoked: bool,
     /// Something for whoever asked latch to decide.
     pub said: Option<Said>,
+    /// Devices latch let sync logins here, and keys it removed.
+    pub granted: Option<String>,
+    pub removed: BTreeSet<String>,
 }
 /// Signed by latch, but not checked against what was asked.
 #[derive(Debug)]
@@ -177,6 +182,11 @@ struct State {
     identities: BTreeMap<String, u64>,
     /// This host itself was. That is permanent for its key.
     host: bool,
+    /// latch offered `seam.sync`, the devices it has yet to decide about, by
+    /// key ID with their key and label, and every other key it removed.
+    sync: bool,
+    devices: BTreeMap<String, (String, String)>,
+    removed: BTreeSet<String>,
     /// Why there is no channel, for the person.
     problem: Option<&'static str>,
 }
@@ -232,6 +242,9 @@ impl Latch {
                 agents: BTreeMap::new(),
                 identities: BTreeMap::new(),
                 host: false,
+                sync: false,
+                devices: BTreeMap::new(),
+                removed: BTreeSet::new(),
                 problem: None,
             }),
         })))
@@ -300,6 +313,18 @@ impl Latch {
         let mut s = self.state();
         s.phase = Phase::Down;
         s.beat = None;
+    }
+
+    /// The devices latch has yet to decide about, and what to send it now for
+    /// those that are new.
+    pub fn wants(&self, devices: BTreeMap<String, (String, String)>) -> Vec<V> {
+        let mut s = self.state();
+        let before = std::mem::take(&mut s.devices);
+        s.devices = devices.clone();
+        s.devices.retain(|kid, _| !before.contains_key(kid));
+        let ask = members(&s);
+        s.devices = devices;
+        ask
     }
 
     /// Whether the handshake is done, so receipts can be sent.
@@ -390,8 +415,14 @@ impl Latch {
             heartbeats: 0,
         };
         s.problem = None;
+        s.sync = asked.hello.iter().any(|c| c.as_str() == SYNC);
+        // `sync` asks about devices too, but only when the log is behind.
+        let mut send = sync(s);
+        if send.is_empty() {
+            send = members(s);
+        }
         Ok(Out {
-            send: sync(s).into_iter().collect(),
+            send,
             ..Out::default()
         })
     }
@@ -444,6 +475,7 @@ impl Latch {
                         };
                         Ok(Out {
                             revoked: true,
+                            removed: s.removed.clone(),
                             ..Out::default()
                         })
                     }
@@ -470,7 +502,24 @@ impl Latch {
                 s.log = after;
                 Ok(Out {
                     revoked,
-                    send: sync(s).into_iter().collect(),
+                    removed: s.removed.clone(),
+                    send: sync(s),
+                    ..Out::default()
+                })
+            }
+            // Only for a device this host asked about, and never one the log
+            // removed: that is for good.
+            "member" if s.sync => {
+                let member: Member =
+                    self.signed(&m["member"], PayloadType::Member, Target::Member)?;
+                let kid = member.key_id.to_string();
+                if s.removed.contains(&kid) {
+                    return Ok(Out::default());
+                }
+                let asked: Vec<&str> = s.devices.keys().map(String::as_str).collect();
+                check_member(&member, &asked)?;
+                Ok(Out {
+                    granted: Some(kid),
                     ..Out::default()
                 })
             }
@@ -542,8 +591,10 @@ impl Latch {
                     "latch revoked this browser host, so nothing is allowed. Ask the person at the browser host to pair it with latch again",
                 );
             }
-            // A device that is not this host.
-            _ => {}
+            RevokeTarget::Device { kid } => {
+                s.devices.remove(kid.as_str());
+                s.removed.insert(kid.to_string());
+            }
         }
     }
 }
@@ -599,12 +650,25 @@ fn handshake(bytes: &[u8], kind: &str) -> Result<V, Failed> {
     ))
 }
 
-/// Asks for the entries of the log this host lacks, once at a time.
-fn sync(s: &mut State) -> Option<V> {
+/// Asks for the entries of the log this host lacks, once at a time, and first
+/// about each device latch has yet to decide on: latch answers in that order,
+/// so a grant that was lost comes with them (SEAM C2).
+fn sync(s: &mut State) -> Vec<V> {
     if s.log.synced() || std::mem::replace(&mut s.syncing, true) {
-        return None;
+        return vec![];
     }
-    Some(json!({"type": "revocation_sync", "after_seq": s.log.applied}))
+    let mut ask = members(s);
+    ask.push(json!({"type": "revocation_sync", "after_seq": s.log.applied}));
+    ask
+}
+
+fn members(s: &State) -> Vec<V> {
+    if !s.sync || !matches!(s.phase, Phase::Open { .. }) {
+        return vec![];
+    }
+    s.devices.iter().map(|(_, (key, label))| {
+        json!({"type": "member_request", "request_id": uuid::Uuid::new_v4().to_string(), "key": key, "label": label})
+    }).collect()
 }
 
 /// What `connect` tells the actor.

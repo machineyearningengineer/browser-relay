@@ -70,3 +70,15 @@ dist/viewer.js
 dist/viewer.d.ts
 dist/up.js
 dist/up.d.ts
+dist/bridge.js
+dist/bridge.d.ts
+dist/lines.js
+dist/lines.d.ts
+dist/logins.js
+dist/logins.d.ts
+dist/storage.js
+dist/storage.d.ts
+dist/sync.js
+dist/sync.d.ts
+recipes/README.md
+docs/LOGIN-SYNC.md

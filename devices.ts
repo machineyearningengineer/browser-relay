@@ -220,12 +220,15 @@ export function removeDevice(
     session,
     standing,
     latch,
+    browsers = 0,
     say,
   }: {
     session: string
     standing: () => Approval[]
     // Whether latch decides in this session.
     latch: boolean
+    // How many browsers that sync logins here it just removed (sync.ts).
+    browsers?: number
     say: (l: string) => void
   },
 ) {
@@ -241,6 +244,8 @@ export function removeDevice(
   }
   const before = approvals ? read() : undefined
   const n = store.revoke(all ? undefined : id, approvals)
+  // It syncs logins and views nothing, so no approval was given on it.
+  if (!n && !known && browsers) return
   if (!n && !known) throw Error('No device ' + id)
   say(
     n || all

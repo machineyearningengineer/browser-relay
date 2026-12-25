@@ -397,6 +397,16 @@ Relay does not offer `seam.money`: it has no site adapters, and without the
 evidence they read there is no amount to reserve. So it sends no dispatch intent,
 and refuses a `dispatch_ack`.
 
+## Login sync
+
+[LOGIN-SYNC](LOGIN-SYNC.md) is the person's guide. The wire is SEAM C2 (`seam.sync`): `SyncToHost` and `SyncToExtension`, one JSON message per WebSocket message.
+
+- `wss://ADDRESS/pair` and `/sync` are on the viewer's server, for a `chrome-extension://` origin only. It passes messages to `sync.sock` and reads none. `src/sync.rs` checks and decides them.
+- `sync.json` holds devices, sites and what is still owed to the browser, never a value. One write is one change, so a crash leaves the state before it or after it. Sealed logins are files beside it.
+- `sync-off.json` in the account directory turns sync off for every session: `{"locked": true}` for good. A session with the strict policy is locked too.
+- `get_status` has `sync`: `on`, `off` or `locked`.
+- The driver offers `logins: true` in its first message. It then takes `{"login": {"id", "op": "check"|"read"|"load", "recipe", "items"}}` and answers with the same `id`. A driver without it cannot sync.
+
 ## Browser action policy
 
 **Nothing is blocked until a person [switches it on](#switching-it-on) for a

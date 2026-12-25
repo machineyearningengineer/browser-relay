@@ -31,6 +31,8 @@ export interface Status {
   policy_damaged?: true
   // Who decides, where that is not the built-in provider.
   provider?: 'latch'
+  // Whether this browser takes logins that people's own browsers sync to it.
+  sync?: 'on' | 'off' | 'locked'
   // For a person only: why agents are allowed nothing now.
   blocked?: string
   keys?: string[]
