@@ -260,7 +260,7 @@ async function contact(): Promise<boolean> {
           delete kept.deletes[site]
           delete kept.live[site]
         }
-      return device.learn({ ...d, queue: [...lost, ...undone, ...d.queue] }, state)
+      return device.learn({ ...d, queue: [...lost, ...undone, ...device.lostSelects(d, state), ...d.queue] }, state)
     })
     if (kept.device.removed) {
       await forget()
