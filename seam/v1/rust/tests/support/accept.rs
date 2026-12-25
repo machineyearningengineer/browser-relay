@@ -23,7 +23,7 @@ fn ok(
     }
 }
 
-fn websocket(scheme: &str) -> serde_json::Value {
+pub(super) fn websocket(scheme: &str) -> serde_json::Value {
     let mut page = build::page();
     page["op"] = json!("websocket");
     page["method"] = json!("GET");
@@ -328,6 +328,16 @@ pub fn cases() -> Vec<Case> {
             Target::Descriptor,
             "A WebSocket the page opens, reported by its handshake URL: wss as https.",
             websocket("https"),
+        ),
+        ok(
+            "descriptor-page-websocket-reported",
+            Target::Descriptor,
+            "A WebSocket the relay host did not stop before it could connect.",
+            {
+                let mut socket = websocket("https");
+                socket["reported_only"] = json!(true);
+                socket
+            },
         ),
         ok(
             "descriptor-page-websocket-insecure",

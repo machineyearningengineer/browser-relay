@@ -22,12 +22,14 @@ pub mod ed25519;
 pub mod lease;
 pub mod page;
 pub mod pairing;
+pub mod passkey;
 pub mod provider;
 pub mod provider_reject;
 pub mod recipe;
 pub mod recipe_reject;
 pub mod reject;
 pub mod reject_more;
+pub mod revoke;
 pub mod suite;
 pub mod sync;
 pub mod sync_reject;
@@ -309,6 +311,7 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
                 sync::run_reply(&reply, ctx, &trusted)?;
             }
         }
+        Target::Revoke => revoke::check(&value, ctx),
         Target::LeaseReply => {
             let reply: LeaseReply = from(&value);
             let offered: Vec<Capability> = from(&ctx["offered"]);
@@ -385,6 +388,7 @@ fn run_envelope(
             open_as::<latch_seam::types::Member>(envelope, trusted, want, Target::Member)
                 .map(|_| ())
         }
+        PayloadType::PasskeyApproval => passkey::run_approval(envelope, ctx, trusted, now_ms),
         PayloadType::DispatchAck => {
             let ack: DispatchAck = open_as(envelope, trusted, want, Target::DispatchAck)?;
             let intent_json = &ctx["intent"];
@@ -533,6 +537,9 @@ fn run_provider_to_host(
                 })
                 .collect();
             check_receipt_ack(&operation_id, *seq, &pending)
+        }
+        ProviderToHost::PasskeyApproval { approval } => {
+            envelope(&approval, PayloadType::PasskeyApproval)
         }
         ProviderToHost::Member { member } => sync::run_member(&member, ctx, trusted),
         _ => Ok(()),
@@ -746,6 +753,7 @@ fn round_trip(target: Target, value: &Value) {
         Target::SyncFrame => check::<SyncFrame>(value),
         Target::SyncReply => check::<SyncReply>(value),
         Target::Member => check::<latch_seam::types::Member>(value),
+        Target::PasskeyApproval => check::<latch_seam::types::PasskeyApproval>(value),
         Target::SiteRecipe => check::<latch_seam::types::SiteRecipe>(value),
         Target::JarContents => check::<latch_seam::types::JarContents>(value),
     }

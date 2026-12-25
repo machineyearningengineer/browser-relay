@@ -56,8 +56,11 @@ names the stage that produced it.
    cannot state: every origin (`origin`, `initiator`) is in its WHATWG
    serialization, so one origin has one spelling; and a descriptor's `url`
    has exactly its `origin` as scheme and authority, or is `about:blank`
-   (never for a WebSocket). A session lease's `parent_expires_at_ms` is
-   never before its `expires_at_ms`, and never without `parent_lease_id`.
+   (never for a WebSocket). Only a WebSocket has `reported_only`, and only
+   as `true`. A session lease's `parent_expires_at_ms` is
+   never before its `expires_at_ms`, and never without `parent_lease_id`. A
+   passkey ceremony's `origin` is its `rp_id` or below it, and `https`
+   (`http` only on `localhost`).
 3. **auth**: envelopes and the handshake proof (below).
 4. **meaning**: checks against the receiver's state: generation and
    capabilities, then for decisions and approvals expiry, operation,
@@ -124,10 +127,20 @@ when policy decides). `read_approved` (`readApproved`) says whether an
 approval covers a read; its fixtures have a `read_approval` and whether it is
 `approved`.
 
+`revoke_cuts` (`revokeCuts`) says whether a revoke cuts a lease. A `Revoke`
+fixture for it has the `lease` and whether it `cuts` in its context.
+
 `page_outcome` (`pageOutcome`) is what the relay host does with a request a
-page makes by itself: let it through, use up an approval, ask the provider or
-refuse. A `Descriptor` fixture for it has `page_host` (the host's state),
+page makes by itself: let it through, use up an approval, ask the provider,
+refuse, or report a WebSocket it could not stop. A `Descriptor` fixture for it has `page_host` (the host's state),
 `page_source` (the tab) and the `outcome` in its context.
+
+A `passkey_approval` (SEAM Passkeys and WebAuthn) is checked against the
+ceremony the relay host would sign now: expiry (`meaning.expired`), the agent
+and every field of the ceremony but its epoch, and that an approval has the
+verification the site requires (`meaning.wrong_operation`), the epoch (`meaning.stale_epoch`), then `approval_id` (`meaning.replay`). The host
+runs `check_passkey_approval` (`checkPasskeyApproval`) immediately before it
+signs.
 
 ## Signatures
 
@@ -195,7 +208,7 @@ text, `input_b64` bytes or `input_oversize`, a byte count), an optional
 - `connection_closed_no_operation`: any reject during the agent or
   provider handshake;
 - `pairing_aborted`: any reject during pairing; the code is burned;
-- `operation_refused`: a signed decision or approval for an operation the
+- `operation_refused`: a signed decision, approval or passkey approval for an operation the
   receiver holds, or a dispatch ack for an intent it sent, fails, and that
   operation is refused;
 - `revocation_sync_required`: a provider message shows the relay host has
