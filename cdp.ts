@@ -585,15 +585,10 @@ const NOT_YOURS =
 // person that was tried enough. Answers with a check it may land in.
 async function clear(send: Send, x: number, y: number) {
   const { all } = await frames(send, id)
-  const shown = await checkAt(all, x, y)
+  const shown = await checkAt(send, all, x, y)
   if (shown) mayTry(shown)
   if (!extensions(all)) return shown
-  // It takes a place in the document, not in the view.
-  const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
-  const { backendNodeId } = await send('DOM.getNodeForLocation', {
-    x: Math.round(x + view.pageX),
-    y: Math.round(y + view.pageY),
-  })
+  const { backendNodeId } = await topmost(send, x, y)
   const at = all.find(
     (f) => f.owner?.frame.send === send && f.owner.node === backendNodeId,
   )
@@ -637,9 +632,11 @@ async function unfocused(send: Send, answers: boolean) {
   }
 }
 // Such a check, made now and again if a person is asked before the action.
+// They only look, so one that fails has sent nothing.
 async function avoid<T>(check: () => Promise<T>) {
-  if (about) about.clear = check
-  return check()
+  const look = () => before(check())
+  if (about) about.clear = look
+  return look()
 }
 // The accessibility nodes of the page, then of each frame it shows.
 async function* trees(send: Send, missed = { any: false }) {
@@ -866,15 +863,37 @@ async function boxOf(frame: Frame) {
     }
   }
 }
-// The check a click there may land in. What covers one is not looked at.
-async function checkAt(all: Frame[], x: number, y: number) {
+// What the page itself has on top at a place in the view.
+async function topmost(send: Send, x: number, y: number) {
+  // It takes a place in the document, not in the view.
+  const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
+  return send('DOM.getNodeForLocation', {
+    x: Math.round(x + view.pageX),
+    y: Math.round(y + view.pageY),
+  })
+}
+// The check a click there would land in. One that is hidden, or covered by the
+// page's own content, takes no click. Inside another site's frame that cannot
+// be told, so its place alone counts there.
+async function checkAt(send: Send, all: Frame[], x: number, y: number) {
+  const here: { shown: Check; frame: Frame }[] = []
   for (const frame of all) {
     const shown = checkIn(frame)
-    // One that is not shown takes no click.
     const box = shown && (await within(1500, boxOf(frame)).catch(() => undefined))
     if (box && x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height)
-      return shown
+      here.push({ shown, frame })
   }
+  if (!here.length) return
+  const top = await topmost(send, x, y).catch(() => undefined)
+  const hit = here.filter(({ frame }) => {
+    if (!top) return true
+    for (let f: Frame | undefined = frame; f; f = f.owner?.frame)
+      if (f.owner && (f.id === top.frameId || (f.owner.frame.send === send && f.owner.node === top.backendNodeId)))
+        return true
+    return false
+  })
+  // A puzzle opens over its own checkbox.
+  return (hit.find(({ shown }) => shown.kind === 'puzzle') ?? hit[0])?.shown
 }
 // What an inspection says of a check: nothing once it is passed, or if it is a
 // badge or still at work.
@@ -1226,6 +1245,9 @@ async function point(send: Send, x: number, y: number) {
     throw new Refused('Bounds')
   const shown = using && (await avoid(() => clear(send, x, y)))
   await commit()
+  await strike(send, x, y, shown)
+}
+async function strike(send: Send, x: number, y: number, shown?: Check) {
   if (shown) tried.count(shown.site, shown.kind)
   for (const type of ['mousePressed', 'mouseReleased'] as const)
     await send('Input.dispatchMouseEvent', {
@@ -1848,7 +1870,9 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
   // Poll for up to 2 s; a change ends the wait at once.
   return async (polls = 20) => {
     try {
-      for (const end = Date.now() + polls * 100; Date.now() < end; ) {
+      const end = Date.now() + polls * 100
+      // No last look with too little time left for its answer.
+      while (Date.now() < end - 100) {
         if (page.targetId !== start.target || pages.size !== start.tabs)
           return true
         for (const { send, objectId } of seen) {
@@ -2058,8 +2082,17 @@ async function click(
   if (seen && using) await avoid(() => clear(input, seen.x, seen.y))
   await commit()
   if (!seen) await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
-  const { x, y } = await find(true)
-  await point(input, x, y)
+  // Looking for what must not be clicked can take a while, if a frame is slow.
+  // So the place must be the same after it.
+  let at = await find(true)
+  for (let i = 0; using; i++) {
+    const { x, y } = at
+    const shown = await clear(input, x, y)
+    at = await find(true)
+    if (at.x === x && at.y === y) return strike(input, x, y, shown)
+    if (i === 3) throw new Refused('It is still moving')
+  }
+  await strike(input, at.x, at.y)
 }
 const KINDS = `['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local']`
 // Some fields empty themselves of a value they cannot hold, such as a date in

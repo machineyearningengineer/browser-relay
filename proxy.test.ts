@@ -85,7 +85,9 @@ test('a proxy address is kept without a login, and nothing else gets through', (
     (e: Error) => /Leave the login out/.test(e.message) && !/hunter2/.test(e.message),
   )
   assert.throws(() => checkProxy({ server: 'socks5://a.test:1', login: true }), /SOCKS/)
-  assert.throws(() => checkProxy({ server: 'http://a.test', timezone: 'Mars/Base' }), /time zone/)
+  for (const timezone of ['Mars/Base', '+02:00'])
+    assert.throws(() => checkProxy({ server: 'http://a.test', timezone }), /time zone/)
+  assert.equal(checkProxy({ server: 'http://a.test', timezone: 'europe/berlin' }).timezone, 'Europe/Berlin')
   assert.throws(() => checkProxy({ server: 'http://a.test', languages: 'de --x' }), /languages/)
 })
 
@@ -111,8 +113,13 @@ test('the setting holds no login, and one that is damaged stops the start', asyn
   assert.equal(readProxy(dir), undefined)
   assert.equal(kept.saved.size, 0)
 
-  // Not saved without its login.
+  // Not saved without its login. One that never had any needs no store.
   kept.locked = true
+  await saveProxy(dir, { server: 'http://a.test' }, undefined, kept.ask)
+  // Another driver might not use it, so it does not start.
+  await assert.rejects(serve(dir, { driver: '/nowhere/driver.js' }), /only the default driver/)
+  await clearProxy(dir, kept.ask)
+  await assert.rejects(clearProxy(dir, kept.ask), /may still be saved/)
   await assert.rejects(saveProxy(dir, { server: 'http://a.test' }, LOGIN, kept.ask), /locked/)
   assert.ok(!existsSync(join(dir, 'proxy.json')))
 })

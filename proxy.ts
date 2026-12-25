@@ -48,7 +48,8 @@ export function proxyServer(value: unknown) {
 /** Settings that can be used, or an error that says what is wrong. */
 export function checkProxy(value: any): Proxy {
   const server = proxyServer(value?.server)
-  const { login = false, timezone, languages } = value
+  const { login = false, languages } = value
+  let { timezone } = value
   if (typeof login !== 'boolean') throw Error('Invalid proxy login setting')
   // Chrome ignores a login for these, and would go on asking.
   if (login && server.startsWith('socks5:'))
@@ -56,7 +57,9 @@ export function checkProxy(value: any): Proxy {
   if (timezone !== undefined)
     try {
       if (typeof timezone !== 'string') throw 0
-      new Intl.DateTimeFormat('en', { timeZone: timezone })
+      // Its proper name: Chrome is told by TZ, which takes no other spelling.
+      timezone = new Intl.DateTimeFormat('en', { timeZone: timezone }).resolvedOptions().timeZone
+      if (/^[+-]/.test(timezone)) throw 0
     } catch {
       throw Error('Name the time zone as in Europe/Berlin')
     }
@@ -169,8 +172,10 @@ async function forget(dir: string, message: string, ask: Ask) {
 
 /** Goes out directly from the next start, and forgets the login. */
 export async function clearProxy(dir: string, ask = store) {
+  // With no setting left, this may be another go at a login that stayed.
+  const old = !existsSync(join(dir, FILE)) || hadLogin(dir)
   rmSync(join(dir, FILE), { force: true })
-  await forget(dir, 'The proxy is off, but its login is still saved: ', ask)
+  if (old) await forget(dir, 'The proxy is off, but a login for it may still be saved: ', ask)
 }
 
 /** What the person at the browser host is asked and told. */

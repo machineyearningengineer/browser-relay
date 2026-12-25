@@ -66,6 +66,17 @@ const pages: Record<string, string> = {
     '<title>Shop</title><style>body{margin:0}</style>' +
     frame('https://www.google.com/recaptcha/api2/anchor') +
     `<div>${frame('https://www.google.com/recaptcha/api2/bframe', 'position:absolute;left:100px;top:200px;width:400px;height:300px')}</div>`,
+  // The puzzle over its checkbox, as the providers place it, and a menu of the page's.
+  'shop.test/over':
+    '<title>Shop</title><style>body{margin:0}</style>' +
+    frame('https://www.google.com/recaptcha/api2/anchor') +
+    `<div>${frame('https://www.google.com/recaptcha/api2/bframe', 'position:absolute;left:100px;top:0;width:400px;height:300px')}</div>` +
+    `<button style="position:absolute;left:400px;top:200px;width:100px;height:50px" onclick="fetch('https://shop.test/said?menu')">Menu</button>`,
+  // A badge the site hides, under a button of its own.
+  'shop.test/hidden':
+    '<title>Shop</title><style>body{margin:0}</style>' +
+    frame('https://www.google.com/recaptcha/api2/anchor?badge', 'position:fixed;right:0;bottom:0;width:256px;height:60px;visibility:hidden') +
+    `<button style="position:fixed;right:0;bottom:0;width:100px;height:60px" onclick="fetch('/said?chat')">Chat</button>`,
   'shop.test/badge': '<title>Shop</title>' + frame('https://www.google.com/recaptcha/api2/anchor?badge') + '<p>Ready</p>',
   'www.google.com/recaptcha/api2/anchor': box(''),
   'www.google.com/recaptcha/api2/anchor?badge': '<p>protected by reCAPTCHA</p>',
@@ -215,6 +226,22 @@ test('every way into a check counts, wherever it is', { skip: !chrome, timeout: 
   await see(/Clicks left in it: 23/)
   await a.act(await a.inspect(), 'point', { x: 100, y: 90 })
   await see(/Clicks left in it: 23/)
+
+  // What covers a check, or lies where a hidden one is, is not the check.
+  await open('https://shop.test/hidden')
+  for (let i = 0; i < 4; i++) {
+    s = await see(/button "Chat"/)
+    await (i % 2 ? a.act(s, 'point', { x: 1240, y: 770 }) : a.act(s, 'click', { selector: refOf(s, /button "Chat"/) }))
+    assert.deepEqual(await heard(1), ['chat'])
+  }
+  await open('https://shop.test/over')
+  await a.act(await see(/asks for a person here[^]*Clicks left in it: 24/), 'screenshot')
+  for (let i = 0; i < 3; i++) await a.act(await a.inspect(), 'point', { x: 200, y: 40 })
+  assert.deepEqual(await heard(3), Array(3).fill('puzzle true 100,40'))
+  s = await see(/Clicks left: 2[^]*Clicks left in it: 21/)
+  await a.act(s, 'click', { selector: refOf(s, /button "Menu"/) })
+  assert.deepEqual(await heard(1), ['menu'])
+  await see(/Clicks left: 2[^]*Clicks left in it: 21/)
 
   // One that passed does not excuse the one next to it.
   await open('https://shop.test/both')
