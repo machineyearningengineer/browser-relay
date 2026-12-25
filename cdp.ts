@@ -2616,6 +2616,12 @@ input.on('line', (line) => {
     return
   }
   if (msg.guard !== undefined) {
+    // Its tabs would outlive a lost connection, and run on unchecked. A new
+    // start makes ones that do not (setPolicy refuses this earlier).
+    if (msg.guard.on && borrowed && !borrowed.policed) {
+      if (!closed) process.stderr.write('The action policy was switched on, which this browser needs a new start for\n')
+      return void quit()
+    }
     requests.set(msg.guard)
     void sync()
     return

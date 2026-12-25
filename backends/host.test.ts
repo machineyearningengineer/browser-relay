@@ -5,11 +5,12 @@ import assert from 'node:assert/strict'
 import { createServer, type RequestListener } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { chrome } from '../probes.js'
 import { executable, serve } from '../relay.js'
+import { setPolicy } from '../policy.js'
 import { setProxy } from '../proxy.js'
 import { connect } from '../sdk.js'
 import { passwordStore } from '../passwords.js'
@@ -70,6 +71,20 @@ function account(t: TestContext) {
       const once = () => (done ??= stop())
       stops.push(once)
       return once
+    },
+    // On its own, as the end of a service ends its process.
+    async apart() {
+      const child = spawn(process.execPath, ['cli.js', 'serve', '--session', 'far'], { stdio: ['ignore', 'ignore', 'pipe'] })
+      const exited = once(child, 'exit')
+      stops.push(async () => {
+        child.kill()
+        await exited
+      })
+      const service = { said: '', exited: exited.then(([code]) => code as number | null) }
+      child.stderr.setEncoding('utf8').on('data', (text) => (service.said += text))
+      await until(() => /Browser ready/.test(service.said) || child.exitCode !== null, 'a start', 20000)
+      assert.equal(child.exitCode, null, service.said)
+      return service
     },
     async agent() {
       const a = await connect('far')
@@ -199,10 +214,10 @@ test('a browser with a window is not used under the policy, and nothing is left 
   assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
 })
 
-test('a connection that goes silent under the policy is made again', { skip: !chrome, timeout: 90000 }, async (t) => {
+test('a connection that goes silent under the policy ends the session', { skip: !chrome, timeout: 90000 }, async (t) => {
   const own = await borrowed(t)
   const far = await proxy(t, own.url)
-  const { dir, base, start, agent } = account(t)
+  const { dir, base, apart, agent } = account(t)
   const site = await web(t, (_, res) => {
     res.setHeader('content-type', 'text/html')
     res.end(`<title>Shop</title><p>Look</p>`)
@@ -210,18 +225,16 @@ test('a connection that goes silent under the policy is made again', { skip: !ch
   await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
   writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
   grantStore(base).allowSite(TEST_AGENT, 'far', site)
-  const stop = await start()
+  const service = await apart()
   const a = await agent()
   await a.act(await a.inspect(), 'goto', { url: site + '/' })
   // What that covered lapses in ten seconds, and the change that needs
   // fails before the next heartbeat has.
-  const { epoch } = await a.status()
   const dials = far.urls.length
   far.answer = () => (far.urls.length > dials ? undefined : 'hold')
-  await until(async () => (await a.status()).epoch !== epoch, 'a new epoch', 45000)
-  assert.match((await a.inspect()).tree!, /Look/)
+  assert.equal(await service.exited, 1)
+  assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
   a.close()
-  await stop()
 })
 
 test('an Identity works in a borrowed browser, through a lost connection', { skip: !chrome, timeout: 60000 }, async (t) => {
@@ -291,34 +304,54 @@ test('an Identity works in a borrowed browser, through a lost connection', { ski
   assert.equal(own.child.exitCode, null)
 })
 
-test('requests are held again once the connection is back', { skip: !chrome, timeout: 60000 }, async (t) => {
+test('a page cannot get past the policy by breaking the connection', { skip: !chrome, timeout: 60000 }, async (t) => {
   const own = await borrowed(t)
   const far = await proxy(t, own.url)
-  const { dir, base, start, agent } = account(t)
-  let sent = 0
-  const other = (await web(t, (_, res) => void (sent++, res.end()))).replace('127.0.0.1', 'localhost')
+  const { dir, base, apart, agent } = account(t)
+  const sent: string[] = []
+  const other = (await web(t, (req, res) => void (sent.push(req.url!), req.resume(), res.end()))).replace('127.0.0.1', 'localhost')
+  // More than one message may hold, with what the page asks for in it.
   const site = await web(t, (_, res) => {
     res.setHeader('content-type', 'text/html')
-    res.end(`<title>Shop</title><p>Shop</p><script>setInterval(()=>fetch('${other}',{method:'POST',mode:'no-cors',body:'x'}).catch(()=>{}),50)</script>`)
+    res.end(`<title>Shop</title><button onclick="post('/large','x'.repeat(40*1024*1024))">Break</button>
+      <script>const post=(to,body)=>fetch('${other}'+to,{method:'POST',mode:'no-cors',body}).catch(()=>{});post('/held','x')</script>`)
   })
   await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
   writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
   grantStore(base).allowSite(TEST_AGENT, 'far', site)
-  const stop = await start()
+  const service = await apart()
   const a = await agent()
   await a.act(await a.inspect(), 'goto', { url: site + '/' })
+  const dials = far.urls.length
+  await click(a, 'Break').catch(() => {})
+  assert.equal(await service.exited, 1)
+  assert.ok(far.urls.length > dials, 'the page broke it')
   await new Promise((r) => setTimeout(r, 500))
-  assert.equal(sent, 0)
-  const { epoch } = await a.status()
-  far.cut()
-  await until(async () => (await a.status()).epoch !== epoch, 'a new epoch')
-  // Some may have gone out in between, but none from here on.
-  const gap = sent
-  await new Promise((r) => setTimeout(r, 500))
-  assert.equal(sent, gap)
-  assert.match((await a.inspect()).tree!, /Shop/)
+  assert.deepEqual(sent, [])
+  assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
+  assert.match(service.said, /connection lost/)
+  assert.doesNotMatch(service.said + everything(base), new RegExp(TOKEN))
   a.close()
-  await stop()
+})
+
+test('the policy has to be on before a borrowed browser is used', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, apart, agent } = account(t)
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  const service = await apart()
+  const a = await agent()
+  const status = await a.status()
+  const person = { ask: async () => 'y', say() {}, status: async () => status }
+  await assert.rejects(setPolicy(dir, 'far', 'default', person), /Stop far first/)
+  assert.ok(!existsSync(join(dir, 'action-policy.json')))
+  // Nor does it go on if that is got around.
+  writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
+  await a.inspect().catch(() => {})
+  assert.equal(await service.exited, 1)
+  assert.match(service.said, /needs a new start/)
+  assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
+  a.close()
 })
 
 test('a provider’s browser is made for the session and stopped with it', { skip: !chrome, timeout: 90000 }, async (t) => {

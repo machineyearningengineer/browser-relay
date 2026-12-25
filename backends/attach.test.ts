@@ -193,16 +193,16 @@ test("someone else's tab held when Relay dies runs on by itself", { timeout: 300
   )
 })
 
-test('at strict the browser drops the tabs with the connection', { timeout: 30000 }, async (t) => {
+test('under the policy the browser drops the tabs with the connection', { timeout: 45000 }, async (t) => {
   const { url, owner } = await borrowed(t)
   const wire = await proxy(t, url)
-  // Tabs kept by an earlier start at another level go too.
+  // Tabs kept by an earlier start without it go too.
   const saved = memory()
   const loose = await attachBrowser(source(wire.url), saved, { patience: 0 })
   loose.onLost(() => {})
   const kept = saved.saved!
   wire.cut()
-  const b = await attachBrowser(source(wire.url), saved, { strict: true })
+  const b = await attachBrowser(source(wire.url), saved, { policed: true })
   const contexts = async () => (await owner('Target.getBrowserContexts')).browserContextIds
   const now = await contexts()
   assert.equal(now.length, 1)
@@ -214,6 +214,19 @@ test('at strict the browser drops the tabs with the connection', { timeout: 3000
   await until(async () => !(await contexts()).length, 'tabs to go', 5000)
   await until(async () => !!back, 'loss', 5000)
   await assert.rejects(back!, Refusal)
+
+  // Even if the browser has not noticed the loss.
+  const c = await attachBrowser(source(wire.url), saved, { policed: true, heartbeat: 100 })
+  c.ready()
+  back = undefined
+  c.onLost((promise) => (back = promise))
+  const asked = wire.count('Browser.getVersion')
+  wire.answer = (p) => (p.method === 'Browser.getVersion' ? 'hold' : undefined)
+  await until(async () => wire.count('Browser.getVersion') > asked, 'heartbeat', 5000)
+  wire.stall()
+  await until(async () => !!back, 'silent loss', 12000)
+  await assert.rejects(back!, Refusal)
+  assert.deepEqual(await contexts(), [])
 })
 
 test('a silent connection counts as lost, and a lost context ends the session', { timeout: 40000 }, async (t) => {

@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { isBackend } from './backends/host.js'
 import { latchDecides } from './latch.js'
 import type { Status } from './protocol.js'
 
@@ -80,6 +81,9 @@ export async function setPolicy(
     )
   if (level && before && !before.policy)
     throw Error(`${name} runs an older Browser Relay. Restart it first`)
+  // Whether its tabs go when the connection does is settled as it starts.
+  if (level && before?.policy === 'recording' && isBackend(before.engine))
+    throw Error(`${name} uses a browser elsewhere, where the policy has to be on from the start. Stop ${name} first, then switch it on`)
   say(
     level === 'strict'
       ? `In ${name}, agents will open, read and type only on the sites you allowed them (browser-relay policy allow). Anywhere else, and to submit any form, they will need your yes each time. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same, so a page that uses other sites asks about those too.`
