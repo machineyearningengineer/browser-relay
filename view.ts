@@ -9,6 +9,7 @@ import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
 import { latchDecides } from './latch.js'
 import { deviceStore, VIEWER_INVITE } from './devices.js'
+import { VIEWER_DOWN, viewerDown } from './layout.js'
 import { bridge } from './bridge.js'
 
 export async function viewer(
@@ -225,20 +226,27 @@ export async function viewer(
   await once(server, 'listening')
   const host =
     '127.0.0.1:' + (server.address() as import('node:net').AddressInfo).port
-  const dir = mkdtempSync(join(tmpdir(), 'browser-relay-'))
-  const file = join(dir, 'open.html')
-  writeFileSync(
-    file,
-    '<script>location.replace("http://' + host + '/#' + token + '")</script>',
-    { mode: 0o600 },
-  )
+  let dir: string | undefined
+  let file: string
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'browser-relay-'))
+    file = join(dir, 'open.html')
+    writeFileSync(
+      file,
+      '<script>location.replace("http://' + host + '/#' + token + '")</script>',
+      { mode: 0o600 },
+    )
+  } catch (e) {
+    close()
+    throw e
+  }
   function close() {
     for (const ws of [...wss.clients, ...(extensions?.clients ?? [])])
       ws.terminate()
     onIdle = undefined
     clearTimeout(idle)
     server.close()
-    rmSync(dir, { recursive: true, force: true })
+    if (dir) rmSync(dir, { recursive: true, force: true })
   }
   return {
     file,
@@ -252,5 +260,59 @@ export async function viewer(
       if ((await once(opener, 'exit'))[0] !== 0)
         throw Error('Could not open the system browser')
     },
+  }
+}
+
+/**
+ * The service's phone viewer, for the session in `dir`. While its port is in
+ * use the service goes on without it and tries again after `wait` ms, then
+ * less often; VIEWER_DOWN tells status and doctor. Returns its close.
+ */
+export async function phoneViewer(
+  dir: string,
+  { origin, port }: { origin: string; port: number },
+  wait = 1000,
+) {
+  const down = join(dir, VIEWER_DOWN)
+  let ui: Awaited<ReturnType<typeof viewer>> | undefined
+  let timer: NodeJS.Timeout | undefined
+  let closed = false
+  let said: string | undefined
+  function report(why: string) {
+    said = why
+    console.error('Phone viewer is not listening: ' + why)
+    try {
+      writeFileSync(down, why, { mode: 0o600 })
+    } catch (e) {
+      console.error(`Could not write ${down}: ${(e as Error).message}`)
+    }
+  }
+  async function open() {
+    try {
+      ui = await viewer(join(dir, 'viewer.sock'), undefined, {
+        origin,
+        port,
+        devices: dir,
+      })
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw e
+      if (closed) return
+      if (!timer)
+        report(`port ${port} is in use. It starts once the port is free`)
+      timer = setTimeout(() => open().catch((e) => report(e.message)), wait)
+      wait = Math.min(wait * 2, 30000)
+      return
+    }
+    if (closed) return ui.close()
+    // What up wrote meanwhile stands until the service starts again.
+    if (said && viewerDown(dir) === said) rmSync(down, { force: true })
+    console.error('Phone viewer at ' + origin)
+  }
+  await open()
+  return () => {
+    closed = true
+    clearTimeout(timer)
+    ui?.close()
+    rmSync(down, { force: true })
   }
 }

@@ -141,6 +141,15 @@ export function inspect(dir: string) {
   return problems
 }
 
+// Why the service's phone viewer is not listening, in the session directory
+// while it is not (view.ts), or not yet with what up changed (up.ts).
+export const VIEWER_DOWN = 'viewer.down'
+export function viewerDown(dir: string) {
+  try {
+    return readFileSync(join(dir, VIEWER_DOWN), 'utf8')
+  } catch {}
+}
+
 // Password managers by Chrome Web Store ID.
 const MANAGERS: Record<string, string> = {
   nngceckbapebfimnlniiiahkandclblb: 'Bitwarden',

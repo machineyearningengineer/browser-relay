@@ -172,6 +172,8 @@ export async function syncBench(t: TestContext) {
     get agent() { return agent },
     /** Ends with the host, if it is in its own process. */
     get ended() { return hostEnded },
+    /** Asks it to stop. `restart` starts it again. */
+    stopHost: () => stopHost(),
     killHost: () => killHost(),
     /** The host was made to end, not asked. */
     wasKilled: () => (killed = true),

@@ -29,6 +29,8 @@ import {
   inspect,
   passwordManagers,
   validName,
+  VIEWER_DOWN,
+  viewerDown,
 } from './layout.js'
 import { proxies } from './proxy.js'
 import { backends } from './backends/host.js'
@@ -408,6 +410,11 @@ function foreignDirs(host: Host, shown: string) {
   return problems
 }
 
+// What up and pair say instead of offering to pair.
+export function notListening(why: string) {
+  return `Phone viewer is not listening: ${why}. To start it, run browser-relay down, then up (closes open tabs)`
+}
+
 export function up(host: Host, session: string) {
   if (!validName(session)) throw Error('Invalid session name')
   checkNewSession(join(host.home, '.browser-relay', session), session)
@@ -440,16 +447,27 @@ export function up(host: Host, session: string) {
     unpublish(host, session)
     throw e
   }
+  host.log(
+    'Check that the browser answers with: browser-relay status' +
+      (session === 'default' ? '' : ' --session ' + session),
+  )
   if (viewer.changed && viewer.running)
     host.log(
       'The phone viewer starts after browser-relay down, then up (closes open tabs)',
     )
-  if (viewer.origin)
+  else if (viewer.down) host.log(notListening(viewer.down))
+  else if (viewer.origin)
     host.log(
       `Phone viewer: ${viewer.origin}. Pair a device with: browser-relay pair` +
         (session === 'default' ? '' : ' --session ' + session),
     )
-  return { origin: viewer.origin, added: agents(host, session) }
+  return {
+    origin:
+      viewer.down || (viewer.changed && viewer.running)
+        ? undefined
+        : viewer.origin,
+    added: agents(host, session),
+  }
 }
 
 function start(
@@ -585,7 +603,7 @@ const SERVE_TIMEOUT = 20_000
 function phone(
   host: Host,
   session: string,
-): { origin?: string; changed?: boolean; running?: boolean } {
+): { origin?: string; changed?: boolean; running?: boolean; down?: string } {
   const dir = join(host.home, '.browser-relay', session)
   const file = viewFile(host, session)
   let before = read(file)
@@ -604,6 +622,7 @@ function phone(
   let port: number
   let origin: string
   let published = false
+  let why = running ? viewerDown(dir) : undefined
   // A custom origin, given now or by an earlier up, is the user's own route.
   const custom =
     host.env.BROWSER_RELAY_PAIR_ORIGIN || (!kept.served && kept.origin)
@@ -635,6 +654,8 @@ function phone(
         ? kept.port
         : undefined
     port = ownPort ?? viewPort(host, session, kept, running)
+    if (ownPort && !running && host.free && !host.free(ownPort))
+      why = `port ${ownPort} is in use`
     const proxy = 'http://127.0.0.1:' + port
     if (Object.values(handlers).some((h) => h.Proxy !== proxy))
       return none(
@@ -682,13 +703,18 @@ function phone(
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       if (!writeAtomic(file, text, 0o600, before))
         throw Error(`${file} changed while up ran; run up again`)
+      // The running service read its settings when it started.
+      if (running)
+        writeFileSync(join(dir, VIEWER_DOWN), 'its settings changed', {
+          mode: 0o600,
+        })
     } catch (e) {
       // Unrecorded, the route would outlive down: take it back now.
       if (published) takeBack(host, new URL(origin).host, port)
       throw e
     }
   }
-  return { origin, changed, running }
+  return { origin, changed, running, down: why }
 }
 
 // Turn off what up published for this session, only if Tailscale Serve still
@@ -992,6 +1018,9 @@ export function doctor(host: Host, live: Set<string>) {
       add('fail', `${dir} is readable by others. Run: chmod 700 ${dir}`)
     for (const problem of inspect(dir))
       add('fail', `Session ${name}: ${problem}`)
+    const why = live.has(name) && viewerDown(dir)
+    if (why)
+      add('fail', `Session ${name}: phone viewer is not listening: ${why}`)
     if (Buffer.byteLength(join(dir, 'approval.sock')) >= 103)
       add(
         'fail',
@@ -1081,7 +1110,7 @@ export function doctor(host: Host, live: Set<string>) {
       'fail',
       `Phone viewer: Tailscale Serve no longer publishes ${kept.origin} for this session. Run: browser-relay up`,
     )
-  else
+  else if (!live.has('default') || !viewerDown(join(base, 'default')))
     add(
       kept.origin || net.dns ? 'ok' : 'warn',
       kept.origin
