@@ -5,7 +5,7 @@ Both let an agent use a signed-in browser. Executor Browse ships its own Chromiu
 | | Executor Browse | Browser Relay today |
 |---|---|---|
 | Browser | Its own Chromium fork, also a daily browser | Your Chrome or Chromium, in a separate profile per Identity. Not a daily browser |
-| Install | Desktop app | Install script or Homebrew; `browser-relay up` runs it as a user service |
+| Install | Desktop app | From a checkout; install script and Homebrew from the first release. `browser-relay up` runs it as a user service |
 | Sync logins between devices | Yes, end-to-end encrypted | No. Logins stay in the host's profile |
 | Identities | Yes, each with its own key | Named sessions, each with its own profile and service. No key per Identity yet |
 | Pairing a device | One-time code, 15 minutes | One-use QR or link, 15 minutes. Several devices; any device or the host can revoke any other |

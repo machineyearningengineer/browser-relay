@@ -59,6 +59,8 @@ impl Harness {
         let mut session = Session::new(dir.into(), tx, ops).expect("session");
         // As cdp.ts: the driver asks before an agent action's first input.
         session.dispatch = true;
+        // And before it returns what it read.
+        session.guards = true;
         (session, rx)
     }
     fn fill(&self, payload: &[u8]) -> Vec<u8> {
@@ -92,6 +94,14 @@ impl Harness {
                     b'v' => Role::Viewer,
                     _ => Role::Approver,
                 };
+                // The policy judges only a named agent.
+                #[cfg(fuzzing)]
+                let bound = (role == Role::Agent).then(|| Bound {
+                    agent: String::new(),
+                    act: true,
+                });
+                #[cfg(not(fuzzing))]
+                let bound = None;
                 // The receiver is dropped, as for a peer that stopped reading.
                 let (tx, _) = mpsc::channel(32);
                 let peer = Peer {
@@ -100,7 +110,7 @@ impl Harness {
                     sent: 0,
                     waiting: false,
                     watch: false,
-                    bound: None,
+                    bound,
                     from: None,
                 };
                 self.slots.insert(slot, self.next);
@@ -135,7 +145,7 @@ impl Harness {
                 // The lines the driver sends unasked, beside an action's answer.
                 let answers = !v["frame"].is_string()
                     && v["changed"] != true
-                    && ["dispatch", "policy", "requests", "read"]
+                    && ["dispatch", "policy", "request", "requests", "read"]
                         .iter()
                         .all(|k| v.get(k).is_none());
                 if answers && self.session.pending.is_none() {
@@ -177,7 +187,7 @@ impl Harness {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => unreachable!("the session owns the pipe"),
             };
-            if ["stream", "dispatch", "read"]
+            if ["stream", "dispatch", "read", "request"]
                 .iter()
                 .any(|k| v.get(k).is_some())
             {
@@ -243,6 +253,18 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Run once before fuzzing: panics unless the `mutation` seed's action completes. If every
+/// agent action were refused, the fuzzer would still pass while testing little.
+#[cfg(fuzzing)]
+pub fn ready() {
+    let mut harness = Harness::default();
+    harness.run(include_bytes!("../fuzz/seeds/actor/mutation"));
+    assert_eq!(
+        harness.session.last["state"], "completed",
+        "the mutation seed's action did not complete"
+    );
 }
 
 /// The cargo-fuzz entry point.
