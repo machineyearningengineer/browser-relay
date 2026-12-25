@@ -46,7 +46,10 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
   mkdirSync(dir, { recursive: true })
   mkdirSync(recipes)
   const site = await startSites(join(home, 'sites'))
+  // It sends whoever is signed out to another site, where the extension may not
+  // follow.
   const recipe = testRecipe(site.port)
+  recipe.logged_in = { type: 'fetch', url: `${site.origin}/away`, status: [200] }
   writeFileSync(join(recipes, 'shop.json'), JSON.stringify(recipe))
   const old = { HOME: process.env.HOME, BROWSER_RELAY_RECIPES: process.env.BROWSER_RELAY_RECIPES, CREDENTIALS_DIRECTORY: process.env.CREDENTIALS_DIRECTORY }
   const stops: (() => unknown)[] = [() => site.close()]
@@ -82,7 +85,7 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
   const host = async (path = '/') => {
     // An agent waits while a login moves.
     const later = (e: Error) => {
-      if (!/is being moved|Control changed/.test(e.message)) throw e
+      if (!/is being moved|Control changed|page changed/.test(e.message)) throw e
       return undefined
     }
     await until('the host’s browser', async () => {
@@ -161,6 +164,8 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
     const nest = site.requests.slice(from).find((r) => r.path === '/nest')!
     assert.match(nest.cookie, /wide=ann-wide/)
     assert.match(nest.cookie, /part=ann-first/)
+    // The host's word that it has it, not only that it began.
+    await until('it says so', async () => (await status('sync')).sites[0]!.note === 'synced')
   })
 
   await t.test('no file of either side holds it in the clear', () => {
@@ -193,7 +198,7 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
     await status('sync')
     assert.match(await host(), /dora/)
     await page('location.reload()')
-    await until('the question', () => press('Replace it').catch(() => false))
+    await until('the question', () => press('Send this one instead').catch(() => false))
     await until('carol there', async () => /carol/.test(await host()))
   })
 

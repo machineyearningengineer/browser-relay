@@ -140,7 +140,7 @@ async function look(site: string, { person = false, replace = false } = {}) {
   // Nothing is queued if the state moved on while this read and encrypted.
   if (device.exported(kept.device, item) === kept.device) return
   kept.live[site] = true
-  delete kept.notes[site]
+  if (!NEWS.has(kept.notes[site] ?? '')) delete kept.notes[site]
   await change((d) => device.exported(d, item))
   await tell(site, `queued${sent} ${mark}`)
 }
@@ -380,6 +380,7 @@ async function answer(m: Request): Promise<Status> {
     await forget()
   } else if (m.op === 'sync') await run()
   else if (m.op === 'select') {
+    if (!kept.device.sites[m.site]?.selected) await note(m.site)
     await change((d) => device.select(d, m.site))
     await running
     await look(m.site, { person: true })

@@ -11,11 +11,12 @@ After every step both sides must hold the same: the host's switch, site epoch an
 
 The trace itself plays the site, the clock, the wire and latch's side, so these are not checked here: latch's log and heartbeats (`src/latch.rs` and the seam suite), and the order of awaits around an import (`src/sync/tests.rs`, and `sync.test.ts` with real browsers).
 
-Three things differ on purpose:
+Four things differ on purpose:
 
 - A session the site has ended counts as signed out in the browser on both sides. The host only learns of it when it asks.
 - `liveSignIn` first tells the host the old login is gone, as a person's takeover does. A person who signs in by hand in the browser's own window is not modelled ([SECURITY](../../SECURITY.md)).
 - An extension sends a sign-out again until the host answers it. In the model that is the wire's `replay`.
+- A sign-out deletes what an earlier key of the device sent whatever its count, as an extension installed anew counts from 0. In the model a device's count never falls, so the two agree there.
 
 To write `traces.json` again after a change to the model:
 

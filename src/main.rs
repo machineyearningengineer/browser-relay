@@ -685,7 +685,8 @@ impl Session {
                     until: std::time::Instant::now() + sync::PATIENCE,
                     asked: None,
                 });
-                // What must go does not wait for a question to be answered.
+                // What must go does not wait for a question to be answered, and an
+                // agent hears nothing of what it was still doing under it.
                 if must && self.pending.as_ref().is_some_and(|p| !p.human) {
                     self.rotate()?;
                 }
