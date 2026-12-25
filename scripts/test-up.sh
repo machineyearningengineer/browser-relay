@@ -5,8 +5,10 @@
 # names with __ are refused, that an offline session fails closed, and that
 # software devices pair, revoke each other, recover and sign in once on a
 # synthetic site through the phone viewer, a sign-in that survives a restart,
-# and that a newer install waits for an agent and a person to finish, then
-# keeps the sign-in, pairing, grants and action policy setting. Set
+# that a risky step waits for a paired device's yes and then happens exactly
+# once, that a second device can be added, approve and drive, and does neither
+# once it is removed, and that a newer install waits for an agent and a person
+# to finish, then keeps the sign-in, pairing, grants and action policy setting. Set
 # BROWSER_RELAY_FULL to a Chromium the test may copy and use. Run it as root on
 # a disposable Linux VM only: it creates and deletes a user.
 #
@@ -23,10 +25,10 @@ id "$user" >/dev/null 2>&1 && { echo "User $user already exists" >&2; exit 1; }
 
 # Everything the new user reads, outside the runner's private home.
 work=$(mktemp -d /opt/relay-up.XXXXXX)
-site= held=
+site= site2= held=
 cleanup() {
   # Background helpers are sudo processes; sudo passes the signal on to node.
-  for pid in $site $held; do kill "$pid" 2>/dev/null || true; done
+  for pid in $site $site2 $held; do kill "$pid" 2>/dev/null || true; done
   loginctl disable-linger "$user" 2>/dev/null || true
   loginctl terminate-user "$user" 2>/dev/null || true
   userdel -r "$user" 2>/dev/null || true
@@ -190,12 +192,77 @@ as systemctl --user restart browser-relay-default.service
 for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && break; sleep 0.5; done
 device signed "http://127.0.0.1:$site_port/" fresh
 
+# The first risky step. With the action policy on, an agent's submit waits for
+# a person: unanswered or refused nothing is sent, allowed it is sent once.
+at_terminal() { printf 'y\n' | as script -qec "$1" /dev/null; }
+saves() { grep -c '^saved fresh$' "$dev/site.log" || true; }
+at_terminal 'browser-relay policy on' || fail "The policy could not be switched on"
+bg "$dev/refused" submit "http://127.0.0.1:$site_port/"
+held=$!
+device answer "$dev/key-c" navigate yes
+device asked "$dev/key-c" submit
+sleep 5
+[ "$(saves)" = 0 ] || fail "The step happened before anyone allowed it"
+device answer "$dev/key-c" submit no
+wait "$held" || true
+grep -q '^failed: .*a person said no' "$dev/refused" || { cat "$dev/refused"; fail "The agent was not told a person said no"; }
+sleep 2
+[ "$(saves)" = 0 ] || fail "The step happened after a person refused it"
+bg "$dev/allowed" submit "http://127.0.0.1:$site_port/"
+held=$!
+device answer "$dev/key-c" submit yes
+wait "$held" || true
+held=
+grep -q '^done$' "$dev/allowed" || { cat "$dev/allowed"; fail "The allowed step failed"; }
+sleep 5
+[ "$(saves)" = 1 ] || fail "The allowed step happened $(saves) times, not once"
+echo "First risky step passed"
+
+# From one paired device to two. The first stays connected while the second is
+# added; both can drive and approve. Removed with a question open, the second
+# is cut off and cannot answer it; the first still can. Another port is a new
+# site to the policy, though the browser sends it the same sign-in.
+bg "$dev/hold-c1" hold "$dev/key-c"
+held=$!
+opened "$dev/hold-c1"
+d=$(pair d)
+[ "$(device devices "$dev/key-d")" = "$d $c" ] || fail "The second device does not list both"
+device drive "$dev/key-d"
+device drive "$dev/key-c"
+! grep -q '^closed' "$dev/hold-c1" || fail "Adding a device cut off the first"
+kill "$held"; wait "$held" 2>/dev/null || true
+site2_port=47998
+bg "$dev/site2.out" site "$site2_port" "$dev/site2.log"
+site2=$!
+bg "$dev/second" submit "http://127.0.0.1:$site2_port/"
+held=$!
+device answer "$dev/key-d" navigate yes
+device asked "$dev/key-d" submit
+bg "$dev/hold-d" hold "$dev/key-d"
+hold_d=$!
+opened "$dev/hold-d"
+device revoke "$dev/key-c" "$d"
+closed "$dev/hold-d"
+wait "$hold_d" || true
+device rejected "$dev/key-d"
+! grep -q '^saved' "$dev/site2.log" || fail "The step happened without a yes"
+device answer "$dev/key-c" submit yes
+wait "$held" || true
+held=
+grep -q '^done$' "$dev/second" || { cat "$dev/second"; fail "The first device's yes did not count"; }
+sleep 2
+[ "$(grep -c '^saved fresh$' "$dev/site2.log")" = 1 ] || fail "The step did not happen exactly once"
+device drive "$dev/key-c"
+[ "$(device devices "$dev/key-c")" = "$c" ] || fail "The removed device is still listed"
+kill "$site2"; wait "$site2" 2>/dev/null || true
+site2=
+echo "Second device passed"
+
 # A newer install, made by the installer a person would run, while an agent
 # works and then a person watches. The service takes it only once both are done.
 main_pid() { as systemctl --user show -p MainPID --value browser-relay-default.service; }
 restarts() { as systemctl --user show -p NRestarts --value browser-relay-default.service; }
 answering() { for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && return; sleep 0.5; done; fail "The service does not answer"; }
-at_terminal() { printf 'y\n' | as script -qec "$1" /dev/null; }
 mkdir "$work/next" "$work/next-release"
 tar -xzf "$work/release/browser-relay-$platform.tar.gz" -C "$work/next"
 sed -i 's/"version": "[^"]*"/"version": "99.0.0"/' "$work/next/browser-relay/package.json"
@@ -205,7 +272,6 @@ chmod -R a+rX "$work/next-release"
 as systemctl --user set-environment BROWSER_RELAY_IDLE_SECONDS=10
 as systemctl --user restart browser-relay-default.service
 answering
-at_terminal 'browser-relay policy on' || fail "The policy could not be switched on"
 before=$(main_pid)
 count=$(restarts)
 bg "$dev/busy" busy 35
