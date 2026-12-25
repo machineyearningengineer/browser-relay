@@ -16,7 +16,7 @@ import type { DriverAction } from './protocol.js'
 import { launch, navigate } from './pipe.js'
 import { borrow, checkBackend } from './backends/host.js'
 import { approvalURL } from './auth/approval.js'
-import { media } from './media.js'
+import { media, ordered } from './media.js'
 import { browsers, profile } from './layout.js'
 import { passwordStore } from './passwords.js'
 import { guard, wanted } from './fetch.js'
@@ -1249,7 +1249,9 @@ const answers = new Map<string, (answer: Answer) => void>()
 let judged = false
 // Stream changes that wait for the action before them. One held while a person
 // is asked has touched nothing yet, so they need not wait for that.
-const changes = new Set<() => void>()
+const changes = ordered<{ stream: boolean; epoch: string }>((msg) => {
+  if (!borrowed || borrowed.supports.viewer) void stream(msg.stream ? page : null, msg.epoch)
+})
 let waiting = false
 async function commit() {
   if (!operation || committed) return
@@ -1277,7 +1279,7 @@ async function commit() {
     if (answer.wait) {
       const before = await seen()
       waiting = true
-      for (const change of [...changes]) change()
+      changes.flush()
       answer = await next()
       waiting = false
       if (answer.again) {
@@ -2794,13 +2796,11 @@ function received(line: string) {
   }
   // A stream change waits for the action before it, so a takeover never
   // streams a tab the action is about to leave (and `page` is read then).
+  // In the same epoch only who is looking changed, so that need not wait, and
+  // goes after any still held.
   if (msg.stream !== undefined) {
-    const change = () => {
-      if (changes.delete(change) && (!borrowed || borrowed.supports.viewer)) void stream(msg.stream ? page : null, msg.epoch)
-    }
-    changes.add(change)
-    if (waiting) change()
-    else queue = queue.then(change).catch(fail)
+    const change = changes.add(msg, waiting)
+    if (change) queue = queue.then(change).catch(fail)
     return
   }
   queue = queue.then(() => act(msg)).catch(fail)

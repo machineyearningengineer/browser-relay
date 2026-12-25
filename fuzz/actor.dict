@@ -29,6 +29,8 @@
 "\"check_resume\""
 "\"status\""
 "\"ack\""
+"\"looking\""
+"\"on\":false"
 "\"authentication\""
 "\"verification\""
 "\"question\""

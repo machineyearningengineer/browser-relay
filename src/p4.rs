@@ -377,6 +377,7 @@ impl P4 {
             sent: 0,
             waiting: false,
             watch: false,
+            hidden: false,
             bound,
             from: None,
         };
@@ -871,6 +872,7 @@ mod props {
                 sent: 0,
                 waiting: false,
                 watch: false,
+                hidden: false,
                 bound: None,
                 from: None,
             };
@@ -943,6 +945,7 @@ mod props {
             2 => Just("handoff"),
             2 => Just("release"),
             2 => Just("point"),
+            2 => Just("looking"),
             1 => prop::sample::select(vec![
                 "screenshot", "tab", "device_approval", "check_resume", "status", "ack", "bogus",
             ]),
@@ -950,7 +953,7 @@ mod props {
         let current = || prop::bool::weighted(0.9);
         let request = (ops, current(), current(), any::<bool>(), json(), 0..4u8).prop_map(
             |(op, epoch, ticket, wait, junk, purpose)| {
-                let mut a = json!({"id": 1, "op": op, "wait": wait, "watch": wait});
+                let mut a = json!({"id": 1, "op": op, "wait": wait, "watch": wait, "on": wait});
                 a["epoch"] = if epoch { json!("$E") } else { junk.clone() };
                 a["ticket"] = if ticket { json!("$T") } else { junk.clone() };
                 match purpose {
@@ -984,6 +987,13 @@ mod props {
             6 => driver.prop_map(|d| [b"d0".to_vec(), d.into_bytes()].concat()),
             1 => Just(b"x0".to_vec()),
         ]
+    }
+
+    #[test]
+    fn scripts_reach_a_hidden_viewer() {
+        let mut h = Harness::default();
+        h.run(include_bytes!("../fuzz/seeds/actor/hidden"));
+        assert!(h.hid);
     }
 
     proptest! {

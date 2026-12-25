@@ -26,6 +26,10 @@ pub struct Harness {
     session: Session,
     pipe: Receiver<V>,
     slots: HashMap<u8, Id>,
+    /// What the peers that read are sent. Those in odd slots have stopped reading.
+    screens: HashMap<Id, Receiver<Message>>,
+    /// Whether a viewer that reads was ever hidden.
+    pub hid: bool,
     next: Id,
     /// Actions sent to the driver and not yet answered.
     inflight: usize,
@@ -44,6 +48,8 @@ impl Default for Harness {
             session,
             pipe,
             slots: HashMap::new(),
+            screens: HashMap::new(),
+            hid: false,
             next: 0,
             inflight: 0,
             delivered: V::Null,
@@ -72,6 +78,7 @@ impl Harness {
     }
     fn gone(&mut self, slot: u8) {
         if let Some(id) = self.slots.remove(&slot) {
+            self.screens.remove(&id);
             self.session
                 .event(Event::Gone(id))
                 .expect("a disconnect never stops the service");
@@ -102,14 +109,17 @@ impl Harness {
                 });
                 #[cfg(not(fuzzing))]
                 let bound = None;
-                // The receiver is dropped, as for a peer that stopped reading.
-                let (tx, _) = mpsc::channel(32);
+                let (tx, rx) = mpsc::channel(32);
+                if slot % 2 == 0 {
+                    self.screens.insert(self.next, rx);
+                }
                 let peer = Peer {
                     role,
                     tx,
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    hidden: false,
                     bound,
                     from: None,
                 };
@@ -161,6 +171,7 @@ impl Harness {
             }
             b'x' => {
                 self.slots.clear();
+                self.screens.clear();
                 (self.session, self.pipe) = Self::open(&self.dir);
                 self.inflight = 0;
                 true
@@ -205,6 +216,16 @@ impl Harness {
                 assert!(
                     self.tickets.insert(ticket.into()),
                     "ticket {ticket} replayed"
+                );
+            }
+        }
+        for (id, rx) in &mut self.screens {
+            let hidden = s.peers.get(id).is_some_and(|p| p.hidden);
+            self.hid |= hidden;
+            while let Ok(m) = rx.try_recv() {
+                assert!(
+                    !hidden || !matches!(m, Message::Binary(_)),
+                    "a hidden viewer was sent a picture"
                 );
             }
         }

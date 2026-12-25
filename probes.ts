@@ -19,9 +19,15 @@ export async function launchViewer() {
     return new Probe(send, targetId, b)
   }
   return {
-    async newPage() {
+    // A window each: a tab behind another is hidden, and gets no picture.
+    async newPage({ tab = false } = {}) {
       return attach(
-        (await b.root('Target.createTarget', { url: 'about:blank' })).targetId,
+        (
+          await b.root('Target.createTarget', {
+            url: 'about:blank',
+            newWindow: !tab,
+          })
+        ).targetId,
       )
     },
     async popup(opener: Probe) {
