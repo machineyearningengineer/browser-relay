@@ -2,11 +2,12 @@ import { createServer } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
+import { latchDecides } from './latch.js'
 import { deviceStore, VIEWER_INVITE } from './devices.js'
 
 export async function viewer(
@@ -50,14 +51,28 @@ export async function viewer(
   function drop() {
     for (const [ws, { id }] of paired) if (!kept(id)) cut(ws)
   }
-  function list(ws: import('ws').WebSocket) {
+  // `removed` names a device just removed here, or all, and the session: what it
+  // approved is listed, and ended, on this host.
+  function list(ws: import('ws').WebSocket, removed?: string) {
     let devices
     try {
       devices = store!.list()
     } catch (e) {
       return ws.send(JSON.stringify({ error: (e as Error).message }))
     }
-    ws.send(JSON.stringify({ devices, you: paired.get(ws)?.id }))
+    ws.send(
+      JSON.stringify({
+        devices,
+        you: paired.get(ws)?.id,
+        ...(removed
+          ? {
+              removed,
+              session: basename(deviceDir!),
+              latch: !!latchDecides(deviceDir!),
+            }
+          : {}),
+      }),
+    )
   }
   function channel(req: import('node:http').IncomingMessage) {
     if (req.url !== '/') return
@@ -122,7 +137,9 @@ export async function viewer(
           paired.set(ws, { id })
         }
         clearTimeout(idle)
-        const remote = socket(path)
+        // Kept with what a person approves here, so it can end with the device.
+        // Devices pair only on the browser's own host, so the ID is one it knows.
+        const remote = socket(path, { device: paired.get(ws)?.id ?? 'viewer' })
         if (!local) paired.get(ws)!.remote = remote
         let alive = true
         ws.on('pong', () => {
@@ -166,7 +183,7 @@ export async function viewer(
                 return ws.send(JSON.stringify({ error: (e as Error).message }))
               }
               drop()
-              if (ws.readyState === 1) list(ws)
+              if (ws.readyState === 1) list(ws, text.split(' ')[1] ?? 'all')
               return
             }
             if (!local || text !== 'pair') return

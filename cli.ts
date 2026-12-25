@@ -11,10 +11,12 @@ import {
   writeFileSync,
   readFileSync,
   readdirSync,
+  symlinkSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { Writable } from 'node:stream'
 import { agentName, client, mcp, run } from './client.js'
 import { viewer } from './view.js'
 import { serve, executable } from './relay.js'
@@ -28,7 +30,7 @@ import {
   runningRoutes,
   validAgent,
 } from './layout.js'
-import { admit, doctor, down, localHost, up } from './up.js'
+import { PASSWORD_KEY, admit, doctor, down, localHost, passwordKey, up } from './up.js'
 import {
   DAMAGED,
   RECORDING,
@@ -38,6 +40,7 @@ import {
   type Person,
   setSite,
 } from './policy.js'
+import { proxies, setProxy } from './proxy.js'
 import { latchDecides, latchSocket, setLatch } from './latch.js'
 
 process.umask(0o077)
@@ -55,9 +58,12 @@ const { positionals, values: v } = parseArgs({
     identity: { type: 'string' },
     'pair-origin': { type: 'string' },
     device: { type: 'string' },
+    approvals: { type: 'boolean' },
     agent: { type: 'string', multiple: true },
     observe: { type: 'boolean' },
     strict: { type: 'boolean' },
+    timezone: { type: 'string' },
+    languages: { type: 'string' },
     key: { type: 'string' },
     socket: { type: 'string' },
     'lease-fd': { type: 'string' },
@@ -80,18 +86,22 @@ const cmd = command?.startsWith('mcp?') ? 'mcp' : command
 const clean: Array<() => unknown> = []
 // A one-use pairing link for the session in dir, as a terminal QR and as text.
 // One answer from the terminal; closing it (Ctrl-C or Ctrl-D) is no answer.
-async function prompt(question: string) {
+async function prompt(question: string, secret = false, must = false) {
   const { createInterface } = await import('node:readline/promises')
   const terminal = createInterface({
     input: process.stdin,
-    output: process.stdout,
+    // What is typed is not shown.
+    output: secret ? new Writable({ write: (_c, _e, done) => done() }) : process.stdout,
+    ...(secret && { terminal: true }),
   })
+  if (secret) process.stdout.write(question)
   const closed = new Promise<undefined>((resolve) =>
     terminal.once('close', () => resolve(undefined)),
   )
   const answer = await Promise.race([terminal.question(question), closed])
-  if (answer === undefined) console.log()
+  if (answer === undefined || secret) console.log()
   terminal.close()
+  if (must && answer === undefined) throw Error('Cancelled. Nothing was changed')
   return answer ?? ''
 }
 // A duplex session, whose browser host only answers a named agent.
@@ -161,7 +171,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|latch|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE] [--strict] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|latch|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE] [--strict] [ADDRESS|off] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -175,6 +185,7 @@ async function main() {
       'grant',
       'grants',
       'policy',
+      'proxy',
       'latch',
       'serve',
       'list',
@@ -191,6 +202,8 @@ async function main() {
     positionals.length !==
       (/^(policy|latch)$/.test(cmd) && /^(on|off)$/.test(positionals[1] ?? '')
         ? 2
+        : cmd === 'proxy' && positionals[1]
+          ? 2
         : cmd === 'policy' && /^(dis)?allow$/.test(positionals[1] ?? '')
           ? 3
           : 1)
@@ -241,6 +254,44 @@ async function main() {
     const skipped: string[] = []
     console.log(JSON.stringify(await sessions((name) => skipped.push(name))))
     for (const name of skipped.sort()) console.error(unasked(name))
+    return
+  }
+  if ((v.timezone ?? v.languages) !== undefined && !(cmd === 'proxy' && positionals[1] && positionals[1] !== 'off'))
+    throw Error('Use --timezone and --languages with proxy ADDRESS')
+  if (cmd === 'proxy') {
+    if (Object.keys(v).some((k) => !['session', 'timezone', 'languages'].includes(k)))
+      throw Error('proxy takes only --session, --timezone and --languages')
+    const base = join(homedir(), '.browser-relay')
+    if (!positionals[1]) {
+      const lines = proxies(base).map((p) => p.text)
+      return console.log(lines.join('\n') || 'No session has a proxy')
+    }
+    const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
+    // Without a keyring the login is sealed with the key the service manager
+    // hands the service, which is this file of the person's (up.ts).
+    const { plain } = passwordKey({ env: process.env, home: homedir() }, v.session)
+    if (!process.env.CREDENTIALS_DIRECTORY && existsSync(plain)) {
+      // The terminal closed at a question.
+      process.once('SIGHUP', () => void stop().then(() => process.exit(129)))
+      const held = mkdtempSync(join(tmpdir(), 'browser-relay-'))
+      clean.push(() => rmSync(held, { recursive: true, force: true }))
+      symlinkSync(plain, join(held, PASSWORD_KEY))
+      process.env.CREDENTIALS_DIRECTORY = held
+    }
+    try {
+      await setProxy(
+        join(base, v.session),
+        v.session,
+        positionals[1],
+        { timezone: v.timezone, languages: v.languages },
+        {
+          ask: person ? (question, secret) => prompt(question, secret, true) : undefined,
+          say: console.log,
+        },
+      )
+    } finally {
+      await stop()
+    }
     return
   }
   if (cmd === 'policy' && positionals[2]) {
@@ -470,19 +521,19 @@ async function main() {
     const allowed = {
       pair: ['session', 'pair-origin'],
       devices: ['session'],
-      revoke: ['session', 'device'],
+      revoke: ['session', 'device', 'approvals'],
     }[cmd]
     if (
       Object.keys(v).some((k) => !allowed.includes(k)) ||
       (cmd === 'revoke' && !/^([0-9a-f]{8}|all)$/.test(v.device ?? ''))
     )
       throw Error(
-        'Use pair [--pair-origin HTTPS_ORIGIN], devices, revoke --device ID|all, or revoke --agent NAME',
+        'Use pair [--pair-origin HTTPS_ORIGIN], devices, revoke --device ID|all [--approvals], or revoke --agent NAME',
       )
     const dir = join(homedir(), '.browser-relay', v.session)
     checkNewSession(dir, v.session)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    const { deviceStore } = await import('./devices.js')
+    const { deviceStore, removeDevice } = await import('./devices.js')
     const store = deviceStore(dir)
     if (cmd === 'devices') {
       for (const d of store.list())
@@ -496,11 +547,14 @@ async function main() {
       return
     }
     if (cmd === 'revoke') {
-      const n = store.revoke(v.device === 'all' ? undefined : v.device)
-      if (!n && v.device !== 'all') throw Error('No device ' + v.device)
-      return console.log(
-        `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`,
-      )
+      const { grantStore } = await import('./grants.js')
+      return removeDevice(store, v.device!, !!v.approvals, {
+        session: v.session,
+        standing: () =>
+          grantStore(join(homedir(), '.browser-relay')).approvals(v.session),
+        latch: !!latchDecides(dir),
+        say: console.log,
+      })
     }
     return showPair(dir, v['pair-origin'])
   }

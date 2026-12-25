@@ -14,6 +14,7 @@ import {
   SEAM_HEADER,
   frames,
   handshake,
+  IDENTITY_HEADER,
   type Welcome,
 } from './handshake.js'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -26,17 +27,31 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-export function socket(path: string, agent?: string) {
-  return new WebSocket(
-    'ws+unix:' + path + ':/',
-    agent ? { headers: { 'x-browser-relay-agent': agent } } : {},
-  )
+export function socket(
+  path: string,
+  { agent, device }: { agent?: string; device?: string } = {},
+) {
+  return new WebSocket('ws+unix:' + path + ':/', {
+    headers: {
+      ...(agent ? { 'x-browser-relay-agent': agent } : {}),
+      ...(device ? { 'x-browser-relay-device': device } : {}),
+    },
+  })
 }
 /** BROWSER_RELAY_AGENT, when it is a name SEAM accepts. */
 export function agentName() {
   const name = process.env.BROWSER_RELAY_AGENT
   return name && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)
     ? name
+    : undefined
+}
+/** The tag that ties browser calls to an ACP session, if SEAM accepts it. */
+function callerTag(meta?: Record<string, unknown>) {
+  const tag =
+    process.env.ACP_SESSION_TAG ?? meta?.['org.job-harness/acp-session']
+  return typeof tag === 'string' &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(tag)
+    ? tag
     : undefined
 }
 export async function client(
@@ -47,16 +62,18 @@ export async function client(
   signal?.throwIfAborted()
   // The agent this process speaks for, as granted on the browser host.
   const agent = agentName()
-  const ws = socket(path, agent)
+  const ws = socket(path, { agent })
   const abort = () => ws.terminate()
   signal?.addEventListener('abort', abort, { once: true })
   ws.once('close', () => signal?.removeEventListener('abort', abort))
   // A host that runs the handshake says so before it opens.
   let seam = false
   let provider: unknown
+  let identity: unknown
   ws.once('upgrade', (res) => {
     seam = !!res.headers[SEAM_HEADER]
     provider = res.headers[PROVIDER_HEADER]
+    identity = res.headers[IDENTITY_HEADER]
   })
   // Collected from the start: hello may arrive with the upgrade response.
   const read = frames(ws)
@@ -65,7 +82,15 @@ export async function client(
   let welcome: Welcome | undefined
   try {
     await once(ws, 'open')
-    if (seam) welcome = await handshake(ws, read, path, agent, provider, signal)
+    if (seam)
+      welcome = await handshake(
+        ws,
+        read,
+        path,
+        agent,
+        { provider, identity },
+        signal,
+      )
   } catch (e) {
     // A refusal already closing sends its error frame first.
     if (ws.readyState !== WebSocket.CLOSING) ws.terminate()
@@ -385,7 +410,9 @@ export async function mcp(path: string, query = '') {
       if (running && op !== 'status')
         throw Error('A workflow is running. Wait for its result.')
       // Pin workflows and batches to the connection that passed validation.
-      const call = c.call
+      const connection = c
+      const acpSession = callerTag(params._meta)
+      const call = (a: Action) => connection.call({ ...a, acpSession })
       if (op === 'run') {
         // Never reconnect inside a run: a new connection is not the claim it started with.
         running = true
@@ -409,9 +436,6 @@ export async function mcp(path: string, query = '') {
       }
       const epoch =
         op === 'inspect' ? (await call({ op: 'status' })).epoch : args.epoch
-      const acpSession =
-        process.env.ACP_SESSION_TAG ??
-        params._meta?.['org.job-harness/acp-session']
       const data =
         op === 'form'
           ? await form(
@@ -420,12 +444,7 @@ export async function mcp(path: string, query = '') {
               args.ticket as string,
               args.fields as Field[],
             )
-          : await call({
-              ...args,
-              op,
-              epoch,
-              ...(op === 'handoff' ? { acpSession } : {}),
-            })
+          : await call({ ...args, op, epoch })
       out({
         id,
         result: {

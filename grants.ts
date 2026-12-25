@@ -50,6 +50,17 @@ export type Ungranted = {
   error?: string
 }
 
+/** An approval that stands for an agent's later actions (src/devices.rs). */
+export type Approval = {
+  agent: string
+  site: string
+  class: string
+  expires_at_ms: number
+  /** The paired device it was given on, `viewer` for a viewer that is none,
+   * or null: given before Relay recorded it. */
+  from: string | null
+}
+
 export type Listing = {
   grants: GrantSummary[]
   ungranted: Ungranted
@@ -189,6 +200,8 @@ export function grantStore(account: string) {
       ask({ op: 'disallow_site', agent, session, site }).changed,
     sites: (session: string): { agent: string; site: string }[] =>
       ask({ op: 'sites', session }).sites,
+    approvals: (session: string): Approval[] =>
+      ask({ op: 'approvals', session }).approvals,
     list: (): Listing => {
       const { grants, ungranted, ineligible } = ask({ op: 'list' })
       return { grants, ungranted, ineligible }

@@ -3,6 +3,7 @@ import { dirname, delimiter } from 'node:path'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
+import { readProxy } from './proxy.js'
 
 const local = (name: string) => fileURLToPath(new URL(name, import.meta.url))
 export function executable(name: string) {
@@ -31,6 +32,10 @@ export async function serve(
       (native || executablePath || driver !== local('cdp.js')))
   )
     throw Error('Invalid engine or driver combination')
+  if (driver !== local('cdp.js') && readProxy(dir))
+    throw Error(
+      'This session has a proxy, which only the default driver uses. Turn it off with browser-relay proxy off, or use the default driver',
+    )
   const binary = executable('browser-relay-core')
   const child = spawn(binary, [dir, driver, uploads, executablePath], {
     env: {

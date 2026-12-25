@@ -85,6 +85,7 @@ fn world(p: &mut Provider, w: &V) -> Result<()> {
             origin: text(&g, "origin")?,
             class: g["class"].as_str().map(String::from),
             expires_at_ms: u64::MAX,
+            from: None,
         });
     }
     Ok(())
@@ -119,7 +120,7 @@ fn main() -> Result<()> {
                 vec![]
             }
             "answer" => p
-                .answer(&text(&c, "request")?, c["yes"] == true, now)
+                .answer(&text(&c, "request")?, c["yes"] == true, None, now)
                 .map_err(tag)?,
             "revoke" => {
                 let target = serde_json::from_value(c["target"].clone())?;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { WebSocket, WebSocketServer } from 'ws'
 import { viewer } from './view.js'
@@ -18,7 +18,9 @@ test(
     const wss = new WebSocketServer({ server: relay })
     // What reached the relay: a revoked device must add nothing here.
     const got: string[] = []
-    wss.on('connection', (ws) => {
+    const from: unknown[] = []
+    wss.on('connection', (ws, req) => {
+      from.push(req.headers['x-browser-relay-device'])
       ws.on('message', (data) => got.push(data.toString()))
       ws.send(JSON.stringify({ mode: 'agent' }))
     })
@@ -101,6 +103,9 @@ test(
     const aToken = (await a.next('paired')).paired as string
     const aId = (await a.next('device')).device as string
     await a.next('mode')
+    // The relay hears which device each is for, and that this host is none.
+    assert.equal(from[0], 'viewer')
+    assert.equal(from.at(-1), aId)
     // The invite was spent.
     assert.equal(await (await device(invite)).closed, 4003)
 
@@ -126,6 +131,8 @@ test(
     b.ws.send('revoke ' + aId)
     assert.equal(await a.closed, 4003)
     assert.equal(await (await device(aToken)).closed, 4003)
+    const gone = await b.next('removed')
+    assert.deepEqual([gone.removed, gone.latch], [aId, false])
 
     // The host revokes B from another process: B's next command is refused and
     // never reaches the browser; without one, B is dropped at its next ping.
@@ -160,5 +167,13 @@ test(
     )
     assert.ok(!got.some((m) => m.includes('"epoch":"c"')))
     assert.equal(d.ws.readyState, WebSocket.OPEN)
+
+    // Where latch decides, even by a setting nobody can read, the page is told.
+    writeFileSync(join(dir, 'provider.json'), '')
+    local.send('revoke ' + dId)
+    assert.equal(await d.closed, 4003)
+    while (!localSeen.some((m) => m.removed === dId))
+      await new Promise((r) => setTimeout(r, 20))
+    assert.equal(localSeen.find((m) => m.removed === dId)!.latch, true)
   },
 )

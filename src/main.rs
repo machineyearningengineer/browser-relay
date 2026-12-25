@@ -38,6 +38,8 @@ mod policy;
 // session with nobody to revoke by hand and no page requests yet leaves some
 // of the provider to its tests and the shared suite.
 #[cfg(not(fuzzing))]
+mod devices;
+#[cfg(not(fuzzing))]
 mod host;
 #[cfg(not(fuzzing))]
 #[allow(dead_code)]
@@ -91,6 +93,12 @@ mod host {
     #[derive(Clone, Copy)]
     pub struct Level;
     pub struct Judge;
+    pub fn answers(_: &Path, _: Option<&str>) -> bool {
+        true
+    }
+    pub fn origin(_: &str) -> Option<String> {
+        None
+    }
     pub fn enforced(_: &Path) -> Option<Result<Level, &'static str>> {
         Some(Ok(Level))
     }
@@ -111,7 +119,14 @@ mod host {
                 _ => Ruling::Refuse("no"),
             }
         }
-        pub fn answer(&mut self, _: &Operation<'_>, _: &Question, yes: bool, _: u64) -> bool {
+        pub fn answer(
+            &mut self,
+            _: &Operation<'_>,
+            _: &Question,
+            yes: bool,
+            _: Option<&str>,
+            _: u64,
+        ) -> bool {
             yes
         }
         pub fn read(
@@ -131,7 +146,7 @@ mod host {
         pub fn reading(&self, _: u64) -> Option<V> {
             None
         }
-        pub fn answer_read(&mut self, _: &str, _: bool, _: u64) -> Option<bool> {
+        pub fn answer_read(&mut self, _: &str, _: bool, _: Option<&str>, _: u64) -> Option<bool> {
             None
         }
         pub fn forget_reads(&mut self) {}
@@ -187,6 +202,9 @@ struct Peer {
     watch: bool,
     // The lease and grant an agent proved; none outside an account directory.
     bound: Option<Bound>,
+    // The paired device a viewer connection is for, or that it is for none;
+    // nothing if it did not say.
+    from: Option<String>,
 }
 enum Event {
     Join(Id, Peer),
@@ -197,11 +215,22 @@ enum Event {
 }
 /// The grants lock, held shared while a revoke must wait; none without grants.
 type Hold = Option<fs::File>;
+/// Whether `tag` is what SEAM calls a `CallerTag`. The fuzzed actor builds
+/// without the contract's own check, which a test holds this to.
+fn is_caller_tag(tag: &str) -> bool {
+    tag.len() <= 128
+        && tag.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
 /// What an agent hears when its grant or lease ended on an open connection.
 const NOT_GRANTED: &str = "Not granted now: this agent's grant or lease ended. Connect again; if that is refused, run browser-relay grants on the browser host.";
 /// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`: a
 /// label, only recorded. The lease names the agent (src/handshake.rs).
 const AGENT_HEADER: &str = "x-browser-relay-agent";
+/// Which paired device a viewer connection is for, as view.ts checked it.
+const DEVICE_HEADER: &str = "x-browser-relay-device";
 async fn connection(
     stream: UnixStream,
     id: Id,
@@ -215,16 +244,20 @@ async fn connection(
         .max_message_size(Some(131072))
         .max_frame_size(Some(131072));
     let mut agent = None;
+    let mut from = None;
     // Grants live in the account directory: a session outside one, such as
     // a test's or an embedder's, has none to check and no handshake.
     let enforced =
         role == Role::Agent && dir.parent().is_some_and(|a| a.ends_with(".browser-relay"));
     let named = |request: &Request, mut response: Response| {
-        agent = request
-            .headers()
-            .get(AGENT_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
+        let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
+        agent = header(AGENT_HEADER).map(String::from);
+        from = match role {
+            Role::Agent => None,
+            Role::Viewer => header(DEVICE_HEADER).and_then(host::origin),
+            // It never serves a paired device.
+            Role::Approver => host::origin("viewer"),
+        };
         // A client that knows the handshake waits for hello.
         if enforced {
             response
@@ -234,6 +267,9 @@ async fn connection(
             if latch.is_some() {
                 let latch = "latch".parse().expect("header");
                 response.headers_mut().insert(handshake::PROVIDER, latch);
+                if let Some(identity) = grants::identity(&dir).ok().and_then(|i| i.parse().ok()) {
+                    response.headers_mut().insert(handshake::IDENTITY, identity);
+                }
             }
         }
         Ok(response)
@@ -279,6 +315,7 @@ async fn connection(
                 waiting: false,
                 watch: false,
                 bound: bound.clone(),
+                from,
             },
         ))
         .await?;
@@ -374,6 +411,8 @@ struct Asked {
     /// What the driver said the action is. It must say the same again.
     said: V,
     approved: bool,
+    // Where it was approved.
+    from: Option<String>,
 }
 impl Asked {
     /// One latch has yet to decide, which nobody can be shown.
@@ -429,7 +468,10 @@ struct Session {
     supported_keys: Option<Vec<String>>,
     slot: Option<usize>,
     purpose: Option<String>,
-    acp_session: Option<Uuid>,
+    // The tag events carry from a handoff through its handback.
+    acp_session: Option<String>,
+    // The tag of the agent's newest call, as SEAM's `CallerMeta`.
+    caller: Option<V>,
     history: VecDeque<V>,
     // Viewers keep the picture through an agent's handoff, never after a human's.
     preview: bool,
@@ -546,6 +588,7 @@ impl Session {
             slot: None,
             purpose: None,
             acp_session: None,
+            caller: None,
             history: VecDeque::from([json!({"eventId":fresh()})]),
             preview: false,
             epochs: Arc::default(),
@@ -929,6 +972,11 @@ impl Session {
     /// driver look again and ask once more; it dispatches nothing itself.
     fn answer(&mut self, id: Id, a: &V) -> Result<()> {
         let key = &a["id"];
+        let from = self.peers.get(&id).and_then(|p| p.from.clone());
+        if !host::answers(&self.dir, from.as_deref()) {
+            self.reject(id, key, "This device is no longer paired");
+            return Ok(());
+        }
         let (Some(asked), Some(pending), Some(yes)) = (
             self.asked.as_mut().filter(|q| {
                 !q.approved && !q.question.latch && a["step"] == *q.question.request_id
@@ -937,7 +985,9 @@ impl Session {
             a["approve"].as_bool(),
         ) else {
             let read = match (&mut self.judge, a["step"].as_str(), a["approve"].as_bool()) {
-                (Some(j), Some(step), Some(yes)) => j.answer_read(step, yes, now_ms()),
+                (Some(j), Some(step), Some(yes)) => {
+                    j.answer_read(step, yes, from.as_deref(), now_ms())
+                }
                 _ => None,
             };
             match read {
@@ -962,9 +1012,10 @@ impl Session {
         let approved = self
             .judge
             .as_mut()
-            .is_some_and(|j| j.answer(&operation, &asked.question, yes, now_ms()));
+            .is_some_and(|j| j.answer(&operation, &asked.question, yes, from.as_deref(), now_ms()));
         if approved {
             asked.approved = true;
+            asked.from = from;
             self.pipe
                 .try_send(json!({"dispatch":self.last["operation_id"],"again":true}))?;
         } else {
@@ -995,6 +1046,9 @@ impl Session {
             Some(Ok(level)) => level,
         };
         if let Some(asked) = asked {
+            if asked.approved && !host::answers(&self.dir, asked.from.as_deref()) {
+                return Ok(Judged::No(Some("the device that approved it was removed")));
+            }
             // The approval is for what was described then, and is used up here.
             return Ok(
                 if asked.approved && asked.said == *said && now_ms() < asked.question.until_ms {
@@ -1033,6 +1087,7 @@ impl Session {
                     question,
                     said: said.clone(),
                     approved: false,
+                    from: None,
                 });
                 Judged::Wait
             }
@@ -1042,6 +1097,7 @@ impl Session {
                     question: host::Question::undecided(now_ms()),
                     said: said.clone(),
                     approved: false,
+                    from: None,
                 });
                 Judged::Wait
             }
@@ -1061,6 +1117,10 @@ impl Session {
             self.judge = opened
                 .inspect_err(|e| eprintln!("Browser Relay: the action policy cannot start: {e:#}"))
                 .ok();
+        }
+        #[cfg(not(fuzzing))]
+        if let Some(judge) = &mut self.judge {
+            judge.caller = self.caller.clone();
         }
         self.judge.as_mut()
     }
@@ -1152,8 +1212,8 @@ impl Session {
         if let Some(purpose) = &self.purpose {
             event["data"]["purpose"] = json!(purpose);
         }
-        if let Some(tag) = self.acp_session {
-            event["data"]["acpSession"] = json!(tag.to_string());
+        if let Some(tag) = &self.acp_session {
+            event["data"]["acpSession"] = json!(tag);
             if control == Control::Agent {
                 self.acp_session = None;
             }
@@ -1215,7 +1275,10 @@ impl Session {
             "completed" => &["done"],
             other => &[other],
         };
-        let add = self.receipt(new, states[states.len() - 1]);
+        let mut add = self.receipt(new, states[states.len() - 1]);
+        if new && let Some(caller) = &self.caller {
+            add.push(("caller", caller.clone()));
+        }
         self.log.record(&operation, &ticket, states, &add)?;
         self.last = json!({"ticket":ticket,"state":state,"operation_id":operation});
         Ok(())
@@ -1249,7 +1312,14 @@ impl Session {
                 .is_some_and(|b| (waits || !b.act) && b.grant_live(&self.dir))
         })
     }
-    fn request(&mut self, id: Id, a: V) -> Result<()> {
+    fn request(&mut self, id: Id, mut a: V) -> Result<()> {
+        // Correlation only. Never use the tag for control or send it to the
+        // driver or a page. One SEAM does not allow is dropped.
+        let tag = a.as_object_mut().and_then(|a| a.remove("acpSession"));
+        let tag = tag
+            .as_ref()
+            .and_then(V::as_str)
+            .filter(|t| is_caller_tag(t));
         let Some(p) = self.peers.get_mut(&id) else {
             return Ok(());
         };
@@ -1421,10 +1491,7 @@ impl Session {
                     }
                     self.parked = Some((id, key.clone()));
                 }
-                // Correlation only. Never use the tag for control or send it to a page.
-                self.acp_session = a["acpSession"]
-                    .as_str()
-                    .and_then(|s| Uuid::parse_str(s).ok());
+                self.acp_session = tag.map(String::from);
                 self.purpose = purpose;
                 self.change(Control::Paused, "handoff")?;
                 if self.parked.is_none() {
@@ -1450,6 +1517,7 @@ impl Session {
                 );
                 return Ok(());
             }
+            self.caller = tag.map(|t| json!({"org.job-harness/acp-session":t}));
             self.drive(id);
             #[cfg(not(fuzzing))]
             self.guard()?;
@@ -1751,9 +1819,22 @@ impl Session {
         }
         self.receipts();
     }
-    /// One latch does not take is a channel to end: it stopped reading.
+    /// One latch does not take is a channel to end: it stopped reading. The
+    /// caller's tag goes only to a latch that agreed to it on this channel.
     #[cfg(not(fuzzing))]
-    fn wire_out(&mut self, frame: V) {
+    fn wire_out(&mut self, mut frame: V) {
+        if !self.latch.as_ref().is_some_and(|l| l.takes_caller()) {
+            for key in ["descriptor", "receipt", "receipts"] {
+                let parts = match frame.get_mut(key) {
+                    Some(V::Array(parts)) => parts.as_mut_slice(),
+                    Some(part) => std::slice::from_mut(part),
+                    None => continue,
+                };
+                for part in parts.iter_mut().filter_map(V::as_object_mut) {
+                    part.remove("caller");
+                }
+            }
+        }
         if self
             .wire
             .as_ref()
@@ -2548,6 +2629,7 @@ mod tests {
             waiting: false,
             watch,
             bound: None,
+            from: None,
         };
         let quiet = Duration::from_secs(600);
         assert!(s.idle(quiet));
@@ -2652,6 +2734,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: Some(handshake::granted(&account, "a")?),
+                from: None,
             },
         ))?;
         let epoch = s.epoch.clone();
@@ -2703,6 +2786,74 @@ mod tests {
             }
         }
         fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    /// An action's yes, from a device removed before the driver asks again.
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_yes_counts_only_while_its_device_is_paired() -> Result<()> {
+        let phone = "0a1b2c3d";
+        for (from, removed_first, removed_then, acts) in [
+            (Some(phone), false, false, true),
+            (Some(phone), false, true, false),
+            (Some(phone), true, true, false),
+            (Some("viewer"), true, true, true),
+            (None, true, true, true),
+        ] {
+            let (account, mut s, mut driver, _replies) = admitted()?;
+            let dir = account.join("work");
+            s.guards = true;
+            fs::write(
+                dir.join(host::FILE),
+                r#"{"enforced":true,"level":"default"}"#,
+            )?;
+            let paired = |removed: bool| {
+                let (on, off) = if removed {
+                    (json!([]), json!([{"id":phone}]))
+                } else {
+                    (json!([{"id":phone}]), json!([]))
+                };
+                let file = json!({"devices":on,"removed":off});
+                fs::write(dir.join("devices.json"), file.to_string())
+            };
+            paired(removed_first)?;
+            let (tx, _person) = mpsc::channel(64);
+            s.event(Event::Join(
+                2,
+                Peer {
+                    role: Role::Viewer,
+                    tx,
+                    sent: 0,
+                    waiting: false,
+                    watch: false,
+                    bound: None,
+                    from: from.map(String::from),
+                },
+            ))?;
+            let said = json!({"class":"submit","site":"https://s.example"});
+            let ask = json!({"dispatch":s.last["operation_id"],"policy":said});
+            s.driver_event(ask.clone())?;
+            let step = s.question()["step"].clone();
+            assert!(step.is_string());
+            let epoch = s.epoch.clone();
+            s.request(
+                2,
+                json!({"op":"answer","epoch":epoch,"id":9,"step":step,"approve":true}),
+            )?;
+            if removed_first && from == Some(phone) {
+                // The question is still open to whoever is paired.
+                assert_eq!(s.question()["step"], step);
+            } else {
+                paired(removed_then)?;
+                while driver.try_recv().is_ok() {}
+                s.driver_event(ask)?;
+                let sent = std::iter::from_fn(|| driver.try_recv().ok());
+                let ok = sent.into_iter().any(|m| m["ok"] == true);
+                assert_eq!(ok, acts, "{from:?} {removed_then}");
+            }
+            fs::remove_dir_all(account)?;
+        }
         Ok(())
     }
 
@@ -2853,7 +3004,10 @@ mod tests {
         }
         fn answer(&mut self, s: &mut Session, step: &V, yes: bool) -> Result<()> {
             let step = step.as_str().context("no question")?;
-            let out = self.provider.answer(step, yes, now_ms()).expect("open");
+            let out = self
+                .provider
+                .answer(step, yes, None, now_ms())
+                .expect("open");
             self.pump(s, out)
         }
         fn described(&self) -> usize {
@@ -2950,6 +3104,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
+                    from: None,
                 };
                 s.event(Event::Join(id, peer))?;
                 let here =
@@ -3005,6 +3160,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(2, peer))?;
         // By the last gate latch gave, which it links to.
@@ -3062,6 +3218,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(3, peer))?;
         for (id, rx) in [(1, &mut agent), (3, &mut approver)] {
@@ -3214,6 +3371,160 @@ mod tests {
         let ack = json!({"type":"receipt_ack","operation_id":"x","seq":1});
         s.wired(latch::Wire::Line(ack.to_string().into_bytes()))?;
         assert_eq!(far.rx.try_recv()?["tag"], "meaning.unknown_operation");
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_caller_tag_is_what_the_contract_says() {
+        let long = "a".repeat(128);
+        let longer = "a".repeat(129);
+        for (tag, ok) in [
+            ("acp:session-41", true),
+            ("97520772-0cc8-48c0-bb00-80326321bc45", true),
+            ("7._:-", true),
+            (long.as_str(), true),
+            (longer.as_str(), false),
+            ("", false),
+            ("-a", false),
+            ("a b", false),
+            ("a\n", false),
+            ("é", false),
+            ("https://x.example/", false),
+        ] {
+            let frame = json!({"type":"receipt","receipt":{"operation_id":"o","epoch":1,
+                "seq":1,"outcome":{"type":"done"},"at_ms":1,
+                "caller":{"org.job-harness/acp-session":tag}}});
+            let said = latch_seam::decode::decode_value(
+                latch_seam::validate::Target::HostToProvider,
+                frame.to_string().as_bytes(),
+            );
+            assert_eq!((is_caller_tag(tag), said.is_ok()), (ok, ok), "{tag:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn latch_is_told_the_callers_tag_only_once_it_agreed_to_it() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        let meta = json!({"org.job-harness/acp-session":"acp:session-41"});
+        let refused = json!({"error":true,"refused":"x"});
+        let mut tagged = |s: &mut Session, far: &mut Far, tag: V| -> Result<(V, V)> {
+            let mut call = |s: &mut Session, mut a: V| -> Result<()> {
+                a["epoch"] = json!(s.epoch);
+                a["acpSession"] = tag.clone();
+                s.request(1, a)?;
+                let sent = last(&mut driver, "action");
+                assert!(sent["action"]["op"].is_string());
+                assert_eq!(sent["action"].get("acpSession"), None, "{sent}");
+                Ok(())
+            };
+            // A read is described too.
+            call(s, json!({"op":"inspect","id":"i"}))?;
+            s.driver_event(json!({"read":[{"site":"https://shop.example","needed":true}]}))?;
+            far.settle(s)?;
+            s.driver_event(json!({"result":{}}))?;
+            let ticket = s.last["next"].clone();
+            call(s, json!({"op":"click","ticket":ticket,"id":"c"}))?;
+            s.driver_event(json!({"dispatch":s.last["operation_id"],"tab":"t",
+                "policy":{"class":"read","site":"https://shop.example"}}))?;
+            far.settle(s)?;
+            // What the page then asks for by itself is not the caller's call.
+            s.driver_event(json!({"request":"1","class":"submit",
+                "site":"https://shop.example","method":"POST","navigation":false}))?;
+            far.settle(s)?;
+            s.driver_event(refused.clone())?;
+            far.settle(s)?;
+            Ok((
+                s.last["operation_id"].clone(),
+                s.log.last().context("logged")?["caller"].clone(),
+            ))
+        };
+        // The callers of the frames of one kind sent since.
+        let callers = |far: &mut Far, kind: &str, part: &str| -> Vec<Option<V>> {
+            let of = far.heard.iter().filter(|v| v["type"] == kind);
+            of.map(|v| v[part].get("caller").cloned()).collect()
+        };
+
+        // Not agreed: only this host's own log has it.
+        let (first, logged) = tagged(&mut s, &mut far, json!("acp:session-41"))?;
+        assert_eq!(logged, meta);
+        assert_eq!(
+            callers(&mut far, "describe", "descriptor"),
+            [None, None, None]
+        );
+        assert_eq!(callers(&mut far, "receipt", "receipt"), [None]);
+        let auth = far.heard.iter().find(|v| v["type"] == "auth");
+        assert_eq!(
+            auth.context("auth")?["capabilities"],
+            json!(provider::OFFERED)
+        );
+
+        // Agreed: on what the caller asked for and its receipt.
+        far.provider.offers.push("seam.caller_meta");
+        far.heard.clear();
+        far.connect(&mut s)?;
+        let (_, logged) = tagged(&mut s, &mut far, json!("acp:session-41"))?;
+        assert_eq!(logged, meta);
+        let mut said = callers(&mut far, "describe", "descriptor");
+        let page = far.heard.iter().filter(|v| v["type"] == "describe");
+        let page = page.map(|v| v["descriptor"]["type"] == "page");
+        said.retain(|c| c.is_some());
+        assert_eq!(page.filter(|p| *p).count(), 1, "described and valid");
+        assert_eq!(said, [Some(meta.clone()), Some(meta.clone())]);
+        assert_eq!(
+            callers(&mut far, "receipt", "receipt"),
+            [Some(meta.clone())]
+        );
+
+        // Malformed or none: the call goes on without it.
+        for tag in [
+            json!("a b"),
+            json!(""),
+            json!(7),
+            json!("a".repeat(129)),
+            V::Null,
+        ] {
+            far.heard.clear();
+            let (_, logged) = tagged(&mut s, &mut far, tag)?;
+            assert_eq!(logged, V::Null);
+            assert!(
+                callers(&mut far, "describe", "descriptor")
+                    .iter()
+                    .all(Option::is_none)
+            );
+            assert_eq!(callers(&mut far, "receipt", "receipt"), [None]);
+        }
+
+        // What is said later goes by the channel it is said on.
+        far.deaf = true;
+        let (owed, _) = tagged(&mut s, &mut far, json!("acp:session-41"))?;
+        far.deaf = false;
+        for agreed in [true, false] {
+            far.heard.clear();
+            if !agreed {
+                far.provider.offers.pop();
+            }
+            far.connect(&mut s)?;
+            let ask = json!({"type":"receipt_query","query_id":"q",
+                "operation_ids":[first, owed]});
+            s.wired(latch::Wire::Line(ask.to_string().into_bytes()))?;
+            let _ = far.settle(&mut s);
+            let answer = far.heard.iter().find(|v| v["type"] == "receipt_answer");
+            let receipts = answer.context("answered")?["receipts"].clone();
+            let receipts = receipts.as_array().context("receipts")?;
+            assert_eq!(receipts.len(), 2);
+            for r in receipts {
+                assert_eq!(r.get("caller"), agreed.then_some(&meta));
+            }
+            if agreed {
+                assert_eq!(
+                    callers(&mut far, "receipt", "receipt"),
+                    [Some(meta.clone())]
+                );
+            }
+        }
         fs::remove_dir_all(account)?;
         Ok(())
     }
@@ -3435,6 +3746,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: None,
+                from: None,
             },
         ))?;
         assert_eq!(drove(&s), "handoff", "watching is not driving");
@@ -3599,6 +3911,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
+                    from: None,
                 },
             ))?;
         }
@@ -3634,6 +3947,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
+                    from: None,
                 },
             ))?;
         }
@@ -3674,6 +3988,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: None,
+                from: None,
             },
         ))?;
         let epoch = s.epoch.clone();
@@ -3728,6 +4043,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(1, peer(Role::Agent)))?;
         s.event(Event::Join(2, peer(Role::Viewer)))?;

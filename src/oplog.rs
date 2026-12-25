@@ -13,6 +13,9 @@
 //! Where latch decides, a line also holds what the operation's receipt to
 //! latch needs, under `receipt`: latch's key ID, the epoch, once it finished a
 //! sequence number, and `acked` once latch has it. Built-in sessions write none.
+//!
+//! `caller` holds the tag its caller sent, if any (SEAM C6), to match an
+//! operation with the caller's own records. Nothing is decided by it.
 use anyhow::{Context, Result, bail};
 use serde_json::{Value as V, json};
 use std::collections::VecDeque;
@@ -163,6 +166,9 @@ fn sealed(line: &V, latch: &str) -> Option<V> {
     if r["approval_id"].is_string() {
         receipt["approval_id"] = r["approval_id"].clone();
     }
+    if line["caller"].is_object() {
+        receipt["caller"] = line["caller"].clone();
+    }
     Some(receipt)
 }
 
@@ -243,6 +249,9 @@ impl Log {
             cut |= outcome == "unknown";
             let mut line = json!({"operation_id":v["operation_id"],"ticket":v["ticket"],
                 "state":outcome,"time":now()});
+            if v["caller"].is_object() {
+                line["caller"] = v["caller"].clone();
+            }
             if v["receipt"].is_object() {
                 line["receipt"] = v["receipt"].clone();
                 line["receipt"]["seq"] = json!(next_seq(latest.iter().chain(carried.iter())));
@@ -315,7 +324,8 @@ impl Log {
     }
 
     /// Records each state in order, for one operation. `add` is what its
-    /// receipt to latch needs besides what the log already holds.
+    /// receipt to latch needs besides what the log already holds, and who
+    /// asked for it, as `caller`.
     pub fn record(
         &mut self,
         operation_id: &str,
@@ -324,17 +334,24 @@ impl Log {
         add: &[(&str, V)],
     ) -> Result<()> {
         let mut was = self.latest.iter().rev();
-        let mut receipt = was
-            .find(|v| v["operation_id"] == operation_id)
-            .map_or(V::Null, |v| v["receipt"].clone());
+        let was = was.find(|v| v["operation_id"] == operation_id);
+        let mut receipt = was.map_or(V::Null, |v| v["receipt"].clone());
+        let mut caller = was.map_or(V::Null, |v| v["caller"].clone());
         for (key, value) in add {
-            receipt[*key] = value.clone();
+            if *key == "caller" {
+                caller = value.clone();
+            } else {
+                receipt[*key] = value.clone();
+            }
         }
         let lines: Vec<V> = states
             .iter()
             .map(|state| {
                 let mut line = json!({"operation_id":operation_id,"ticket":ticket,
                     "state":state,"time":now()});
+                if caller.is_object() {
+                    line["caller"] = caller.clone();
+                }
                 if receipt.is_object() {
                     line["receipt"] = receipt.clone();
                     if finished(state) {
@@ -610,12 +627,17 @@ mod tests {
         assert_eq!(a["approval_id"], "ap");
         assert_eq!(log.unacked("other").len(), 0, "another latch's business");
         // Cut off by a crash: one was on its way to the page, one was not.
-        log.record("b", &json!("t2"), &["admitted", "dispatching"], &latch(5))?;
+        let tag = json!({"org.job-harness/acp-session":"acp:session-41"});
+        let mut tagged = latch(5).to_vec();
+        tagged.push(("caller", tag.clone()));
+        log.record("b", &json!("t2"), &["admitted", "dispatching"], &tagged)?;
         log.record("c", &json!("t3"), &["admitted"], &latch(5))?;
         drop(log);
         let (mut log, _) = open(&dir)?;
         let owed = log.unacked("k");
         assert_eq!(owed[0], a, "the same receipt");
+        let callers: Vec<_> = owed.iter().map(|r| r.get("caller")).collect();
+        assert_eq!(callers, [None, Some(&tag), None], "kept through a crash");
         let said: Vec<_> = owed.iter().map(|r| (&r["seq"], &r["outcome"])).collect();
         assert_eq!(said[1], (&json!(2), &json!({"type":"unknown"})));
         let refused = json!({"type":"refused","reason":"epoch_changed"});

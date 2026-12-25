@@ -28,7 +28,7 @@ use serde_json::{Value as V, json};
 use std::collections::{BTreeMap, VecDeque};
 use uuid::Uuid;
 
-const OFFERED: [&str; 2] = ["seam.core", "seam.provider"];
+pub const OFFERED: [&str; 2] = ["seam.core", "seam.provider"];
 /// How long a decision or approval may be used, and a gate answered.
 const DECISION_MS: u64 = 5 * 60 * 1000;
 /// How long a standing grant an approval leaves lasts: a grant's default.
@@ -63,6 +63,8 @@ pub struct Standing {
     /// The class it covers; without one, it grants the site.
     pub class: Option<String>,
     pub expires_at_ms: u64,
+    /// Where the approval that left it was given (src/devices.rs), if known.
+    pub from: Option<String>,
 }
 
 /// What a person set for one Identity.
@@ -127,6 +129,8 @@ pub struct Provider {
     approvals: VecDeque<(String, String)>,
     /// Every revoke, signed, in sequence order from 1.
     log: Vec<Envelope>,
+    /// `OFFERED`, unless a test has it play a newer latch.
+    pub offers: Vec<&'static str>,
 }
 
 fn id(prefix: &str) -> String {
@@ -137,8 +141,8 @@ fn text<'a>(v: &'a V, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
-fn offered() -> Result<Vec<Capability>, ErrorTag> {
-    serde_json::from_value(json!(OFFERED)).map_err(|_| ErrorTag::SchemaInvalid)
+fn offered(names: &[&str]) -> Result<Vec<Capability>, ErrorTag> {
+    serde_json::from_value(json!(names)).map_err(|_| ErrorTag::SchemaInvalid)
 }
 
 fn failure(tag: ErrorTag, operation: Option<&str>) -> V {
@@ -162,6 +166,7 @@ impl Provider {
             gates: BTreeMap::new(),
             approvals: VecDeque::new(),
             log: vec![],
+            offers: OFFERED.to_vec(),
         }
     }
 
@@ -197,7 +202,15 @@ impl Provider {
             class: None,
             // It ends with the agent's grant, which the host checks.
             expires_at_ms: u64::MAX,
+            from: None,
         }));
+    }
+
+    /// Takes out the standing grants `of` picks.
+    pub fn take(&mut self, of: impl Fn(&Standing) -> bool) -> Vec<Standing> {
+        let (taken, left) = self.standing.drain(..).partition(of);
+        self.standing = left;
+        taken
     }
 
     /// What stands now, for whoever keeps it across restarts.
@@ -214,7 +227,7 @@ impl Provider {
             "type": "hello",
             "generation": GENERATION,
             "tool": {"name": "browser-relay", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": OFFERED,
+            "capabilities": self.offers,
             "nonce": b64url_encode(&nonce),
             "binding": "unix",
         });
@@ -269,7 +282,7 @@ impl Provider {
         if auth["type"] != "auth" {
             return Err(ErrorTag::SchemaInvalid);
         }
-        let ours = offered()?;
+        let ours = offered(&self.offers)?;
         let theirs: Vec<Capability> = serde_json::from_value(auth["capabilities"].clone())
             .map_err(|_| ErrorTag::SchemaInvalid)?;
         let host_nonce = b64url_decode(text(&auth, "nonce"))?;
@@ -476,7 +489,14 @@ impl Provider {
     /// A person answered a gate. Nothing is sent, and nothing granted, for a
     /// gate that expired or that a revoke covered. While no relay host is
     /// connected the gate stays open, so the person can answer again.
-    pub fn answer(&mut self, request: &str, yes: bool, now: u64) -> Result<Vec<Out>, ErrorTag> {
+    /// What it leaves standing keeps where it was answered.
+    pub fn answer(
+        &mut self,
+        request: &str,
+        yes: bool,
+        from: Option<&str>,
+        now: u64,
+    ) -> Result<Vec<Out>, ErrorTag> {
         if !self.connected() {
             return Ok(vec![]);
         }
@@ -512,6 +532,7 @@ impl Provider {
                     origin: text(d, "origin").into(),
                     class: Some(text(d, "class").into()),
                     expires_at_ms: now + STANDING_MS,
+                    from: from.map(String::from),
                 });
             }
         }
@@ -637,7 +658,7 @@ mod tests {
         let [Out::Send(_, hello)] = &out[..] else {
             panic!("{out:?}")
         };
-        let ours = offered().unwrap();
+        let ours = offered(&OFFERED).unwrap();
         let nonce = b64url_decode(text(hello, "nonce")).unwrap();
         let kid = key_id(&host.verifying_key());
         let proof = sign_provider_transcript(
@@ -711,7 +732,7 @@ mod tests {
     fn a_page_request_is_decided_as_its_driver_would_be() {
         let mut p = provider();
         let gate = verdict(&mut p, &page("op-1", "submit"), NOW);
-        let out = p.answer(&request(&gate), true, NOW).unwrap();
+        let out = p.answer(&request(&gate), true, None, NOW).unwrap();
         assert_eq!(out.len(), 1);
         // The approval stands for the agent, whoever starts the next one.
         assert_eq!(
@@ -791,14 +812,18 @@ mod tests {
         let mut p = provider();
         let gate = request(&verdict(&mut p, &action("op-1", "submit"), NOW));
         let late = NOW + DECISION_MS;
-        assert_eq!(p.answer(&gate, true, late).unwrap(), vec![]);
+        assert_eq!(p.answer(&gate, true, None, late).unwrap(), vec![]);
         request(&verdict(&mut p, &action("op-2", "submit"), late));
         // Describing the operation again replaces its question.
         let old = request(&verdict(&mut p, &action("op-3", "submit"), late));
         let new = request(&verdict(&mut p, &action("op-3", "submit"), late));
-        assert_eq!(p.answer(&old, true, late).unwrap(), vec![]);
-        assert_eq!(p.answer(&new, true, late).unwrap().len(), 1);
-        assert_eq!(p.answer(&new, true, late).unwrap(), vec![], "answered once");
+        assert_eq!(p.answer(&old, true, None, late).unwrap(), vec![]);
+        assert_eq!(p.answer(&new, true, None, late).unwrap().len(), 1);
+        assert_eq!(
+            p.answer(&new, true, None, late).unwrap(),
+            vec![],
+            "answered once"
+        );
     }
 
     #[test]
@@ -806,9 +831,9 @@ mod tests {
         let mut p = provider();
         let gate = request(&verdict(&mut p, &action("op-1", "submit"), NOW));
         p.closed(1);
-        assert_eq!(p.answer(&gate, true, NOW).unwrap(), vec![]);
+        assert_eq!(p.answer(&gate, true, None, NOW).unwrap(), vec![]);
         connect(&mut p, 2, &SigningKey::from_bytes(&[2; 32]));
-        let out = p.answer(&gate, true, NOW).unwrap();
+        let out = p.answer(&gate, true, None, NOW).unwrap();
         assert!(matches!(&out[..], [Out::Send(2, _)]), "{out:?}");
     }
 
@@ -816,7 +841,7 @@ mod tests {
     fn grants_and_relaxations_end() {
         let mut p = provider();
         let gate = request(&verdict(&mut p, &action("op-1", "submit"), NOW));
-        p.answer(&gate, true, NOW).unwrap();
+        p.answer(&gate, true, None, NOW).unwrap();
         let end = NOW + STANDING_MS;
         assert_eq!(
             verdict(&mut p, &action("op-2", "submit"), end - 1).to_string(),
@@ -847,7 +872,7 @@ mod tests {
         ] {
             let mut p = provider();
             let gate = request(&verdict(&mut p, &action("op-1", "submit"), NOW));
-            p.answer(&gate, true, NOW).unwrap();
+            p.answer(&gate, true, None, NOW).unwrap();
             p.revoke(&target(revoked.clone()), NOW).unwrap();
             let mut again = action("op-2", "submit");
             assert_eq!(verdict(&mut p, &again, NOW)["reason"], "revoked");

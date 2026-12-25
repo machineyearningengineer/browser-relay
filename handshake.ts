@@ -7,7 +7,7 @@
 import { createHash, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { WebSocket } from 'ws'
-import { leaseSocket } from './layout.js'
+import { grantable, leaseSocket } from './layout.js'
 import { latchLeases } from './latch.js'
 import {
   LeaseRefused,
@@ -27,6 +27,8 @@ const seam: typeof import('./seam/v1/ts/decode.mjs') = await import(
 export const SEAM_HEADER = 'x-browser-relay-seam'
 /** Set beside it to `latch` by a host that believes only latch's leases. */
 export const PROVIDER_HEADER = 'x-browser-relay-provider'
+/** Set with that to the session's Identity, which latch is asked to cover. */
+export const IDENTITY_HEADER = 'x-browser-relay-identity'
 /** What this client offers on an agent connection. */
 export const CORE = ['seam.core']
 const WAIT_MS = 10000
@@ -92,13 +94,17 @@ export function useLeaseChannel(from: LeaseChannel, done: () => void) {
   })
 }
 
+/** Where a lease is asked for, and for whom. */
+type Wanted = { path: string; agent?: string; identity?: string }
+
 // A full grant first; an agent granted only `observe` gets that.
-async function ask(path: string, agent: string | undefined): Promise<Held> {
+async function ask({ path, agent, identity }: Wanted): Promise<Held> {
   key ??= sessionKey()
   const want = async (scopes: Scope[]) => {
+    const what = { scopes, ...(identity ? { identities: [identity] } : {}) }
     const lease = channel
-      ? await channel.ask(key!, { scopes }, toolVersion())
-      : await leaseFromSocket(path, key!, { agent, scopes }, toolVersion())
+      ? await channel.ask(key!, what, toolVersion())
+      : await leaseFromSocket(path, key!, { agent, ...what }, toolVersion())
     lastExpiry = Math.max(lastExpiry, lease.expiresAtMs)
     return {
       lease: lease.lease,
@@ -115,16 +121,17 @@ async function ask(path: string, agent: string | undefined): Promise<Held> {
   }
 }
 
-const leaseId = (path: string, agent: string | undefined) =>
-  channel ? '' : path + '\0' + agent
-function lease(path: string, agent: string | undefined) {
-  const id = leaseId(path, agent)
+// A lease covers the Identity it was asked for, so each has its own.
+const leaseId = ({ path, agent, identity = '' }: Wanted) =>
+  (channel ? '' : path + '\0' + agent) + '\0' + identity
+function lease(wanted: Wanted) {
+  const id = leaseId(wanted)
   const cached = leases.get(id)
   const fresh = (held: Held) => held.expiresAtMs - Date.now() > MARGIN_MS
   const next = async () => {
     const held = cached && (await cached.catch(() => undefined))
     if (held && fresh(held)) return held
-    return ask(path, agent)
+    return ask(wanted)
   }
   const pending = next()
   leases.set(id, pending)
@@ -132,8 +139,8 @@ function lease(path: string, agent: string | undefined) {
   return pending
 }
 /** Forgets a lease the host refused, so the next connection asks again. */
-function forget(path: string, agent: string | undefined) {
-  leases.delete(leaseId(path, agent))
+function forget(wanted: Wanted) {
+  leases.delete(leaseId(wanted))
 }
 
 /** Why latch issued no lease, as something a person can act on. */
@@ -221,7 +228,7 @@ export async function handshake(
   read: ReturnType<typeof frames>,
   agentSocket: string,
   agent: string | undefined,
-  provider: unknown,
+  said: { provider?: unknown; identity?: unknown },
   signal?: AbortSignal,
 ): Promise<Welcome> {
   const refuse = (tag: string, message: string): never => {
@@ -276,8 +283,14 @@ export async function handshake(
     )
   }
   // Never one for the other: a lease from the wrong one is worth nothing.
-  const latch = channel || provider === 'latch'
+  const latch = channel || said.provider === 'latch'
   const path = latch ? latchLeases() : leaseSocket(agentSocket)
+  // A grant in latch may cover Identities by prefix, and then latch must hear
+  // which one. A host from before the header names none: latch then issues
+  // only for the Identities the grant names in full.
+  const wanted: Wanted = { path, agent }
+  if (latch && typeof said.identity === 'string' && grantable(said.identity))
+    wanted.identity = said.identity
   let held: Held
   try {
     // A caller that gives up stops waiting; the lease, shared with other
@@ -286,7 +299,7 @@ export async function handshake(
       const stop = () => reject(signal!.reason)
       if (signal?.aborted) return stop()
       signal?.addEventListener('abort', stop, { once: true })
-      lease(path, agent)
+      lease(wanted)
         .then(resolve, reject)
         .finally(() => signal?.removeEventListener('abort', stop))
     })
@@ -349,7 +362,7 @@ export async function handshake(
   const reply = seam.decodeBytes('Handshake', await read.next()) as
     Welcome | HandshakeError
   if (reply.type === 'error') {
-    if (reply.tag.startsWith('auth.')) forget(path, agent)
+    if (reply.tag.startsWith('auth.')) forget(wanted)
     ws.close()
     throw hostError(reply)
   }

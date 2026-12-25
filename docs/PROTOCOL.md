@@ -45,6 +45,10 @@ Text results are limited to 16 KiB. A longer page tree is cut between lines and 
 
 The tree lists the page first, then each visible iframe followed by those inside it. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused. `fill` works only on a field itself. A cell that opens its editor on a click is refused before any input: click it, inspect, check the field that opened, then fill that. The line of the element with keyboard focus starts with `focused`, and is listed even if it has no name or text. Frames are read one after another, so if focus moves meanwhile, two lines or none can be marked: inspect again. A rich-text editor inside a web component can be marked but not filled. A fill replaces everything in the field. In a rich-text editor it reports the outcome as uncertain if a line break or space was lost, but not if only blank lines or spaces at the end of a line were. Several spaces that show as one, but that the editor holds, are not lost. A cross-origin frame that does not answer within a few seconds is left out. Its `Iframe` line remains, and a `Note:` line at the end of the tree says so.
 
+### Checks for a person
+
+When the page shows a Cloudflare Turnstile, reCAPTCHA or hCaptcha check, the page tree ends with a `Note:` that names it and says what to do: click the checkbox by its reference, or take a screenshot of the puzzle at the place given and answer it with `click_point`. These are ordinary actions, under the same grants, tickets and action policy. Relay clicks nothing by itself and uses no solving service. An agent gets 2 clicks on a checkbox and 24 in a puzzle for each site; then they are refused and the note says to hand off. Every click that lands in the check counts, however it was named, and so do Enter and typed text while it has the focus. The count starts again once an inspection sees the checkbox checked, once a person clicks or types on that site in the viewer, or after ten minutes without a try. A check that removes its checkbox when it is passed looks like one still at work, so its count stays. While the action policy is enforced at `strict`, an agent gets no tries: the check is left to a person. A check hidden in a place Relay does not know is not noted or counted.
+
 ### Native sessions
 
 Use `sessions()` to list local sessions without claiming them. After a disconnect, call `connect(name)`, then `session.resume(ticket)` with the original action ticket. Check `receipt` and the fresh `snapshot` before continuing. A missing snapshot means the browser is busy or waiting for handback. An unknown receipt requires reconciliation.
@@ -57,7 +61,7 @@ A native agent can speak WebSocket over the private Unix socket ~/.browser-relay
 {"id":3,"op":"click","selector":"@e2","epoch":"FROM_INSPECT","ticket":"FROM_LAST_NEXT"}
 ```
 
-Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, and in a session [latch decides for](#leases-from-latch) what its receipt needs, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations, and older ones latch has yet to ack a receipt for. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
+Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, the caller's tag if it sent one (`caller`, see [ACP hosts](#acp-tag)), and in a session [latch decides for](#leases-from-latch) what its receipt needs, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations, and older ones latch has yet to ack a receipt for. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
 
 | Operation | Fields |
 |---|---|
@@ -263,7 +267,7 @@ Use `events/poll` with the same parameters for periodic checks. Save the cursor 
 
 Each payload contains `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). The optional `purpose` on `hand_off` accepts `authentication`, `verification` or `question`. It appears on the handoff event and paused status, then clears on takeover. Never include page text or personal information. An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
 
-ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass the UUID in `params._meta["org.job-harness/acp-session"]` on `hand_off`. The environment takes precedence. Events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval.
+<a id="acp-tag"></a>ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass a tag in `params._meta["org.job-harness/acp-session"]` on any tool call. The environment takes precedence. A tag is 1 to 128 letters, digits, `.`, `_`, `:` or `-`, starting with a letter or digit (SEAM's `CallerTag`); any other is dropped and the call goes on without it. The adapter sends it as `acpSession` with every message of the call. The host records it with the operation in its log and, where latch agreed to it, in what [latch](#leases-from-latch) is told. After a `hand_off`, events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval, and the page never sees it. A host from before tags were recorded passes the field on to its driver, which ignores it.
 
 ## Luau
 
@@ -333,7 +337,10 @@ and nothing else, and a person in the viewer is not affected.
 
 The host (`src/latch.rs`) connects to that socket, which must belong to the same
 OS user, and both sides prove their keys (SEAM C1, `seam.provider`). It refuses a
-latch that speaks another generation or lacks `seam.core` or `seam.provider`. It
+latch that speaks another generation or lacks `seam.core` or `seam.provider`. With
+a latch that offers `seam.caller_meta` it takes that up too, and the descriptors
+and receipts it sends then name the [caller's tag](#acp-tag) as `caller`, except
+for requests a page makes by itself. Any other latch is never sent it. It
 then follows latch's revocation log from the start and admits agents only while
 it has all of it and a heartbeat less than 15 seconds old (C5). A revoke ends the
 connections it covers at once. Revoking an Identity ends every lease that covers
@@ -341,13 +348,15 @@ it, also on the browsers of other Identities the lease covers. A lease latch iss
 good, also when the log is read again from the start. It reconnects by itself,
 after at most 5 seconds.
 
-The upgrade response then also carries `x-browser-relay-provider: latch`, and
+The upgrade response then also carries `x-browser-relay-provider: latch` and the
+session's Identity as `x-browser-relay-identity`, and
 `lease.sock` in the session directory answers `unavailable`. `status` carries
 `"provider":"latch"`, and for a person `blocked`, saying why agents are allowed
 nothing now.
 
 Relay's client, seeing that header, asks latch on its own machine for a lease, at
-`lease.sock` beside `provider.sock`, naming `BROWSER_RELAY_AGENT`. When latch
+`lease.sock` beside `provider.sock`, naming `BROWSER_RELAY_AGENT` and that
+Identity, so a grant there may cover Identities by prefix. When latch
 itself starts the adapter it passes `mcp --lease-fd 3`: every lease then comes
 from that descriptor, which must be a Unix stream socket, and names no agent.
 Once latch closes it, the adapter opens no new connection and exits when its last
@@ -526,6 +535,23 @@ that site (`"stands":true`), for 90 days or until its grant is revoked or
 replaced. These are kept in `standing.json` (mode 0600) in the session directory.
 At `strict` each yes covers one action.
 
+The browser host names where a viewer comes from in the `x-browser-relay-device`
+header: a paired device's ID, or `viewer` for one that is no paired device. An
+approval keeps it, and one a paired device gave counts only while `devices.json`
+lists that ID under `devices` or `removed`:
+
+- `browser-relay revoke --device ID` moves the device to `removed`. It can no longer
+  connect, and what it approved stays and is listed.
+- `--approvals` takes the ID out of both, which ends what it approved.
+- An unused yes from a device that is no longer paired never counts.
+- With no `devices.json`, no device's approval counts. While the file is damaged
+  none counts either, but they are kept until it can be read.
+- An approval from before this was recorded shows "device not recorded" and still
+  counts.
+
+Where [latch decides](#leases-from-latch) none of this applies to what people
+approve there: latch keeps it, and `revoke` says so.
+
 What an agent reads is asked about too, once it is captured and before any of it
 is returned:
 
@@ -609,5 +635,7 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy)) and gets no answer; an action without one counts as not recorded. At any time it can send `{"requests":[{"class":"read","site":"https://shop.example","count":3}],"missed":0}` for requests a page made by itself, with `missed` for how many it could not classify.
 7. A driver that sets `"guard":true` in its greeting holds what pages request by themselves while the policy is enforced. It starts out holding if `BROWSER_RELAY_GUARD` is `1`, and `{"guard":{"on":true,"judge":true,"live":true}}` changes it: `on` is whether the policy is enforced, `judge` whether an agent drove last, or nobody knows who, and `live` whether that agent's lease still holds. It also stops new WebSockets, all but those from the tab and to the site of the last allowed action, for 10 seconds, and all of them once `live` is false. With both, it sends `{"request":"ID","class":"read","site":"https://shop.example","from":"https://news.example","method":"GET","navigation":false,"tab":"TAB"}` for each request an agent could have caused, and blocks it unless the answer is `{"request":"ID","ok":true}`. `tab` is as in `dispatch`, and left out for a worker no one tab owns. `"covered":true` in the answer means the request is part of the last action; if it is redirected, the driver sends the new request with `"redirect_of"` and the first one's site. It keeps at most 32 unanswered. No answer within seconds blocks the request.
 8. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
+
+A session with a proxy starts only with the default driver, as Relay cannot tell whether another would use it.
 
 The [reader example](../examples/reader.ts) exposes only inspect and goto to agents. Set BROWSER_RELAY_CHROMIUM to a Chromium executable and BROWSER_RELAY_DRIVER to the absolute path of dist/examples/reader.js in a development build.
