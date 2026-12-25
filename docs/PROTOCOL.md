@@ -440,6 +440,20 @@ that site (`"stands":true`), for 90 days or until its grant is revoked or
 replaced. These are kept in `standing.json` (mode 0600) in the session directory.
 At `strict` each yes covers one action.
 
+The browser host names where a viewer comes from in the `x-browser-relay-device`
+header: a paired device's ID, or `viewer` for one that is no paired device. An
+approval keeps it, and one a paired device gave counts only while `devices.json`
+lists that ID under `devices` or `removed`:
+
+- `browser-relay revoke --device ID` moves the device to `removed`. It can no longer
+  connect, and what it approved stays and is listed.
+- `--approvals` takes the ID out of both, which ends what it approved.
+- An unused yes from a device that is no longer paired never counts.
+- With no `devices.json`, no device's approval counts. While the file is damaged
+  none counts either, but they are kept until it can be read.
+- An approval from before this was recorded shows "device not recorded" and still
+  counts.
+
 What an agent reads is asked about too, once it is captured and before any of it
 is returned:
 

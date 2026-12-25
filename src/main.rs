@@ -2218,7 +2218,7 @@ mod tests {
                 },
             ))?;
             let said = json!({"class":"submit","site":"https://s.example"});
-            let ask = json!({"dispatch":s.last["operation_id"],"said":said});
+            let ask = json!({"dispatch":s.last["operation_id"],"policy":said});
             s.driver_event(ask.clone())?;
             let step = s.question()["step"].clone();
             assert!(step.is_string());
