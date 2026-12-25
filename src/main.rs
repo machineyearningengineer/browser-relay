@@ -3119,6 +3119,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(2, peer))?;
         // By the last gate latch gave, which it links to.
@@ -3176,6 +3177,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(3, peer))?;
         for (id, rx) in [(1, &mut agent), (3, &mut approver)] {
