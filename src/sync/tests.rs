@@ -797,7 +797,7 @@ async fn nothing_prints_a_login() {
     }
 }
 
-/// The extension seals the same bytes (extension/crypto.test.ts), so both
+/// The extension seals the same bytes (login-extension.test.ts), so both
 /// sides agree on SEAM's info string and associated data.
 #[test]
 fn the_associated_data_is_as_seam_writes_it() {
