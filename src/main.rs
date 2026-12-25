@@ -3576,7 +3576,7 @@ mod tests {
         let auth = far.heard.iter().find(|v| v["type"] == "auth");
         assert_eq!(
             auth.context("auth")?["capabilities"],
-            json!(provider::OFFERED)
+            json!(["seam.core", "seam.provider", "seam.passkey"])
         );
 
         // Agreed: on what the caller asked for and its receipt.

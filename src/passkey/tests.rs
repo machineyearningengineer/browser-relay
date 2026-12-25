@@ -464,7 +464,7 @@ fn a_page_that_never_took_its_answer_leaves_the_outcome_unknown() -> Result<()> 
         answer_as(&mut s, 2, &step, true)?;
         assert_eq!(told(&mut driver).len(), 1);
         let reply = heard(&mut viewer).context("a reply")?;
-        assert_eq!(reply["approved"], true);
+        assert_eq!(reply["result"]["approved"], true);
         // A change of control then takes nothing back.
         s.change(Control::Human(2), "take")?;
         assert_eq!(told(&mut driver), Vec::<V>::new());
@@ -629,18 +629,23 @@ fn a_site_that_needs_the_person_verified_gets_nothing_less() -> Result<()> {
 #[test]
 fn a_request_outlives_a_new_channel_but_not_a_lost_latch() -> Result<()> {
     let (account, mut s, mut driver, mut far) = latched()?;
-    give(&mut s, &[("site.example", "agent")])?;
+    let p = give(&mut s, &[("site.example", "agent")])?.remove(0);
     let latch = s.latch.clone().context("latch")?;
     latch.agree(Some(CAPABILITY));
     s.driver_event(get(5, json!({})))?;
     let first = sent(&mut far.rx, "passkey_request").remove(0);
     s.wired(latch::Wire::Down)?;
-    // Relay's own provider plays latch, and does not know the request: what it
-    // answers ends it.
     far.connect(&mut s)?;
     let ours = |v: &&V| v["type"] == "passkey_request";
     assert_eq!(far.heard.iter().find(ours), Some(&first), "asked again");
-    assert_eq!(told(&mut driver), [refused(5)]);
+    assert_eq!(told(&mut driver), Vec::<V>::new(), "it still waits");
+    let yes = approval(&first, &json!({}))?;
+    hear(&mut s, &yes)?;
+    hear(&mut s, &yes)?;
+    let lines = told(&mut driver);
+    assert_eq!(lines.len(), 1);
+    verify(&p, &lines[0]["response"], 5)?;
+    s.driver_event(json!({"passkey":{"request":5,"returned":true}}))?;
     // latch comes back as one that takes no such request.
     s.driver_event(get(6, json!({})))?;
     s.wired(latch::Wire::Down)?;
