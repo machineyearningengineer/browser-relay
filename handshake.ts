@@ -144,7 +144,7 @@ function forget(wanted: Wanted) {
 }
 
 /** Why latch issued no lease, as something a person can act on. */
-function latchRefused(e: unknown, agent: string | undefined): Error {
+function latchRefused(e: unknown, { agent, identity }: Wanted): Error {
   const code = (e as { code?: string }).code
   if (code === 'ENOENT' || code === 'ECONNREFUSED')
     return Error(
@@ -153,9 +153,12 @@ function latchRefused(e: unknown, agent: string | undefined): Error {
   if (!(e instanceof LeaseRefused)) return e as Error
   if (e.reason === 'unavailable')
     return Error('latch cannot issue a lease now, for example while locked.')
+  const none = `${agent ?? 'This agent'} has no grant in latch that covers this browser. Ask the person to `
+  if (!agent || !identity) return Error(none + 'grant it there.')
   return Error(
-    (agent ?? 'This agent') +
-      ' has no grant in latch that covers this browser. Ask the person to grant it there.',
+    none +
+      `run: latch browser grant ${agent} --identity ${identity} --direct. ` +
+      `It replaces the grant ${agent} has, if any, so name every browser it needs, separated by commas.`,
   )
 }
 
@@ -305,7 +308,7 @@ export async function handshake(
     })
   } catch (e) {
     ws.close()
-    if (latch && !signal?.aborted) throw latchRefused(e, agent)
+    if (latch && !signal?.aborted) throw latchRefused(e, wanted)
     // Maybe no grant, or one that expired or covers other sessions or only
     // observing: grants says which, and keeps its limits when renewing.
     // A route from another machine (duplex or share) passes leases only for
