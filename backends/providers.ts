@@ -300,31 +300,23 @@ function socket(label: string, value: unknown) {
 }
 const LOCAL = ['127.0.0.1', 'localhost', '[::1]']
 
-/**
- * A new session at a provider, as something to attach to. Whatever an earlier
- * run left is stopped first. `release` stops the session, and says so if it
- * could not; its ID then stays in the ledger for the next start.
- */
-export async function provide(
+type Options = {
+  // For tests: a mock API.
+  base?: string
+  timeout?: number
+  log?: (line: string) => void
+}
+function open(
   name: ProviderName,
   key: string,
   ledger: Ledger,
-  {
-    // For tests: a mock API.
-    base = KINDS[name].base,
-    timeout = 30000,
-    // How long a session may take to be listed after a lost answer.
-    settle = 3000,
-    log = (_: string) => {},
-  } = {},
-): Promise<Source> {
+  { base = KINDS[name].base, timeout = 30000, log = () => {} }: Options,
+) {
   const { label, headers, api: make } = KINDS[name]
   if (!/^[\x21-\x7e]{1,2048}$/.test(key))
     throw new ProviderError(`The ${label} key is not valid`)
   if (!ID.test(ledger.tag)) throw Error('Invalid tag')
   const api = make(client(label, base, headers(key), timeout))
-  const add = (id: string) => ledger.write([...new Set([...ledger.read(), id])])
-
   // Stops one session, trying again, and forgets it only once it is stopped.
   async function stop(id: string) {
     for (let i = 0; ; i++)
@@ -355,6 +347,31 @@ export async function provide(
     const failed = [...known, ...found].find((d) => d.status === 'rejected')
     if (failed) throw failed.reason
   }
+  return { label, api, stop, sweep }
+}
+
+/** Stops every session of this Identity's that may still run, or throws. */
+export const stopAll = async (name: ProviderName, key: string, ledger: Ledger, options: Options = {}) =>
+  open(name, key, ledger, options).sweep()
+
+/**
+ * A new session at a provider, as something to attach to. Whatever an earlier
+ * run left is stopped first. `release` stops the session, and says so if it
+ * could not; its ID then stays in the ledger for the next start.
+ */
+export async function provide(
+  name: ProviderName,
+  key: string,
+  ledger: Ledger,
+  {
+    // How long a session may take to be listed after a lost answer.
+    settle = 3000,
+    ...options
+  }: Options & { settle?: number } = {},
+): Promise<Source> {
+  const { label, api, stop, sweep } = open(name, key, ledger, options)
+  const log = options.log ?? (() => {})
+  const add = (id: string) => ledger.write([...new Set([...ledger.read(), id])])
 
   // Refuses to start another while one may still be running and billed.
   await sweep()

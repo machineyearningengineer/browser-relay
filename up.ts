@@ -31,6 +31,7 @@ import {
   validName,
 } from './layout.js'
 import { proxies } from './proxy.js'
+import { backends } from './backends/host.js'
 import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
 import { latchDecides } from './latch.js'
 import { pairOrigin } from './devices.js'
@@ -998,7 +999,7 @@ export function doctor(host: Host, live: Set<string>) {
     'Password managers installed: ' + (managers.sort().join(', ') || 'none'),
   )
 
-  for (const { ok, text } of proxies(base)) add(ok ? 'ok' : 'fail', text)
+  for (const { ok, text } of [...proxies(base), ...backends(base)]) add(ok ? 'ok' : 'fail', text)
 
   const held = sessions.flatMap(({ name }) => {
     const level = enforced(join(base, name))

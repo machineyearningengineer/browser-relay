@@ -414,6 +414,8 @@ struct Session {
     guards: bool,
     // A person can use the browser's own window.
     visible: bool,
+    /// The driver cannot show a person the page.
+    blind: bool,
     // What it was last told: whether to, and whether an agent drove last.
     #[cfg(not(fuzzing))]
     guarded: Option<(bool, bool)>,
@@ -534,6 +536,7 @@ impl Session {
             dispatch: false,
             guards: false,
             visible: false,
+            blind: false,
             #[cfg(not(fuzzing))]
             guarded: None,
             #[cfg(not(fuzzing))]
@@ -603,6 +606,9 @@ impl Session {
         let mut status = json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":self.policy()});
         if self.latch.is_some() {
             status["provider"] = json!("latch");
+        }
+        if self.blind {
+            status["no_view"] = json!(true);
         }
         status
     }
@@ -2206,6 +2212,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     state.supported_keys = serde_json::from_value(hello["keys"].clone())?;
     state.dispatch = hello["dispatch"] == true;
     state.visible = hello["visible"] == true;
+    state.blind = hello["viewer"] == false;
     state.engine = hello["engine"].as_str().unwrap_or("custom").into();
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
     #[cfg(not(fuzzing))]

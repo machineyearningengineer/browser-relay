@@ -20,6 +20,8 @@ export interface Status {
   epoch: string
   engine: string
   operations: string[]
+  // Set if this browser cannot show a person its pages.
+  no_view?: true
   // Whether the browser action policy blocks anything (latch docs/SEAM.md C3):
   // `recording` counts what it would decide and blocks nothing.
   policy?: 'recording' | 'enforced'

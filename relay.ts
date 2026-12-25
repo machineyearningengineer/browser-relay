@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { readProxy } from './proxy.js'
+import { checkBackend } from './backends/host.js'
 
 const local = (name: string) => fileURLToPath(new URL(name, import.meta.url))
 export function executable(name: string) {
@@ -36,6 +37,9 @@ export async function serve(
     throw Error(
       'This session has a proxy, which only the default driver uses. Turn it off with browser-relay proxy off, or use the default driver',
     )
+  // Said here, as the driver's own errors are not a person's to read.
+  if (checkBackend(dir, native || process.env.BROWSER_RELAY_HEADED === '1') && driver !== local('cdp.js'))
+    throw Error('Only the default driver uses the browser chosen for this session')
   const binary = executable('browser-relay-core')
   const child = spawn(binary, [dir, driver, uploads, executablePath], {
     env: {
