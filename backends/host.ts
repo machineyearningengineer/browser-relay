@@ -11,6 +11,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { setTimeout as pause } from 'node:timers/promises'
 import { enforced } from '../policy.js'
 import type { StoreReply } from '../passwords.js'
 import { readProxy } from '../proxy.js'
@@ -159,17 +160,21 @@ export async function borrow(
   dir: string,
   backend: Backend,
   log: (line: string) => void,
-  // For tests: a store, and a provider's API, of their own.
-  ask = store,
-  base = process.env.BROWSER_RELAY_TEST_PROVIDER,
-  // How much of a wait to sit out here, within the time a start may take.
-  patience = 20000,
+  {
+    // For tests: a store, and a provider's API, of their own.
+    ask = store,
+    base = process.env.BROWSER_RELAY_TEST_PROVIDER,
+    // How much of a wait to sit out here, within the time a start may take.
+    patience = 20000,
+    // Aborted if the session is stopped meanwhile.
+    halt = undefined as AbortSignal | undefined,
+  } = {},
 ) {
   const { memory, ledger, attempts } = state(dir, backend)
   const wait = backend === 'cdp' ? 0 : attempts.wait()
   if (wait) {
     log(`backend: ${LABELS[backend]} failed to start several times; trying again in ${Math.ceil(wait / 1000)} s. To try now, set it again with browser-relay backend ${backend}\n`)
-    await new Promise((resolve) => setTimeout(resolve, Math.min(wait, patience)))
+    await pause(Math.min(wait, patience), undefined, { signal: halt })
     if (wait > patience) throw Error('Waiting before trying the provider again')
   }
   const secret = await secretOf(dir, backend, ask)
@@ -178,29 +183,38 @@ export async function borrow(
     const url = address(secret)
     source = { url: async () => url, release: async () => {} }
   } else {
+    halt?.throwIfAborted()
     attempts.begin()
-    source = await provide(backend, secret, ledger(), { ...(base && { base: mock(base) }), log })
+    source = await provide(backend, secret, ledger(), { ...(base && { base: mock(base) }), log, halt })
     // A new session has none of the tabs an earlier one had.
     memory.write(undefined)
   }
   const level = enforced(dir)
+  // Someone can use a window directly, which Relay does not see. A provider's
+  // is shown only to who holds the account.
+  const windowed = (userAgent: string) => backend === 'cdp' && !/Headless/.test(userAgent)
   const browser = await attachBrowser(source, memory, {
     strict: level === 'strict' || level === 'damaged',
     log,
+    // The core refuses this too, once there are tabs.
+    accept(userAgent) {
+      if (level && windowed(userAgent))
+        throw Error(
+          'This session’s action policy is on, and the browser at the address you gave has a visible window, which cannot be held to it. Run that browser headless, choose another with browser-relay backend, or run browser-relay policy off first',
+        )
+    },
   })
   // A tab was opened there, so what it says of itself is Chrome's.
   try {
     const { userAgent } = await browser.root('Browser.getVersion')
-    // Someone can use a window directly, which Relay does not see. A provider's
-    // is shown only to who holds the account.
-    const visible = backend === 'cdp' && !/Headless/.test(userAgent)
-    // The core refuses this too, but would leave Relay's tabs behind.
-    if (visible && level)
-      throw Error(
-        'This session’s action policy is on, and the browser at the address you gave has a visible window, which cannot be held to it. Run that browser headless, choose another with browser-relay backend, or run browser-relay policy off first',
-      )
-    if (backend !== 'cdp') attempts.succeeded()
-    return Object.assign(browser, { visible, mac: /Mac OS X/.test(userAgent) })
+    return Object.assign(browser, {
+      visible: windowed(userAgent),
+      mac: /Mac OS X/.test(userAgent),
+      // Called once the session has stayed up for a while.
+      steady() {
+        if (backend !== 'cdp') attempts.succeeded()
+      },
+    })
   } catch (error) {
     await browser.close().catch(() => {})
     throw error

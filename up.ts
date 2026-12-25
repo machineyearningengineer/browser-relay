@@ -254,6 +254,8 @@ ${Object.entries(env)
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ExitTimeOut</key>
+  <integer>90</integer>
   <key>StandardErrorPath</key>
   <string>${xml(join(host.home, 'Library', 'Logs', 'browser-relay-' + session + '.log'))}</string>
 </dict>

@@ -80,6 +80,8 @@ export async function attachBrowser(
     // The policy level `strict`: the browser drops Relay's tabs, with their
     // logins, as soon as the connection goes, so none runs unchecked.
     strict = false,
+    // Told what the browser says it is before anything is done in it; throws to refuse it.
+    accept = (_userAgent: string) => {},
     log = (_: string) => {},
   } = {},
 ) {
@@ -329,6 +331,8 @@ export async function attachBrowser(
     if (closing || !l.live || l !== link) return
     link = undefined
     l.close()
+    // A dead network does not say so itself for a while.
+    l.cdp.drop()
     // The driver and interception drop what they knew about each session.
     for (const sessionId of [...sessions]) {
       sessions.delete(sessionId)
@@ -443,6 +447,7 @@ export async function attachBrowser(
   let supports: Supports
   try {
     first = await dial()
+    accept((await first.cdp.session()('Browser.getVersion')).userAgent)
     await enter(first)
     supports = await probe(first)
     use(first)

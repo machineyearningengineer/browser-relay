@@ -112,7 +112,14 @@ requireThat(
 // Ctrl-C in a terminal reaches this process too. A borrowed browser is let go
 // of first, which happens as the core goes and stdin closes.
 if (backend) for (const signal of ['SIGINT', 'SIGHUP'] as const) process.on(signal, () => {})
-const borrowed = backend && (await borrow(dir, backend, (line) => process.stderr.write(line)))
+// Stopped while it starts. The core sends nothing before the hello below.
+const halt = new AbortController()
+const ended = () => halt.abort()
+if (backend) process.stdin.once('end', ended).resume()
+const borrowed =
+  backend &&
+  (await borrow(dir, backend, (line) => process.stderr.write(line), { halt: halt.signal }))
+if (backend) process.stdin.pause().off('end', ended)
 const browser = borrowed || (await launch(realpathSync(binary!), profileDir, native || headed))
 if (engine === 'shell' || engine === 'full') {
   writeFileSync(marker + '.tmp', engine + '\n', { mode: 0o600 })
@@ -348,6 +355,9 @@ async function fallback(tried: Set<string>) {
   if (closed) return
   const next = [...pages.keys()].findLast((k) => !tried.has(k))
   if (!next) {
+    // The connection may be what failed.
+    await borrowed?.check()
+    if (away || closed) return
     process.stderr.write('No remaining tab could be attached\n')
     return quit()
   }
@@ -356,11 +366,11 @@ async function fallback(tried: Set<string>) {
 }
 // A borrowed browser goes on without this process, and a provider's is billed
 // until it is stopped, so either is let go of first.
-function quit() {
+function quit(): Promise<never> {
   if (!borrowed) process.exit(1)
   closed = true
   setTimeout(() => process.exit(1), 15000)
-  void borrowed.close().catch(() => {}).finally(() => process.exit(1))
+  return borrowed.close().catch(() => {}).then(() => process.exit(1))
 }
 // So does a start that fails, or a core that is gone and reads no more.
 if (borrowed)
@@ -368,6 +378,7 @@ if (borrowed)
     if (!closed) console.error('Driver failed:', error.message)
     quit()
   })
+if (halt.signal.aborted) await quit()
 // The connection to a borrowed browser is lost, until this settles. The tabs
 // ran on, so all is looked up again: what holds their requests, the tab in use
 // and its frames. Nothing the agent sent before is sent again.
@@ -406,8 +417,9 @@ borrowed?.onLost((back) => {
       // What the agent saw may no longer be so.
       emit({ changed: true })
     },
-    () => {
-      // Lost again meanwhile: the later turn decides.
+    async () => {
+      // Lost again meanwhile, perhaps in silence: the later turn decides.
+      if (away === turn && !closed) await borrowed.check()
       if (away !== turn || closed) return
       process.stderr.write('The browser is gone\n')
       quit()
@@ -2587,6 +2599,8 @@ emit({
   ],
 })
 browser.ready()
+// A start that fails soon after this is still a failed one.
+if (borrowed) setTimeout(borrowed.steady, 10000).unref()
 // Lines are read while an action runs, so the core's answer to `dispatch`
 // reaches commit(); actions still run one at a time, in order.
 let queue = Promise.resolve()

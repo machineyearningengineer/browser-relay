@@ -158,7 +158,7 @@ test('a provider that keeps failing is left alone for longer and longer', async 
   const choose = () =>
     setBackend(dir, 'shop', 'kernel', { ask: async () => KEY, say() {}, running: async () => false }, kept.ask, api)
   const lines: string[] = []
-  const start = () => borrow(dir, 'kernel', (line) => void lines.push(line), kept.ask, api, 0)
+  const start = () => borrow(dir, 'kernel', (line) => void lines.push(line), { ask: kept.ask, base: api, patience: 0 })
   await choose()
   for (let i = 0; i < 3; i++) await assert.rejects(start(), /Kernel refused/)
   const before = calls
@@ -174,6 +174,13 @@ test('a provider that keeps failing is left alone for longer and longer', async 
   await assert.rejects(start(), /Waiting/)
   assert.match(lines.at(-1)!, /trying again in (29|30) s/)
   assert.doesNotMatch(lines.join(), new RegExp(KEY))
+  // Stopped during the wait, it asks for nothing more.
+  const stopped = calls
+  const halt = new AbortController()
+  const waiting = borrow(dir, 'kernel', () => {}, { ask: kept.ask, base: api, patience: 60000, halt: halt.signal })
+  setTimeout(() => halt.abort(), 50)
+  await assert.rejects(waiting, { name: 'AbortError' })
+  assert.equal(calls, stopped)
 })
 
 test('a browser with a window is not used under the policy, and nothing is left in it', { skip: !chrome, timeout: 30000 }, async (t) => {
@@ -186,7 +193,9 @@ test('a browser with a window is not used under the policy, and nothing is left 
   const kept = store()
   await setBackend(dir, 'shop', 'cdp', { ask: async () => far.url, say() {}, running: async () => false }, kept.ask)
   writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
-  await assert.rejects(borrow(dir, 'cdp', () => {}, kept.ask), /has a visible window/)
+  await assert.rejects(borrow(dir, 'cdp', () => {}, { ask: kept.ask }), /has a visible window/)
+  // Nor was anything done there first.
+  assert.equal(far.count('Target.createBrowserContext'), 0)
   assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
 })
 

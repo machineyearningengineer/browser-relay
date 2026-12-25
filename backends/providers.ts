@@ -305,6 +305,8 @@ type Options = {
   base?: string
   timeout?: number
   log?: (line: string) => void
+  // Aborted if the session is stopped, after which none is made.
+  halt?: AbortSignal
 }
 function open(
   name: ProviderName,
@@ -375,6 +377,7 @@ export async function provide(
 
   // Refuses to start another while one may still be running and billed.
   await sweep()
+  options.halt?.throwIfAborted()
   let made: { id: string; url?: string }
   try {
     made = await api.create(ledger.tag)
