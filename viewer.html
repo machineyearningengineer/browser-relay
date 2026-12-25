@@ -347,6 +347,35 @@
       color: #c4c6cd;
       font-size: 13px;
     }
+    #step {
+      position: fixed;
+      inset: 60px auto auto 8px;
+      /* On a phone a question goes over it. */
+      z-index: 2;
+      max-width: min(360px, calc(100vw - 16px));
+      padding: 12px 14px;
+      background: #202125;
+      border: 1px solid #393b40;
+      border-radius: 8px;
+      box-shadow: 0 4px 16px #0005;
+    }
+    #step[hidden] {
+      display: none;
+    }
+    #step p {
+      margin: 0 0 8px;
+      overflow-wrap: anywhere;
+    }
+    #step #how {
+      color: #c4c6cd;
+      font-size: 13px;
+    }
+    #step button {
+      display: inline-flex;
+      padding: 7px 14px;
+      background: #393b40;
+      color: white;
+    }
     #idle {
       position: fixed;
       inset: auto 8px 12px auto;
@@ -631,6 +660,11 @@
       <span role="status" id="notice"></span>
       <button id="stay">Keep control</button
       ><button id="resume">Hand back now</button>
+    </div>
+    <div id="step" role="status" hidden>
+      <p id="about"></p>
+      <p id="how"></p>
+      <button id="close">Close</button>
     </div>
     <div id="asks" role="alertdialog" aria-labelledby="question" hidden>
       <p id="question"></p>
