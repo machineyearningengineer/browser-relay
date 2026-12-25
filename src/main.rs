@@ -2173,6 +2173,19 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[0] == "--password-store" {
         return secret::main(Path::new(&args[1]));
     }
+    // `browser-relay backend`: 0 if this session's service holds its lock, 3 if not.
+    if args.len() == 2 && args[0] == "--running" {
+        let held = match fs::File::open(Path::new(&args[1]).join("service.lock")) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => false,
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(e) => return Err(e.into()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        std::process::exit(if held { 0 } else { 3 });
+    }
     // `browser-relay grant` (src/grants.rs).
     #[cfg(not(fuzzing))]
     if args.len() == 2 && args[0] == "--grants" {
@@ -2223,9 +2236,24 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let ready = timeout(Duration::from_secs(90), lines.next_line())
-        .await??
-        .context("Browser exited")?;
+    // Watch stdin on a plain thread. Tokio's stdin reader blocks runtime shutdown
+    // until the parent closes stdin, so a service whose driver died would hang
+    // with dead sockets instead of exiting for its supervisor to restart.
+    let (closed, mut end) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
+        let _ = closed.send(());
+    });
+    let ready = tokio::select! {
+        line = timeout(Duration::from_secs(90), lines.next_line()) => line??.context("Browser exited")?,
+        // Stopped while it starts. The driver may be making a browser elsewhere,
+        // which only it can stop, so it is waited for.
+        _ = &mut end => {
+            drop(input);
+            timeout(Duration::from_secs(80), child.wait()).await??;
+            return Ok(());
+        }
+    };
     let hello = serde_json::from_str::<V>(&ready)?;
     let ops: Vec<String> = serde_json::from_value(hello["operations"].clone())?;
     if hello["protocol"] != 1 || !ops.iter().any(|x| x == "inspect") {
@@ -2280,14 +2308,6 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;
-    // Watch stdin on a plain thread. Tokio's stdin reader blocks runtime shutdown
-    // until the parent closes stdin, so a service whose driver died would hang
-    // with dead sockets instead of exiting for its supervisor to restart.
-    let (closed, mut end) = tokio::sync::oneshot::channel::<()>();
-    std::thread::spawn(move || {
-        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
-        let _ = closed.send(());
-    });
     // Under a supervisor, an idle service starts a newer install in its place.
     state.install = std::env::var_os("BROWSER_RELAY_SWITCH")
         .and_then(|_| std::env::current_exe().ok()?.canonicalize().ok())

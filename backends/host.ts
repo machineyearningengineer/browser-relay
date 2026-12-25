@@ -80,6 +80,8 @@ interface State {
   backend?: Backend
   context?: string
   tag?: string
+  // Starts at a provider that failed in a row, and when the last one began.
+  failed?: { count: number; at: number }
   sessions: string[]
 }
 function state(dir: string, backend: Backend) {
@@ -111,7 +113,25 @@ function state(dir: string, backend: Backend) {
       },
     }
   }
-  return { memory, ledger, tagged: !!now.tag }
+  // A service starts again at once, and each browser a provider makes is billed.
+  const attempts = {
+    // How long to leave it, in milliseconds: the first two failures cost nothing.
+    wait() {
+      const { count, at } = now.failed ?? { count: 0, at: 0 }
+      if (count < 3) return 0
+      const delay = Math.min(15000 * 2 ** (count - 3), 300000)
+      return Math.min(Math.max(at + delay - Date.now(), 0), delay)
+    },
+    begin() {
+      now.failed = { count: (now.failed?.count ?? 0) + 1, at: Date.now() }
+      write()
+    },
+    succeeded() {
+      delete now.failed
+      write()
+    },
+  }
+  return { memory, ledger, attempts }
 }
 
 async function secretOf(dir: string, backend: Backend, ask: Ask): Promise<string> {
@@ -142,14 +162,23 @@ export async function borrow(
   // For tests: a store, and a provider's API, of their own.
   ask = store,
   base = process.env.BROWSER_RELAY_TEST_PROVIDER,
+  // How much of a wait to sit out here, within the time a start may take.
+  patience = 20000,
 ) {
+  const { memory, ledger, attempts } = state(dir, backend)
+  const wait = backend === 'cdp' ? 0 : attempts.wait()
+  if (wait) {
+    log(`backend: ${LABELS[backend]} failed to start several times; trying again in ${Math.ceil(wait / 1000)} s. To try now, set it again with browser-relay backend ${backend}\n`)
+    await new Promise((resolve) => setTimeout(resolve, Math.min(wait, patience)))
+    if (wait > patience) throw Error('Waiting before trying the provider again')
+  }
   const secret = await secretOf(dir, backend, ask)
-  const { memory, ledger } = state(dir, backend)
   let source: Source
   if (backend === 'cdp') {
     const url = address(secret)
     source = { url: async () => url, release: async () => {} }
   } else {
+    attempts.begin()
     source = await provide(backend, secret, ledger(), { ...(base && { base: mock(base) }), log })
     // A new session has none of the tabs an earlier one had.
     memory.write(undefined)
@@ -160,13 +189,22 @@ export async function borrow(
     log,
   })
   // A tab was opened there, so what it says of itself is Chrome's.
-  const { userAgent } = await browser.root('Browser.getVersion')
-  return Object.assign(browser, {
+  try {
+    const { userAgent } = await browser.root('Browser.getVersion')
     // Someone can use a window directly, which Relay does not see. A provider's
     // is shown only to who holds the account.
-    visible: backend === 'cdp' && !/Headless/.test(userAgent),
-    mac: /Mac OS X/.test(userAgent),
-  })
+    const visible = backend === 'cdp' && !/Headless/.test(userAgent)
+    // The core refuses this too, but would leave Relay's tabs behind.
+    if (visible && level)
+      throw Error(
+        'This session’s action policy is on, and the browser at the address you gave has a visible window, which cannot be held to it. Run that browser headless, choose another with browser-relay backend, or run browser-relay policy off first',
+      )
+    if (backend !== 'cdp') attempts.succeeded()
+    return Object.assign(browser, { visible, mac: /Mac OS X/.test(userAgent) })
+  } catch (error) {
+    await browser.close().catch(() => {})
+    throw error
+  }
 }
 // A key is never sent anywhere but to its provider, or to this machine in tests.
 function mock(base: string) {
@@ -204,7 +242,10 @@ export async function setBackend(
   if (choice !== 'local' && readProxy(dir))
     throw Error(`${name} has a proxy, which only the browser on this machine uses. Turn it off first: browser-relay proxy off --session ${name}`)
   // Its driver holds the old choice, and may have a session at a provider.
-  if (await running()) throw Error(`Stop ${name} first, then choose its browser`)
+  const stopped = async () => {
+    if (await running()) throw Error(`Stop ${name} first, then choose its browser`)
+  }
+  await stopped()
 
   let value = ''
   if (choice === 'cdp') {
@@ -216,6 +257,8 @@ export async function setBackend(
     if (!/^[\x21-\x7e]{1,2048}$/.test(value)) throw Error('That is not a usable key')
   }
 
+  // It may have been started while the question stood.
+  await stopped()
   await settle(dir, keep, base)
   if (choice === 'local') {
     rmSync(join(dir, FILE), { force: true })

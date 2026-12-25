@@ -314,10 +314,11 @@ async function main() {
       await setBackend(dir, v.session, positionals[1], {
         ask: person ? (question, secret) => prompt(question, secret, true) : undefined,
         say: console.log,
+        // Its lock is held from the first moment of a start.
         running: async () => {
-          const c = await client(join(dir, 'approval.sock')).catch(() => undefined)
-          c?.close()
-          return !!c
+          const { status } = spawnSync(executable('browser-relay-core'), ['--running', dir])
+          if (status !== 0 && status !== 3) throw Error(`Could not tell whether ${v.session} is running`)
+          return status === 0
         },
       })
     } finally {
@@ -980,6 +981,7 @@ async function main() {
         engine: v.engine,
         uploads: v.uploads,
         executablePath: process.env.BROWSER_RELAY_CHROMIUM,
+        onStart: (stop) => clean.push(stop),
       }),
     )
     // up records the phone viewer's origin and loopback port in view.json.

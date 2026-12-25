@@ -378,6 +378,15 @@ export async function attachBrowser(
     throw Error('Closing')
   }
   let beat: NodeJS.Timeout | undefined
+  // Asks whether the connection still answers; if not, it is lost.
+  async function check(l = link) {
+    try {
+      await l?.cdp.session()('Browser.getVersion')
+    } catch (error) {
+      // A full queue is still a connection.
+      if ((error as Error).message !== 'Unavailable') lost(l!)
+    }
+  }
   function use(l: Link) {
     l.live = true
     link = l
@@ -388,16 +397,7 @@ export async function attachBrowser(
     beat = setInterval(() => {
       if (asked) return
       asked = true
-      l.cdp
-        .session()('Browser.getVersion')
-        .then(
-          () => (asked = false),
-          (error) => {
-            // A full queue is still a connection.
-            if (error.message === 'Unavailable') asked = false
-            else lost(l)
-          },
-        )
+      void check(l).then(() => (asked = false))
     }, heartbeat)
     beat.unref()
   }
@@ -541,6 +541,8 @@ export async function attachBrowser(
     onLost(handler: typeof onLost) {
       onLost = handler
     },
+    // Settles once it is known whether the connection still answers.
+    check: () => check(),
     // Closes Relay's own tabs and leaves the browser running.
     close: () => finish(link, true),
   }

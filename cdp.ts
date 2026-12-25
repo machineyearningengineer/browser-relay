@@ -109,6 +109,9 @@ requireThat(
     ? 'Set BROWSER_RELAY_SHELL to the headless shell'
     : 'Install Chrome or Chromium, or set BROWSER_RELAY_FULL',
 )
+// Ctrl-C in a terminal reaches this process too. A borrowed browser is let go
+// of first, which happens as the core goes and stdin closes.
+if (backend) for (const signal of ['SIGINT', 'SIGHUP'] as const) process.on(signal, () => {})
 const borrowed = backend && (await borrow(dir, backend, (line) => process.stderr.write(line)))
 const browser = borrowed || (await launch(realpathSync(binary!), profileDir, native || headed))
 if (engine === 'shell' || engine === 'full') {
@@ -359,20 +362,41 @@ function quit() {
   setTimeout(() => process.exit(1), 15000)
   void borrowed.close().catch(() => {}).finally(() => process.exit(1))
 }
+// So does a start that fails, or a core that is gone and reads no more.
+if (borrowed)
+  process.on('uncaughtException', (error) => {
+    if (!closed) console.error('Driver failed:', error.message)
+    quit()
+  })
 // The connection to a borrowed browser is lost, until this settles. The tabs
 // ran on, so all is looked up again: what holds their requests, the tab in use
 // and its frames. Nothing the agent sent before is sent again.
 let away: Promise<void> | undefined
 borrowed?.onLost((back) => {
   const turn = back.then(async () => {
-    const old = interception
-    interception = undefined
-    await old?.()
-    intercepting = intercept()
+    // In turn with sync(), or two would hold the same requests.
+    intercepting = intercepting
+      .catch(() => {})
+      .then(async () => {
+        const old = interception
+        interception = undefined
+        await old?.()
+        await intercept()
+      })
     await intercepting
-    const next = pages.has(page.targetId) ? page.targetId : [...pages.keys()].at(-1)
-    if (!next) throw Error('No tab is left')
-    await activate(next, false)
+    // A tab can close meanwhile; then the next one will do.
+    const tried = new Set<string>()
+    for (;;) {
+      const left = [...pages.keys()].filter((k) => !tried.has(k))
+      const next = left.includes(page.targetId) ? page.targetId : left.at(-1)
+      if (!next) throw Error('No tab is left')
+      tried.add(next)
+      try {
+        return await activate(next, false)
+      } catch (error) {
+        if (away !== turn) throw error
+      }
+    }
   })
   away = turn
   turn.then(
@@ -2603,9 +2627,11 @@ input.on('line', (line) => {
 // unrun; exit instead, as the old loop did, so the core sees the driver die.
 function fail(error: unknown) {
   console.error('Driver failed:', error instanceof Error ? error.name : 'error')
-  // Its cause is a lost connection, which is seen to elsewhere.
-  if (closed || away) return
-  quit()
+  // Its cause can be a lost connection, which is seen to elsewhere. One that
+  // went silent is not known to be lost until it is asked.
+  void Promise.resolve(!closed && !away && borrowed && borrowed.check()).then(() => {
+    if (!closed && !away) quit()
+  })
 }
 // Page text in an action's answer needs what a read of the page needs.
 async function quoted() {

@@ -5,15 +5,17 @@ import assert from 'node:assert/strict'
 import { createServer, type RequestListener } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { chrome } from '../probes.js'
-import { serve } from '../relay.js'
+import { executable, serve } from '../relay.js'
+import { setProxy } from '../proxy.js'
 import { connect } from '../sdk.js'
 import { passwordStore } from '../passwords.js'
 import { grantStore } from '../grants.js'
 import { grantTestAgent, TEST_AGENT } from '../testing.js'
-import { backends, checkBackend, readBackend, setBackend } from './host.js'
+import { backends, borrow, checkBackend, readBackend, setBackend } from './host.js'
 import { borrowed, proxy, TOKEN } from './testing.js'
 
 const KEY = 'key-super-secret'
@@ -125,6 +127,8 @@ test('only a person chooses the browser, and nothing secret is in the setting', 
   assert.throws(() => checkBackend(dir, true), /--headed and --passkeys do not apply/)
 
   // What the browser would silently not do is refused, either way round.
+  await assert.rejects(setProxy(dir, 'shop', 'http://p.test:1', {}, person, kept.ask), /uses a browser elsewhere/)
+  assert.ok(!existsSync(join(dir, 'proxy.json')))
   writeFileSync(join(dir, 'proxy.json'), JSON.stringify({ server: 'http://p.test:1', login: false }))
   assert.throws(() => checkBackend(dir), /has a proxy/)
   await assert.rejects(set('cdp'), /has a proxy/)
@@ -134,9 +138,81 @@ test('only a person chooses the browser, and nothing secret is in the setting', 
   assert.throws(() => checkBackend(dir), /damaged/)
   assert.equal(backends(base)[0].ok, false)
   await assert.rejects(serve(dir), /damaged/)
+  // Started while the question stood.
+  let asked = false
+  await assert.rejects(
+    set('cdp', { say, ask: async () => ((asked = true), 'wss://b.test/'), running: async () => asked }),
+    /Stop shop first/,
+  )
   await set('local')
   assert.equal(readBackend(dir), undefined)
   assert.equal(kept.saved.size, 0)
+})
+
+test('a provider that keeps failing is left alone for longer and longer', async (t) => {
+  const dir = mkdtempSync('/tmp/br-host-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let calls = 0
+  const api = await web(t, (_, res) => void (calls++, res.writeHead(401).end()))
+  const kept = store()
+  const choose = () =>
+    setBackend(dir, 'shop', 'kernel', { ask: async () => KEY, say() {}, running: async () => false }, kept.ask, api)
+  const lines: string[] = []
+  const start = () => borrow(dir, 'kernel', (line) => void lines.push(line), kept.ask, api, 0)
+  await choose()
+  for (let i = 0; i < 3; i++) await assert.rejects(start(), /Kernel refused/)
+  const before = calls
+  await assert.rejects(start(), /Waiting before trying the provider again/)
+  assert.equal(calls, before)
+  assert.match(lines.at(-1)!, /trying again in 1[45] s/)
+  // The time passes.
+  const path = join(dir, 'backend-state.json')
+  const saved = JSON.parse(readFileSync(path, 'utf8'))
+  saved.failed.at -= 15000
+  writeFileSync(path, JSON.stringify(saved))
+  await assert.rejects(start(), /Kernel refused/)
+  await assert.rejects(start(), /Waiting/)
+  assert.match(lines.at(-1)!, /trying again in (29|30) s/)
+  assert.doesNotMatch(lines.join(), new RegExp(KEY))
+})
+
+test('a browser with a window is not used under the policy, and nothing is left in it', { skip: !chrome, timeout: 30000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  far.answer = ({ method }) =>
+    method === 'Browser.getVersion' ? { result: { userAgent: 'Chrome/1' } } : undefined
+  const dir = mkdtempSync('/tmp/br-host-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const kept = store()
+  await setBackend(dir, 'shop', 'cdp', { ask: async () => far.url, say() {}, running: async () => false }, kept.ask)
+  writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
+  await assert.rejects(borrow(dir, 'cdp', () => {}, kept.ask), /has a visible window/)
+  assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
+})
+
+test('a connection that goes silent under the policy is made again', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, base, start, agent } = account(t)
+  const site = await web(t, (_, res) => {
+    res.setHeader('content-type', 'text/html')
+    res.end(`<title>Shop</title><p>Look</p>`)
+  })
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
+  grantStore(base).allowSite(TEST_AGENT, 'far', site)
+  const stop = await start()
+  const a = await agent()
+  await a.act(await a.inspect(), 'goto', { url: site + '/' })
+  // What that covered lapses in ten seconds, and the change that needs
+  // fails before the next heartbeat has.
+  const { epoch } = await a.status()
+  const dials = far.urls.length
+  far.answer = () => (far.urls.length > dials ? undefined : 'hold')
+  await until(async () => (await a.status()).epoch !== epoch, 'a new epoch', 45000)
+  assert.match((await a.inspect()).tree!, /Look/)
+  a.close()
+  await stop()
 })
 
 test('an Identity works in a borrowed browser, through a lost connection', { skip: !chrome, timeout: 60000 }, async (t) => {
@@ -158,6 +234,12 @@ test('an Identity works in a borrowed browser, through a lost connection', { ski
   const stop = await start()
   const a = await agent()
   const status = await a.status()
+  const running = () => spawnSync(executable('browser-relay-core'), ['--running', dir]).status
+  assert.equal(running(), 0)
+  // Ctrl-C reaches the driver as well, which still has a browser to let go of.
+  const driver = spawnSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8' })
+    .stdout.split('\n').find((line) => line.includes('cdp.js ' + dir) && !line.includes('browser-relay-core'))
+  process.kill(parseInt(driver!), 'SIGINT')
   assert.equal(status.engine, 'cdp')
   assert.equal(status.no_view, undefined)
   for (const op of ['password', 'upload']) assert.ok(!status.operations.includes(op), op)
@@ -183,7 +265,9 @@ test('an Identity works in a borrowed browser, through a lost connection', { ski
 
   // Down for longer, the agent is told and nothing hangs.
   far.down = true
+  const tries = far.urls.length
   far.cut()
+  await until(() => far.urls.length > tries, 'the loss noticed')
   await assert.rejects(a.inspect(), /connection to the browser was lost/)
   far.down = false
   await until(() => a.inspect().then(() => true, () => false), 'the browser again')
@@ -191,6 +275,7 @@ test('an Identity works in a borrowed browser, through a lost connection', { ski
   assert.doesNotMatch(everything(base), new RegExp(TOKEN))
   a.close()
   await stop()
+  assert.equal(running(), 3)
   // Relay's tabs are gone, and the browser and its own are not.
   assert.deepEqual(await tabs(), before)
   assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
@@ -234,6 +319,7 @@ test('a provider’s browser is made for the session and stopped with it', { ski
   // Kernel's API, as far as Relay uses it (providers.test.ts has the rest).
   const made: { id: string; tag: string; running: boolean }[] = []
   let refuse = false
+  let slow: Promise<void> | undefined
   const api = await web(t, async (req, res) => {
     let text = ''
     for await (const chunk of req) text += chunk
@@ -243,6 +329,7 @@ test('a provider’s browser is made for the session and stopped with it', { ski
     if (req.method === 'POST') {
       const one = { id: 's' + (made.length + 1), tag: JSON.parse(text).tags.browser_relay, running: true }
       made.push(one)
+      await slow
       return reply(200, { session_id: one.id, cdp_ws_url: far.url })
     }
     if (!id)
@@ -275,6 +362,20 @@ test('a provider’s browser is made for the session and stopped with it', { ski
   stop = await start()
   assert.deepEqual(running(), ['s3'])
   await stop()
+
+  // Stopped while the provider still makes it.
+  let answer = () => {}
+  slow = new Promise((resolve) => (answer = resolve))
+  let halt = async () => {}
+  const count = made.length
+  void serve(dir, { onStart: (stop) => void (halt = stop) })
+  await until(() => made.length > count, 'a session being made')
+  const halted = halt()
+  answer()
+  await halted
+  slow = undefined
+  assert.deepEqual(running(), [])
+
   leave()
   refuse = true
   await assert.rejects(choose('local'), /Nothing was changed.*Kernel refused/)

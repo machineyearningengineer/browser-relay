@@ -470,6 +470,8 @@ test('a browser with a window keeps one when Relay leaves', { skip: !chrome, tim
       for (const { targetId, browserContextId } of await tabs())
         if (!(await browser.root('Target.getTargets')).targetInfos.some((x) => x.browserContextId === browserContextId))
           await owner('Target.closeTarget', { targetId })
+    // The answer can come before the tab is gone.
+    if (alone) await until(async () => (await tabs()).length === 1, 'the owner’s tab gone', 5000)
     await browser.close()
     assert.deepEqual((await tabs()).map((x) => x.url), ['about:blank'])
   }
