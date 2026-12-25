@@ -281,7 +281,7 @@ test('latch decides what an agent does, and nothing is done without it', { timeo
     await provider.answer(q.step, yes)
     const got = await waits
     if (yes) assert.equal(got.result?.clicked, true, JSON.stringify(got))
-    else assert.match(got.error, /a person did not allow it/)
+    else assert.match(got.error, /a person said no/)
   }
   // latch goes while its question is open: refused at once, and an answer to
   // it later, or the reconnect, does nothing.
@@ -296,9 +296,14 @@ test('latch decides what an agent does, and nothing is done without it', { timeo
     await provider.heartbeat()
     return !(await status(dir)).blocked
   })
+  // latch has a receipt for each, the one that ended while it was away too.
+  const { receipts } = provider as unknown as { receipts: Map<string, number> }
+  await until('receipts', async () => receipts.size === 5)
+  await until('acked', async () => readFileSync(join(dir, 'operations.jsonl'), 'utf8').trim().split('\n').filter((l) => JSON.parse(l).receipt?.acked).length === 5)
+  assert.deepEqual([...receipts.values()], [1, 2, 3, 4, 5])
   const log = readFileSync(join(dir, 'operations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   assert.equal(log.filter((l) => l.state === 'dispatching').length, 2)
-  assert.equal(log.at(-1).state, 'refused')
+  assert.deepEqual([log.at(-1).state, log.at(-1).receipt.reason], ['refused', 'provider_unreachable'])
 })
 
 test('without that setting nothing changes, and a damaged one never means that', { timeout: 60_000 }, async (t) => {
