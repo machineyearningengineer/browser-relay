@@ -52,6 +52,8 @@ fn generated() -> BTreeMap<String, String> {
         .chain(support::lease::reject_cases())
         .chain(support::sync::accept_cases())
         .chain(support::sync_reject::reject_cases())
+        .chain(support::passkey::cases())
+        .chain(support::revoke::cases())
         .chain(support::recipe::accept_cases())
         .chain(support::recipe_reject::reject_cases());
     for case in cases {
