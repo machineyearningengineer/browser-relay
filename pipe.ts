@@ -78,6 +78,7 @@ export async function launch(
     session,
     events,
     gone: cdp.gone,
+    unblock: cdp.gone,
     attach,
     ready() {
       cdp.timeout(8000)

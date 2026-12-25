@@ -256,7 +256,7 @@ export function catalog(
       'interact',
       'click',
       'click_element',
-      'Click by reference or CSS. Prefer selectors over coordinates. An effect of "none" means no visible change within 2 seconds. Inspect before continuing and never blindly resubmit.',
+      'Click by reference or CSS. Prefer selectors over coordinates. An effect of "none" means no visible change within 2 seconds. Any other effect says how a dialog the page opened was answered. Inspect before continuing and never blindly resubmit.',
       { selector },
       true,
     ),

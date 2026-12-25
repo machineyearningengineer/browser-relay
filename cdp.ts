@@ -157,6 +157,8 @@ const browser =
     undefined,
     passkeys ? passkeyExtension(dir) : undefined,
   ))
+// A person can use the window itself, which Relay does not see.
+const visible = borrowed ? borrowed.visible : native || headed
 // For `passkey on`, whose own environment may name another browser.
 if (!backend)
   writeFileSync(join(dir, 'browser'), realpathSync(binary!) + '\n', { mode: 0o600 })
@@ -213,6 +215,7 @@ async function webOnly(send: Send) {
   const get = () => send('Page.getNavigationHistory')
   const { currentIndex, entries } = await ask(80)
   if (!web(entries[currentIndex]?.url ?? '')) throw new Refused(NOT_WEB)
+  if (dialog === id) throw new Refused(OPEN)
 }
 function tab(targetId: string) {
   return { targetId, isClosed: () => !pages.has(targetId) }
@@ -273,8 +276,51 @@ events.on('Target.detachedFromTarget', ({ sessionId }) => {
   remote.delete(sessionId)
   forget(sessionId)
 })
+// A dialog stops its page, and whatever waits for that page, until it is
+// answered. Its text is the page's, so an agent hears only these.
+const OPEN =
+  'The page has a dialog open in the browser window. A person must answer it there first'
+const ANSWERED = {
+  alert: 'The page showed an alert, which was closed',
+  confirm: 'The page asked for confirmation. The answer was Cancel',
+  prompt: 'The page asked for text. The answer was Cancel',
+  beforeunload: 'The page asked before leaving it. The answer was to stay',
+}
+const LEFT =
+  'The page asked before leaving it. The answer was to leave, so unsaved changes may be lost'
+// For the agent's next answer.
+const told = new Set<string>()
+// Set while a goto or back runs: it has already said to leave the page.
+let leaving = false
+// The session whose dialog waits for a person, and what stops waiting for it.
+let dialog: string | undefined
+let interrupt: (() => void) | undefined
+events.on('Page.javascriptDialogOpening', (e, session) => {
+  if (!mine.has(session)) return
+  const { type }: Protocol.Page.JavascriptDialogOpeningEvent = e
+  // A login that changes takes its pages off the site and waits for nobody.
+  const moving = hidden.leaving(shown.get(session))
+  // Someone may be looking at the window.
+  if (visible && !moving) {
+    dialog = session
+    for (const own of [session, ...remote.keys()]) browser.unblock(own)
+    interrupt?.()
+    return
+  }
+  const accept = (leaving || moving) && type === 'beforeunload'
+  if (agents) told.add(accept ? LEFT : ANSWERED[type])
+  // logins.ts answers it.
+  if (moving) return
+  browser
+    .session(session)('Page.handleJavaScriptDialog', { accept })
+    .catch(() => {})
+})
+events.on('Page.javascriptDialogClosed', (_, session) => {
+  if (session === dialog) dialog = undefined
+})
 // The frames inside a session that is gone. Not every one is reported.
 function forget(session: string) {
+  if (session === dialog) dialog = undefined
   mine.delete(session)
   shown.delete(session)
   for (const [key, r] of remote)
@@ -1165,6 +1211,8 @@ async function inspect(send: Send, offset = 0) {
   const stopped = checked && requests.stopped()
   if (stopped && tree.length < 30000 && line++ >= offset)
     tree += `Note: this page was stopped from sending a request: ${stopped}.\n`
+  if (told.size && tree.length < 30000 && line++ >= offset)
+    tree += `Note: ${telling()}.\n`
   // Say when the tree was cut. A later offset, counted in lines, reads the rest.
   const truncated = tree.length >= 30000
   // Cut between lines: half of @e123 is a different element.
@@ -1177,10 +1225,15 @@ class Refused extends Error {
   // Set when the message holds the page's own text.
   quotes = false
 }
+function telling() {
+  const all = [...told].join('. ')
+  told.clear()
+  return all
+}
 // For steps that only look or scroll: if one fails, nothing has been sent.
 const before = <T>(step: Promise<T>, message = 'Inspect again') =>
   step.catch((e) => {
-    throw e instanceof Refused ? e : new Refused(message)
+    throw e instanceof Refused ? e : new Refused(dialog === id ? OPEN : message)
   })
 // The core writes `dispatching` only when asked, right before the first input
 // reaches the page, and answers no if control or the epoch moved since the
@@ -1241,6 +1294,8 @@ async function commit() {
     }
     if (!answer.ok)
       throw new Refused(answer.why || 'Control changed before acting')
+    // It can have opened while this was asked.
+    if (using && dialog === id) throw new Refused(OPEN)
   } finally {
     waiting = false
     answers.delete(asked)
@@ -2460,6 +2515,7 @@ async function operate(a: DriverAction, human: boolean) {
   }
   // Pin every step to the same CDP session even if a tab closes mid-action.
   const send = active
+  if (dialog === id && a.op !== 'inspect') throw new Refused(OPEN)
   if (!human && a.op !== 'inspect') await webOnly((using = send))
   if (human && a.op === 'device_approval') return documentCheck(send, a.op)
   if (human && a.op === 'check_resume' && autoURL)
@@ -2479,10 +2535,10 @@ async function operate(a: DriverAction, human: boolean) {
       await webOnly(send)
       return seen
     } catch (e) {
-      if (!(e instanceof Refused) || e.message !== NOT_WEB) throw e
+      if (!(e instanceof Refused) || ![NOT_WEB, OPEN].includes(e.message)) throw e
       // The tabs alone, so the agent can switch to one it may use.
       refs.clear()
-      return { tree: NOT_WEB + '\n', tabs: await tabNames(), truncated: false, offset: a.offset }
+      return { tree: e.message + '\n', tabs: await tabNames(), truncated: false, offset: a.offset }
     }
   if (a.op === 'screenshot') {
     // Checked before and after the capture, so the frame falls between two
@@ -2517,20 +2573,35 @@ async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'goto') {
     await commit()
     if (!human) goto = { url: bare(new URL(a.url).href), asked: new Set() }
+    leaving = true
     try {
-      return await navigate(events, send, id, a.url)
+      // A page can open a dialog as it loads, and never finish loading.
+      return await Promise.race([
+        navigate(events, send, id, a.url),
+        new Promise<void>((resolve) => (interrupt = resolve)),
+      ])
     } finally {
       goto = undefined
+      leaving = false
     }
   }
   if (a.op === 'back') {
     const { currentIndex, entries } = await send('Page.getNavigationHistory')
     if (about && currentIndex > 0) about.url = entries[currentIndex - 1].url
     await commit()
-    if (currentIndex > 0)
-      await send('Page.navigateToHistoryEntry', {
-        entryId: entries[currentIndex - 1].id,
-      })
+    if (currentIndex > 0) {
+      leaving = true
+      try {
+        await send('Page.navigateToHistoryEntry', {
+          entryId: entries[currentIndex - 1].id,
+        })
+        // That is answered before the page asks whether to leave it. The page
+        // answers this only once it has.
+        await within(1000, send('Page.getFrameTree')).catch(() => {})
+      } finally {
+        leaving = false
+      }
+    }
     return
   }
   if (a.op === 'key' || a.op === 'text') look(send, page.targetId)
@@ -2646,8 +2717,7 @@ emit({
     ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
   ],
   engine,
-  // A person can use the window itself, which Relay does not see.
-  visible: borrowed ? borrowed.visible : native || headed,
+  visible,
   // Whether a person can be shown the page.
   viewer: !borrowed || borrowed.supports.viewer,
   operations: [
@@ -2774,12 +2844,14 @@ async function act(msg: {
     // A person had it, and what they left open is still there.
     if (agents && !before) watching.used(page.targetId)
     const result = await operate(msg.action, msg.human)
+    if (dialog && !['inspect', 'tab', 'close'].includes(msg.action.op))
+      throw Error('Dialog open')
     // An action that touched nothing still asks, so its success is recorded
     // only while the agent holds control.
     await commit()
     // Copied text is the page's.
     if (judged && result && 'copied' in result) await quoted()
-    emit({ result: result ?? {} })
+    emit({ result: { ...result, ...(agents && told.size && { effect: telling() }) } })
   } catch (caught) {
     let error = caught
     if (judged && error instanceof Refused && error.quotes)
@@ -2790,7 +2862,7 @@ async function act(msg: {
     // the reason still helps (a node found covered once scrolled to).
     emit(
       !(error instanceof Refused)
-        ? { error: true, reason: judged ? requests.stopped() : undefined }
+        ? { error: true, reason: dialog ? OPEN : judged ? requests.stopped() : undefined }
         : committed
           ? { error: true, reason: error.message }
           : { error: true, refused: error.message },
@@ -2799,6 +2871,8 @@ async function act(msg: {
     operation = undefined
     using = undefined
     about = undefined
+    // One in a tab that was not reached stops nothing here.
+    if (dialog !== id) dialog = undefined
     // Field edits keep node identity, so refs survive them; anything that can
     // open, close or navigate needs a fresh look. Navigation also clears refs.
     if (
