@@ -236,7 +236,9 @@ export function removeDevice(
   const n = store.revoke(all ? undefined : id, approvals)
   if (!n && !known) throw Error('No device ' + id)
   say(
-    `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`,
+    n || all
+      ? `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`
+      : `Device ${id} was removed before.`,
   )
   const found = approvals ? before : read()
   const line = (a: Approval) =>
@@ -246,7 +248,7 @@ export function removeDevice(
   )
   const where = all ? 'a paired device' : 'this device'
   if (approvals) {
-    say(`No approval given on ${where} counts any more.`)
+    say(`No approval recorded from ${where} counts any more.`)
     if (its.length) say('Ended:\n' + its.map(line).join('\n'))
   } else if (its.length)
     say(

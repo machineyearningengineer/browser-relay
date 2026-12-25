@@ -127,13 +127,7 @@ mod host {
         pub fn reading(&self, _: u64) -> Option<V> {
             None
         }
-        pub fn answer_read(
-            &mut self,
-            _: &str,
-            _: bool,
-            _: Option<&str>,
-            _: u64,
-        ) -> Option<bool> {
+        pub fn answer_read(&mut self, _: &str, _: bool, _: Option<&str>, _: u64) -> Option<bool> {
             None
         }
         pub fn forget_reads(&mut self) {}
@@ -687,7 +681,7 @@ impl Session {
             let read = match (&mut self.judge, a["step"].as_str(), a["approve"].as_bool()) {
                 (Some(j), Some(step), Some(yes)) => {
                     j.answer_read(step, yes, from.as_deref(), now_ms())
-                },
+                }
                 _ => None,
             };
             match read {
@@ -2126,6 +2120,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: Some(handshake::granted(&account, "a")?),
+                from: None,
             },
         ))?;
         let epoch = s.epoch.clone();
@@ -2177,6 +2172,74 @@ mod tests {
             }
         }
         fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    /// An action's yes, from a device removed before the driver asks again.
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_yes_counts_only_while_its_device_is_paired() -> Result<()> {
+        let phone = "0a1b2c3d";
+        for (from, removed_first, removed_then, acts) in [
+            (Some(phone), false, false, true),
+            (Some(phone), false, true, false),
+            (Some(phone), true, true, false),
+            (Some("viewer"), true, true, true),
+            (None, true, true, true),
+        ] {
+            let (account, mut s, mut driver, _replies) = admitted()?;
+            let dir = account.join("work");
+            s.guards = true;
+            fs::write(
+                dir.join(host::FILE),
+                r#"{"enforced":true,"level":"default"}"#,
+            )?;
+            let paired = |removed: bool| {
+                let (on, off) = if removed {
+                    (json!([]), json!([{"id":phone}]))
+                } else {
+                    (json!([{"id":phone}]), json!([]))
+                };
+                let file = json!({"devices":on,"removed":off});
+                fs::write(dir.join("devices.json"), file.to_string())
+            };
+            paired(removed_first)?;
+            let (tx, _person) = mpsc::channel(64);
+            s.event(Event::Join(
+                2,
+                Peer {
+                    role: Role::Viewer,
+                    tx,
+                    sent: 0,
+                    waiting: false,
+                    watch: false,
+                    bound: None,
+                    from: from.map(String::from),
+                },
+            ))?;
+            let said = json!({"class":"submit","site":"https://s.example"});
+            let ask = json!({"dispatch":s.last["operation_id"],"said":said});
+            s.driver_event(ask.clone())?;
+            let step = s.question()["step"].clone();
+            assert!(step.is_string());
+            let epoch = s.epoch.clone();
+            s.request(
+                2,
+                json!({"op":"answer","epoch":epoch,"id":9,"step":step,"approve":true}),
+            )?;
+            if removed_first && from == Some(phone) {
+                // The question is still open to whoever is paired.
+                assert_eq!(s.question()["step"], step);
+            } else {
+                paired(removed_then)?;
+                while driver.try_recv().is_ok() {}
+                s.driver_event(ask)?;
+                let sent = std::iter::from_fn(|| driver.try_recv().ok());
+                let ok = sent.into_iter().any(|m| m["ok"] == true);
+                assert_eq!(ok, acts, "{from:?} {removed_then}");
+            }
+            fs::remove_dir_all(account)?;
+        }
         Ok(())
     }
 
@@ -2279,7 +2342,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: None,
-            from: None,
+                from: None,
             },
         ))?;
         assert_eq!(drove(&s), "handoff", "watching is not driving");
@@ -2444,7 +2507,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
-            from: None,
+                    from: None,
                 },
             ))?;
         }
@@ -2480,7 +2543,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
-            from: None,
+                    from: None,
                 },
             ))?;
         }
@@ -2521,7 +2584,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: None,
-            from: None,
+                from: None,
             },
         ))?;
         let epoch = s.epoch.clone();

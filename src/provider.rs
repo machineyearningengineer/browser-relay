@@ -824,7 +824,11 @@ mod tests {
         let new = request(&verdict(&mut p, &action("op-3", "submit"), late));
         assert_eq!(p.answer(&old, true, None, late).unwrap(), vec![]);
         assert_eq!(p.answer(&new, true, None, late).unwrap().len(), 1);
-        assert_eq!(p.answer(&new, true, None, late).unwrap(), vec![], "answered once");
+        assert_eq!(
+            p.answer(&new, true, None, late).unwrap(),
+            vec![],
+            "answered once"
+        );
     }
 
     #[test]

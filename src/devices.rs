@@ -56,7 +56,10 @@ pub fn device(from: Option<&str>) -> Option<&str> {
 /// Where a connection says it is from: a paired device's ID, or a viewer that
 /// is none. Anything else is not known, and is never guessed at.
 pub fn origin(header: &str) -> Option<String> {
-    let id = header.len() == 8 && header.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let id = header.len() == 8
+        && header
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     (id || header == VIEWER).then(|| header.into())
 }
 

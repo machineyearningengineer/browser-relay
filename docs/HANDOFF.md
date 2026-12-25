@@ -72,6 +72,8 @@ Several devices can be paired at once, each with its own key. A paired browser k
 
 To revoke a device, for example a lost phone: open the device list from the phone icon on the host viewer or any paired device, and click **Revoke**. Or on the host run `browser-relay devices` and `browser-relay revoke --device ID` (`--device all` revokes every device and pending invite). A revoked device is disconnected within seconds. Then pair a new device the same way.
 
+A yes given on that device for one step stops counting at once. What it approved for later, such as an agent submitting forms on a site, still stands, so replacing a phone does not lock an agent out. The command lists those approvals. If the device was lost, end them with it: `browser-relay revoke --device ID --approvals`. This also works after the device is gone, and `--device all --approvals` ends what every paired device approved. Approvals from before Relay recorded the device are listed as "device not recorded". Only `browser-relay revoke --agent NAME` ends those.
+
 ## Passkeys
 
 For sites without a device link, start the session on the machine with your passkey provider. Install Google Chrome there. Run the following on that machine with the SSH destination set to the agent host.

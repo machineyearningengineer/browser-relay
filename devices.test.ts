@@ -12,7 +12,8 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { CLI_INVITE, deviceStore, pairOrigin } from './devices.js'
+import { CLI_INVITE, deviceStore, pairOrigin, removeDevice } from './devices.js'
+import type { Approval } from './grants.js'
 
 const scratch = () => mkdtempSync(join(tmpdir(), 'relay-devices-'))
 
@@ -176,6 +177,88 @@ test('a slow holder keeps the lock; a dead one loses it; a lost lock changes not
     assert.throws(() => racing.revoke(b.id), /taken over/)
     assert.equal(store.check(b.token), b.id)
     assert.equal(readFileSync(lock, 'utf8'), process.pid + ' thief')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('removing a device lists what it approved, or ends it', () => {
+  const dir = scratch()
+  try {
+    let now = Date.UTC(2026, 11, 25)
+    const store = deviceStore(dir, () => now)
+    const phone = store.redeem(store.invite(CLI_INVITE), 'iPhone')!.id
+    const tablet = store.redeem(store.invite(CLI_INVITE), 'iPad')!.id
+    const stands = (from: string | null, site: string): Approval => ({
+      agent: 'claude',
+      site,
+      class: 'submit',
+      expires_at_ms: now + 1000,
+      from,
+    })
+    const approvals = [
+      stands(phone, 'https://phone.example'),
+      stands(tablet, 'https://tablet.example'),
+      stands('viewer', 'https://viewer.example'),
+      stands(null, 'https://old.example'),
+    ]
+    const remove = (id: string, end = false, standing = () => approvals) => {
+      const said: string[] = []
+      removeDevice(store, id, end, {
+        session: 'work',
+        standing,
+        say: (l) => said.push(l),
+      })
+      return said.join('\n')
+    }
+    const file = () => JSON.parse(readFileSync(join(dir, 'devices.json'), 'utf8'))
+
+    const kept = remove(phone)
+    assert.match(kept, /^Revoked 1 device\./)
+    assert.match(
+      kept,
+      /that still stand:\n  claude  submit  https:\/\/phone\.example  until 2026-12-25T00:00:01\.000Z\n/,
+    )
+    assert.ok(
+      kept.includes(
+        `browser-relay revoke --device ${phone} --approvals --session work`,
+      ),
+    )
+    assert.match(kept, /device not recorded:\n  claude  submit  https:\/\/old\./)
+    assert.match(kept, /browser-relay revoke --agent claude/)
+    assert.doesNotMatch(kept, /tablet\.example|viewer\.example/)
+    assert.ok(store.gone(phone) && !store.has(phone))
+    assert.equal(store.list().length, 1)
+
+    // The command it printed works on a device already gone, once.
+    const ended = remove(phone, true)
+    assert.match(ended, /was removed before/)
+    assert.match(ended, /Ended:\n  claude  submit  https:\/\/phone\.example/)
+    assert.doesNotMatch(ended, /tablet\.example|viewer\.example/)
+    assert.deepEqual(file().removed, [])
+    assert.throws(() => remove(phone), /No device/)
+
+    // Unreadable approvals never keep a lost device paired.
+    const blind = remove(tablet, true, () => {
+      throw Error('no core')
+    })
+    assert.match(blind, /Could not read the approvals: no core/)
+    assert.ok(!store.has(tablet) && !store.gone(tablet))
+
+    // Every device at once, keeping and then ending what they approved.
+    const third = store.redeem(store.invite(CLI_INVITE))!.id
+    assert.match(remove('all'), /phone\.example.*\n.*tablet\.example/)
+    assert.ok(store.gone(third))
+    // Nothing is remembered for longer than an approval lasts.
+    now += 92 * 24 * 60 * 60_000
+    const last = store.redeem(store.invite(CLI_INVITE))!.id
+    store.revoke(last)
+    assert.deepEqual(
+      file().removed.map((d: { id: string }) => d.id),
+      [last],
+    )
+    remove('all', true)
+    assert.deepEqual(file().removed, [])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

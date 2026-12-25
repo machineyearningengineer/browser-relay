@@ -1091,6 +1091,133 @@ mod tests {
         assert!(!b.dir.join(STANDING).exists());
     }
 
+    /// What `devices.json` says: who is paired, and who is gone but keeps
+    /// what they approved.
+    fn paired(dir: &Path, devices: &[&str], removed: &[&str]) {
+        let ids = |ids: &[&str]| -> V { ids.iter().map(|id| json!({"id":id})).collect() };
+        let file = json!({"devices":ids(devices),"invites":[],"removed":ids(removed)});
+        fs::write(dir.join("devices.json"), file.to_string()).unwrap();
+    }
+    const PHONE: &str = "0a1b2c3d";
+    const TABLET: &str = "4e5f6a7b";
+
+    /// Leaves a standing approval for each place, one site each.
+    fn approved(b: &mut Bench, j: &mut Judge, bound: &Bound, froms: &[Option<&str>]) {
+        for (i, from) in froms.iter().enumerate() {
+            let said = json!({"class":"submit","site":format!("https://s{i}.example")});
+            let (id, asked) = b.ask(j, bound, said.clone(), Level::Default);
+            let Ruling::Ask(q) = asked else {
+                panic!("{}", word(&asked))
+            };
+            assert!(j.answer(&Bench::op(&id, &said), &q, true, *from, grants::now_ms()));
+        }
+    }
+    /// What each of those sites gets now.
+    fn stands(b: &mut Bench, j: &mut Judge, bound: &Bound, n: usize) -> Vec<bool> {
+        (0..n)
+            .map(|i| {
+                let said = json!({"class":"submit","site":format!("https://s{i}.example")});
+                let (_, r) = b.ask(j, bound, said, Level::Default);
+                word(&r) == "allow"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_removed_devices_approvals_stand_until_they_are_ended() {
+        // From a phone, a tablet, a viewer that is no device, and before
+        // Relay recorded where.
+        let froms = [Some(PHONE), Some(TABLET), Some(devices::VIEWER), None];
+        for restart in [false, true] {
+            let (mut b, bound) = Bench::new();
+            paired(&b.dir, &[PHONE, TABLET], &[]);
+            let mut j = Judge::open(&b.dir).unwrap();
+            approved(&mut b, &mut j, &bound, &froms);
+            assert_eq!(stands(&mut b, &mut j, &bound, 4), [true; 4]);
+            let listed = |b: &Bench| -> Vec<V> {
+                let request = json!({"op":"approvals","session":"work"});
+                let got = grants::handle(&b.account, &request, grants::now_ms()).unwrap();
+                let got = got["approvals"].as_array().unwrap();
+                got.iter().map(|a| a["from"].clone()).collect()
+            };
+            assert_eq!(
+                listed(&b),
+                [json!(PHONE), json!(TABLET), json!("viewer"), V::Null]
+            );
+            // Removed only: they stand, and are listed.
+            paired(&b.dir, &[TABLET], &[PHONE]);
+            assert_eq!(stands(&mut b, &mut j, &bound, 4), [true; 4]);
+            assert_eq!(listed(&b).len(), 4);
+            // Ended too, while the service runs or while it is stopped.
+            if restart {
+                drop(j);
+                paired(&b.dir, &[TABLET], &[]);
+                j = Judge::open(&b.dir).unwrap();
+            } else {
+                paired(&b.dir, &[TABLET], &[]);
+            }
+            assert_eq!(listed(&b), [json!(TABLET), json!("viewer"), V::Null]);
+            assert_eq!(stands(&mut b, &mut j, &bound, 4), [false, true, true, true]);
+            // It is gone from the file, so naming the ID again brings nothing back.
+            paired(&b.dir, &[PHONE, TABLET], &[]);
+            j = Judge::open(&b.dir).unwrap();
+            assert_eq!(stands(&mut b, &mut j, &bound, 4), [false, true, true, true]);
+        }
+    }
+
+    #[test]
+    fn a_lost_device_file_ends_approvals_and_a_damaged_one_only_holds_them() {
+        let (mut b, bound) = Bench::new();
+        let froms = [Some(PHONE), None];
+        paired(&b.dir, &[PHONE], &[]);
+        let mut j = Judge::open(&b.dir).unwrap();
+        approved(&mut b, &mut j, &bound, &froms);
+        // Damaged: the device's does not count, also after a restart, and
+        // what is saved meanwhile still holds it.
+        fs::write(b.dir.join("devices.json"), "{").unwrap();
+        assert_eq!(stands(&mut b, &mut j, &bound, 2), [false, true]);
+        j.save().unwrap();
+        j = Judge::open(&b.dir).unwrap();
+        assert_eq!(stands(&mut b, &mut j, &bound, 2), [false, true]);
+        j.save().unwrap();
+        paired(&b.dir, &[PHONE], &[]);
+        assert_eq!(stands(&mut b, &mut j, &bound, 2), [true, true], "repaired");
+        // Removed as the error says to, and another device paired since.
+        fs::remove_file(b.dir.join("devices.json")).unwrap();
+        paired(&b.dir, &[TABLET], &[]);
+        assert_eq!(stands(&mut b, &mut j, &bound, 2), [false, true]);
+    }
+
+    #[test]
+    fn an_unused_yes_ends_with_its_device() {
+        let (b, bound) = Bench::new();
+        let mut j = Judge::open(&b.dir).unwrap();
+        let now = grants::now_ms();
+        let read = |j: &mut Judge| {
+            let page = [Captured {
+                site: Some(SITE),
+                needed: true,
+            }];
+            j.read("inspect", "t-1", 3, &page, (&bound, Level::Strict), now)
+        };
+        for (from, removed, used) in [
+            (PHONE, false, true),
+            (PHONE, true, false),
+            (TABLET, true, true),
+        ] {
+            paired(&b.dir, &[PHONE, TABLET], &[]);
+            assert_eq!(read(&mut j), Err(ASKED));
+            let step = j.reading(now).unwrap()["step"].as_str().unwrap().to_owned();
+            assert_eq!(j.answer_read(&step, true, Some(from), now), Some(true));
+            if removed {
+                // Its approvals for later are kept; this one was for once.
+                paired(&b.dir, &[TABLET], &[PHONE]);
+            }
+            assert_eq!(read(&mut j).is_ok(), used, "{from} {removed}");
+            j.forget_reads();
+        }
+    }
+
     #[test]
     fn what_cannot_be_decided_is_refused() {
         let (mut b, bound) = Bench::new();
