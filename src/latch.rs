@@ -151,10 +151,11 @@ struct State {
     syncing: bool,
     /// Revoked leases, and grants whose leases are.
     leases: BTreeSet<String>,
-    /// The last entry that revoked each agent, and this session's Identity.
-    /// Each cuts the leases issued before it, as `latch_seam::revoke` says.
+    /// The last entry that revoked each agent, and each Identity. Each cuts
+    /// the leases issued before it, as `latch_seam::revoke` says: one for an
+    /// Identity also those that cover others besides.
     agents: BTreeMap<String, u64>,
-    identity: Option<u64>,
+    identities: BTreeMap<String, u64>,
     /// This host itself was. That is permanent for its key.
     host: bool,
     /// Why there is no channel, for the person.
@@ -169,12 +170,13 @@ pub struct Leased<'a> {
     pub parent: &'a str,
     /// How far latch's log had got when it was issued, if it says.
     pub after: Option<u64>,
+    /// Every Identity it covers, not only this session's.
+    pub identities: &'a [String],
 }
 
 pub struct Latch {
     dir: PathBuf,
     setting: Setting,
-    identity: String,
     host: SigningKey,
     state: Mutex<State>,
 }
@@ -198,7 +200,6 @@ impl Latch {
         };
         let account = dir.parent().context("No account directory")?;
         Ok(Some(Arc::new(Self {
-            identity: grants::identity(dir)?,
             host: grants::key_file(account, HOST_KEY)?,
             dir: dir.into(),
             setting,
@@ -210,7 +211,7 @@ impl Latch {
                 syncing: false,
                 leases: BTreeSet::new(),
                 agents: BTreeMap::new(),
-                identity: None,
+                identities: BTreeMap::new(),
                 host: false,
                 problem: None,
             }),
@@ -250,7 +251,11 @@ impl Latch {
             || s.leases.contains(l.lease_id)
             || s.leases.contains(l.parent)
             || s.agents.get(l.agent).is_some_and(before)
-            || s.identity.as_ref().is_some_and(before)
+            // Every lease covers one, so this names one saved without them.
+            || l.identities.is_empty()
+            || l.identities
+                .iter()
+                .any(|i| s.identities.get(i).is_some_and(before))
     }
 
     /// `connect` reached latch's socket.
@@ -476,8 +481,8 @@ impl Latch {
             RevokeTarget::Agent { agent } => {
                 s.agents.insert(agent.to_string(), *revoke.seq);
             }
-            RevokeTarget::Identity { identity } if identity.as_str() == self.identity => {
-                s.identity = Some(*revoke.seq);
+            RevokeTarget::Identity { identity } => {
+                s.identities.insert(identity.to_string(), *revoke.seq);
             }
             RevokeTarget::Device { kid } if kid.as_str() == key_id(&self.host.verifying_key()) => {
                 s.host = true;
@@ -485,7 +490,7 @@ impl Latch {
                     "latch revoked this browser host, so nothing is allowed. Ask the person at the browser host to pair it with latch again",
                 );
             }
-            // Another browser's, or a device that is not this host.
+            // A device that is not this host.
             _ => {}
         }
     }
@@ -757,7 +762,10 @@ mod tests {
         }
     }
     fn lease<'a>(agent: &'a str, lease_id: &'a str) -> Leased<'a> {
+        static IDS: std::sync::LazyLock<[String; 2]> =
+            std::sync::LazyLock::new(|| ["home".into(), "work".into()]);
         Leased {
+            identities: &*IDS,
             agent,
             lease_id,
             parent: "grant-1",
@@ -903,6 +911,11 @@ mod tests {
                 json!({"type": "identity", "identity": "work"}),
                 &["l-a", "l-b"],
             ),
+            // Another browser's, but these leases cover it too.
+            (
+                json!({"type": "identity", "identity": "home"}),
+                &["l-a", "l-b"],
+            ),
             (json!({"type": "identity", "identity": "other"}), &[]),
             (
                 json!({"type": "device", "kid": b64url_encode(&[7; 32])}),
@@ -943,6 +956,8 @@ mod tests {
         let targets = [
             json!({"type": "agent", "agent": "a"}),
             json!({"type": "identity", "identity": "work"}),
+            json!({"type": "identity", "identity": "home"}),
+            json!({"type": "identity", "identity": "other"}),
             json!({"type": "lease", "lease_id": "l-a"}),
         ];
         for target in targets {
@@ -959,7 +974,7 @@ mod tests {
                 let mut v = json!({"type": "session_lease",
                     "lease_id": "l-a", "parent_lease_id": "grant-1", "agent": "a",
                     "session_key": b64url_encode(b.key.verifying_key().as_bytes()),
-                    "scopes": ["act"], "identities": ["work"],
+                    "scopes": ["act"], "identities": ["home", "work"],
                     "issued_at_ms": NOW, "expires_at_ms": NOW + 1});
                 if let Some(n) = after {
                     v["revocation_seq"] = json!(n);
@@ -971,7 +986,8 @@ mod tests {
                 let whole = serde_json::from_value(v).unwrap();
                 let theirs = latch_seam::revoke::revoke_cuts(&revoke, &whole);
                 assert_eq!(ours, theirs, "{after:?} {target}");
-                let kept = target["type"] != "lease" && after >= Some(3);
+                let kept =
+                    target["identity"] == "other" || target["type"] != "lease" && after >= Some(3);
                 assert_eq!(ours, !kept, "{after:?} {target}");
             }
         }
@@ -1088,10 +1104,16 @@ mod tests {
         latchs["provider"] = json!(key_id(&b.latch.key()));
         assert_eq!(live(&latchs, Some(&b.latch)), (true, true));
         assert_eq!(live(&latchs, None), (false, false));
-        // Which revokes it came after is saved with it.
+        // Which revokes it came after, and what it covers, is saved with it.
         latchs["revocation_seq"] = json!(7);
+        latchs["identities"] = json!(["home", "work"]);
         let back = crate::handshake::Bound::restore(&latchs, Some(&b.latch));
-        assert_eq!(back.unwrap().saved()["revocation_seq"], 7);
+        let back = back.unwrap().saved();
+        assert_eq!(back["revocation_seq"], 7);
+        assert_eq!(back["identities"], latchs["identities"]);
+        let mut bare = latchs.clone();
+        bare.as_object_mut().unwrap().remove("identities");
+        assert_eq!(live(&bare, Some(&b.latch)), (false, false));
         latchs["provider"] = json!("another latch");
         assert_eq!(live(&latchs, Some(&b.latch)), (false, false));
         // A record from before this was saved is the built-in provider's.

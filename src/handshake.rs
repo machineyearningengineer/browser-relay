@@ -78,6 +78,7 @@ struct Issued {
     expires_at_ms: u64,
     parent_expires_at_ms: Option<u64>,
     revocation_seq: Option<u64>,
+    identities: Vec<String>,
 }
 
 /// The agent a welcomed connection speaks for, and what it may do.
@@ -94,6 +95,8 @@ pub struct Bound {
     parent_expires_at_ms: Option<u64>,
     /// Which revokes it was issued after, if it says (SEAM C5).
     revocation_seq: Option<u64>,
+    /// Every Identity the lease covers: a revoke of any of them ends it.
+    identities: Vec<String>,
     /// The same moment on `uptime_ms`, a clock nobody can set back.
     ends_ms: u64,
     /// Whose log says the lease was revoked; none for built-in grants.
@@ -117,6 +120,7 @@ impl Bound {
             lease_expires_at_ms: expires,
             parent_expires_at_ms: lease.parent_expires_at_ms,
             revocation_seq: lease.revocation_seq,
+            identities: lease.identities,
             ends_ms: uptime_ms() + expires.saturating_sub(now),
             latch: latch.cloned(),
         }
@@ -126,7 +130,7 @@ impl Bound {
         json!({"agent":self.agent,"act":self.act,"grant_id":self.grant_id,
             "lease_id":self.lease_id,"expires_at_ms":self.lease_expires_at_ms,
             "parent_expires_at_ms":self.parent_expires_at_ms,
-            "revocation_seq":self.revocation_seq,
+            "revocation_seq":self.revocation_seq,"identities":self.identities,
             "provider":source(self.latch.as_ref())})
     }
     /// One from a provider that no longer decides here has ended.
@@ -144,6 +148,7 @@ impl Bound {
                 expires_at_ms: until(&v["expires_at_ms"])?,
                 parent_expires_at_ms: until(&v["parent_expires_at_ms"]),
                 revocation_seq: v["revocation_seq"].as_u64(),
+                identities: serde_json::from_value(v["identities"].clone()).unwrap_or_default(),
             },
             grants::now_ms(),
             latch,
@@ -213,6 +218,7 @@ impl Bound {
             lease_id: &self.lease_id,
             parent: &self.grant_id,
             after: self.revocation_seq,
+            identities: &self.identities,
         }
     }
     /// The same binding with its lease run out.
@@ -367,6 +373,7 @@ pub fn auth(
             expires_at_ms: *lease.expires_at_ms,
             parent_expires_at_ms: lease.parent_expires_at_ms.map(|t| *t),
             revocation_seq: lease.revocation_seq.map(|n| *n),
+            identities: lease.identities.0.iter().map(|i| i.to_string()).collect(),
         },
         now,
         latch,
@@ -392,6 +399,7 @@ pub fn granted(account: &Path, agent: &str) -> Result<Bound> {
             expires_at_ms: now + 3_600_000,
             parent_expires_at_ms: Some(grant.expires_at_ms),
             revocation_seq: None,
+            identities: vec!["work".into()],
         },
         now,
         None,
