@@ -1,121 +1,16 @@
-// A disposable Chrome that Relay borrows over its CDP WebSocket, reached
-// through a proxy that records what Relay sends, can answer for the browser
-// and can cut the connection.
+// Relay on a disposable Chrome it did not launch, borrowed over a CDP WebSocket.
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
 import { inspect } from 'node:util'
 import type { AddressInfo } from 'node:net'
-import WebSocket, { WebSocketServer } from 'ws'
-import { chrome, until } from '../probes.js'
-import { connect, webSocketTransport } from '../transport.js'
-import { attachBrowser, Refusal, type Memory, type Source } from './attach.js'
+import { WebSocketServer } from 'ws'
+import { until } from '../probes.js'
+import { guard, register, reset } from '../fetch.js'
+import { attachBrowser, Refusal, type Source } from './attach.js'
+import { borrowed, memory, proxy, TOKEN, type Packet } from './testing.js'
 
-const TOKEN = 'secret-token'
-
-async function borrowed(t: TestContext) {
-  const profile = mkdtempSync('/tmp/br-borrowed-')
-  const child = spawn(
-    chrome,
-    [
-      '--headless',
-      '--no-first-run',
-      '--remote-debugging-port=0',
-      process.platform === 'darwin'
-        ? '--use-mock-keychain'
-        : '--password-store=basic',
-      '--user-data-dir=' + profile,
-      'about:blank',
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  )
-  const exited = once(child, 'exit')
-  t.after(async () => {
-    child.kill()
-    await exited
-    rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
-  })
-  const url = await new Promise<string>((resolve, reject) => {
-    let text = ''
-    child.stderr.setEncoding('utf8').on('data', (chunk) => {
-      text += chunk
-      const found = /ws:\/\/\S+/.exec(text)
-      if (found) resolve(found[0])
-    })
-    exited.then(() => reject(Error('Chrome exited: ' + text)))
-  })
-  // The browser's owner, on a connection of their own.
-  const transport = await webSocketTransport(url)
-  const { session } = connect(transport, () => {})
-  t.after(() => transport.close())
-  return { url, child, owner: session(), session }
-}
-
-type Packet = { id: number; method: string; params?: any; sessionId?: string }
-async function proxy(t: TestContext, target: string) {
-  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
-  await once(server, 'listening')
-  const links = new Set<WebSocket>()
-  const state = {
-    url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/?key=${TOKEN}`,
-    sent: [] as Packet[],
-    // Answers in the browser's place: a reply, or 'hold' for silence.
-    answer: (_: Packet): object | 'hold' | undefined => undefined,
-    down: false,
-    cut() {
-      for (const link of links) link.terminate()
-    },
-    count: (method: string) =>
-      state.sent.filter((p) => p.method === method).length,
-  }
-  server.on('connection', (near) => {
-    if (state.down) return near.terminate()
-    const far = new WebSocket(target)
-    const early: string[] = []
-    links.add(near)
-    near.on('message', (data) => {
-      const text = data.toString()
-      const packet: Packet = JSON.parse(text)
-      state.sent.push(packet)
-      const reply = state.answer(packet)
-      if (reply === 'hold') return
-      if (reply)
-        near.send(
-          JSON.stringify({ id: packet.id, sessionId: packet.sessionId, ...reply }),
-        )
-      else if (far.readyState === WebSocket.OPEN) far.send(text)
-      else early.push(text)
-    })
-    far.on('open', () => early.splice(0).forEach((text) => far.send(text)))
-    far.on('message', (data) => near.send(data.toString()))
-    far.on('error', () => near.terminate())
-    far.on('close', () => near.terminate())
-    near.on('error', () => {})
-    near.on('close', () => {
-      links.delete(near)
-      far.terminate()
-    })
-  })
-  t.after(() => {
-    state.cut()
-    server.close()
-  })
-  return state
-}
-function memory(saved?: string): Memory & { saved?: string } {
-  return {
-    saved,
-    read() {
-      return this.saved
-    },
-    write(context) {
-      this.saved = context
-    },
-  }
-}
 function source(url: string) {
   const s = { url: async () => url, released: 0, release: async () => void s.released++ }
   return s satisfies Source
@@ -322,9 +217,24 @@ test('a silent connection counts as lost, and a lost context ends the session', 
   let back: Promise<number> | undefined
   b.onLost((promise) => (back = promise))
   wire.answer = (p) => (p.method === 'Browser.getVersion' ? 'hold' : undefined)
+  await until(async () => wire.count('Browser.getVersion') > 0, 'heartbeat', 5000)
+  wire.stall()
   await until(async () => !!back, 'loss', 12000)
+  // What the old connection still says is not taken for news of the new one.
+  const late: string[] = []
+  b.events.on('Target.attachedToTarget', (p) => late.push(p.sessionId))
+  wire.say({
+    method: 'Target.attachedToTarget',
+    params: {
+      sessionId: 'late',
+      waitingForDebugger: false,
+      targetInfo: { targetId: 'late', type: 'page', url: '', browserContextId: saved.saved },
+    },
+  })
   wire.answer = () => undefined
   await back
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.deepEqual(late, [])
 
   back = undefined
   await owner('Target.disposeBrowserContext', { browserContextId: saved.saved! })
@@ -337,13 +247,118 @@ test('a silent connection counts as lost, and a lost context ends the session', 
 test('gives up on a browser that stays away', { timeout: 30000 }, async (t) => {
   const { url } = await borrowed(t)
   const wire = await proxy(t, url)
-  const b = await attachBrowser(source(wire.url), memory(), { patience: 600 })
+  const from = source(wire.url)
+  const b = await attachBrowser(from, memory(), { patience: 600 })
   let back: Promise<number> | undefined
   b.onLost((promise) => (back = promise))
   wire.down = true
   wire.cut()
   await until(async () => !!back, 'loss', 5000)
   await assert.rejects(back!, /did not come back/)
+  // Nobody has to close it for that, and closing it does not do it twice.
+  await until(async () => from.released === 1, 'release', 5000)
+  await b.close()
+  assert.equal(from.released, 1)
+})
+
+test("the driver's interception holds Relay's tabs only, and starts again after a reconnect", { timeout: 60000 }, async (t) => {
+  const { url, owner, session } = await borrowed(t)
+  const web = await site(t)
+  const sockets: string[] = []
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(server, 'listening')
+  t.after(() => server.close())
+  server.on('connection', (_, req) => sockets.push(req.url!))
+  const ws = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/`
+  const wire = await proxy(t, url)
+  const b = await attachBrowser(source(wire.url), memory())
+  t.after(() => b.close())
+  register({
+    name: 'test',
+    decide: ({ url }) => (url.includes('/blocked') ? { block: 'test' } : undefined),
+  })
+  t.after(reset)
+  const start = () => guard(b, undefined, undefined, () => ({ except: [] }))
+  let stop = await start()
+  const [mine] = await pages(b)
+  let send = b.session(await b.attach(mine.targetId))
+  // What each kind of request from Relay's tab comes to.
+  const tries = async (name: string) => {
+    const { result } = await send('Runtime.evaluate', {
+      expression: `Promise.all([
+        fetch('/blocked-${name}').then(()=>'sent',()=>'blocked'),
+        fetch('/open-${name}').then(()=>'sent',()=>'blocked'),
+        new Promise(r=>{const s=new WebSocket('${ws}${name}');s.onopen=()=>r('open');s.onerror=()=>r('stopped')})
+      ])`,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    assert.deepEqual(result.value, ['blocked', 'sent', 'stopped'], name)
+  }
+  await send('Page.navigate', { url: web.url + '/mine' })
+  await until(async () => (await value(send, `document.readyState+location.pathname`)) === 'complete/mine', 'page', 5000)
+  await tries('first')
+  // Someone else's tab is none of its business, new or old.
+  const { targetId } = await owner('Target.createTarget', { url: web.url + '/theirs' })
+  await until(async () => web.hits.includes('/theirs'), "the owner's tab", 5000)
+  const { sessionId } = await owner('Target.attachToTarget', { targetId, flatten: true })
+  // Let go first, if Relay was given it for a moment.
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  await session(sessionId)('Runtime.evaluate', { expression: `fetch('/blocked-theirs').catch(()=>{})`, awaitPromise: true })
+
+  let back: Promise<number> | undefined
+  b.onLost((promise) => (back = promise))
+  wire.cut()
+  await until(async () => !!back, 'loss', 5000)
+  await stop()
+  await back
+  stop = await start()
+  send = b.session(await b.attach(mine.targetId))
+  await tries('again')
+  // One verdict each: nothing of the old interception is left to answer.
+  assert.equal(b.events.listenerCount('Fetch.requestPaused'), 1)
+  await stop()
+  assert.deepEqual(web.hits.filter((h) => /blocked|open/.test(h)), ['/open-first', '/blocked-theirs', '/open-again'])
+  assert.deepEqual(sockets, [])
+})
+
+test('shows live frames, and again after a reconnect', { timeout: 40000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const wire = await proxy(t, url)
+  const b = await attachBrowser(source(wire.url), memory())
+  t.after(() => b.close())
+  const [page] = await pages(b)
+  // Two at once, as when the viewer moves on: each hears only its own frames.
+  const watch = async () => {
+    const cdp = await b.newCDPSession(page)
+    const frames: string[] = []
+    cdp.on('Page.screencastFrame', ({ sessionId, data }) => {
+      frames.push(data)
+      cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
+    })
+    return { cdp, frames }
+  }
+  const start = { format: 'jpeg', quality: 65, maxWidth: 1280, maxHeight: 800 } as const
+  const [one, idle] = [await watch(), await watch()]
+  await one.cdp.send('Page.startScreencast', start)
+  await until(async () => one.frames.length > 0, 'frame', 5000)
+  assert.equal(Buffer.from(one.frames[0], 'base64').subarray(0, 2).toString('hex'), 'ffd8')
+  assert.deepEqual(idle.frames, [])
+  await idle.cdp.detach()
+  await assert.rejects(idle.cdp.send('Page.startScreencast', start), /detached/)
+
+  let back: Promise<number> | undefined
+  b.onLost((promise) => (back = promise))
+  wire.cut()
+  await until(async () => !!back, 'loss', 5000)
+  // media.ts lets go of the old one first, whether or not Relay is back.
+  await one.cdp.detach()
+  assert.equal(b.events.listenerCount('Page.screencastFrame'), 0)
+  await back
+  const again = await watch()
+  await again.cdp.send('Page.startScreencast', start)
+  await until(async () => again.frames.length > 0, 'frame after reconnect', 5000)
+  await again.cdp.detach()
 })
 
 test('a start after a crash finds its tabs again', { timeout: 30000 }, async (t) => {
@@ -376,6 +391,8 @@ test('refuses a browser it cannot police or drive alone, and leaves nothing in i
     ['no Fetch', /policy could not be enforced/, (p) => (p.method === 'Fetch.enable' ? error : undefined)],
     // Accepts the command but holds nothing.
     ['Fetch in name only', /policy could not be enforced/, (p) => (p.method === 'Fetch.enable' ? { result: {} } : undefined)],
+    ['no WebSocket rule', /policy could not be enforced/, (p) => (p.method === 'Network.emulateNetworkConditionsByRule' ? error : undefined)],
+    ['WebSocket rule in name only', /policy could not be enforced/, (p) => (p.method === 'Network.emulateNetworkConditionsByRule' ? { result: {} } : undefined)],
     ['no auto-attach', /policy could not be enforced/, (p) => (p.method === 'Target.setAutoAttach' ? error : undefined)],
     ['input that never arrives', /does not accept input/, (p) => (p.method === 'Input.dispatchMouseEvent' ? { result: {} } : undefined)],
     // Made by a script in the page, as a proxy that imitates input would.

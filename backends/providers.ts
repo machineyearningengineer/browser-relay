@@ -313,6 +313,8 @@ export async function provide(
     // For tests: a mock API.
     base = KINDS[name].base,
     timeout = 30000,
+    // How long a session may take to be listed after a lost answer.
+    settle = 3000,
     log = (_: string) => {},
   } = {},
 ): Promise<Source> {
@@ -339,10 +341,18 @@ export async function provide(
     })
   }
   async function sweep() {
-    const left = new Set([...ledger.read(), ...(await api.list(ledger.tag))])
     // All are tried, so one failure does not keep the rest running.
-    const done = await Promise.allSettled([...left].map(stop))
-    const failed = done.find((d) => d.status === 'rejected')
+    const all = async (ids: Iterable<string>) =>
+      Promise.allSettled([...ids].map(stop))
+    const kept = new Set(ledger.read())
+    const [known, found] = await Promise.all([
+      all(kept),
+      api.list(ledger.tag).then(
+        (ids) => all(new Set(ids.filter((id) => !kept.has(id)))),
+        (reason): PromiseSettledResult<void>[] => [{ status: 'rejected', reason }],
+      ),
+    ])
+    const failed = [...known, ...found].find((d) => d.status === 'rejected')
     if (failed) throw failed.reason
   }
 
@@ -352,8 +362,16 @@ export async function provide(
   try {
     made = await api.create(ledger.tag)
   } catch (error) {
-    // It may have been made all the same, with only the answer lost.
-    await sweep().catch(() => {})
+    // It may have been made all the same, with only the answer lost, and be
+    // listed only a little later.
+    const status = (error as ProviderError).status
+    if (!status || status >= 500) {
+      await sweep().catch(() => {})
+      await pause(settle)
+    }
+    await sweep().catch(() =>
+      log(`backend: a ${label} session may still be running\n`),
+    )
     throw error
   }
   try {
