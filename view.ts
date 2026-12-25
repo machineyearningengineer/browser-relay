@@ -7,6 +7,7 @@ import { once } from 'node:events'
 import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
+import { latchDecides } from './latch.js'
 import { deviceStore, VIEWER_INVITE } from './devices.js'
 
 export async function viewer(
@@ -63,7 +64,13 @@ export async function viewer(
       JSON.stringify({
         devices,
         you: paired.get(ws)?.id,
-        ...(removed ? { removed, session: basename(deviceDir!) } : {}),
+        ...(removed
+          ? {
+              removed,
+              session: basename(deviceDir!),
+              latch: !!latchDecides(deviceDir!),
+            }
+          : {}),
       }),
     )
   }

@@ -1,7 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile, spawn, spawnSync } from 'node:child_process'
-import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
+import {
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+} from 'node:crypto'
 import {
   chmodSync,
   copyFileSync,
@@ -37,7 +43,7 @@ import {
   routeProcesses,
   type Route,
 } from './layout.js'
-import { SEAM_HEADER } from './handshake.js'
+import { PROVIDER_HEADER, SEAM_HEADER } from './handshake.js'
 import { direct, identity as createIdentity, share } from './direct.js'
 import {
   LeaseRefused,
@@ -429,7 +435,9 @@ test('readiness waits for routes that name no agent and sessions no lease can ca
   assert.equal(left.ready, false)
   assert.ok(
     left.lines.some((l) =>
-      /names a, but b also used work lately.*Restart it adding --agent b\./.test(l),
+      /names a, but b also used work lately.*Restart it adding --agent b\./.test(
+        l,
+      ),
     ),
     left.lines.join('\n'),
   )
@@ -674,12 +682,20 @@ test('an agent with both kinds of gap gets one command that closes both', () => 
 async function seamHost(
   t: import('node:test').TestContext,
   path: string,
-  session: string,
-  { generation = seam.GENERATION as string, refuse = '', garbage = false } = {},
+  session: string | Buffer,
+  {
+    generation = seam.GENERATION as string,
+    refuse = '',
+    garbage = false,
+    provider = '',
+  } = {},
 ) {
   const http = createServer().listen(path)
   const wss = new WebSocketServer({ server: http })
-  wss.on('headers', (headers) => headers.push(SEAM_HEADER + ': ' + generation))
+  wss.on('headers', (headers) => {
+    headers.push(SEAM_HEADER + ': ' + generation)
+    if (provider) headers.push(PROVIDER_HEADER + ': ' + provider)
+  })
   const seen: any[] = []
   wss.on('connection', (ws) => {
     const nonce = randomBytes(32)
@@ -714,7 +730,9 @@ async function seamHost(
         if (refuse) throw new seam.SeamError(refuse as never)
         const lease = seam.verifyAuth(
           {
-            providerKeys: [providerKey(session)],
+            providerKeys: [
+              typeof session === 'string' ? providerKey(session) : session,
+            ],
             nonce,
             binding: 'unix',
             bindingValue: Buffer.alloc(0),
@@ -1373,4 +1391,206 @@ test('an agent over SSH proves its lease to the browser host, and an old adapter
   )
   old.send(JSON.stringify({ id: 1, op: 'status', watch: true }))
   assert.match((await said).error, /Update Browser Relay on this machine/)
+})
+
+// latch's end of a lease channel: signs what is asked, for the agent named or,
+// on a channel of its own, `own`. `asked` collects the requests.
+function fakeLatch(own?: string) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const key = Buffer.from(publicKey.export({ format: 'jwk' }).x!, 'base64url')
+  const asked: any[] = []
+  const set = { ttl: 600_000, refuse: '' }
+  const answer = (stream: Duplex) => {
+    stream.on('error', () => {})
+    createInterface({ input: stream }).on('line', (line) => {
+      const request = seam.decodeBytes('LeaseRequest', Buffer.from(line)) as any
+      asked.push(request)
+      const { request_id } = request
+      if (set.refuse)
+        return stream.write(
+          JSON.stringify({ type: 'refused', request_id, reason: set.refuse }) +
+            '\n',
+        )
+      const now = Date.now()
+      const lease_id = 'l-' + asked.length
+      const payload = Buffer.from(
+        JSON.stringify({
+          type: 'session_lease',
+          lease_id,
+          agent: own ?? request.agent,
+          identities: ['work'],
+          scopes: request.scopes,
+          session_key: request.session_key,
+          issued_at_ms: now - 1000,
+          expires_at_ms: now + set.ttl,
+        }),
+      )
+      const type = 'session_lease' as never
+      const sig = sign(
+        null,
+        seam.envelopeSigningInput(type, payload),
+        privateKey,
+      )
+      stream.write(
+        JSON.stringify({
+          type: 'lease',
+          request_id,
+          capabilities: ['seam.core', 'seam.lease'],
+          lease_id,
+          expires_at_ms: now + set.ttl,
+          lease: {
+            payload_type: type,
+            kid: seam.keyId(key),
+            payload: seam.b64urlEncode(payload),
+            sig: seam.b64urlEncode(sig),
+          },
+        }) + '\n',
+      )
+    })
+  }
+  return { key, asked, set, answer }
+}
+
+test('where latch decides, a client asks latch and nobody else', async (t) => {
+  const { base, dir } = await core(t)
+  grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })
+  asAgent(t)('claude-code')
+  const home = mkdtempSync('/tmp/br-latch-home-')
+  const before = process.env.LATCH_HOME
+  process.env.LATCH_HOME = home
+  t.after(() => {
+    if (before === undefined) delete process.env.LATCH_HOME
+    else process.env.LATCH_HOME = before
+    rmSync(home, { recursive: true, force: true })
+  })
+  // Built-in grants cover this agent, beside this very socket.
+  const latch = fakeLatch()
+  const path = join(dir, 'latch.sock')
+  const seen = await seamHost(t, path, latch.key, { provider: 'latch' })
+  await assert.rejects(client(path), /latch is not running on this machine/)
+  assert.equal(seen.length, 0, 'no built-in lease was offered')
+
+  const server = createNetServer(latch.answer).listen(join(home, 'lease.sock'))
+  t.after(() => server.close())
+  await once(server, 'listening')
+  latch.set.refuse = 'not_granted'
+  await assert.rejects(client(path), /claude-code has no grant in latch/)
+  latch.set.refuse = 'unavailable'
+  await assert.rejects(client(path), /latch cannot issue a lease now/)
+  latch.set.refuse = ''
+  latch.asked.length = 0
+  const c = await client(path)
+  assert.equal(c.welcome?.agent, 'claude-code')
+  c.close()
+  assert.deepEqual(
+    latch.asked.map((r) => r.agent),
+    ['claude-code'],
+  )
+
+  // A host without the header still gets a built-in one.
+  const plain = join(dir, 'builtin.sock')
+  await seamHost(t, plain, dir)
+  ;(await client(plain)).close()
+  assert.equal(latch.asked.length, 1)
+})
+
+// A client whose leases come from descriptor 3: connects once per line.
+const FRONTED = `
+import { createInterface } from 'node:readline'
+import { spawnSync } from 'node:child_process'
+import { client } from './client.js'
+import { leaseChannel } from './lease.js'
+import { useLeaseChannel } from './handshake.js'
+const say = (o) => console.log(JSON.stringify(o))
+useLeaseChannel(leaseChannel(3), () => { say({ ended: true }); process.exit(7) })
+const probe = "try{console.log(require('fs').fstatSync(3).isSocket()?'open':'none')}catch{console.log('none')}"
+say({ child: spawnSync(process.execPath, ['-e', probe], { encoding: 'utf8' }).stdout.trim() })
+for await (const path of createInterface({ input: process.stdin }))
+  await Promise.all([1, 2].map(() => client(path).then((c) => c))).then(
+    (cs) => { say({ agent: cs[0].welcome.agent }); cs.map((c) => c.close()) },
+    (e) => say({ error: e.message }))
+`
+
+test('an adapter latch started takes every lease from its descriptor', async (t) => {
+  const { base, dir } = await core(t)
+  grantStore(base).grant('claude-code', ['act', 'observe'], { days: 1 })
+  const latch = fakeLatch('fronted-agent')
+  const path = join(dir, 'latch.sock')
+  const seen = await seamHost(t, path, latch.key, { provider: 'latch' })
+  const builtin = join(dir, 'builtin.sock')
+  await seamHost(t, builtin, fakeLatch().key)
+  // Node's pipes to a child are Unix stream socket pairs.
+  const child = spawn(
+    process.execPath,
+    ['--input-type=module', '-e', FRONTED],
+    {
+      cwd: import.meta.dirname,
+      stdio: ['pipe', 'pipe', 'inherit', 'pipe'],
+      env: { ...process.env, BROWSER_RELAY_AGENT: 'claude-code' },
+    },
+  )
+  t.after(() => child.kill())
+  const channel = child.stdio[3] as unknown as Duplex
+  latch.answer(channel)
+  const lines = createInterface({ input: child.stdout! })[
+    Symbol.asyncIterator
+  ]()
+  const next = async () => JSON.parse((await lines.next()).value!)
+  const connect = async (to: string) => {
+    child.stdin!.write(to + '\n')
+    return next()
+  }
+  assert.deepEqual(await next(), { child: 'none' })
+  // Under a minute left, a lease is not used again: each connection asks.
+  latch.set.ttl = 3000
+  assert.deepEqual(await connect(path), { agent: 'fronted-agent' })
+  assert.ok(latch.asked.length > 0)
+  assert.ok(latch.asked.every((r) => !('agent' in r)))
+  assert.equal(seen.length, 2)
+  // A host of the built-in provider gets the same lease, and refuses it.
+  assert.match((await connect(builtin)).error, /auth\.unknown_key/)
+  // Closed: no new connection, and it ends once its last lease has.
+  const exited = once(child, 'exit')
+  const at = Date.now()
+  channel.destroy()
+  await sleep(200)
+  assert.match((await connect(path)).error, /latch closed the channel/)
+  assert.deepEqual(await next(), { ended: true })
+  assert.deepEqual((await exited)[0], 7)
+  assert.ok(Date.now() - at > 1000, 'not before its lease ran out')
+})
+
+test('--lease-fd takes only a Unix stream socket, and only with mcp', async (t) => {
+  const run = (args: string[], fd?: unknown) =>
+    spawnSync(process.execPath, ['cli.js', ...args], {
+      encoding: 'utf8',
+      timeout: 20000,
+      stdio: [
+        'ignore',
+        'pipe',
+        'pipe',
+        ...(fd === undefined ? [] : [fd]),
+      ] as never,
+    })
+  assert.match(
+    run(['status', '--lease-fd', '3']).stderr,
+    /Use --lease-fd 3 with mcp/,
+  )
+  assert.match(
+    run(['mcp', '--lease-fd', '4']).stderr,
+    /Use --lease-fd 3 with mcp/,
+  )
+  const http = createServer().listen(0, '127.0.0.1')
+  await once(http, 'listening')
+  t.after(() => http.close())
+  const tcp = connect((http.address() as { port: number }).port, '127.0.0.1')
+  await once(tcp, 'connect')
+  t.after(() => tcp.destroy())
+  for (const fd of [undefined, 'ignore', (tcp as any)._handle.fd]) {
+    const at = Date.now()
+    const r = run(['mcp', '--lease-fd', '3'], fd)
+    assert.equal(r.status, 1)
+    assert.ok(Date.now() - at < 10000, 'it exits by itself')
+    assert.match(r.stderr, /--lease-fd 3 is not a Unix stream socket/)
+  }
 })

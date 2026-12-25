@@ -32,6 +32,8 @@ dist/grants.js
 dist/grants.d.ts
 dist/handshake.js
 dist/handshake.d.ts
+dist/latch.js
+dist/latch.d.ts
 dist/layout.js
 dist/layout.d.ts
 dist/lease.js

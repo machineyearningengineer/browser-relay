@@ -219,8 +219,15 @@ export function removeDevice(
   {
     session,
     standing,
+    latch,
     say,
-  }: { session: string; standing: () => Approval[]; say: (l: string) => void },
+  }: {
+    session: string
+    standing: () => Approval[]
+    // Whether latch decides in this session.
+    latch: boolean
+    say: (l: string) => void
+  },
 ) {
   const all = id === 'all'
   const known = all || store.gone(id)
@@ -240,7 +247,15 @@ export function removeDevice(
       ? `Revoked ${n} device${n === 1 ? '' : 's'}. Open viewers close within seconds. Pair again with browser-relay pair`
       : `Device ${id} was removed before.`,
   )
+  if (latch)
+    say(
+      `latch decides in session ${session} and keeps what people approve there. Removing a device here does not end that. Look under Standing grants in latch's inbox, and revoke what should end.`,
+    )
   const found = approvals ? before : read()
+  // With latch, what Relay kept from before counts only once latch is off.
+  const stand = latch
+    ? 'would stand again after browser-relay latch off'
+    : 'still stand'
   const line = (a: Approval) =>
     `  ${a.agent}  ${a.class}  ${a.site}  until ${new Date(a.expires_at_ms).toISOString()}`
   const its = (found ?? []).filter((a) =>
@@ -252,14 +267,14 @@ export function removeDevice(
     if (its.length) say('Ended:\n' + its.map(line).join('\n'))
   } else if (its.length)
     say(
-      `Approvals given on ${where} that still stand:\n${its.map(line).join('\n')}\n` +
+      `Approvals given on ${where} that ${stand}:\n${its.map(line).join('\n')}\n` +
         `End them: browser-relay revoke --device ${id} --approvals` +
         (session === 'default' ? '' : ' --session ' + session),
     )
   const unknown = (found ?? []).filter((a) => a.from === null)
   if (unknown.length)
     say(
-      `Approvals that still stand, device not recorded:\n${unknown.map(line).join('\n')}\n` +
+      `Approvals that ${stand}, device not recorded:\n${unknown.map(line).join('\n')}\n` +
         "Only ending the agent's access ends these. Grant it again after:\n" +
         [...new Set(unknown.map((a) => a.agent))]
           .map((a) => '  browser-relay revoke --agent ' + a)

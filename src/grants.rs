@@ -206,22 +206,28 @@ fn save(dir: &Path, grants: &Grants) -> Result<()> {
 /// The Identity's provider key, made on first use. A key file that exists
 /// is never replaced: leases issued under it must keep verifying.
 pub fn provider_key(dir: &Path) -> Result<SigningKey> {
-    make_key(dir, true)
+    key_file(dir, KEY)
 }
 
-fn make_key(dir: &Path, first: bool) -> Result<SigningKey> {
-    let path = dir.join(KEY);
+/// The Ed25519 key in the file `name`, made on first use and never replaced.
+pub fn key_file(dir: &Path, name: &str) -> Result<SigningKey> {
+    make_key(dir, name, true)
+}
+
+fn make_key(dir: &Path, name: &str, first: bool) -> Result<SigningKey> {
+    let path = dir.join(name);
     match fs::read_to_string(&path).map(Zeroizing::new) {
         Ok(text) => {
             let mode = fs::metadata(&path)?.permissions().mode();
             if mode & 0o077 != 0 {
-                bail!("provider.key is readable by others; it must be mode 0600")
+                bail!("{name} is readable by others; it must be mode 0600")
             }
             let seed = Zeroizing::new(
-                b64url_decode(text.trim())
-                    .map_err(|_| anyhow::anyhow!("provider.key is damaged"))?,
+                b64url_decode(text.trim()).map_err(|_| anyhow::anyhow!("{name} is damaged"))?,
             );
-            let seed: [u8; 32] = seed[..].try_into().context("provider.key is damaged")?;
+            let seed: [u8; 32] = seed[..]
+                .try_into()
+                .with_context(|| format!("{name} is damaged"))?;
             return Ok(SigningKey::from_bytes(&seed));
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -231,7 +237,7 @@ fn make_key(dir: &Path, first: bool) -> Result<SigningKey> {
     getrandom::fill(&mut seed[..]).map_err(|e| anyhow::anyhow!("No randomness: {e}"))?;
     // Written whole, then linked into place: a crash never leaves a torn key,
     // and of two processes making one at once, the second reads the first's.
-    let tmp = dir.join(format!(".{KEY}.{}", Uuid::new_v4()));
+    let tmp = dir.join(format!(".{name}.{}", Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -248,7 +254,7 @@ fn make_key(dir: &Path, first: bool) -> Result<SigningKey> {
         }
         // Another process made it first: read theirs, once. A name that
         // exists but cannot be read, such as a dangling link, is an error.
-        Err(e) if e.kind() == ErrorKind::AlreadyExists && first => make_key(dir, false),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && first => make_key(dir, name, false),
         Err(e) => Err(e.into()),
     }
 }
@@ -747,6 +753,10 @@ fn answer(dir: &Path, line: &[u8], clock: impl FnOnce() -> u64) -> V {
         Err(tag) => return error_reply(tag),
     };
     let refused = |reason: &str| json!({"type": "refused", "request_id": request.request_id, "reason": reason});
+    // Where latch decides, only latch issues leases.
+    if crate::latch::setting(dir).is_some() {
+        return refused("unavailable");
+    }
     // A store that cannot be read: the provider cannot sign now.
     let ready = identity(dir).and_then(|id| {
         let account = dir.parent().context("No account directory")?;

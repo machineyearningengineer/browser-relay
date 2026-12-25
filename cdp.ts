@@ -924,10 +924,19 @@ async function commit() {
   // The tab may have moved on since the action began.
   if (using) await webOnly(using)
   const asked = operation
+  // The host's next answer can be here before this looks for it: keep it.
+  const early: Answer[] = []
+  let take: ((answer: Answer) => void) | undefined
+  answers.set(asked, (answer) => {
+    if (!take) return void early.push(answer)
+    take(answer)
+    take = undefined
+  })
   const next = (send?: object) =>
     new Promise<Answer>((resolve) => {
       if (closed) return resolve({})
-      answers.set(asked, resolve)
+      if (early.length) return resolve(early.shift()!)
+      take = resolve
       if (send) emit(send)
     })
   try {

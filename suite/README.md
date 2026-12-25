@@ -16,6 +16,7 @@ with the vendored validators in `../seam`.
 | `wire.ts` | JSON-lines framing, Ed25519 keys and envelope signing |
 | `reference.test.ts` | The suite against the reference provider, with and without `seam.money` |
 | `builtin.ts` | Relay's built-in provider (`src/provider.rs`), run in the test-only process `examples/provider.rs` |
+| `client.test.ts` | Relay's own core taking its leases and revokes from the reference provider over a Unix socket, with a stand-in for the browser driver |
 | `builtin.test.ts` | The suite against the built-in provider, which has no `seam.money` |
 
 Run it with Node 24, which runs the TypeScript directly:
@@ -23,6 +24,7 @@ Run it with Node 24, which runs the TypeScript directly:
 ```sh
 node --test suite/reference.test.ts
 cargo build --example provider && node --test suite/builtin.test.ts
+cargo build && node --test suite/client.test.ts
 npx tsc -p suite/tsconfig.json
 ```
 

@@ -62,11 +62,29 @@ mod host {
         pub request_id: String,
         pub until_ms: u64,
         pub stands: bool,
+        pub latch: bool,
     }
+    impl Question {
+        pub fn undecided(_: u64) -> Self {
+            unreachable!("the fuzzed actor has no latch")
+        }
+        pub fn shown(&self, agent: Option<&str>, op: &str, class: &V, site: &V) -> V {
+            super::json!({"step":self.request_id,"until":self.until_ms,"agent":agent,
+                "op":op,"class":class,"site":site,"stands":self.stands})
+        }
+    }
+    pub const LATER: &str = "";
+    pub const SILENT: &str = "";
+    pub const UNANSWERED: &str = "";
+    pub const ENDED: &str = "";
+    pub const SAID_NO: &str = "";
     pub enum Ruling {
         Allow,
         Ask(Question),
         Refuse(&'static str),
+        // The fuzzed actor has no latch.
+        #[allow(dead_code)]
+        Later,
     }
     pub struct Captured<'a> {
         pub site: Option<&'a str>,
@@ -96,6 +114,7 @@ mod host {
                     request_id: format!("rq-{}", o.id),
                     until_ms: u64::MAX,
                     stands: false,
+                    latch: false,
                 }),
                 _ => Ruling::Refuse("no"),
             }
@@ -147,6 +166,22 @@ mod sites;
 // alone, so there every agent connection is bound as before grants.
 #[cfg(not(fuzzing))]
 mod handshake;
+// The channel to latch, where a person had latch decide instead of the
+// built-in provider. The fuzzed actor never has one.
+#[cfg(not(fuzzing))]
+mod latch;
+#[cfg(fuzzing)]
+mod latch {
+    use std::{path::Path, sync::Arc};
+    pub enum Wire {}
+    pub struct Latch;
+    impl Latch {
+        pub fn open(_: &Path) -> anyhow::Result<Option<Arc<Self>>> {
+            Ok(None)
+        }
+    }
+    pub async fn connect(_: Arc<Latch>, _: super::Sender<Wire>) {}
+}
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
 mod oplog;
@@ -194,6 +229,7 @@ async fn connection(
     events: Sender<Event>,
     dir: PathBuf,
     epochs: Arc<AtomicU64>,
+    latch: Option<Arc<latch::Latch>>,
 ) -> Result<()> {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(131072))
@@ -218,6 +254,11 @@ async fn connection(
             response
                 .headers_mut()
                 .insert(SEAM_HEADER, SEAM_GENERATION.parse().expect("header"));
+            #[cfg(not(fuzzing))]
+            if latch.is_some() {
+                let latch = "latch".parse().expect("header");
+                response.headers_mut().insert(handshake::PROVIDER, latch);
+            }
         }
         Ok(response)
     };
@@ -237,7 +278,8 @@ async fn connection(
     // An agent proves a lease before anything else (src/handshake.rs); the
     // lease, not the header, names it from here on.
     let bound = if enforced {
-        match handshake(&mut socket, &dir, id, epochs.load(Ordering::SeqCst)).await? {
+        let epoch = epochs.load(Ordering::SeqCst);
+        match handshake(&mut socket, &dir, latch, id, epoch).await? {
             Some(bound) => {
                 agent = Some(bound.agent.clone());
                 Some(bound)
@@ -334,6 +376,23 @@ enum Control {
     Human(Id),
     Paused,
 }
+/// What the receipts to latch need beyond the operation log.
+#[cfg(not(fuzzing))]
+#[derive(Default)]
+struct Owed {
+    /// The approval the action in flight uses, and why it is refused.
+    approval: Option<String>,
+    why: Option<&'static str>,
+    /// When each was last sent on this channel.
+    sent: HashMap<String, u64>,
+}
+/// How long latch has to ack a receipt before it is sent again, and how many
+/// go at a time.
+#[cfg(not(fuzzing))]
+const RESEND_MS: u64 = 30_000;
+#[cfg(not(fuzzing))]
+const RECEIPTS: usize = 16;
+
 /// An action held before its first input while a person is asked about it.
 struct Asked {
     question: host::Question,
@@ -342,6 +401,12 @@ struct Asked {
     approved: bool,
     // Where it was approved.
     from: Option<String>,
+}
+impl Asked {
+    /// One latch has yet to decide, which nobody can be shown.
+    fn undecided(&self) -> bool {
+        self.question.latch && self.question.request_id.is_empty()
+    }
 }
 struct Pending {
     peer: Id,
@@ -411,6 +476,20 @@ struct Session {
     judge: Option<host::Judge>,
     // The question the action in flight waits on.
     asked: Option<Asked>,
+    // Content the driver captured, and requests of a page's, that wait for
+    // latch to decide.
+    reading: Option<V>,
+    #[cfg(not(fuzzing))]
+    paging: Vec<V>,
+    // latch, where a person had it decide, the channel to it while there is
+    // one, and what was last said about why nothing is allowed.
+    latch: Option<Arc<latch::Latch>>,
+    #[cfg(not(fuzzing))]
+    wire: Option<Sender<V>>,
+    #[cfg(not(fuzzing))]
+    told: Option<&'static str>,
+    #[cfg(not(fuzzing))]
+    owed: Owed,
     // When an agent or a person last did something here.
     touched: Option<std::time::Instant>,
     // What this install was at start, and its `current` link, when a
@@ -504,6 +583,16 @@ impl Session {
             classed: false,
             judge: None,
             asked: None,
+            reading: None,
+            #[cfg(not(fuzzing))]
+            paging: vec![],
+            latch: None,
+            #[cfg(not(fuzzing))]
+            wire: None,
+            #[cfg(not(fuzzing))]
+            told: None,
+            #[cfg(not(fuzzing))]
+            owed: Owed::default(),
             touched: None,
             install: None,
         })
@@ -538,7 +627,110 @@ impl Session {
         // The session name is the browser identity a remote agent sees through duplex.
         // Bump protocol only for a change older peers cannot read.
         let identity = self.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":self.policy()})
+        let mut status = json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":self.policy()});
+        if self.latch.is_some() {
+            status["provider"] = json!("latch");
+        }
+        status
+    }
+    /// The level the policy is enforced at, `None` where it only records, or
+    /// why nothing is allowed.
+    fn enforced(&self) -> Option<Result<Level, &'static str>> {
+        let set = host::enforced(&self.dir)?;
+        Some(match self.blocked() {
+            Some(why) => Err(why),
+            None => set,
+        })
+    }
+    /// Why nothing an agent does may be admitted now, whatever it is: latch
+    /// decides here and cannot, or who decides changed since the start.
+    fn blocked(&self) -> Option<&'static str> {
+        #[cfg(not(fuzzing))]
+        return match &self.latch {
+            Some(latch) => latch.blocked(handshake::uptime_ms()),
+            None => latch::setting(&self.dir).map(|_| latch::CHANGED),
+        };
+        #[cfg(fuzzing)]
+        None
+    }
+    /// What the connection to latch brought.
+    #[cfg(not(fuzzing))]
+    fn wired(&mut self, wire: latch::Wire) -> Result<()> {
+        let Some(latch) = self.latch.clone() else {
+            return Ok(());
+        };
+        match wire {
+            latch::Wire::Up(tx) => {
+                self.wire = Some(tx);
+                self.owed.sent.clear();
+                latch.up(handshake::uptime_ms());
+            }
+            latch::Wire::Down => {
+                self.unwire();
+            }
+            // One read before the channel was ended here.
+            latch::Wire::Line(_) if self.wire.is_none() => {}
+            latch::Wire::Line(line) => {
+                let out = latch.line(&line, now_ms(), handshake::uptime_ms());
+                for frame in out.send {
+                    self.wire_out(frame);
+                }
+                if out.close {
+                    self.unwire();
+                }
+                if out.revoked {
+                    self.cut()?;
+                }
+                if let Some(said) = out.said {
+                    self.heard(said)?;
+                }
+            }
+        }
+        self.reachable()
+    }
+    /// Ends every connection a revoke covers, at once (SEAM C5).
+    #[cfg(not(fuzzing))]
+    fn cut(&mut self) -> Result<()> {
+        let covered: Vec<Id> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.bound.as_ref().is_some_and(Bound::revoked))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in covered {
+            eprintln!("Browser Relay: latch revoked an agent's lease; closing its connection");
+            self.event(Event::Gone(id))?;
+        }
+        Ok(())
+    }
+    /// Says once, in the service's log, why latch lets nothing through, and
+    /// ends a handshake it does not finish. What waited for latch then is
+    /// refused: an answer may have been lost, and nothing is asked again.
+    #[cfg(not(fuzzing))]
+    fn reachable(&mut self) -> Result<()> {
+        let Some(latch) = self.latch.clone() else {
+            return Ok(());
+        };
+        let uptime = handshake::uptime_ms();
+        if self.wire.is_some() && latch.stalled(uptime) {
+            self.unwire();
+        }
+        let now = latch.blocked(uptime);
+        if now != self.told {
+            eprintln!("Browser Relay: {}", now.unwrap_or("latch is connected"));
+            self.told = now;
+            self.guard()?;
+        }
+        if now.is_some() {
+            if let Some(judge) = &mut self.judge {
+                judge.forget_reads();
+            }
+            if self.asked.is_some() {
+                self.unask(now)?;
+                self.notify();
+            }
+        }
+        self.resume()
     }
     /// Whether the browser action policy (SEAM C3) is enforced or only counted.
     fn policy(&self) -> &'static str {
@@ -563,16 +755,16 @@ impl Session {
     /// The question that waits for a person, as a viewer or an approval
     /// client shows it. Agents never see it.
     fn question(&self) -> V {
-        let (Some(asked), Some(p)) = (self.asked.as_ref().filter(|a| !a.approved), &self.pending)
-        else {
+        let open = |a: &&Asked| !a.approved && !a.undecided();
+        let (Some(asked), Some(p)) = (self.asked.as_ref().filter(open), &self.pending) else {
             // A read does not wait, so its question can outlast it.
             let reading = self.judge.as_ref().and_then(|j| j.reading(now_ms()));
             return reading.unwrap_or(V::Null);
         };
-        json!({"step":asked.question.request_id,"until":asked.question.until_ms,
-            "agent":self.peers.get(&p.peer).and_then(|p| p.bound.as_ref()).map(|b| &b.agent),
-            "op":p.op,"class":asked.said["class"],"site":asked.said["site"],
-            "stands":asked.question.stands})
+        let agent = self.peers.get(&p.peer).and_then(|p| p.bound.as_ref());
+        let agent = agent.map(|b| b.agent.as_str());
+        let (class, site) = (&asked.said["class"], &asked.said["site"]);
+        asked.question.shown(agent, &p.op, class, site)
     }
     /// The receipt as clients read it: an action not yet dispatched is pending.
     fn reported(&self) -> V {
@@ -633,9 +825,82 @@ impl Session {
         self.notify();
         self.stream()
     }
+    /// Notes why the action in flight is refused, for its receipt to latch.
+    #[cfg_attr(fuzzing, allow(unused_variables))]
+    fn refusing(&mut self, why: Option<&'static str>) {
+        #[cfg(not(fuzzing))]
+        if self.latch.is_some() && self.owed.why.is_none() {
+            let pending = self.pending.as_ref();
+            let peer = pending.map(|p| p.peer);
+            self.owed.why = Some(if self.control != Control::Agent {
+                "takeover"
+            } else if pending.is_none_or(|p| p.epoch != self.epoch) {
+                "epoch_changed"
+            } else if self.blocked().is_some() {
+                "provider_unreachable"
+            } else if peer.is_none_or(|p| self.granted(p).is_none()) {
+                "revoked"
+            } else {
+                host::reason(why)
+            });
+        }
+    }
+    /// What the operation's receipt to latch needs, as it enters `state`.
+    #[cfg(not(fuzzing))]
+    fn receipt(&mut self, new: bool, state: &str) -> Vec<(&'static str, V)> {
+        let Some(latch) = &self.latch else {
+            return vec![];
+        };
+        let mut add = vec![];
+        if new {
+            self.owed.approval = None;
+            self.owed.why = None;
+            add.push(("latch", json!(latch.kid())));
+            add.push(("epoch", json!(self.epochs.load(Ordering::SeqCst))));
+        }
+        if let Some(id) = self.owed.approval.take() {
+            add.push(("approval_id", json!(id)));
+        }
+        if state == "refused" {
+            add.push(("reason", json!(self.owed.why)));
+        }
+        add
+    }
+    #[cfg(fuzzing)]
+    fn receipt(&mut self, _: bool, _: &str) -> Vec<(&'static str, V)> {
+        vec![]
+    }
+    /// Sends latch the receipts it has not acked: each once on a channel, and
+    /// again if no ack comes. A receipt never runs its action again.
+    #[cfg(not(fuzzing))]
+    fn receipts(&mut self) {
+        let Some(latch) = self.latch.clone().filter(|l| l.proven()) else {
+            return;
+        };
+        let now = handshake::uptime_ms();
+        let unacked = self.log.unacked(&latch.kid());
+        self.owed
+            .sent
+            .retain(|id, _| unacked.iter().any(|r| r["operation_id"] == id.as_str()));
+        let due: Vec<V> = unacked
+            .into_iter()
+            .filter(|r| {
+                let id = r["operation_id"].as_str().unwrap_or("");
+                let at = self.owed.sent.get(id);
+                at.is_none_or(|at| now.saturating_sub(*at) >= RESEND_MS)
+            })
+            .take(RECEIPTS)
+            .collect();
+        for receipt in due {
+            let id = receipt["operation_id"].as_str().unwrap_or("").to_owned();
+            self.owed.sent.insert(id, now);
+            self.wire_out(json!({"type":"receipt","receipt":receipt}));
+        }
+    }
     /// Ends the question the action in flight waits on, refusing the action.
     fn unask(&mut self, why: Option<&'static str>) -> Result<()> {
         if self.asked.take().is_some() {
+            self.refusing(why);
             let op = &self.last["operation_id"];
             self.pipe.try_send(refusal(op, why))?;
         }
@@ -654,10 +919,12 @@ impl Session {
         if granted && now_ms() < asked.question.until_ms {
             return Ok(());
         }
-        self.unask(Some(if granted {
-            "nobody answered in time"
+        self.unask(Some(if granted && asked.undecided() {
+            host::SILENT
+        } else if granted {
+            host::UNANSWERED
         } else {
-            "the agent's grant or lease ended"
+            host::ENDED
         }))?;
         self.notify();
         Ok(())
@@ -672,9 +939,9 @@ impl Session {
             return Ok(());
         }
         let (Some(asked), Some(pending), Some(yes)) = (
-            self.asked
-                .as_mut()
-                .filter(|q| !q.approved && a["step"] == *q.question.request_id),
+            self.asked.as_mut().filter(|q| {
+                !q.approved && !q.question.latch && a["step"] == *q.question.request_id
+            }),
             &self.pending,
             a["approve"].as_bool(),
         ) else {
@@ -688,6 +955,9 @@ impl Session {
                 Some(approved) => {
                     self.reply(id, key, json!({"approved":approved}));
                     self.notify();
+                }
+                None if self.question()["latch"] == true => {
+                    self.reject(id, key, "latch asks this question. Answer it there")
                 }
                 None => self.reject(id, key, "This question is no longer open"),
             }
@@ -713,7 +983,7 @@ impl Session {
             self.unask(Some(if yes {
                 "a person's approval could not be used"
             } else {
-                "a person said no"
+                host::SAID_NO
             }))?;
         }
         if yes && !approved {
@@ -728,7 +998,10 @@ impl Session {
     /// caller has checked that its agent is granted and in control.
     fn judge(&mut self, said: &V) -> Result<Judged> {
         let asked = self.asked.take();
-        let level = match host::enforced(&self.dir) {
+        if let Some(why) = self.blocked() {
+            return Ok(Judged::No(Some(why)));
+        }
+        let level = match self.enforced() {
             None => return Ok(Judged::Yes),
             Some(Err(why)) => return Ok(Judged::No(Some(why))),
             Some(Ok(level)) => level,
@@ -780,13 +1053,28 @@ impl Session {
                 Judged::Wait
             }
             Some(host::Ruling::Refuse(why)) => Judged::No(Some(why)),
+            Some(host::Ruling::Later) => {
+                self.asked = Some(Asked {
+                    question: host::Question::undecided(now_ms()),
+                    said: said.clone(),
+                    approved: false,
+                });
+                Judged::Wait
+            }
             None => Judged::No(None),
         })
     }
     /// The provider that judges, started when first needed.
     fn opened(&mut self) -> Option<&mut host::Judge> {
         if self.judge.is_none() {
-            self.judge = host::Judge::open(&self.dir)
+            #[cfg(not(fuzzing))]
+            let opened = match &self.latch {
+                Some(latch) => host::Judge::latch(&self.dir, latch.key()),
+                None => host::Judge::open(&self.dir),
+            };
+            #[cfg(fuzzing)]
+            let opened = host::Judge::open(&self.dir);
+            self.judge = opened
                 .inspect_err(|e| eprintln!("Browser Relay: the action policy cannot start: {e:#}"))
                 .ok();
         }
@@ -803,7 +1091,7 @@ impl Session {
     /// have: one answer for each, or why none.
     fn readable(&mut self, sites: &V) -> Result<Vec<bool>, &'static str> {
         let sites = sites.as_array().ok_or("nothing says what was read")?;
-        let Some(level) = host::enforced(&self.dir) else {
+        let Some(level) = self.enforced() else {
             return Ok(vec![true; sites.len()]);
         };
         let level = level?;
@@ -939,7 +1227,8 @@ impl Session {
             "completed" => &["done"],
             other => &[other],
         };
-        self.log.record(&operation, &ticket, states)?;
+        let add = self.receipt(new, states[states.len() - 1]);
+        self.log.record(&operation, &ticket, states, &add)?;
         self.last = json!({"ticket":ticket,"state":state,"operation_id":operation});
         Ok(())
     }
@@ -1012,6 +1301,9 @@ impl Session {
                 if self.damaged {
                     status["policy_damaged"] = json!(true);
                 }
+                if let Some(why) = self.blocked() {
+                    status["blocked"] = json!(why);
+                }
             }
             if subscribe {
                 status["history"] = json!(self.history);
@@ -1031,6 +1323,10 @@ impl Session {
             self.reject(id, key, NOT_GRANTED);
             return Ok(());
         };
+        if !human && let Some(why) = self.blocked() {
+            self.reject(id, key, &format!("Refused before acting: {why}."));
+            return Ok(());
+        }
         if a["epoch"] != self.epoch {
             self.reject(id, key, "Control changed. Inspect again.");
             return Ok(());
@@ -1150,7 +1446,7 @@ impl Session {
                 return Ok(());
             }
             let reads = matches!(op, "inspect" | "screenshot");
-            if !(self.guards && (reads || self.dispatch)) && host::enforced(&self.dir).is_some() {
+            if !(self.guards && (reads || self.dispatch)) && self.enforced().is_some() {
                 // It would act without asking, or let a page do it.
                 self.reject(
                     id,
@@ -1177,7 +1473,7 @@ impl Session {
             }
         }
         self.classed = false;
-        let judged = !human && host::enforced(&self.dir).is_some();
+        let judged = !human && self.enforced().is_some();
         self.pending = Some(Pending {
             peer: id,
             human,
@@ -1202,6 +1498,13 @@ impl Session {
         Ok(())
     }
     fn driver_event(&mut self, v: V) -> Result<()> {
+        self.driven(v)?;
+        // What latch has to decide goes to it at once.
+        #[cfg(not(fuzzing))]
+        self.describe();
+        Ok(())
+    }
+    fn driven(&mut self, v: V) -> Result<()> {
         if let Some(data) = v["frame"].as_str() {
             if v["epoch"] != self.epoch {
                 return Ok(());
@@ -1248,45 +1551,34 @@ impl Session {
                 }
                 Judged::Wait => {
                     let operation = op.as_str().unwrap_or("");
+                    let undecided = self.asked.as_ref().is_some_and(Asked::undecided);
+                    let state = if undecided { "described" } else { "awaiting" };
                     self.log
-                        .record(operation, &self.last["ticket"], &["awaiting"])?;
+                        .record(operation, &self.last["ticket"], &[state], &[])?;
                     self.pipe.try_send(json!({"dispatch":op,"wait":true}))?;
                     self.notify();
                 }
                 Judged::No(why) => {
+                    self.refusing(why);
                     self.pipe.try_send(refusal(op, why))?;
                 }
             }
         } else if let Some(sites) = v.get("read") {
-            let answer = self.readable(sites);
-            if let Some(p) = self.pending.as_mut() {
-                p.read = answer.is_ok();
-            }
-            self.pipe.try_send(match answer {
-                Ok(may) => json!({"read":may}),
-                Err(why) => json!({"read":null,"why":why}),
-            })?;
-            self.notify();
+            self.reading = Some(sites.clone());
+            self.read()?;
         } else if v["request"].is_string() {
             #[cfg(not(fuzzing))]
-            {
-                let mut answer = json!({"request":v["request"],"ok":true});
-                match self.page(&v) {
-                    Ok(covered) => answer["covered"] = json!(covered),
-                    Err(why) => {
-                        answer["ok"] = json!(false);
-                        answer["why"] = json!(why);
-                    }
-                }
-                self.pipe.try_send(answer)?;
-            }
+            self.paged(v)?;
         } else if let Some(said) = v.get("policy") {
             self.see(said);
         } else if let Some(requests) = v.get("requests") {
             self.saw(requests, v["missed"].as_u64().unwrap_or(0));
         } else {
+            // If nothing refused it here, the driver did.
+            self.refusing(None);
             let pending = self.pending.take().context("Unexpected driver event")?;
             self.asked = None;
+            self.reading = None;
             let id = pending.peer;
             let human = pending.human;
             let mut failed = v.get("error").is_some();
@@ -1296,7 +1588,7 @@ impl Session {
                 && !pending.read
                 && matches!(pending.op.as_str(), "inspect" | "screenshot")
                 && cfg!(not(fuzzing))
-                && host::enforced(&self.dir).is_some();
+                && self.enforced().is_some();
             failed |= unasked;
             // The driver refuses only before any input reaches the page.
             let mut refused = v["refused"]
@@ -1390,6 +1682,201 @@ impl Session {
         }
         Ok(())
     }
+    /// Answers what the driver captured, unless latch has yet to decide.
+    fn read(&mut self) -> Result<()> {
+        let Some(sites) = self.reading.take() else {
+            return Ok(());
+        };
+        let answer = self.readable(&sites);
+        if answer == Err(host::LATER) {
+            self.reading = Some(sites);
+            return Ok(());
+        }
+        if let Some(p) = self.pending.as_mut() {
+            p.read = answer.is_ok();
+        }
+        self.pipe.try_send(match answer {
+            Ok(may) => json!({"read":may}),
+            Err(why) => json!({"read":null,"why":why}),
+        })?;
+        self.notify();
+        Ok(())
+    }
+    /// The same for a request a page made by itself.
+    #[cfg(not(fuzzing))]
+    fn paged(&mut self, said: V) -> Result<()> {
+        let mut answer = json!({"request":said["request"],"ok":true});
+        match self.page(&said) {
+            Err(host::LATER) => {
+                self.paging.push(said);
+                return Ok(());
+            }
+            Ok(covered) => answer["covered"] = json!(covered),
+            Err(why) => {
+                answer["ok"] = json!(false);
+                answer["why"] = json!(why);
+            }
+        }
+        self.pipe.try_send(answer)?;
+        Ok(())
+    }
+    /// Goes on with whatever waited for latch and need not any more: it was
+    /// decided, took too long, or what it was for has changed. Then sends
+    /// latch what is new.
+    #[cfg(not(fuzzing))]
+    fn resume(&mut self) -> Result<()> {
+        if self.latch.is_none() {
+            return Ok(());
+        }
+        if let Some(judge) = &mut self.judge {
+            judge.overdue(now_ms());
+        }
+        let undecided = self.asked.as_ref().is_some_and(Asked::undecided);
+        let id = self.last["operation_id"].as_str().unwrap_or("");
+        let ruled = self.judge.as_mut().filter(|_| undecided);
+        if let Some((ruling, until)) = ruled.and_then(|j| j.ruled(id)) {
+            self.ruled(ruling, until)?;
+        }
+        self.read()?;
+        for said in std::mem::take(&mut self.paging) {
+            self.paged(said)?;
+        }
+        if let Some(judge) = &mut self.judge {
+            judge.spent(self.reading.is_some());
+        }
+        self.describe();
+        Ok(())
+    }
+    /// Sends latch what there is to decide.
+    #[cfg(not(fuzzing))]
+    fn describe(&mut self) {
+        let out = self.judge.as_mut().map(host::Judge::outgoing);
+        for frame in out.into_iter().flatten() {
+            self.wire_out(frame);
+        }
+        self.receipts();
+    }
+    /// One latch does not take is a channel to end: it stopped reading.
+    #[cfg(not(fuzzing))]
+    fn wire_out(&mut self, frame: V) {
+        if self
+            .wire
+            .as_ref()
+            .is_none_or(|w| w.try_send(frame).is_err())
+        {
+            self.unwire();
+        }
+    }
+    #[cfg(not(fuzzing))]
+    fn unwire(&mut self) {
+        self.wire = None;
+        if let Some(latch) = &self.latch {
+            latch.down();
+        }
+    }
+    /// latch's decision on the action in flight. As with a person's yes, the
+    /// driver looks again and asks once more; this dispatches nothing.
+    #[cfg(not(fuzzing))]
+    fn ruled(&mut self, ruling: host::Ruling, until: u64) -> Result<()> {
+        let op = self.last["operation_id"].clone();
+        match (ruling, &mut self.asked) {
+            (host::Ruling::Allow, Some(asked)) => {
+                asked.approved = true;
+                asked.question.until_ms = until;
+                self.pipe.try_send(json!({"dispatch":op,"again":true}))?;
+            }
+            (host::Ruling::Ask(question), Some(asked)) => {
+                asked.question = question;
+                let states = ["decided", "awaiting"];
+                let op = op.as_str().unwrap_or("");
+                self.log.record(op, &self.last["ticket"], &states, &[])?;
+                self.notify();
+            }
+            (host::Ruling::Refuse(why), _) => self.unask(Some(why))?,
+            _ => {}
+        }
+        Ok(())
+    }
+    /// What latch said about something asked of it.
+    #[cfg(not(fuzzing))]
+    fn heard(&mut self, said: latch::Said) -> Result<()> {
+        let now = now_ms();
+        match said {
+            latch::Said::Decision(d) => {
+                let heard = match &mut self.judge {
+                    Some(judge) => judge.heard(&d, now),
+                    None => Err(latch_seam::types::ErrorTag::MeaningUnknownOperation),
+                };
+                if let Err(tag) = heard {
+                    let mut error = latch::failure(tag);
+                    error["operation_id"] = json!(d.operation_id);
+                    self.wire_out(error);
+                }
+            }
+            latch::Said::Acked(operation, seq) => {
+                let Some(kid) = self.latch.as_ref().map(|l| l.kid()) else {
+                    return Ok(());
+                };
+                if !self.log.acked(&operation, &seq, &kid)? {
+                    let tag = latch_seam::types::ErrorTag::MeaningUnknownOperation;
+                    self.wire_out(latch::failure(tag));
+                }
+            }
+            latch::Said::Query(query, operations) => {
+                let Some(kid) = self.latch.as_ref().map(|l| l.kid()) else {
+                    return Ok(());
+                };
+                match self.log.find(&operations, &kid) {
+                    Ok((found, missing)) => self.wire_out(json!({"type":"receipt_answer",
+                        "query_id":query,"receipts":found.receipts,"pending":found.pending,
+                        "missing":missing})),
+                    // latch asks again. To call one missing would be a guess.
+                    Err(e) => eprintln!(
+                        "Browser Relay: cannot tell latch what became of its operations: {e:#}"
+                    ),
+                }
+            }
+            latch::Said::Failed(operation) => {
+                if let Some(judge) = &mut self.judge {
+                    judge.failed(&operation);
+                }
+            }
+            latch::Said::Approval(a) => {
+                let (Some(judge), Some(asked), Some(pending)) =
+                    (&mut self.judge, &mut self.asked, &self.pending)
+                else {
+                    let told = self.judge.as_mut().is_some_and(|j| j.told(&a, now));
+                    if told {
+                        self.notify();
+                    }
+                    return Ok(());
+                };
+                if asked.approved || asked.question.request_id != *a.request_id {
+                    if judge.told(&a, now) {
+                        self.notify();
+                    }
+                    return Ok(());
+                }
+                let operation = host::Operation {
+                    id: self.last["operation_id"].as_str().unwrap_or(""),
+                    ticket: self.last["ticket"].as_str().unwrap_or(""),
+                    epoch: self.epochs.load(Ordering::SeqCst),
+                    op: &pending.op,
+                    said: &asked.said,
+                };
+                if judge.latch_approved(&a, &operation, &asked.question, now) {
+                    asked.approved = true;
+                    self.owed.approval = Some(a.approval_id.to_string());
+                    self.pipe
+                        .try_send(json!({"dispatch":self.last["operation_id"],"again":true}))?;
+                } else {
+                    self.unask(Some(host::SAID_NO))?;
+                }
+                self.notify();
+            }
+        }
+        Ok(())
+    }
     /// Counts how the driver classified the agent action it is dispatching.
     /// Never fails and never waits: it only records.
     fn see(&mut self, said: &V) {
@@ -1457,15 +1944,16 @@ impl Session {
     /// and whether to ask about it: not after a person, or before anyone.
     #[cfg(not(fuzzing))]
     fn guard(&mut self) -> Result<()> {
-        let set = host::enforced(&self.dir);
-        let damaged = matches!(set, Some(Err(_)));
+        let set = self.enforced();
+        let damaged = matches!(set, Some(Err(host::DAMAGED)));
         if damaged && !self.damaged {
             eprintln!("Browser Relay: {}", host::DAMAGED);
         }
         self.damaged = damaged;
         let judge = !matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody);
         // Whether that agent's lease still covers what its pages do.
-        let live = set.is_some() && judge && self.drove.asks(&self.dir, now_ms()).is_some();
+        let live =
+            matches!(set, Some(Ok(_))) && judge && self.drove.asks(&self.dir, now_ms()).is_some();
         let now = set.map(|_| (judge, live));
         if self.guards && now != self.guarded {
             self.pipe
@@ -1487,7 +1975,7 @@ impl Session {
     /// that needs a person fails now, and approving it helps the next.
     #[cfg(not(fuzzing))]
     fn page(&mut self, said: &V) -> Result<bool, &'static str> {
-        let Some(level) = host::enforced(&self.dir) else {
+        let Some(level) = self.enforced() else {
             return Ok(false);
         };
         if matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody) {
@@ -1649,6 +2137,11 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[0] == "--grants" {
         return grants::main(Path::new(&args[1]));
     }
+    // `browser-relay latch` (src/latch.rs).
+    #[cfg(not(fuzzing))]
+    if args.len() == 2 && args[0] == "--latch" {
+        return latch::main(Path::new(&args[1]));
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -1667,6 +2160,12 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .filter(|base| base.ends_with(".browser-relay"))
         .map(reserve)
         .transpose()?;
+    // A setting that cannot be read stops the start: nothing could be done
+    // in the session, and a person reads why here.
+    let latch = latch::Latch::open(&dir)?;
+    if latch.is_some() && lease.is_none() {
+        bail!("Only a session in the account directory can take its decisions from latch")
+    }
     #[cfg(not(fuzzing))]
     let used = drove::used(&dir);
     #[cfg(not(fuzzing))]
@@ -1716,7 +2215,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
     #[cfg(not(fuzzing))]
     {
-        state.drove = drove::load(&session_dir, used);
+        state.latch = latch.clone();
+        state.drove = drove::load(&session_dir, used, latch.as_ref());
         state.guards = hello["guard"] == true;
         state.guarded = guarded;
         state.guard()?;
@@ -1728,6 +2228,13 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             &session_dir,
             hello["visible"] == true,
         ));
+    }
+    let (wires, mut wired) = mpsc::channel(64);
+    if let Some(latch) = &latch {
+        tokio::spawn(latch::connect(latch.clone(), wires));
+    } else {
+        // Nothing will come: the closed channel ends its branch below.
+        drop(wires);
     }
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;
@@ -1763,11 +2270,19 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             },
             _=lapse.tick() => {
                 #[cfg(not(fuzzing))]
-                state.guard()?;
+                {
+                    state.reachable()?;
+                    state.guard()?;
+                }
                 state.lapse()?;
                 continue
             },
             _=tokio::signal::ctrl_c()=>break,
+            Some(_wire)=wired.recv()=>{
+                #[cfg(not(fuzzing))]
+                state.wired(_wire)?;
+                continue
+            },
             event=queue.recv()=>{state.event(event.unwrap())?;continue},
             result=lines.next_line()=>{let line=result?.context("Browser driver exited")?;state.driver_event(serde_json::from_str(&line)?)?;continue},
             s=agent.accept()=>(s?.0,Role::Agent),
@@ -1783,8 +2298,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         let events = events.clone();
         let session_dir = session_dir.clone();
         let epochs = state.epochs.clone();
+        let latch = latch.clone();
         tokio::spawn(async move {
-            let _ = connection(stream, id, role, events.clone(), session_dir, epochs).await;
+            let _ = connection(stream, id, role, events.clone(), session_dir, epochs, latch).await;
             let _ = events.send(Event::Gone(id)).await;
         });
     }
@@ -1834,6 +2350,10 @@ const SEAM_HEADER: &str = handshake::HEADER;
 const SEAM_GENERATION: &str = latch_seam::GENERATION;
 #[cfg(not(fuzzing))]
 type Bound = handshake::Bound;
+#[cfg(fuzzing)]
+use host::Level;
+#[cfg(not(fuzzing))]
+use policy::Level;
 type Socket = tokio_tungstenite::WebSocketStream<UnixStream>;
 /// Sends a last answer, then closes.
 #[cfg(not(fuzzing))]
@@ -1845,7 +2365,13 @@ async fn close(socket: &mut Socket, reply: V) {
 /// ends instead, after any answer it needs. An adapter from before grants
 /// sends a request first; it hears what to update.
 #[cfg(not(fuzzing))]
-async fn handshake(socket: &mut Socket, dir: &Path, id: Id, epoch: u64) -> Result<Option<Bound>> {
+async fn handshake(
+    socket: &mut Socket,
+    dir: &Path,
+    latch: Option<Arc<latch::Latch>>,
+    id: Id,
+    epoch: u64,
+) -> Result<Option<Bound>> {
     let hello = handshake::Hello::new()?;
     timeout(Duration::from_secs(5), socket.send(text(hello.frame()))).await??;
     let frame = loop {
@@ -1868,7 +2394,13 @@ async fn handshake(socket: &mut Socket, dir: &Path, id: Id, epoch: u64) -> Resul
     }
     let dir = dir.to_owned();
     let checked = tokio::task::spawn_blocking(move || {
-        handshake::auth(&dir, &hello, frame.as_bytes(), grants::now_ms())
+        handshake::auth(
+            &dir,
+            latch.as_ref(),
+            &hello,
+            frame.as_bytes(),
+            grants::now_ms(),
+        )
     })
     .await?;
     match checked {
@@ -1913,7 +2445,13 @@ impl Bound {
     }
 }
 #[cfg(fuzzing)]
-async fn handshake(_: &mut Socket, _: &Path, _: Id, _: u64) -> Result<Option<Bound>> {
+async fn handshake(
+    _: &mut Socket,
+    _: &Path,
+    _: Option<Arc<latch::Latch>>,
+    _: Id,
+    _: u64,
+) -> Result<Option<Bound>> {
     Ok(Some(Bound {
         agent: String::new(),
         act: true,
@@ -2243,6 +2781,515 @@ mod tests {
         Ok(())
     }
 
+    /// `admitted`, in a session whose decisions a person gave to latch
+    /// before it started.
+    #[cfg(not(fuzzing))]
+    fn with_latch() -> Result<(PathBuf, Session, mpsc::Receiver<V>, mpsc::Receiver<Message>)> {
+        let (account, mut s, driver, replies) = admitted()?;
+        s.driver_event(json!({"error":true,"refused":"x"}))?;
+        let set = json!({"provider":"latch","socket":"/nowhere",
+            "key":latch_seam::decode::b64url_encode(
+                ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key().as_bytes())});
+        fs::write(s.dir.join(latch::FILE), set.to_string())?;
+        s.latch = latch::Latch::open(&s.dir)?;
+        Ok((account, s, driver, replies))
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn with_latch_away_an_agent_gets_status_and_nothing_else() -> Result<()> {
+        let (account, mut s, mut driver, mut replies) = with_latch()?;
+        s.guards = true;
+        // Agents get nothing either way; what a page does by itself is held
+        // only while the action policy is on.
+        for policy in [None, Some(r#"{"enforced":true,"level":"default"}"#)] {
+            if let Some(policy) = policy {
+                fs::write(s.dir.join(host::FILE), policy)?;
+            }
+            while driver.try_recv().is_ok() {}
+            while replies.try_recv().is_ok() {}
+            let epoch = s.epoch.clone();
+            for op in ["inspect", "click", "handoff"] {
+                let ticket = s.last["next"].clone();
+                s.request(1, json!({"op":op,"epoch":epoch,"ticket":ticket,"id":op}))?;
+                let said: V = serde_json::from_str(&replies.try_recv()?.into_text()?)?;
+                let error = said["error"].as_str().context("refused")?;
+                assert!(error.contains("latch, which cannot be reached"), "{error}");
+            }
+            assert!(driver.try_recv().is_err(), "nothing reached the browser");
+            // One admitted just before the channel went is not dispatched.
+            assert!(matches!(s.judge(&json!({}))?, Judged::No(Some(_))));
+            s.driver_event(
+                json!({"request":"1","class":"read","site":"https://s.example",
+                "method":"GET","navigation":false,"covered":true}),
+            )?;
+            assert_eq!(driver.try_recv()?["ok"], policy.is_none());
+            s.guard()?;
+            if policy.is_some() {
+                assert_eq!(driver.try_recv()?["guard"]["live"], false);
+            }
+            s.request(1, json!({"op":"status","id":1}))?;
+            let said: V = serde_json::from_str(&replies.try_recv()?.into_text()?)?;
+            assert_eq!(said["result"]["provider"], "latch");
+            assert_eq!(said["result"].get("blocked"), None, "for a person only");
+        }
+        // Switched off under it, it still does not fall back.
+        fs::remove_file(s.dir.join(latch::FILE))?;
+        assert_eq!(s.blocked(), Some(latch::CHANGED));
+        // Nor does one that started without latch take it up half-way.
+        s.latch = None;
+        assert_eq!(s.blocked(), None);
+        fs::write(s.dir.join(latch::FILE), "")?;
+        assert_eq!(s.blocked(), Some(latch::CHANGED));
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    /// latch, played by the built-in provider on the session's own channel.
+    #[cfg(not(fuzzing))]
+    struct Far {
+        provider: provider::Provider,
+        channel: u64,
+        rx: mpsc::Receiver<V>,
+        /// What the session sent, by type, and what latch holds back.
+        heard: Vec<V>,
+        held: Option<Vec<provider::Out>>,
+        /// It loses receipts on their way.
+        deaf: bool,
+    }
+    #[cfg(not(fuzzing))]
+    impl Far {
+        fn new(s: &Session) -> Self {
+            let host = s.latch.as_ref().expect("set to latch").host();
+            let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+            let mut provider = provider::Provider::new(key, host);
+            provider.set("work", provider::Settings::default());
+            let bound = s.peers[&1].bound.as_ref().expect("an agent");
+            provider.issued(
+                bound.lease_id(),
+                provider::Lease {
+                    agent: bound.agent.clone(),
+                    identities: vec!["work".into()],
+                    expires_at_ms: bound.expires_at_ms(),
+                    parent_expires_at_ms: bound.parent_expires_at_ms(),
+                    ..Default::default()
+                },
+            );
+            Self {
+                provider,
+                channel: 0,
+                rx: mpsc::channel(1).1,
+                heard: vec![],
+                held: None,
+                deaf: false,
+            }
+        }
+        fn connect(&mut self, s: &mut Session) -> Result<()> {
+            let (tx, rx) = mpsc::channel(64);
+            self.rx = rx;
+            self.channel += 1;
+            s.wired(latch::Wire::Up(tx))?;
+            let hello = self.provider.open(self.channel).expect("randomness");
+            self.pump(s, hello)?;
+            let beat = self.provider.heartbeat(now_ms()).expect("signed");
+            self.pump(s, beat)?;
+            assert_eq!(s.blocked(), None);
+            Ok(())
+        }
+        fn pump(&mut self, s: &mut Session, mut frames: Vec<provider::Out>) -> Result<()> {
+            loop {
+                for f in frames.drain(..) {
+                    if let provider::Out::Send(channel, v) = f
+                        && channel == self.channel
+                    {
+                        s.wired(latch::Wire::Line(v.to_string().into_bytes()))?;
+                    }
+                }
+                while let Ok(v) = self.rx.try_recv() {
+                    if self.deaf && v["type"] == "receipt" {
+                        continue;
+                    }
+                    let line = v.to_string();
+                    let out = self.provider.line(self.channel, line.as_bytes(), now_ms());
+                    let decides = v["type"] == "describe";
+                    self.heard.push(v);
+                    match &mut self.held {
+                        Some(held) if decides => held.extend(out),
+                        _ => frames.extend(out),
+                    }
+                }
+                if frames.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        fn settle(&mut self, s: &mut Session) -> Result<()> {
+            self.pump(s, vec![])
+        }
+        fn answer(&mut self, s: &mut Session, step: &V, yes: bool) -> Result<()> {
+            let step = step.as_str().context("no question")?;
+            let out = self
+                .provider
+                .answer(step, yes, None, now_ms())
+                .expect("open");
+            self.pump(s, out)
+        }
+        fn described(&self) -> usize {
+            self.heard
+                .iter()
+                .filter(|v| v["type"] == "describe")
+                .count()
+        }
+    }
+    /// An enforced session with latch connected, and the last line of each
+    /// kind the driver got.
+    #[cfg(not(fuzzing))]
+    fn latched() -> Result<(PathBuf, Session, mpsc::Receiver<V>, Far)> {
+        let (account, mut s, mut driver, _) = with_latch()?;
+        s.guards = true;
+        let on = r#"{"enforced":true,"level":"default"}"#;
+        fs::write(s.dir.join(host::FILE), on)?;
+        // The lease is latch's, as after its handshake.
+        let bound = s.peers[&1].bound.as_ref().context("an agent")?;
+        let mut saved = bound.saved();
+        let latch = s.latch.clone().context("latch")?;
+        saved["provider"] = json!(latch.kid());
+        let bound = Bound::restore(&saved, Some(&latch));
+        s.peers.get_mut(&1).context("an agent")?.bound = bound;
+        let mut far = Far::new(&s);
+        far.connect(&mut s)?;
+        while driver.try_recv().is_ok() {}
+        Ok((account, s, driver, far))
+    }
+    #[cfg(not(fuzzing))]
+    fn last(driver: &mut mpsc::Receiver<V>, kind: &str) -> V {
+        std::iter::from_fn(|| driver.try_recv().ok())
+            .filter(|v| v.get(kind).is_some())
+            .last()
+            .unwrap_or_default()
+    }
+    /// Admits a click and has the driver ask to dispatch it.
+    #[cfg(not(fuzzing))]
+    fn click(s: &mut Session, driver: &mut mpsc::Receiver<V>, class: &str) -> Result<V> {
+        let epoch = s.epoch.clone();
+        s.request(1, json!({"op":"inspect","epoch":epoch,"id":"i"}))?;
+        s.driver_event(json!({"read":[]}))?;
+        s.driver_event(json!({"result":{}}))?;
+        let ticket = s.last["next"].clone();
+        s.request(
+            1,
+            json!({"op":"click","epoch":epoch,"ticket":ticket,"id":"c"}),
+        )?;
+        assert_eq!(s.last["state"], "admitted");
+        let ask = json!({"dispatch":s.last["operation_id"],"tab":"t",
+            "policy":{"class":class,"site":"https://shop.example"}});
+        s.driver_event(ask.clone())?;
+        assert_eq!(last(driver, "dispatch")["wait"], true);
+        Ok(ask)
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn latch_decides_an_action_and_the_driver_asks_once_more() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        // Allowed: only the driver's second look dispatches it.
+        let ask = click(&mut s, &mut driver, "read")?;
+        assert_eq!(s.question(), V::Null, "nobody is asked");
+        far.settle(&mut s)?;
+        assert_eq!(last(&mut driver, "dispatch")["again"], true);
+        assert_eq!(s.last["state"], "admitted");
+        s.driver_event(ask)?;
+        assert_eq!(last(&mut driver, "dispatch")["ok"], true);
+        assert_eq!(s.last["state"], "pending");
+        s.driver_event(json!({"result":{}}))?;
+        assert_eq!(s.last["state"], "completed");
+        // A human step, and what is unclear, is refused with what to do.
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        let said = last(&mut driver, "dispatch");
+        assert_eq!(
+            (&said["ok"], &said["why"]),
+            (&json!(false), &json!(host::PERSON))
+        );
+        s.driver_event(json!({"error":true,"refused":"x"}))?;
+        // A gate waits for the answer given in latch, and only there.
+        for (yes, change) in [(true, false), (true, true), (false, false)] {
+            let mut ask = click(&mut s, &mut driver, "submit")?;
+            far.settle(&mut s)?;
+            let q = s.question();
+            assert_eq!((&q["latch"], &q["stands"]), (&json!(true), &json!(false)));
+            // Nobody can answer it here: not a viewer, nor an approval client.
+            for (id, role) in [(2, Role::Viewer), (3, Role::Approver)] {
+                let (tx, mut person) = mpsc::channel(64);
+                let peer = Peer {
+                    role,
+                    tx,
+                    sent: 0,
+                    waiting: false,
+                    watch: false,
+                    bound: None,
+                    from: None,
+                };
+                s.event(Event::Join(id, peer))?;
+                let here =
+                    json!({"op":"answer","id":"v","epoch":s.epoch,"step":q["step"],"approve":true});
+                s.request(id, here)?;
+                let said = std::iter::from_fn(|| person.try_recv().ok())
+                    .filter_map(|m| m.into_text().ok())
+                    .find(|m| m.contains("error"))
+                    .context("refused")?;
+                assert!(said.contains("Answer it there"), "{said}");
+            }
+            assert_eq!(last(&mut driver, "dispatch"), V::Null);
+            far.answer(&mut s, &q["step"], yes)?;
+            let said = last(&mut driver, "dispatch");
+            if !yes {
+                assert_eq!(said["ok"], false);
+                s.driver_event(json!({"error":true,"refused":"x"}))?;
+                continue;
+            }
+            assert_eq!(said["again"], true);
+            if change {
+                ask["policy"]["site"] = json!("https://other.example");
+            }
+            s.driver_event(ask)?;
+            assert_eq!(last(&mut driver, "dispatch")["ok"], !change);
+            s.driver_event(json!({"result":{}}))?;
+            // The yes left a standing grant in latch; have it forgotten.
+            let agent = serde_json::from_value(json!({"type":"lease","lease_id":"other"}))?;
+            let _ = far.provider.revoke(&agent, now_ms());
+            far = Far::new(&s);
+            // A provider that starts over has a shorter log, which the session
+            // refuses, so it starts over too.
+            s.latch = latch::Latch::open(&s.dir)?;
+            let latch = s.latch.clone().context("latch")?;
+            let saved = s.peers[&1].bound.as_ref().context("an agent")?.saved();
+            s.peers.get_mut(&1).context("an agent")?.bound = Bound::restore(&saved, Some(&latch));
+            far.connect(&mut s)?;
+            while driver.try_recv().is_ok() {}
+        }
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn latch_gets_one_receipt_for_each_operation() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        let kid = s.latch.as_ref().context("latch")?.kid();
+        let receipts = |far: &Far| -> Vec<V> {
+            let of = far.heard.iter().filter(|v| v["type"] == "receipt");
+            of.map(|v| v["receipt"].clone()).collect()
+        };
+        let refused = json!({"error":true,"refused":"x"});
+        // Allowed and done.
+        let ask = click(&mut s, &mut driver, "read")?;
+        far.settle(&mut s)?;
+        s.driver_event(ask)?;
+        let done = s.last["operation_id"].clone();
+        s.driver_event(json!({"result":{}}))?;
+        // Refused by latch's rules.
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused.clone())?;
+        // Refused by the driver, which found the page changed.
+        click(&mut s, &mut driver, "read")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused.clone())?;
+        // A person said yes, then no.
+        let ask = click(&mut s, &mut driver, "submit")?;
+        far.settle(&mut s)?;
+        let step = s.question()["step"].clone();
+        far.answer(&mut s, &step, true)?;
+        s.driver_event(ask)?;
+        s.driver_event(json!({"result":{}}))?;
+        far.settle(&mut s)?;
+        let said = receipts(&far);
+        let outcomes: Vec<&V> = said.iter().map(|r| &r["outcome"]).collect();
+        let no = |reason: &str| json!({"type":"refused","reason":reason});
+        let yes = json!({"type":"done"});
+        assert_eq!(
+            outcomes,
+            [&yes, &no("denied"), &no("revalidation_failed"), &yes]
+        );
+        assert_eq!(said[0]["operation_id"], done);
+        assert_eq!(said[0].get("approval_id"), None);
+        assert!(said[3]["approval_id"].is_string(), "{said:?}");
+        assert!(s.log.unacked(&kid).is_empty(), "all acked");
+        assert_eq!(s.log.last().context("last")?["state"], "done");
+
+        // The channel goes, and this receipt with it: sent on the next.
+        click(&mut s, &mut driver, "read")?;
+        s.wired(latch::Wire::Down)?;
+        s.driver_event(refused.clone())?;
+        far.deaf = true;
+        far.connect(&mut s)?;
+        assert_eq!(receipts(&far).len(), 4);
+        let owed = s.log.unacked(&kid);
+        assert_eq!(owed[0]["outcome"], no("provider_unreachable"));
+        far.deaf = false;
+        far.connect(&mut s)?;
+        assert_eq!(receipts(&far)[4..], owed);
+        assert!(s.log.unacked(&kid).is_empty());
+        // One lost on a channel that stays: sent again there, in time.
+        far.deaf = true;
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused.clone())?;
+        far.settle(&mut s)?;
+        far.deaf = false;
+        s.resume()?;
+        far.settle(&mut s)?;
+        assert_eq!(receipts(&far).len(), 5);
+        s.owed.sent.values_mut().for_each(|at| *at = 0);
+        s.resume()?;
+        far.settle(&mut s)?;
+        assert_eq!(receipts(&far).len(), 6);
+
+        // A person takes over while latch is asked.
+        click(&mut s, &mut driver, "submit")?;
+        far.settle(&mut s)?;
+        let pending = s.last["operation_id"].clone();
+        let ask = json!({"type":"receipt_query","query_id":"q",
+            "operation_ids":[done, pending, "gone"]});
+        s.wired(latch::Wire::Line(ask.to_string().into_bytes()))?;
+        let _ = far.settle(&mut s);
+        let answer = far.heard.iter().find(|v| v["type"] == "receipt_answer");
+        let answer = answer.context("answered")?;
+        assert_eq!(answer["receipts"], json!([said[0]]));
+        assert_eq!(answer["pending"], json!([pending]));
+        assert_eq!(answer["missing"], json!(["gone"]));
+        s.change(Control::Paused, "handoff")?;
+        s.driver_event(refused)?;
+        far.settle(&mut s)?;
+        let last = receipts(&far).pop().context("a receipt")?;
+        assert_eq!(last["outcome"], no("takeover"));
+        // One it never sent is refused, not taken.
+        let ack = json!({"type":"receipt_ack","operation_id":"x","seq":1});
+        s.wired(latch::Wire::Line(ack.to_string().into_bytes()))?;
+        assert_eq!(far.rx.try_recv()?["tag"], "meaning.unknown_operation");
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn no_answer_or_no_channel_refuses_and_nothing_is_sent_again() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        far.held = Some(vec![]);
+        // latch takes too long: refused, and its answer then changes nothing.
+        let ask = click(&mut s, &mut driver, "read")?;
+        far.settle(&mut s)?;
+        s.judge.as_mut().context("judge")?.overdue(now_ms() + 5_000);
+        s.resume()?;
+        let said = last(&mut driver, "dispatch");
+        assert_eq!(said["why"], "latch did not answer in time");
+        let late = far.held.replace(vec![]).unwrap_or_default();
+        far.pump(&mut s, late)?;
+        assert_eq!(last(&mut driver, "dispatch"), V::Null);
+        s.driver_event(json!({"error":true,"refused":"x"}))?;
+        // The channel goes while it decides, a read waits and a page asks.
+        click(&mut s, &mut driver, "read")?;
+        s.driver_event(
+            json!({"request":"r1","class":"read","site":"https://cdn.example",
+            "method":"GET","navigation":false}),
+        )?;
+        far.settle(&mut s)?;
+        assert_eq!(last(&mut driver, "request"), V::Null);
+        let described = far.described();
+        s.wired(latch::Wire::Down)?;
+        let said: Vec<V> = std::iter::from_fn(|| driver.try_recv().ok()).collect();
+        let refused = |kind: &str| {
+            said.iter().any(|v| {
+                v.get(kind).is_some()
+                    && v["ok"] == false
+                    && v["why"]
+                        .as_str()
+                        .is_some_and(|w| w.contains("cannot be reached"))
+            })
+        };
+        assert!(refused("dispatch") && refused("request"), "{said:?}");
+        assert!(said.iter().any(|v| v["guard"]["live"] == false), "{said:?}");
+        // Back again: nothing is described or dispatched a second time, and
+        // what latch decided before is not taken.
+        far.held = None;
+        far.connect(&mut s)?;
+        assert_eq!(far.described(), described);
+        assert_eq!(last(&mut driver, "dispatch"), V::Null);
+        s.driver_event(ask)?;
+        assert_eq!(
+            last(&mut driver, "dispatch")["ok"],
+            false,
+            "another operation"
+        );
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn latch_decides_reads_and_what_pages_ask_for() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        s.driver_event(json!({"error":true,"refused":"x"})).ok();
+        let read = |s: &mut Session| -> Result<()> {
+            let epoch = s.epoch.clone();
+            s.request(1, json!({"op":"inspect","epoch":epoch,"id":"i"}))?;
+            s.driver_event(json!({"read":[{"site":"https://a.example","needed":true},
+                {"site":"https://b.example","needed":false},{"needed":false}]}))
+        };
+        read(&mut s)?;
+        assert_eq!(last(&mut driver, "read"), V::Null, "not before latch says");
+        far.settle(&mut s)?;
+        let said = last(&mut driver, "read");
+        assert_eq!(said["read"], json!([true, true, true]), "{said}");
+        assert_eq!(far.described(), 2, "each site once");
+        s.driver_event(json!({"result":{}}))?;
+        // At `strict` it is asked about, and a yes in latch covers one read.
+        let strict = provider::Settings {
+            level: policy::Level::Strict,
+            ..Default::default()
+        };
+        far.provider.set("work", strict);
+        read(&mut s)?;
+        far.settle(&mut s)?;
+        assert_eq!(last(&mut driver, "read")["why"], host::ASKED);
+        s.driver_event(json!({"error":true,"refused":"x"}))?;
+        let q = s.question();
+        assert_eq!(
+            (&q["latch"], &q["site"]),
+            (&json!(true), &json!("https://a.example"))
+        );
+        far.answer(&mut s, &q["step"], true)?;
+        assert_eq!(s.question(), V::Null);
+        read(&mut s)?;
+        far.settle(&mut s)?;
+        assert_eq!(
+            last(&mut driver, "read")["read"],
+            json!([true, false, true])
+        );
+        s.driver_event(json!({"result":{}}))?;
+        // A page's requests: the same one is asked about once, and each gets
+        // its own answer.
+        far.provider.set("work", provider::Settings::default());
+        let before = far.described();
+        for id in ["r1", "r2"] {
+            s.driver_event(
+                json!({"request":id,"class":"read","site":"https://cdn.example",
+                "method":"GET","navigation":false}),
+            )?;
+        }
+        assert_eq!(last(&mut driver, "request"), V::Null);
+        far.settle(&mut s)?;
+        let said: Vec<V> = std::iter::from_fn(|| driver.try_recv().ok())
+            .filter(|v| v["request"].is_string())
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said.iter().all(|v| v["ok"] == true), "{said:?}");
+        assert_eq!(far.described(), before + 1);
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
     #[test]
     #[cfg(not(fuzzing))]
     fn a_page_sends_only_what_who_drove_last_may() -> Result<()> {
@@ -2358,7 +3405,7 @@ mod tests {
         ask(&mut s, 2, "take")?;
         s.event(Event::Gone(2))?;
         assert_eq!(drove(&s), "person", "their viewer gone too");
-        assert_eq!(drove::load(&s.dir, true), s.drove, "saved");
+        assert_eq!(drove::load(&s.dir, true, None), s.drove, "saved");
         fs::remove_dir_all(account)?;
         Ok(())
     }

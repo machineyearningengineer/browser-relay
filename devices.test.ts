@@ -202,11 +202,12 @@ test('removing a device lists what it approved, or ends it', () => {
       stands('viewer', 'https://viewer.example'),
       stands(null, 'https://old.example'),
     ]
-    const remove = (id: string, end = false, standing = () => approvals) => {
+    const remove = (id: string, end = false, standing = () => approvals, latch = false) => {
       const said: string[] = []
       removeDevice(store, id, end, {
         session: 'work',
         standing,
+        latch,
         say: (l) => said.push(l),
       })
       return said.join('\n')
@@ -249,6 +250,13 @@ test('removing a device lists what it approved, or ends it', () => {
     const third = store.redeem(store.invite(CLI_INVITE))!.id
     assert.match(remove('all'), /phone\.example.*\n.*tablet\.example/)
     assert.ok(store.gone(third))
+    // Where latch decides, it says where the approvals are, listed or ended.
+    for (const end of [false, true]) {
+      const said = remove('all', end, () => approvals, true)
+      assert.match(said, /latch decides in session work.*Standing grants/)
+      assert.doesNotMatch(said, /still stand/)
+    }
+    assert.doesNotMatch(remove('all'), /latch/)
     // Nothing is remembered for longer than an approval lasts.
     now += 92 * 24 * 60 * 60_000
     const last = store.redeem(store.invite(CLI_INVITE))!.id

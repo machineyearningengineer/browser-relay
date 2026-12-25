@@ -57,7 +57,7 @@ A native agent can speak WebSocket over the private Unix socket ~/.browser-relay
 {"id":3,"op":"click","selector":"@e2","epoch":"FROM_INSPECT","ticket":"FROM_LAST_NEXT"}
 ```
 
-Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
+Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, and in a session [latch decides for](#leases-from-latch) what its receipt needs, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations, and older ones latch has yet to ack a receipt for. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
 
 | Operation | Fields |
 |---|---|
@@ -307,6 +307,82 @@ end
 return "done"
 ```
 
+### Leases from latch
+
+A person can have [latch](https://github.com/machineyearningengineer/latch) issue
+and revoke agents' leases for a session, in place of the grants above. Without
+this setting nothing here applies. In a terminal on the browser host:
+
+```sh
+browser-relay latch on --key LATCH_KEY [--socket PATH] [--session NAME]
+browser-relay latch [--session NAME]
+browser-relay latch off [--session NAME]
+```
+
+`latch browser key` prints LATCH_KEY. The socket is latch's `provider.sock`, in
+`$LATCH_HOME` or `~/.latch`. `latch on` prints the command that makes latch trust
+this host's own key, one for the account (`~/.browser-relay/host.key`, mode
+0600). If latch has revoked that key, remove the file and run `latch on` again
+for a new one. A running session must be restarted after either switch, and
+allows agents nothing until it is.
+
+The setting is `provider.json` in the session directory. One that cannot be read
+stops the session from starting. Nothing ever falls back to the built-in
+provider: with this setting, an agent whose latch cannot be reached gets `status`
+and nothing else, and a person in the viewer is not affected.
+
+The host (`src/latch.rs`) connects to that socket, which must belong to the same
+OS user, and both sides prove their keys (SEAM C1, `seam.provider`). It refuses a
+latch that speaks another generation or lacks `seam.core` or `seam.provider`. It
+then follows latch's revocation log from the start and admits agents only while
+it has all of it and a heartbeat less than 15 seconds old (C5). A revoke ends the
+connections it covers at once. Revoking an Identity ends every lease that covers
+it, also on the browsers of other Identities the lease covers. A lease latch issued after an agent's revoke stays
+good, also when the log is read again from the start. It reconnects by itself,
+after at most 5 seconds.
+
+The upgrade response then also carries `x-browser-relay-provider: latch`, and
+`lease.sock` in the session directory answers `unavailable`. `status` carries
+`"provider":"latch"`, and for a person `blocked`, saying why agents are allowed
+nothing now.
+
+Relay's client, seeing that header, asks latch on its own machine for a lease, at
+`lease.sock` beside `provider.sock`, naming `BROWSER_RELAY_AGENT`. When latch
+itself starts the adapter it passes `mcp --lease-fd 3`: every lease then comes
+from that descriptor, which must be a Unix stream socket, and names no agent.
+Once latch closes it, the adapter opens no new connection and exits when its last
+lease runs out. Neither way falls back to the other or to built-in grants.
+
+**Decisions.** The [action policy](#browser-action-policy) stays the switch, off
+by default. While it is on in such a session, latch decides instead of the
+built-in provider, on the same descriptions and under the same checks, and the
+level, standing approvals, allowed sites and who is asked are latch's: `policy
+allow` and `policy disallow` refuse there. A question latch puts to a person
+carries `"latch":true` in `asks`: the viewer shows it without buttons, and
+`answer` refuses it. Every decision goes through the driver's `wait` and
+`again` ([drivers](#driver-protocol-v1)), so an action is dispatched only if the page and
+control are as they were.
+
+latch has 5 seconds to decide an action or a read and about 3 for a request a
+page makes. Without an answer it is refused. When the channel goes, whatever
+waits for a decision or a person is refused at once. After a reconnect nothing is
+asked or dispatched again, and an answer to something no longer waiting is
+ignored.
+
+**Receipts.** latch gets one for every agent mutation that ended in such a
+session, whether or not the policy is on: `done`, `unknown`, or `refused` with
+the contract's reason, and the approval it used. The operation log keeps what it
+needs under `receipt`, so one is sent again, with the same sequence number, until
+latch acks it: after 30 seconds, a reconnect or a restart. Sending one never runs
+its action again. When latch asks what became of an operation, Relay looks in the
+log of every session of the account. It calls one missing, which latch takes as
+never to be dispatched, only if it could read them all, and otherwise does not
+answer.
+
+Relay does not offer `seam.money`: it has no site adapters, and without the
+evidence they read there is no amount to reserve. So it sends no dispatch intent,
+and refuses a `dispatch_ack`.
+
 ## Browser action policy
 
 **Nothing is blocked until a person [switches it on](#switching-it-on) for a
@@ -454,6 +530,9 @@ lists that ID under `devices` or `removed`:
 - An approval from before this was recorded shows "device not recorded" and still
   counts.
 
+Where [latch decides](#leases-from-latch) none of this applies to what people
+approve there: latch keeps it, and `revoke` says so.
+
 What an agent reads is asked about too, once it is captured and before any of it
 is returned:
 
@@ -533,7 +612,7 @@ Set BROWSER_RELAY_DRIVER on the browser host to the absolute path of a trusted e
 2. For `{"action":{"op":"inspect"},"human":false}`, reply once with `{"result":{"tree":"...","tabs":[]}}` or `{"error":true}`. An inspect can carry `offset`, the number of tree lines to skip. A driver that supports it returns the same `offset` in its result and sets `truncated` when more follows. Without that echo the client skips the lines itself. Other actions return an object, usually empty. A screenshot result uses image with base64 JPEG bytes. Never log the input. The server serializes driver actions.
 3. Emit `{"changed":true}` for an unsolicited tab change. An explicit tab action rotates the epoch on success. References from the previous tab are discarded. Do not blindly replay the operation that opened the new tab.
 4. For `{"stream":true,"epoch":"..."}` send JPEG frames as `{"frame":"BASE64","tabs":[{"host":"example.com","active":true}],"epoch":"..."}`. Stop on stream false. Stream commands do not receive an action reply. Never retag an old frame with a new epoch. Frame coordinates cover the logical viewport.
-5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. If the action came with `"judged":true`, the policy is enforced: the driver adds `"policy":{"class":"submit","site":"https://shop.example"}` (as in 6, without `operation`) and `"tab":"TAB"`, its name for the tab it acts in, to its `dispatch` line, and without `policy` the action is refused as a person's to do. The host may first answer `{"dispatch":"ID","wait":true}` while a person is asked. Then `"ok":false` with a `why` refuses, and `{"dispatch":"ID","again":true}` tells the driver to check that the page and the control are unchanged and send its `dispatch` line once more. An inspect or screenshot can also come with `"judged":true`. The driver then captures the content and, before returning any, sends `{"read":[{"site":"https://shop.example","needed":true}]}` with every site in it, and gets `{"read":[true]}` in the same order. It leaves out what is `false`. `{"read":null,"why":"..."}` means a needed site is not allowed: it returns nothing and refuses. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
+5. A driver that sets `"dispatch":true` in its greeting gets an agent mutation with `"operation":"ID"` beside the action. Right before the first input reaches the page, it sends `{"dispatch":"ID"}` and waits for `{"dispatch":"ID","ok":true}`, which the host sends only after writing `dispatching` and only while the agent still holds control under the action's epoch. On `"ok":false` it touches nothing and refuses. After asking, it never refuses: a failure is `{"error":true}`, optionally with a `reason` the agent is shown, and the operation ends `unknown`. An action that changes nothing still asks before it succeeds. If the action came with `"judged":true`, the policy is enforced: the driver adds `"policy":{"class":"submit","site":"https://shop.example"}` (as in 6, without `operation`) and `"tab":"TAB"`, its name for the tab it acts in, to its `dispatch` line, and without `policy` the action is refused as a person's to do. The host may first answer `{"dispatch":"ID","wait":true}` while a person or latch is asked. Then `"ok":false` with a `why` refuses, and `{"dispatch":"ID","again":true}` tells the driver to check that the page and the control are unchanged and send its `dispatch` line once more. Either can follow `wait` at once, as when latch decides. An inspect or screenshot can also come with `"judged":true`. The driver then captures the content and, before returning any, sends `{"read":[{"site":"https://shop.example","needed":true}]}` with every site in it, and gets `{"read":[true]}` in the same order. It leaves out what is `false`. `{"read":null,"why":"..."}` means a needed site is not allowed: it returns nothing and refuses. A driver without `dispatch` has `dispatching` written as the action is sent, so its refusals also end `unknown` and reach the agent as uncertain.
 6. After `"ok":true`, and before its reply, a driver can send `{"policy":{"operation":"ID","class":"submit","site":"https://shop.example"}}`, with `why` for class `unknown` and `"password":true` for input to a password field. It is only counted ([above](#browser-action-policy)) and gets no answer; an action without one counts as not recorded. At any time it can send `{"requests":[{"class":"read","site":"https://shop.example","count":3}],"missed":0}` for requests a page made by itself, with `missed` for how many it could not classify.
 7. A driver that sets `"guard":true` in its greeting holds what pages request by themselves while the policy is enforced. It starts out holding if `BROWSER_RELAY_GUARD` is `1`, and `{"guard":{"on":true,"judge":true,"live":true}}` changes it: `on` is whether the policy is enforced, `judge` whether an agent drove last, or nobody knows who, and `live` whether that agent's lease still holds. It also stops new WebSockets, all but those from the tab and to the site of the last allowed action, for 10 seconds, and all of them once `live` is false. With both, it sends `{"request":"ID","class":"read","site":"https://shop.example","from":"https://news.example","method":"GET","navigation":false,"tab":"TAB"}` for each request an agent could have caused, and blocks it unless the answer is `{"request":"ID","ok":true}`. `tab` is as in `dispatch`, and left out for a worker no one tab owns. `"covered":true` in the answer means the request is part of the last action; if it is redirected, the driver sends the new request with `"redirect_of"` and the first one's site. It keeps at most 32 unanswered. No answer within seconds blocks the request.
 8. Verify any site-specific approval on the host and keep credentials outside the agent protocol. See [handoff](HANDOFF.md).
