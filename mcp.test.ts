@@ -162,6 +162,8 @@ test(
         env: {
           ...process.env,
           HOME: home,
+          // It would take the place of the tags sent below.
+          ACP_SESSION_TAG: undefined,
           BROWSER_RELAY_MCP_TOOLS: allow?.join(','),
         },
         stdio: ['pipe', 'pipe', 'inherit'],
