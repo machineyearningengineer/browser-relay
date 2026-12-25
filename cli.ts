@@ -13,6 +13,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { agentName, client, mcp, run } from './client.js'
 import { viewer } from './view.js'
@@ -753,12 +754,16 @@ async function main() {
     // The remote session keeps this name, so the agent host can list and pin it.
     // It may only replace an earlier duplex: never a browser of the remote host.
     // A dropped tunnel leaves its socket behind, which would block the forward.
+    // The marker holds this run's token, so an older run's cleanup spares it.
+    const token = randomUUID()
     const reserve = reverse
       ? ' && mkdir -p "$HOME/' +
         remoteDir +
         '" && cd "$HOME/' +
         remoteDir +
-        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock lease.sock && pwd'
+        '" && { [ -e duplex ] || [ -e duplex.old ] || [ -z "$(ls -A)" ]; } && rm -f duplex.old agent.sock lease.sock && echo ' +
+        token +
+        ' > duplex && pwd'
       : ' && printf %s "$HOME/' + remoteDir + '"'
 
     const setup = spawnSync(
@@ -813,6 +818,20 @@ async function main() {
     clean.push(() => {
       if (tunnel.exitCode === null) tunnel.kill()
     })
+    // Set before the wait, so a failed start cleans up too. Moving the marker
+    // is atomic: a newer run that took over since the check gets its own back.
+    if (reverse)
+      clean.push(() =>
+        spawnSync(
+          'ssh',
+          [
+            ...opts,
+            v.ssh!,
+            `cd "$HOME/${remoteDir}" && [ "$(cat duplex)" = ${token} ] && mv duplex duplex.old && { if [ "$(cat duplex.old)" = ${token} ]; then rm -f agent.sock lease.sock; else ln duplex.old duplex; fi; rm -f duplex.old; cd .. && rmdir ${v.session}; }`,
+          ],
+          { timeout: 5000 },
+        ),
+      )
     tunnel.on('exit', () => {
       if (!stopping) {
         process.exitCode = 1
@@ -825,20 +844,6 @@ async function main() {
       throw Error('SSH forwarding failed')
     if (reverse) {
       const name = v.session
-      clean.push(() =>
-        spawnSync(
-          'ssh',
-          [
-            ...opts,
-            v.ssh!,
-            'cd "$HOME/' +
-              remoteDir +
-              '" && rm -f agent.sock lease.sock duplex && cd .. && rmdir ' +
-              name,
-          ],
-          { timeout: 5000 },
-        ),
-      )
       console.error('Remote agent command: browser-relay mcp --session ' + name)
       console.error(
         'Remote workflow command: browser-relay luau --session ' + name,
