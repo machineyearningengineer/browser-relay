@@ -5,6 +5,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createServer, type AddressInfo } from 'node:net'
 import { dirname, join } from 'node:path'
@@ -16,6 +17,7 @@ import { serve } from './relay.js'
 import { connect } from './sdk.js'
 import { removeSynced, sync, syncReport } from './sync.js'
 import { grantTestAgent } from './testing.js'
+import { chrome } from './probes.js'
 import { startSites, testBrowser, testLogin, testRecipe } from './testsites.js'
 import { viewer } from './view.js'
 
@@ -38,7 +40,7 @@ function* files(dir: string): Generator<string> {
   }
 }
 
-test('a login follows its person to the host and back out', { timeout: 60000 }, async (t) => {
+test('a login follows its person to the host and back out', { timeout: 120000 }, async (t) => {
   const home = mkdtempSync('/tmp/br-sync-'),
     dir = join(home, '.browser-relay', 'main'),
     recipes = join(home, 'recipes'),
@@ -80,12 +82,12 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
   let ui = await viewer(join(dir, 'viewer.sock'), undefined, { devices: dir, port })
   stops.push(() => ui.close())
   process.env.HOME = home
-  const agent = await connect('main')
+  let agent = await connect('main')
   stops.push(() => agent.close())
   const host = async (path = '/') => {
     // An agent waits while a login moves.
     const later = (e: Error) => {
-      if (!/is being moved|Control changed|page changed/.test(e.message)) throw e
+      if (!/is being moved|still being deleted|Control changed|page changed/.test(e.message)) throw e
       return undefined
     }
     await until('the host’s browser', async () => {
@@ -96,6 +98,41 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
       const seen = await agent.inspect().catch(later)
       return seen && /Held/.test(seen.tree!) && !/"\.\.\."/.test(seen.tree!) && seen.tree
     })
+  }
+
+  // The host in a process of its own, as it ends with its browser.
+  const pid = join(home, 'pid')
+  const known = join(home, 'chrome')
+  writeFileSync(known, `#!/bin/sh\necho $$ > '${pid}'\nexec '${chrome}' "$@"\n`, { mode: 0o700 })
+  let killHost = async () => {}
+  let killed = false
+  const restart = async () => {
+    ui.close()
+    agent.close()
+    await stopHost()
+    // One that closed has written every change, so none is undone.
+    if (!killed) assert.doesNotMatch(readFileSync(join(dir, 'sync.json'), 'utf8'), /"unwritten": true/)
+    killed = false
+    const options = JSON.stringify({ executablePath: testBrowser(join(home, 'host'), known) })
+    const run = `import { serve } from './relay.js'
+      const stop = await serve(${JSON.stringify(dir)}, ${options})
+      process.stdin.on('end', () => stop().then(() => process.exit())).resume()
+      console.log('up')`
+    const child = spawn(process.execPath, ['--input-type=module', '-e', run], { stdio: ['pipe', 'pipe', 'inherit'] })
+    const ended = once(child, 'exit')
+    stopHost = async () => {
+      child.stdin.end()
+      await ended
+    }
+    killHost = async () => {
+      process.kill(Number(readFileSync(pid, 'utf8')), 'SIGKILL')
+      await ended
+      killed = true
+      assert.match(readFileSync(join(dir, 'sync.json'), 'utf8'), /"unwritten": true/)
+    }
+    await Promise.race([once(child.stdout, 'data'), ended.then(() => assert.fail('The host did not start'))])
+    ui = await viewer(join(dir, 'viewer.sock'), undefined, { devices: dir, port })
+    agent = await connect('main')
   }
 
   // The person's own browser.
@@ -219,7 +256,27 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
     await until('erin there', async () => /erin/.test(await host()))
   })
 
+  // Chrome writes cookies to disk up to 30 seconds late, so one that is killed
+  // comes back with the login from before.
+  await t.test('a login that was replaced stays so when the browser is killed at once', async () => {
+    // Closing writes erin's to disk.
+    await restart()
+    assert.match(await host(), /erin/)
+    await signIn('fay')
+    await status('sync')
+    await page('location.reload()')
+    await until('the question', () => press('Send this one instead').catch(() => false))
+    await until('fay there', async () => /fay/.test(await host()))
+    await killHost()
+    const from = site.requests.length
+    await restart()
+    await until('fay again', async () => /fay/.test(await host()))
+    assert.ok(site.requests.slice(from).every((r) => !r.cookie.includes('erin')))
+  })
+
   await t.test('removing the device signs the host out, and it is told', async () => {
+    await restart()
+    assert.match(await host(), /fay/)
     const said: string[] = []
     assert.equal(await removeSynced(dir, 'all', (line) => said.push(line)), 1)
     assert.match(said[0]!, /Removed Laptop/)
@@ -228,5 +285,13 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
     assert.deepEqual([s.removed, s.paired], [true, false])
     await page('location.reload()')
     await until('its page says so', () => page(`/was removed on the browser host/.test(document.body.textContent)`).catch(() => false))
+  })
+
+  await t.test('a login that was deleted stays so when the browser is killed at once', async () => {
+    await killHost()
+    const from = site.requests.length
+    await restart()
+    assert.match(await host(), /Signed out/)
+    assert.ok(site.requests.slice(from).every((r) => !r.cookie.includes('fay')))
   })
 })

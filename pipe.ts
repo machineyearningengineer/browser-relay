@@ -103,7 +103,8 @@ export async function launch(
         },
       }
     },
-    async close() {
+    /** Says whether it ended by itself, so what it held is on disk. */
+    async close(): Promise<boolean | void> {
       const request = root('Browser.close')
       cdp.close()
       // Whoever starts next needs the profile, so one that hangs is killed
@@ -114,7 +115,8 @@ export async function launch(
       ]
       try {
         await request.catch(() => {})
-        await exited
+        const [code] = await exited
+        return code === 0
       } finally {
         for (const timer of timers) clearTimeout(timer)
       }

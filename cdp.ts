@@ -2797,4 +2797,5 @@ for (const answer of answers.values()) answer({})
 reading?.({ read: null })
 await queue
 await signing
-await browser.close()
+// The core goes by it: a browser that was killed may not have saved everything.
+if ((await browser.close()) === false) process.exitCode = 1

@@ -40,7 +40,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream, unix::OwnedReadHalf, unix::OwnedWriteHalf},
     sync::{Notify, OwnedMutexGuard, mpsc::UnboundedSender, oneshot},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use zeroize::Zeroizing;
 
@@ -62,6 +62,9 @@ const COULD_NOT: &str = "The browser could not: ";
 /// The driver's longest answer: it may load a site's page to make a database.
 const DRIVER: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(5);
+/// How long a browser may take to write a change to disk. Chrome writes
+/// cookies within 30 seconds.
+const WRITES: Duration = Duration::from_secs(60);
 /// How often the browser may fail to take back what it had.
 const TRIES: u32 = 5;
 /// How long a connection may take to show it is a paired device's, and one of
@@ -69,7 +72,7 @@ const TRIES: u32 = 5;
 const UNKNOWN: Duration = Duration::from_secs(10);
 const SILENT: Duration = Duration::from_secs(300);
 
-pub const PURGING: &str = "a login that a person or a removed device took back is still being deleted from this browser. Try again in a moment";
+pub const PURGING: &str = "a login is still being deleted from this browser. Try again in a moment";
 
 /// What this asks of the actor.
 pub enum Order {
@@ -126,11 +129,14 @@ struct Inner {
     keyless: bool,
     /// How often the browser failed to take back what it had, by site.
     failed: BTreeMap<String, u32>,
+    /// When this browser's login for a site last changed.
+    changed: BTreeMap<String, Instant>,
 }
 
 pub struct Sync {
     dir: PathBuf,
-    host: SigningKey,
+    /// This host's key, made when a device first needs it.
+    host: std::sync::OnceLock<SigningKey>,
     recipes: BTreeMap<String, Vec<SiteRecipe>>,
     latch: Option<Arc<Latch>>,
     /// The driver can move logins: it is Relay's own, on this machine.
@@ -334,7 +340,7 @@ impl Sync {
             }
             disk.provider = provider;
         }
-        disk.logins.roll_back();
+        disk.logins.reopen();
         if above(dir) == Some(true) && disk.logins.on {
             // What locks it off may end one day. Only a person turns it on.
             disk.logins.switch(false);
@@ -343,7 +349,7 @@ impl Sync {
             write(dir, &disk)?;
         }
         let sync = Arc::new(Self {
-            host: vault::host_key(dir)?,
+            host: Default::default(),
             recipes: recipes(folder)?,
             dir: dir.into(),
             latch,
@@ -358,6 +364,7 @@ impl Sync {
                 moving: false,
                 keyless: false,
                 failed: BTreeMap::new(),
+                changed: BTreeMap::new(),
             }),
             turn: Arc::default(),
             wake: Notify::new(),
@@ -409,6 +416,13 @@ impl Sync {
             None if self.inner().disk.logins.on => "on",
             None => "off",
         }
+    }
+
+    fn host(&self) -> Result<&SigningKey> {
+        if self.host.get().is_none() {
+            let _ = self.host.set(vault::host_key(&self.dir)?);
+        }
+        self.host.get().context("No host key")
     }
 
     fn on(&self) -> bool {
@@ -494,9 +508,12 @@ impl Sync {
         }
         let (told, answer) = oneshot::channel();
         let _ = self.orders.send(Order::Ask { ask, told });
-        let answer = timeout(DRIVER, answer)
-            .await
-            .context("The browser did not answer")??;
+        let answer = timeout(DRIVER, answer).await;
+        if op == "load" {
+            let site = recipe.site.to_string();
+            self.inner().changed.insert(site, Instant::now());
+        }
+        let answer = answer.context("The browser did not answer")??;
         if let Some(code) = answer["error"].as_str() {
             bail!("{COULD_NOT}{code}")
         }
@@ -664,12 +681,58 @@ impl Sync {
                 let inner = self.inner();
                 inner.vault.is_none() && inner.disk.sealing.is_some()
             };
-            if left || locked {
-                let _ = timeout(RETRY, self.wake.notified()).await;
-            } else {
-                self.wake.notified().await;
+            let retry = (left || locked).then_some(RETRY);
+            match self.written().into_iter().chain(retry).min() {
+                Some(wait) => {
+                    let _ = timeout(wait, self.wake.notified()).await;
+                }
+                None => self.wake.notified().await,
             }
         }
+    }
+
+    /// Notes which changes the browser has had the time to write to disk, and
+    /// says how long the next one needs.
+    fn written(&self) -> Option<Duration> {
+        let waits: BTreeMap<String, Duration> = {
+            let inner = self.inner();
+            let sites = inner.disk.logins.sites.iter();
+            sites
+                .filter(|(_, s)| s.unwritten)
+                .map(|(name, _)| {
+                    let since = inner.changed.get(name).map(Instant::elapsed);
+                    (
+                        name.clone(),
+                        WRITES.saturating_sub(since.unwrap_or_default()),
+                    )
+                })
+                .collect()
+        };
+        let due = |site: &str| waits.get(site).is_some_and(Duration::is_zero);
+        if waits.keys().any(|site| due(site))
+            && let Err(e) = self.change(|d| d.logins.written(due))
+        {
+            eprintln!("Browser Relay: could not save the state of login sync: {e}");
+            return Some(RETRY);
+        }
+        waits.into_values().filter(|w| !w.is_zero()).min()
+    }
+
+    /// The browser closed by itself, which writes everything.
+    pub fn closed(&self) -> Result<()> {
+        if self.inner().disk.logins.sites.values().any(|s| s.unwritten) {
+            self.change(|d| d.logins.written(|_| true))?;
+        }
+        Ok(())
+    }
+
+    /// Turns the switch off where something locks it: what locks it may end
+    /// one day, and only a person turns sync on.
+    pub fn locks(&self) -> Result<()> {
+        if self.inner().disk.logins.on && above(&self.dir) == Some(true) {
+            self.change(|d| d.logins.switch(false))?;
+        }
+        Ok(())
     }
 
     /// Opens the key to stored logins, once a device has paired.
@@ -844,8 +907,11 @@ impl Sync {
             })
         };
         let names: BTreeSet<&String> = logins.sites.keys().chain(self.recipes.keys()).collect();
+        // A removed device learns that, and nothing about the rest.
+        let told = key.removed.is_none();
         let sites: Vec<V> = names
             .into_iter()
+            .filter(|_| told)
             .filter_map(|name| {
                 let site = logins.sites.get(name).cloned().unwrap_or_default();
                 Some(
@@ -898,8 +964,9 @@ impl Sync {
         )
     }
 
-    /// One line from a device, and the answer to it.
-    async fn line(self: &Arc<Self>, line: &[u8]) -> Option<V> {
+    /// One line from a device, and the answer to it. `live` says whether it was
+    /// a paired device's that is not removed.
+    async fn line(self: &Arc<Self>, line: &[u8], live: &mut bool) -> Option<V> {
         let answer = async {
             let m = decode_value(Target::SyncToHost, line)?;
             if m["type"] != "frame" {
@@ -926,8 +993,14 @@ impl Sync {
             };
             reply["key_id"] = json!(kid);
             reply["state"] = self.state(&kid);
+            *live = reply["state"]["membership"] != "removed";
             let payload = reply.to_string();
-            sign_envelope(&self.host, PayloadType::SyncReply, payload.as_bytes()).map(Some)
+            sign_envelope(
+                self.saved(self.host())?,
+                PayloadType::SyncReply,
+                payload.as_bytes(),
+            )
+            .map(Some)
         };
         match answer.await {
             Ok(Some(reply)) => Some(json!({"type": "reply", "reply": reply})),
@@ -1144,7 +1217,7 @@ impl Sync {
         getrandom::fill(&mut y[..]).map_err(|_| ErrorTag::AuthBadShare)?;
         let share_v = pairing::verifier_share(&y, &invite.w0);
         let context = pairing::context(GENERATION, &invite.id, hello, &theirs);
-        let ours = self.host.verifying_key();
+        let ours = self.saved(self.host())?.verifying_key();
         let parties = pairing::Parties {
             context: &context,
             prover_key: key.as_bytes(),
@@ -1195,12 +1268,15 @@ impl Sync {
                 let mut patience = UNKNOWN;
                 while let Ok(line) = timeout(patience, read.next()).await {
                     let Some(line) = line? else { break };
-                    if let Some(reply) = self.line(&line).await {
-                        // A signed answer: the frame was a paired key's.
-                        if reply["type"] == "reply" {
-                            patience = SILENT;
-                        }
+                    let mut live = false;
+                    if let Some(reply) = self.line(&line, &mut live).await {
                         say(&mut write, &reply).await?;
+                        if live {
+                            patience = SILENT;
+                        } else if reply["type"] == "reply" {
+                            // A removed one has heard so, and takes no place.
+                            break;
+                        }
                     }
                 }
             }
@@ -1531,8 +1607,8 @@ fn offline(dir: &Path, request: &V) -> Result<V> {
         return Ok(json!({"sync": sync, "stopped": true,
             "devices": devices(&disk.logins), "sites": sites}));
     }
-    // An import the last run left is undone before anything else changes.
-    disk.logins.roll_back();
+    // What the last run left is undone before anything else changes.
+    disk.logins.reopen();
     let mut answer = change(&mut disk, dir, request)?;
     if !blank || request["op"] == "switch" {
         write(dir, &disk)?;

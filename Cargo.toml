@@ -46,6 +46,7 @@ zbus = "5"
 
 # Seals a test's jar as a device would.
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 rand_chacha = { version = "0.9", default-features = false }
 
 [features]

@@ -36,6 +36,8 @@ Where [latch decides](PROTOCOL.md#leases-from-latch), the device also waits unti
 
 A session that is not running, or a host that was offline when latch removed a device, deletes the logins when it next starts or connects, before any agent can act.
 
+If the host's browser crashes within a minute of a login being moved in or deleted, that site starts signed out, and then gets its stored login back if it has one. A login someone made there by hand has to be made again.
+
 Deleting a login here signs this browser out. The site may still accept a copy: use its own "sign out everywhere" to end it there.
 
 ## What is protected, and how

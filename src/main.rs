@@ -2653,6 +2653,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
                     state.reachable()?;
                     state.guard()?;
                     state.rest()?;
+                    if let Some(sync) = &state.sync {
+                        sync.locks()?;
+                    }
                 }
                 state.lapse()?;
                 continue
@@ -2689,11 +2692,20 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             let _ = events.send(Event::Gone(id)).await;
         });
     }
+    #[cfg(not(fuzzing))]
+    let sync = state.sync.take();
     drop(state);
     writer.await??;
     // The driver ends once the browser has let go of the profile, and kills one
     // that hangs after 15 seconds (pipe.ts).
-    timeout(Duration::from_secs(18), child.wait()).await??;
+    // It fails if the browser was killed or did not end well.
+    let _ended = timeout(Duration::from_secs(18), child.wait()).await??;
+    #[cfg(not(fuzzing))]
+    if _ended.success()
+        && let Some(sync) = sync
+    {
+        sync.closed()?;
+    }
     if switching {
         drop(lock);
         drop(lease);

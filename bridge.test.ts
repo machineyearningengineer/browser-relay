@@ -17,10 +17,12 @@ test('strangers never keep out a paired device', { timeout: 30000 }, async (t) =
   // The core: it knows whoever says `paired`, and hears the rest out.
   const heard: string[] = []
   const core = listen((socket) => {
+    socket.on('close', () => core.emit('gone'))
     socket.on('error', () => {})
     socket.setEncoding('utf8').on('data', (text: string) => {
       heard.push(text)
-      if (text.includes('paired')) socket.write('{"reply":1}\n')
+      if (/paired|removed/.test(text)) socket.write('{"reply":1}\n')
+      if (text.includes('removed')) socket.end()
     })
   }).listen(join(dir, 'sync.sock'))
   const door = bridge(dir)
@@ -55,6 +57,15 @@ test('strangers never keep out a paired device', { timeout: 30000 }, async (t) =
   assert.equal(await open('/sync', 'https://shop.example'), false)
   assert.equal(await open('/other'), false)
 
+  // One that was removed hears so and takes no device's place, even if it does
+  // not answer the goodbye.
+  for (let i = 0; i < 8; i++) {
+    const gone = await open()
+    assert.ok(gone)
+    gone.pause()
+    gone.send('removed')
+    await once(core, 'gone')
+  }
   const mine = await device()
   const strangers: unknown[] = []
   for (let i = 0; i < 20; i++) strangers.push(await open(i % 2 ? '/pair' : '/sync'))

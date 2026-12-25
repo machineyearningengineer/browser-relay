@@ -204,7 +204,8 @@ impl Device {
         let state = b.sync.state(&self.kid());
         let mut f = json!({"type":kind,"seq":self.seq,"logouts":self.logouts,"site":"shop.test"});
         if kind != "logout" {
-            f["epoch"] = state["sites"][0]["epoch"].clone();
+            // A removed device is told of no site.
+            f["epoch"] = json!(state["sites"][0]["epoch"].as_u64().unwrap_or(0));
         }
         f
     }
@@ -243,7 +244,11 @@ impl Device {
     }
     /// Sends it and returns the outcome, or the error's tag.
     async fn send(&self, b: &Bench, frame: V) -> String {
-        let reply = b.sync.line(self.signed(&frame).as_bytes()).await.unwrap();
+        let reply = b
+            .sync
+            .line(self.signed(&frame).as_bytes(), &mut false)
+            .await
+            .unwrap();
         if reply["type"] == "error" {
             return reply["tag"].as_str().unwrap().into();
         }
@@ -252,7 +257,7 @@ impl Device {
         decode_value(Target::SyncToExtension, bytes.as_bytes()).unwrap();
         let reply: V = latch_seam::sign::open_as(
             &serde_json::from_value(reply["reply"].clone()).unwrap(),
-            &[b.sync.host.verifying_key()],
+            &[b.sync.host().unwrap().verifying_key()],
             PayloadType::SyncReply,
             Target::SyncReply,
         )
@@ -276,6 +281,23 @@ impl Device {
 
 fn valid(b: &Bench, who: &[&str]) {
     b.browser.lock().unwrap().valid = who.iter().map(|w| w.to_string()).collect();
+}
+
+/// A session nobody syncs to leaves nothing behind.
+#[tokio::test]
+async fn nothing_is_written_before_a_device_pairs() {
+    let dir = std::env::temp_dir()
+        .join(uuid::Uuid::new_v4().to_string())
+        .join("demo");
+    fs::create_dir_all(&dir).unwrap();
+    let sync = Sync::open_with(&dir, None, true, unbounded_channel().0, None).unwrap();
+    sync.removed(&BTreeSet::from(["gone".to_string()])).unwrap();
+    sync.person_in().await;
+    sync.restore().await;
+    let turn = sync.turn.clone().lock_owned().await;
+    assert!(!sync.settle(&turn, None).await);
+    let names = |d: &Path| fs::read_dir(d).unwrap().count();
+    assert_eq!((names(&dir), names(dir.parent().unwrap())), (0, 1));
 }
 
 #[tokio::test]
@@ -396,12 +418,85 @@ async fn a_crash_at_any_write_leaves_the_old_login_or_the_new() {
         }
         b.restart();
         // Agents stay out until the browser is what the state says.
-        assert_eq!(b.sync.blocked().is_some(), cut == "loading");
+        assert!(b.sync.blocked().is_some());
         b.settled().await;
         assert!(b.sync.blocked().is_none());
+        b.sync.restore().await;
         assert_eq!(b.who(), if cut == "saved" { "ann" } else { "live" });
         assert_eq!(b.files(), usize::from(cut == "saved"));
     }
+}
+
+/// The browser writes a change to disk late, so one killed soon after comes
+/// back with the login from before.
+#[tokio::test(start_paused = true)]
+async fn a_browser_that_died_before_it_wrote_a_change_is_cleared() {
+    for (after, comes_back) in [(0, true), (59, true), (61, false)] {
+        for (change, now) in [("replaced", "bob"), ("deleted", ""), ("rolled back", "ann")] {
+            let mut b = Bench::new();
+            let mut d = Device::paired(&b, 1, None);
+            d.select(&b).await;
+            valid(&b, &["ann", "bob"]);
+            d.sync(&b, "ann", false).await;
+            b.sync.closed().unwrap();
+            match change {
+                "replaced" => drop(d.sync(&b, "bob", true).await),
+                "deleted" => b.sync.removed(&BTreeSet::from([d.kid()])).unwrap(),
+                _ => drop(d.sync(&b, "nobody", true).await),
+            }
+            b.settled().await;
+            assert_eq!(b.who(), now);
+            sleep(Duration::from_secs(after)).await;
+            // It never keeps an agent out while this browser runs.
+            assert!(b.sync.blocked().is_none());
+            b.sync.written();
+            if comes_back {
+                b.browser
+                    .lock()
+                    .unwrap()
+                    .items
+                    .insert("shop.test".into(), items("ann"));
+            }
+            b.restart();
+            assert_eq!(b.sync.blocked().is_some(), comes_back, "{change} {after}");
+            b.settled().await;
+            assert_eq!(b.who(), if comes_back { "" } else { now });
+            // Only the login that is stored now is loaded.
+            b.sync.restore().await;
+            assert_eq!(b.who(), now, "{change} {after}");
+            // It is known whose it is, so it goes with its device.
+            b.sync.removed(&BTreeSet::from([d.kid()])).unwrap();
+            b.settled().await;
+            assert_eq!((b.who().as_str(), b.files()), ("", 0));
+        }
+    }
+}
+
+/// The worker drops the mark by itself, and a browser that closed has written
+/// everything.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_was_written_is_not_undone() {
+    let marked = |b: &Bench| b.sync.inner().disk.logins.sites["shop.test"].unwritten;
+    let mut b = Bench::new();
+    let mut d = Device::paired(&b, 1, None);
+    d.select(&b).await;
+    valid(&b, &["ann", "bob"]);
+    tokio::spawn(b.sync.clone().run());
+    d.sync(&b, "ann", false).await;
+    assert!(marked(&b));
+    sleep(Duration::from_secs(50)).await;
+    d.sync(&b, "bob", true).await;
+    // The minute counts from the last change.
+    sleep(Duration::from_secs(50)).await;
+    assert!(marked(&b));
+    sleep(Duration::from_secs(11)).await;
+    assert!(!marked(&b));
+    // Time while no browser runs does not count.
+    d.sync(&b, "ann", true).await;
+    b.sync.closed().unwrap();
+    assert!(!marked(&b));
+    b.restart();
+    assert!(b.sync.blocked().is_none());
 }
 
 /// What the browser held is the only copy, so a password store that is locked
@@ -735,6 +830,15 @@ async fn off_refuses_and_rolls_back_and_strict_locks_it() {
         (&json!("off"), &json!(true))
     );
     assert!(switch(true).unwrap_err().to_string().contains("locked"));
+    // Nor does the end of the lock.
+    b.sync.locks().unwrap();
+    fs::remove_file(b.dir.join("action-policy.json")).unwrap();
+    assert_eq!(b.sync.switch(), "off");
+    fs::write(
+        b.dir.join("action-policy.json"),
+        r#"{"enforced":true,"level":"strict"}"#,
+    )
+    .unwrap();
     b.restart();
     fs::remove_file(b.dir.join("action-policy.json")).unwrap();
     assert_eq!(b.sync.switch(), "off");

@@ -344,7 +344,10 @@ impl World {
             }
             "hostRestart" => {
                 self.logins = serde_json::from_value(serde_json::to_value(&self.logins)?)?;
-                self.logins.roll_back();
+                // The model's browser keeps what it was told, as one does that
+                // had the time to write it.
+                self.logins.written(|_| true);
+                self.logins.reopen();
             }
             // The site, a device, the wire, latch and the clock.
             "login" | "deviceRotate" | "deviceLogout" | "exportJar" | "selectSite"

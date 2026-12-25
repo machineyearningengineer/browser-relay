@@ -70,6 +70,9 @@ pub struct Site {
     pub browser: Option<From>,
     pub checking: Option<Checking>,
     pub todo: Option<Todo>,
+    /// Its login in the browser changed, and the browser may not have written
+    /// that to disk. One killed now comes back with what was there before.
+    pub unwritten: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +311,7 @@ impl Logins {
         let Some(site) = self.sites.get_mut(site) else {
             return false;
         };
+        site.unwritten = true;
         // A removal, logout or switch may have taken it away meanwhile.
         if valid && site.checking.is_some() && site.browser.is_some() {
             site.checking = None;
@@ -324,6 +328,29 @@ impl Logins {
         {
             self.state_seq += 1;
             site.todo = None;
+            site.unwritten = true;
+        }
+    }
+
+    /// The browser has written to disk what it holds for these sites.
+    pub fn written(&mut self, which: impl Fn(&str) -> bool) {
+        for (name, site) in &mut self.sites {
+            site.unwritten &= !which(name);
+        }
+    }
+
+    /// The browser starts again. Nobody knows whose login it holds where it
+    /// stopped before it wrote the last change, so that one is deleted. The
+    /// stored login, if there is one, is then loaded again.
+    pub fn reopen(&mut self) {
+        self.roll_back();
+        for site in self.sites.values_mut().filter(|s| s.unwritten) {
+            self.state_seq += 1;
+            site.unwritten = false;
+            if site.todo.is_none() {
+                site.browser = None;
+                site.todo = Some(Todo::Clear);
+            }
         }
     }
 

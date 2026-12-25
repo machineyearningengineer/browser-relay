@@ -71,7 +71,11 @@ export function bridge(dir: string) {
           }
         })
         core.on('error', () => core.destroy())
-        core.on('close', () => ws.close())
+        core.on('close', () => {
+          // It keeps nobody out while it takes its time to go.
+          if (wss.clients.has(ws)) unknown.add(ws)
+          ws.close()
+        })
         ws.on('close', () => core.destroy())
         ws.on('message', (data: Buffer, binary) => {
           if (binary || data.includes(10)) return ws.terminate()
