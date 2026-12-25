@@ -986,7 +986,7 @@ mod tests {
                 "seq": 3, "target": target, "issued_at_ms": NOW}))
             .unwrap();
             for after in [None, Some(0), Some(2), Some(3), Some(4)] {
-                let mut v = json!({"type": "session_lease", "generation": GENERATION,
+                let mut v = json!({"type": "session_lease",
                     "lease_id": "l-a", "parent_lease_id": "grant-1", "agent": "a",
                     "session_key": b64url_encode(b.key.verifying_key().as_bytes()),
                     "scopes": ["act"], "identities": ["work"],
