@@ -138,6 +138,24 @@ test('only a person sets a proxy, and is told what goes where', async (t) => {
   // Chrome has no login for these, so none is asked for.
   await set('socks5://a.test:1')
   assert.equal(asked.length, 2)
+  // The login of the one before is of no more use.
+  assert.equal(kept.saved.size, 0)
+  // A question closed instead of answered changes nothing.
+  answers.push(LOGIN.username, LOGIN.password)
+  await set('http://a.test:1')
+  const before = [readFileSync(join(dir, 'proxy.json'), 'utf8'), kept.saved.get('proxy')]
+  for (const given of [[], ['someone']])
+    await assert.rejects(
+      set('http://b.test:1', {
+        say,
+        ask: async () => {
+          if (!given.length) throw Error('Cancelled')
+          return given.shift()
+        },
+      }),
+      /Cancelled/,
+    )
+  assert.deepEqual([readFileSync(join(dir, 'proxy.json'), 'utf8'), kept.saved.get('proxy')], before)
   writeFileSync(join(dir, 'proxy.json'), '{')
   assert.equal(proxies(base)[0].ok, false)
   await set('off')

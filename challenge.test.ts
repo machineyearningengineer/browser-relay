@@ -15,7 +15,9 @@ import { chrome } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
 import { saveProxy } from './proxy.js'
-import { grantTestAgent } from './testing.js'
+import { grantTestAgent, TEST_AGENT } from './testing.js'
+import { grantStore } from './grants.js'
+import { client, socket } from './client.js'
 import { CLICKS, INPUTS, challengeOf, tries } from './challenge.js'
 
 test('knows whose check a frame is by its address', () => {
@@ -68,10 +70,18 @@ const pages: Record<string, string> = {
   'www.google.com/recaptcha/api2/anchor': box(''),
   'www.google.com/recaptcha/api2/anchor?badge': '<p>protected by reCAPTCHA</p>',
   'www.google.com/recaptcha/api2/bframe': `<p>Select all squares with buses</p><button>Verify</button><script>onclick=(e)=>fetch('/said?puzzle '+e.isTrusted+' '+e.clientX+','+e.clientY)</script>`,
+  'shop.test/both': '<title>Shop</title>' + frame('https://challenges.cloudflare.com/cdn-cgi/challenge-platform/passes') + frame('https://challenges.cloudflare.com/cdn-cgi/challenge-platform/fails'),
+  // A puzzle in another site's frame, half size and scrolled into place.
+  'deep.test/': '<title>Deep</title><style>body{margin:0;height:3000px}</style><script>onload=()=>scrollTo(0,100)</script>' +
+    frame('https://holder.test/', 'position:absolute;left:50px;top:150px;width:800px;height:600px;transform:scale(.5);transform-origin:0 0'),
+  'holder.test/': '<style>body{margin:0}</style>' + frame('https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html', 'position:absolute;left:200px;top:100px;width:400px;height:300px'),
+  'newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html': `<p>Pick the cat</p><button>Skip</button><script>onclick=(e)=>fetch('/said?deep '+Math.round(e.clientX)+','+Math.round(e.clientY))</script>`,
+  'hopeful.test/': '<title>Hopeful</title>' + frame('https://newassets.hcaptcha.com/captcha/v1/y/static/hcaptcha.html'),
+  'newassets.hcaptcha.com/captcha/v1/y/static/hcaptcha.html': box(''),
   'plain.test/': '<title>Plain</title><p>Nothing here</p>',
 }
 
-test('an agent is told of a check, may try it a little, and then hands off', { skip: !chrome, timeout: 90000 }, async (t) => {
+async function bench(t: import('node:test').TestContext) {
   const home = mkdtempSync('/tmp/br-challenge-')
   const base = join(home, '.browser-relay')
   const dir = join(base, 'checks')
@@ -133,7 +143,12 @@ test('an agent is told of a check, may try it a little, and then hands off', { s
     for (let i = 0; said.length < n && i < 100; i++) await new Promise((r) => setTimeout(r, 20))
     return said.splice(0)
   }
+  return { a, base, dir, see, open, heard }
+}
+const refOf = (s: { tree?: string }, line: RegExp) => new RegExp('(@e\\d+) ' + line.source).exec(s.tree!)![1]
 
+test('an agent is told of a check, may try it a little, and then hands off', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const { a, see, open, heard } = await bench(t)
   await open('https://shop.test/turnstile')
   let s = await see(/Cloudflare Turnstile asks for a person here\. Click @e\d+, .*Clicks left: 2/)
   const key = () => /Click (@e\d+),/.exec(s.tree!)![1]
@@ -152,6 +167,12 @@ test('an agent is told of a check, may try it a little, and then hands off', { s
   const selector = /(@e\d+) checkbox/.exec(s.tree!)![1]
   await assert.rejects(a.act(s, 'click', { selector }), /Refused before acting: .*Hand off/)
   assert.deepEqual(await heard(2), ['box true', 'box true'])
+  // Nor by its place, or by the frame it is in.
+  await assert.rejects(a.act(await a.inspect(), 'point', { x: 20, y: 20 }), /Refused before acting: .*Hand off/)
+  s = await a.inspect()
+  await assert.rejects(a.act(s, 'click', { selector: refOf(s, /Iframe/) }), /Refused before acting/)
+  await assert.rejects(a.act(await a.inspect(), 'click', { selector: 'iframe' }), /Refused before acting/)
+  assert.deepEqual(await heard(0), [])
 
   // A puzzle says where it is, and takes ordinary clicks, up to a point.
   await open('https://shop.test/recaptcha')
@@ -167,6 +188,10 @@ test('an agent is told of a check, may try it a little, and then hands off', { s
   await assert.rejects(a.act(s, 'point', { x: 300, y: 400 }), /Hand off/)
   s = await a.inspect()
   await assert.rejects(a.act(s, 'click', { selector: /(@e\d+) button "Verify"/.exec(s.tree!)![1] }), /Hand off/)
+  // The keyboard would press it too. The last click left the focus in there.
+  await assert.rejects(a.act(await a.inspect(), 'key', { key: 'Enter' }), /Hand off/)
+  await assert.rejects(a.act(await a.inspect(), 'text', { text: 'bus' }), /Hand off/)
+  await a.act(await a.inspect(), 'key', { key: 'Tab' })
   assert.equal((await heard(INPUTS - 1)).length, INPUTS - 1)
   // Elsewhere on the page nothing is counted.
   await a.act(await a.inspect(), 'point', { x: 800, y: 700 })
@@ -177,4 +202,87 @@ test('an agent is told of a check, may try it a little, and then hands off', { s
   assert.doesNotMatch(s.tree!, /Note:/)
   await open('https://plain.test/')
   assert.doesNotMatch((await see(/Nothing here/)).tree!, /Note:/)
+})
+
+test('every way into a check counts, wherever it is', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const { a, dir, see, open, heard } = await bench(t)
+  // In a frame in a frame, at half size: 50 + 200 / 2, 150 - 100 + 100 / 2.
+  await open('https://deep.test/')
+  let s = await see(/hCaptcha shows a puzzle at 150,100, 200 by 150 pixels\. .*Clicks left in it: 24/)
+  await a.act(s, 'screenshot')
+  await a.act(await a.inspect(), 'point', { x: 250, y: 200 })
+  assert.deepEqual(await heard(1), ['deep 200,200'])
+  await see(/Clicks left in it: 23/)
+  await a.act(await a.inspect(), 'point', { x: 100, y: 90 })
+  await see(/Clicks left in it: 23/)
+
+  // One that passed does not excuse the one next to it.
+  await open('https://shop.test/both')
+  s = await see(/asks for a person here[^]*asks for a person here/)
+  await a.act(s, 'click', { selector: refOf(s, /checkbox/) })
+  await heard(1)
+  for (const left of [2, 1]) {
+    s = await see(new RegExp(`checked=true[^]*Clicks left: ${left}`))
+    // The place of the second, in which nothing was named.
+    await a.act(s, 'point', { x: 330, y: 20 })
+  }
+  await see(/still asks for a person/)
+
+  // A part that starts after the checkbox still knows it for one.
+  await open('https://hopeful.test/')
+  const { tree } = await see(/Clicks left: 2/)
+  // One agent at a time.
+  a.close()
+  const c = await client(join(dir, 'agent.sock'))
+  t.after(() => c.close())
+  const { epoch } = await c.call({ op: 'status' })
+  const part = await c.call({ op: 'inspect', epoch, offset: tree!.trim().split('\n').length - 1 })
+  assert.match(part.tree!, /^Note: hCaptcha asks for a person here\. Click its checkbox, .*Clicks left: 2\.\n$/)
+})
+
+test('a person may always try, and at strict only a person', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const { a, base, dir, see, open, heard } = await bench(t)
+  await open('https://stubborn.test/turnstile')
+  for (const left of [2, 1]) {
+    const s = await see(new RegExp(`Clicks left: ${left}`))
+    await a.act(s, 'click', { selector: refOf(s, /checkbox/) })
+  }
+  await see(/still asks/)
+  await heard(2)
+  const person = socket(join(dir, 'viewer.sock'))
+  t.after(() => person.terminate())
+  let now: any
+  person.on('message', (data, binary) => {
+    const m = binary ? {} : JSON.parse(data.toString())
+    if (m.mode) now = m
+  })
+  const until = async (ok: () => unknown) => {
+    for (let i = 0; !ok(); i++) {
+      if (i === 200) assert.fail('timed out: ' + ok)
+      await new Promise((r) => setTimeout(r, 25))
+    }
+  }
+  await until(() => now)
+  person.send(JSON.stringify({ op: 'take', epoch: now.epoch }))
+  await until(() => now.mode === 'human')
+  person.send(JSON.stringify({ op: 'point', x: 20, y: 20, epoch: now.epoch }))
+  assert.deepEqual(await heard(1), ['box true'])
+  await until(() => !now.busy)
+  person.send(JSON.stringify({ op: 'release', epoch: now.epoch }))
+  await until(() => now.mode === 'agent')
+  await see(/Clicks left: 2/)
+
+  // Allowed to act on both sites, so only this rule stands in the way.
+  const { allowSite } = grantStore(base)
+  allowSite(TEST_AGENT, 'checks', 'https://stubborn.test')
+  const strict = () => writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'strict' }))
+  strict()
+  // The frame is not the agent's to read, but it is still a check.
+  let s = await see(/iframe from another site is left out/)
+  assert.doesNotMatch(s.tree!, /Turnstile/)
+  await assert.rejects(a.act(s, 'point', { x: 20, y: 20 }), /leaves checks for a person to a person\. Hand off/)
+  allowSite(TEST_AGENT, 'checks', 'https://challenges.cloudflare.com')
+  s = await see(/Turnstile asks for a person\. This browser's policy leaves/)
+  await assert.rejects(a.act(s, 'click', { selector: refOf(s, /checkbox/) }), /leaves checks for a person to a person/)
+  assert.deepEqual(await heard(0), [])
 })

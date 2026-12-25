@@ -137,6 +137,7 @@ const same = (origin: string, server: string) => {
 /** Saves the proxy, its login first, for the next start. */
 export async function saveProxy(dir: string, value: object, login?: Login, ask = store) {
   const proxy = checkProxy({ ...value, login: !!login })
+  const old = !login && hadLogin(dir)
   if (login) {
     const { username, password } = login
     if (!username || username.includes(':')) throw Error('Invalid proxy user name')
@@ -150,19 +151,31 @@ export async function saveProxy(dir: string, value: object, login?: Login, ask =
   }
   writeFileSync(join(dir, FILE + '.tmp'), JSON.stringify(proxy) + '\n', { mode: 0o600 })
   renameSync(join(dir, FILE + '.tmp'), join(dir, FILE))
+  if (old) await forget(dir, 'The proxy is set, but the login of the last one is still saved: ', ask)
   return proxy
+}
+// A setting that cannot be read may have had one.
+function hadLogin(dir: string) {
+  try {
+    return !!readProxy(dir)?.login
+  } catch {
+    return true
+  }
+}
+async function forget(dir: string, message: string, ask: Ask) {
+  const { error } = await ask(dir, { op: 'delete', backend: SECRET })
+  if (error) throw Error(message + error)
 }
 
 /** Goes out directly from the next start, and forgets the login. */
 export async function clearProxy(dir: string, ask = store) {
   rmSync(join(dir, FILE), { force: true })
-  const { error } = await ask(dir, { op: 'delete', backend: SECRET })
-  if (error) throw Error('The proxy is off, but its login is still saved: ' + error)
+  await forget(dir, 'The proxy is off, but its login is still saved: ', ask)
 }
 
 /** What the person at the browser host is asked and told. */
 export type Person = {
-  /** Asks a question, unseen as it is typed if secret; missing without a person at a terminal. */
+  /** Asks a question, unseen as it is typed if secret, and throws if it is not answered; missing without a person at a terminal. */
   ask?: (question: string, secret?: boolean) => Promise<string>
   say: (line: string) => void
 }

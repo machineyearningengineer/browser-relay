@@ -85,7 +85,7 @@ const cmd = command?.startsWith('mcp?') ? 'mcp' : command
 const clean: Array<() => unknown> = []
 // A one-use pairing link for the session in dir, as a terminal QR and as text.
 // One answer from the terminal; closing it (Ctrl-C or Ctrl-D) is no answer.
-async function prompt(question: string, secret = false) {
+async function prompt(question: string, secret = false, must = false) {
   const { createInterface } = await import('node:readline/promises')
   const terminal = createInterface({
     input: process.stdin,
@@ -100,6 +100,7 @@ async function prompt(question: string, secret = false) {
   const answer = await Promise.race([terminal.question(question), closed])
   if (answer === undefined || secret) console.log()
   terminal.close()
+  if (must && answer === undefined) throw Error('Cancelled. Nothing was changed')
   return answer ?? ''
 }
 // A duplex session, whose browser host only answers a named agent.
@@ -269,6 +270,8 @@ async function main() {
     // hands the service, which is this file of the person's (up.ts).
     const { plain } = passwordKey({ env: process.env, home: homedir() }, v.session)
     if (!process.env.CREDENTIALS_DIRECTORY && existsSync(plain)) {
+      // The terminal closed at a question.
+      process.once('SIGHUP', () => void stop().then(() => process.exit(129)))
       const held = mkdtempSync(join(tmpdir(), 'browser-relay-'))
       clean.push(() => rmSync(held, { recursive: true, force: true }))
       symlinkSync(plain, join(held, PASSWORD_KEY))
@@ -280,7 +283,10 @@ async function main() {
         v.session,
         positionals[1],
         { timezone: v.timezone, languages: v.languages },
-        { ask: person ? prompt : undefined, say: console.log },
+        {
+          ask: person ? (question, secret) => prompt(question, secret, true) : undefined,
+          say: console.log,
+        },
       )
     } finally {
       await stop()

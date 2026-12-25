@@ -58,3 +58,5 @@ export function tries(now = Date.now) {
 
 export const HANDOFF =
   'This check for a person was tried enough. Do not try again. Hand off, so a person can do it'
+export const PERSONS =
+  "This browser's policy leaves checks for a person to a person. Hand off"
