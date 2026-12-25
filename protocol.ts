@@ -71,8 +71,9 @@ export interface Result extends Status {
   site?: string
   approval?: string
   // A click after which nothing changed within 2 s: no navigation, DOM change,
-  // focus move, new tab or control state change.
-  effect?: 'none'
+  // focus move, new tab or control state change. After any action, one of the
+  // driver's fixed sentences (cdp.ts) if the page opened a dialog.
+  effect?: string
   // fill_password's receipt: never the value (#33).
   password?: {
     origin: string

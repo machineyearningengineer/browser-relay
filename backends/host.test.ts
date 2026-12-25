@@ -304,6 +304,85 @@ test('an Identity works in a borrowed browser, through a lost connection', { ski
   assert.equal(own.child.exitCode, null)
 })
 
+test('a dialog in a borrowed browser with a window waits for a person', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  far.answer = ({ method }) =>
+    method === 'Browser.getVersion' ? { result: { userAgent: 'Chrome/1' } } : undefined
+  const { dir, start, agent } = account(t)
+  const site = await web(t, (_, res) => {
+    res.setHeader('content-type', 'text/html')
+    res.end(`<title>Shop</title><button onclick="document.title=confirm('Sure?')?'Yes':'No'">Delete</button>`)
+  })
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  const stop = await start()
+  const a = await agent()
+  await a.act(await a.inspect(), 'goto', { url: site + '/' })
+  const { targetInfos } = await own.owner('Target.getTargets')
+  const { targetId } = targetInfos.find((x) => x.url === site + '/')!
+  const { sessionId } = await own.owner('Target.attachToTarget', { targetId, flatten: true })
+  const person = own.session(sessionId)
+  await person('Page.enable')
+  for (const [accept, title] of [[true, 'Yes'], [false, 'No']] as const) {
+    await assert.rejects(click(a, 'Delete'), /A person must answer it there first/)
+    assert.match((await a.inspect()).tree!, /^The page has a dialog open/)
+    await person('Page.handleJavaScriptDialog', { accept })
+    assert.match((await a.inspect()).tree!, new RegExp(`RootWebArea "${title}"`))
+  }
+  a.close()
+  await stop()
+})
+
+test('a connection lost while a dialog is open leaves nothing waiting for it', { skip: !chrome, timeout: 60000 }, async (t) => {
+  for (const policy of [true, false])
+    await t.test(policy ? 'under the policy' : 'without it', async (t) => {
+      const own = await borrowed(t)
+      const far = await proxy(t, own.url)
+      // Under the policy Relay answers a dialog, but here that is never heard.
+      far.answer = ({ method }) =>
+        policy
+          ? method === 'Page.handleJavaScriptDialog' ? 'hold' : undefined
+          : method === 'Browser.getVersion' ? { result: { userAgent: 'Chrome/1' } } : undefined
+      const { dir, base, apart, agent } = account(t)
+      const site = await web(t, (req, res) => {
+        res.setHeader('content-type', 'text/html')
+        res.end(
+          req.url === '/other'
+            ? `<title>Other</title><button onclick="document.title='Looked'">Look</button>`
+            : `<title>Shop</title><button onclick="window.open('/other','_blank','noopener')">Open</button><button onclick="confirm('Sure?')">Delete</button>${policy ? '<script>setTimeout(confirm,500)</script>' : ''}`,
+        )
+      })
+      await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+      if (policy) {
+        writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
+        grantStore(base).allowSite(TEST_AGENT, 'far', site)
+      }
+      const service = await apart()
+      const a = await agent()
+      await a.act(await a.inspect(), 'goto', { url: site + '/' })
+      if (policy) {
+        await until(() => far.count('Page.handleJavaScriptDialog'), 'the dialog')
+        const began = Date.now()
+        far.cut()
+        assert.equal(await service.exited, 1)
+        assert.ok(Date.now() - began < 5000)
+        assert.match(service.said, /connection lost/)
+        assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
+      } else {
+        // A new tab makes the outcome of the click uncertain.
+        await click(a, 'Open').catch(() => {})
+        await until(async () => (await a.inspect()).tabs!.length === 2, 'the other tab')
+        await assert.rejects(click(a, 'Delete'), /A person must answer it there first/)
+        far.cut()
+        // The tab with the dialog does not answer, so the other one is used.
+        await until(() => a.inspect().then((s) => /"Other"/.test(s.tree!), () => false), 'the other tab in use', 20000)
+        await click(a, 'Look')
+        assert.match((await a.inspect()).tree!, /"Looked"/)
+      }
+      a.close()
+    })
+})
+
 test('a page cannot get past the policy by breaking the connection', { skip: !chrome, timeout: 60000 }, async (t) => {
   const own = await borrowed(t)
   const far = await proxy(t, own.url)

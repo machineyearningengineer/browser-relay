@@ -542,6 +542,10 @@ export async function attachBrowser(
       sessions.delete(sessionId)
       link?.cdp.gone(sessionId)
     },
+    // Fails what waits for a session that goes on, as one with a dialog open.
+    unblock(sessionId: string) {
+      link?.cdp.gone(sessionId)
+    },
     ready() {
       limit = 8000
       link?.cdp.timeout(limit)

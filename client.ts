@@ -148,6 +148,7 @@ export async function form(
   fields: Field[],
 ) {
   let result: Result | undefined
+  const effects = new Set<string>()
   for (const [i, f] of fields.entries()) {
     try {
       result = await call({
@@ -163,9 +164,14 @@ export async function form(
           (e instanceof Error ? e.message : ''),
       )
     }
+    if (result.effect) effects.add(result.effect)
     ticket = result.last?.next
   }
-  return { ...result!, filled: fields.length }
+  return {
+    ...result!,
+    effect: [...effects].join('. ') || undefined,
+    filled: fields.length,
+  }
 }
 function checkSource(source: string) {
   if (Buffer.byteLength(source) > 65536) throw Error('Workflow exceeds 64 KiB')
