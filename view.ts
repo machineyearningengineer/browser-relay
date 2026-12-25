@@ -9,7 +9,7 @@ import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
 import { latchDecides } from './latch.js'
 import { deviceStore, VIEWER_INVITE } from './devices.js'
-import { VIEWER_DOWN } from './layout.js'
+import { VIEWER_DOWN, viewerDown } from './layout.js'
 
 export async function viewer(
   path: string,
@@ -270,7 +270,9 @@ export async function phoneViewer(
   let ui: Awaited<ReturnType<typeof viewer>> | undefined
   let timer: NodeJS.Timeout | undefined
   let closed = false
+  let said: string | undefined
   function report(why: string) {
+    said = why
     console.error('Phone viewer is not listening: ' + why)
     try {
       writeFileSync(down, why, { mode: 0o600 })
@@ -295,7 +297,8 @@ export async function phoneViewer(
       return
     }
     if (closed) return ui.close()
-    rmSync(down, { force: true })
+    // What up wrote meanwhile stands until the service starts again.
+    if (said && viewerDown(dir) === said) rmSync(down, { force: true })
     console.error('Phone viewer at ' + origin)
   }
   await open()

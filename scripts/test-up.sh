@@ -354,6 +354,18 @@ as browser-relay grants | grep -q '^cursor  act,observe  .*  live  ' || fail "A 
 as browser-relay doctor || fail "doctor found a problem on a fresh install"
 as browser-relay doctor | grep -q 'browser-relay-default.service is running' || fail "doctor did not see the service"
 
+# With another address the running service has no viewer yet: no pairing until
+# it starts again.
+moved=$(as env BROWSER_RELAY_PAIR_ORIGIN=https://moved.test browser-relay up)
+case $moved in *'Pair a device'*) echo "$moved"; fail "up offered pairing before the viewer started" ;; esac
+if as browser-relay pair >/dev/null 2>&1; then fail "pair offered pairing before the viewer started"; fi
+as browser-relay down
+as browser-relay up
+offered=
+for _ in $(seq 60); do offered=$(as browser-relay pair 2>/dev/null) && listening && break; sleep 0.5; done
+case $offered in *'https://moved.test/#'*) ;; *) fail "pair did not offer pairing once the viewer had started" ;; esac
+echo "Changed phone address passed"
+
 as browser-relay down
 [ ! -e "$unit" ] || fail "down left the unit"
 ! as systemctl --user is-active --quiet browser-relay-default.service || fail "down left the service running"

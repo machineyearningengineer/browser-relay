@@ -196,9 +196,11 @@ test('the service waits for its phone viewer port, says so, and gives up when st
   assert.match(viewerDown(dir)!, new RegExp(`port ${port} is in use`))
   second()
   assert.equal(viewerDown(dir), undefined)
+  // What up writes while it waits stands.
+  writeFileSync(join(dir, 'viewer.down'), 'its settings changed')
   await new Promise((r) => taken.close(r))
   while (!(await answers())) await new Promise((r) => setTimeout(r, 20))
-  assert.equal(viewerDown(dir), undefined)
+  assert.equal(viewerDown(dir), 'its settings changed')
   first()
   // Neither the stopped one nor the closed one listens afterwards.
   await new Promise((r) => setTimeout(r, 500))

@@ -32,7 +32,16 @@ import {
   validAgent,
   viewerDown,
 } from './layout.js'
-import { PASSWORD_KEY, admit, doctor, down, localHost, passwordKey, up } from './up.js'
+import {
+  PASSWORD_KEY,
+  admit,
+  doctor,
+  down,
+  localHost,
+  notListening,
+  passwordKey,
+  up,
+} from './up.js'
 import {
   DAMAGED,
   RECORDING,
@@ -607,6 +616,13 @@ async function main() {
         latch: !!latchDecides(dir),
         say: console.log,
       })
+    }
+    const why = viewerDown(dir)
+    if (why) {
+      // Left behind by a service that is no longer running, it says nothing.
+      const { sessions } = await import('./sdk.js')
+      if ((await sessions()).some((s) => s.name === v.session))
+        throw Error(notListening(why))
     }
     return showPair(dir, v['pair-origin'])
   }

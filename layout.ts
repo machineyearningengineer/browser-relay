@@ -142,7 +142,7 @@ export function inspect(dir: string) {
 }
 
 // Why the service's phone viewer is not listening, in the session directory
-// while it is not (view.ts).
+// while it is not (view.ts), or not yet with what up changed (up.ts).
 export const VIEWER_DOWN = 'viewer.down'
 export function viewerDown(dir: string) {
   try {
