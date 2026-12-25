@@ -121,7 +121,7 @@ export type Sockets = { except: string[] } | undefined
 // Fetch does not see WebSockets. This rule takes them offline before they
 // connect, all but those to the sites given. It works only with the Network
 // domain on, and it leaves a socket that is already open alone.
-function sockets(stop: Sockets) {
+export function sockets(stop: Sockets) {
   const rule = (urlPattern: string, offline: boolean) => ({
     urlPattern,
     latency: 0,

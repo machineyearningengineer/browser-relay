@@ -15,6 +15,7 @@
 //
 // The connection URL is a bearer secret. It never appears in an error or a log.
 import { EventEmitter } from 'node:events'
+import { sockets } from '../fetch.js'
 import { connect, webSocketTransport } from '../transport.js'
 
 // Where the connection comes from, and what ends with it. A borrowed browser
@@ -259,9 +260,15 @@ export async function attachBrowser(
         await send('Fetch.disable')
         // Fetch does not see WebSockets: fetch.ts stops them with this rule.
         await send('Network.enable')
-        await send('Network.emulateNetworkConditionsByRule', {
-          matchedNetworkConditions: [],
-        })
+        const rules = sockets({ except: [] })
+        const { ruleIds } = await send(
+          'Network.emulateNetworkConditionsByRule',
+          rules,
+        )
+        // One that answers without knowing the command names no rules.
+        if (ruleIds?.length !== rules.matchedNetworkConditions.length)
+          throw Error()
+        await send('Network.emulateNetworkConditionsByRule', sockets(undefined))
         await send('Network.disable')
       } catch {
         throw new Refusal(

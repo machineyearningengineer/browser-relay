@@ -478,6 +478,7 @@ test('refuses a browser it cannot police or drive alone, and leaves nothing in i
     // Accepts the command but holds nothing.
     ['Fetch in name only', /policy could not be enforced/, (p) => (p.method === 'Fetch.enable' ? { result: {} } : undefined)],
     ['no WebSocket rule', /policy could not be enforced/, (p) => (p.method === 'Network.emulateNetworkConditionsByRule' ? error : undefined)],
+    ['WebSocket rule in name only', /policy could not be enforced/, (p) => (p.method === 'Network.emulateNetworkConditionsByRule' ? { result: {} } : undefined)],
     ['no auto-attach', /policy could not be enforced/, (p) => (p.method === 'Target.setAutoAttach' ? error : undefined)],
     ['input that never arrives', /does not accept input/, (p) => (p.method === 'Input.dispatchMouseEvent' ? { result: {} } : undefined)],
     // Made by a script in the page, as a proxy that imitates input would.
