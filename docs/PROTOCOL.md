@@ -410,7 +410,7 @@ and refuses a `dispatch_ack`.
 - `sync.json` holds devices, sites and what is still owed to the browser, never a value. One write is one change, so a crash leaves the state before it or after it. Sealed logins are files beside it.
 - `sync-off.json` in the account directory turns sync off for every session: `{"locked": true}` for good. A session with the strict policy is locked too.
 - `get_status` has `sync`: `on`, `off` or `locked`.
-- The driver offers `logins: true` in its first message. It then takes `{"login": {"id", "op": "check"|"read"|"load", "recipe", "items"}}` and answers with the same `id`. A driver without it cannot sync.
+- The driver offers `logins: true` in its first message. It then takes `{"login": {"id", "op": "check"|"read"|"load", "recipe", "items"}}` and answers with the same `id`. A driver without it cannot sync, nor can one whose browser is on another host: a login does not leave this one.
 
 ## Browser action policy
 

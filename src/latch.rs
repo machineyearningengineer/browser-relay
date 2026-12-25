@@ -51,11 +51,11 @@ use tokio::{
 pub const FILE: &str = "provider.json";
 /// This host's key, one for the account: latch pins it once for every session.
 const HOST_KEY: &str = "host.key";
-const OFFERED: [&str; 3] = ["seam.core", "seam.provider", SYNC];
+const OFFERED: [&str; 2] = ["seam.core", "seam.provider"];
+/// Taken up only with a latch that offers them, so an older one sees no change.
+const CALLER_META: &str = "seam.caller_meta";
 /// Which devices may sync logins to this host (SEAM C2).
 const SYNC: &str = "seam.sync";
-/// Taken up only with a latch that offers it, so an older one sees no change.
-const CALLER_META: &str = "seam.caller_meta";
 /// Silence after which nothing is admitted (SEAM C5).
 const SILENCE_MS: u64 = 15_000;
 /// How long each side has to finish the handshake.
@@ -91,10 +91,10 @@ pub fn setting(dir: &Path) -> Option<Result<Setting, &'static str>> {
 }
 
 fn offered(theirs: &[Capability]) -> Vec<Capability> {
-    let caller = theirs.iter().any(|c| c.as_str() == CALLER_META);
+    let extra = [CALLER_META, SYNC];
     OFFERED
         .iter()
-        .chain(caller.then_some(&CALLER_META))
+        .chain(extra.iter().filter(|e| theirs.iter().any(|c| c.as_str() == **e)))
         .filter_map(|c| serde_json::from_value(json!(c)).ok())
         .collect()
 }

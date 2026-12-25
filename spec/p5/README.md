@@ -14,7 +14,7 @@ The trace itself plays the site, the clock, the wire and latch's side, so these 
 Three things differ on purpose:
 
 - A session the site has ended counts as signed out in the browser on both sides. The host only learns of it when it asks.
-- `liveSignIn` first tells the host the old login is gone, as a handoff for a sign-in does. A person who signs in by hand with no handoff, right after a synced login died, is not modelled ([SECURITY](../../SECURITY.md)).
+- `liveSignIn` first tells the host the old login is gone, as a person's takeover does. A person who signs in by hand in the browser's own window is not modelled ([SECURITY](../../SECURITY.md)).
 - An extension sends a sign-out again until the host answers it. In the model that is the wire's `replay`.
 
 To write `traces.json` again after a change to the model:
