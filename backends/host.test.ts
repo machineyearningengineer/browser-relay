@@ -313,17 +313,17 @@ test('a page cannot get past the policy by breaking the connection', { skip: !ch
   // More than one message may hold, with what the page asks for in it.
   const site = await web(t, (_, res) => {
     res.setHeader('content-type', 'text/html')
-    res.end(`<title>Shop</title><button onclick="post('/large','x'.repeat(40*1024*1024))">Break</button>
-      <script>const post=(to,body)=>fetch('${other}'+to,{method:'POST',mode:'no-cors',body}).catch(()=>{});post('/held','x')</script>`)
+    res.end(`<title>Shop</title><p>Shop</p>
+      <script>const post=(to,body)=>fetch('${other}'+to,{method:'POST',mode:'no-cors',body}).catch(()=>{});
+      post('/small','x');setTimeout(()=>post('/large','x'.repeat(40*1024*1024)),2000)</script>`)
   })
   await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
   writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
   grantStore(base).allowSite(TEST_AGENT, 'far', site)
   const service = await apart()
   const a = await agent()
-  await a.act(await a.inspect(), 'goto', { url: site + '/' })
   const dials = far.urls.length
-  await click(a, 'Break').catch(() => {})
+  await a.act(await a.inspect(), 'goto', { url: site + '/' })
   assert.equal(await service.exited, 1)
   assert.ok(far.urls.length > dials, 'the page broke it')
   await new Promise((r) => setTimeout(r, 500))
