@@ -402,6 +402,15 @@ export async function attachBrowser(
     beat.unref()
   }
 
+  // Chrome with a window ends once its last one closes. If that would be
+  // Relay's, it leaves an empty one of the browser's own.
+  async function occupy(root: Root) {
+    const { userAgent } = await root('Browser.getVersion')
+    if (/Headless/.test(userAgent)) return
+    const { targetInfos } = await root('Target.getTargets')
+    if (!targetInfos.some((t) => t.type === 'page' && t.browserContextId !== context))
+      await root('Target.createTarget', { url: 'about:blank' })
+  }
   const unreleased = () => log('backend: could not stop the browser session\n')
   let finished: Promise<void> | undefined
   const finish = (l: Link | undefined, dispose: boolean) =>
@@ -411,6 +420,7 @@ export async function attachBrowser(
     clearInterval(beat)
     try {
       if (l && context && dispose) {
+        await within(3000, occupy(l.cdp.session())).catch(() => {})
         await within(
           3000,
           l.cdp.session()('Target.disposeBrowserContext', {

@@ -430,7 +430,8 @@ async function cover(site?: string) {
   requests.cover(page.targetId, site)
   if (!requests.on()) return
   clearTimeout(lapse)
-  if (site) lapse = setTimeout(sync, COVERS + 50)
+  // Nothing to wait for once the session ends.
+  if (site) lapse = setTimeout(sync, COVERS + 50).unref()
   await sync()
 }
 await browser.root('Target.setDiscoverTargets', {

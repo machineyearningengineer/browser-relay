@@ -1,0 +1,288 @@
+// An Identity on a browser Relay did not start, through the whole service: a
+// disposable Chrome stands in for a borrowed one and for a provider's.
+import test, { type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { createServer, type RequestListener } from 'node:http'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+import { chrome } from '../probes.js'
+import { serve } from '../relay.js'
+import { connect } from '../sdk.js'
+import { passwordStore } from '../passwords.js'
+import { grantStore } from '../grants.js'
+import { grantTestAgent, TEST_AGENT } from '../testing.js'
+import { backends, checkBackend, readBackend, setBackend } from './host.js'
+import { borrowed, proxy, TOKEN } from './testing.js'
+
+const KEY = 'key-super-secret'
+function store() {
+  const saved = new Map<string, string>()
+  return {
+    saved,
+    ask: async (_: string, r: any) => {
+      if (r.op === 'put') return saved.set(r.backend, r.secret), { stored: 'memory' }
+      if (r.op === 'delete') return saved.delete(r.backend), {}
+      const secret = saved.get(r.backend)
+      return secret ? { secret } : { missing: true as const }
+    },
+  }
+}
+async function web(t: TestContext, answer: RequestListener) {
+  const server = createServer(answer).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+// An account directory of its own, with the key a service manager would hand over.
+function account(t: TestContext) {
+  const home = mkdtempSync('/tmp/br-host-')
+  const base = join(home, '.browser-relay')
+  const dir = join(base, 'far')
+  const creds = join(home, 'creds')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  mkdirSync(creds)
+  writeFileSync(join(creds, 'browser-relay-passwords'), 'k'.repeat(32), { mode: 0o600 })
+  const before = { ...process.env }
+  Object.assign(process.env, { HOME: home, CREDENTIALS_DIRECTORY: creds })
+  // Never the keyring of whoever runs this.
+  delete process.env.DBUS_SESSION_BUS_ADDRESS
+  const stops: (() => Promise<unknown>)[] = []
+  t.after(async () => {
+    for (const stop of stops.reverse()) await stop()
+    for (const name of Object.keys(process.env)) if (!(name in before)) delete process.env[name]
+    Object.assign(process.env, before)
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  grantTestAgent(base)
+  return {
+    base,
+    dir,
+    async start() {
+      const stop = await serve(dir)
+      let done: Promise<unknown> | undefined
+      const once = () => (done ??= stop())
+      stops.push(once)
+      return once
+    },
+    async agent() {
+      const a = await connect('far')
+      stops.push(async () => a.close())
+      return a
+    },
+  }
+}
+const until = async <T>(ok: () => Promise<T> | T, what: string, ms = 10000) => {
+  for (const end = Date.now() + ms; ; ) {
+    const got = await ok()
+    if (got) return got
+    if (Date.now() > end) assert.fail('timed out: ' + what)
+    await new Promise((r) => setTimeout(r, 25))
+  }
+}
+type Agent = Awaited<ReturnType<typeof connect>>
+async function click(a: Agent, name: string) {
+  const s = await a.inspect()
+  await a.act(s, 'click', { selector: new RegExp(`(@e\\d+) button "${name}"`).exec(s.tree!)![1] })
+}
+const everything = (dir: string): string =>
+  readdirSync(dir)
+    .map((name) => join(dir, name))
+    .map((path) => (statSync(path).isDirectory() ? everything(path) : statSync(path).isFile() ? readFileSync(path, 'latin1') : ''))
+    .join('\n')
+
+test('only a person chooses the browser, and nothing secret is in the setting', async (t) => {
+  const base = mkdtempSync('/tmp/br-host-')
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const dir = join(base, 'shop')
+  mkdirSync(dir)
+  const kept = store()
+  const said: string[] = []
+  const say = (line: string) => void said.push(line)
+  let answer = ''
+  let running = false
+  const person = { ask: async () => answer, say, running: async () => running }
+  const set = (choice: string, who: object = person) => setBackend(dir, 'shop', choice, who as any, kept.ask)
+
+  await assert.rejects(set('cdp', { ...person, ask: undefined }), /Only a person/)
+  await assert.rejects(set('elsewhere'), /Choose local, cdp, kernel/)
+  running = true
+  await assert.rejects(set('cdp'), /Stop shop first/)
+  running = false
+  for (answer of ['', 'http://a.test/', 'ws://a.test/?key=hunter2'])
+    await assert.rejects(set('cdp'), (e: Error) => /as wss:/.test(e.message) && !/hunter2/.test(e.message))
+  assert.equal(readBackend(dir), undefined)
+
+  answer = 'wss://a.test/?key=hunter2'
+  await set('cdp')
+  assert.equal(readBackend(dir), 'cdp')
+  assert.deepEqual(backends(base), [{ ok: true, text: 'Session shop: uses a browser at an address you gave' }])
+  assert.doesNotMatch(everything(dir) + said.join(), /hunter2|a\.test/)
+  assert.throws(() => checkBackend(dir, true), /--headed and --passkeys do not apply/)
+
+  // What the browser would silently not do is refused, either way round.
+  writeFileSync(join(dir, 'proxy.json'), JSON.stringify({ server: 'http://p.test:1', login: false }))
+  assert.throws(() => checkBackend(dir), /has a proxy/)
+  await assert.rejects(set('cdp'), /has a proxy/)
+  rmSync(join(dir, 'proxy.json'))
+
+  writeFileSync(join(dir, 'backend.json'), '{')
+  assert.throws(() => checkBackend(dir), /damaged/)
+  assert.equal(backends(base)[0].ok, false)
+  await assert.rejects(serve(dir), /damaged/)
+  await set('local')
+  assert.equal(readBackend(dir), undefined)
+  assert.equal(kept.saved.size, 0)
+})
+
+test('an Identity works in a borrowed browser, through a lost connection', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, base, start, agent } = account(t)
+  const hits: string[] = []
+  const site = await web(t, (req, res) => {
+    if (req.url === '/buy') hits.push(req.url)
+    if (req.url !== '/') return void res.end()
+    res.setHeader('content-type', 'text/html')
+    res.end(`<title>Shop</title><button onclick="fetch('/buy')">Buy</button><input type=password aria-label=Password>`)
+  })
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  // Chrome has workers of its own that come and go.
+  const tabs = async () =>
+    (await own.owner('Target.getTargets')).targetInfos.filter((x) => x.type === 'page').map((x) => x.targetId)
+  const before = await tabs()
+  const stop = await start()
+  const a = await agent()
+  const status = await a.status()
+  assert.equal(status.engine, 'cdp')
+  assert.equal(status.no_view, undefined)
+  for (const op of ['password', 'upload']) assert.ok(!status.operations.includes(op), op)
+  await a.act(await a.inspect(), 'goto', { url: site + '/' })
+  await click(a, 'Buy')
+  await until(() => hits.length === 1, 'the click')
+
+  // What was seen before the loss is of no more use, and is not done again.
+  const seen = await a.inspect()
+  const dials = far.urls.length
+  far.cut()
+  await until(() => far.urls.length > dials, 'a new connection')
+  const selector = /(@e\d+) button "Buy"/.exec(seen.tree!)![1]
+  await assert.rejects(a.act(seen, 'click', { selector }))
+  await until(async () => {
+    try {
+      return (await a.inspect()).epoch !== seen.epoch
+    } catch {}
+  }, 'control under a new epoch')
+  assert.equal(hits.length, 1)
+  await click(a, 'Buy')
+  await until(() => hits.length === 2, 'the click after it')
+
+  // Down for longer, the agent is told and nothing hangs.
+  far.down = true
+  far.cut()
+  await assert.rejects(a.inspect(), /connection to the browser was lost/)
+  far.down = false
+  await until(() => a.inspect().then(() => true, () => false), 'the browser again')
+
+  assert.doesNotMatch(everything(base), new RegExp(TOKEN))
+  a.close()
+  await stop()
+  // Relay's tabs are gone, and the browser and its own are not.
+  assert.deepEqual(await tabs(), before)
+  assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
+  assert.equal(own.child.exitCode, null)
+})
+
+test('requests are held again once the connection is back', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, base, start, agent } = account(t)
+  let sent = 0
+  const other = (await web(t, (_, res) => void (sent++, res.end()))).replace('127.0.0.1', 'localhost')
+  const site = await web(t, (_, res) => {
+    res.setHeader('content-type', 'text/html')
+    res.end(`<title>Shop</title><p>Shop</p><script>setInterval(()=>fetch('${other}',{method:'POST',mode:'no-cors',body:'x'}).catch(()=>{}),50)</script>`)
+  })
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
+  grantStore(base).allowSite(TEST_AGENT, 'far', site)
+  const stop = await start()
+  const a = await agent()
+  await a.act(await a.inspect(), 'goto', { url: site + '/' })
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(sent, 0)
+  const { epoch } = await a.status()
+  far.cut()
+  await until(async () => (await a.status()).epoch !== epoch, 'a new epoch')
+  // Some may have gone out in between, but none from here on.
+  const gap = sent
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(sent, gap)
+  assert.match((await a.inspect()).tree!, /Shop/)
+  a.close()
+  await stop()
+})
+
+test('a provider’s browser is made for the session and stopped with it', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, base, start, agent } = account(t)
+  // Kernel's API, as far as Relay uses it (providers.test.ts has the rest).
+  const made: { id: string; tag: string; running: boolean }[] = []
+  let refuse = false
+  const api = await web(t, async (req, res) => {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const reply = (status: number, body?: object) => void res.writeHead(status).end(body && JSON.stringify(body))
+    if (refuse || req.headers.authorization !== 'Bearer ' + KEY) return reply(401)
+    const id = /^\/browsers\/(\w+)$/.exec(req.url!)?.[1]
+    if (req.method === 'POST') {
+      const one = { id: 's' + (made.length + 1), tag: JSON.parse(text).tags.browser_relay, running: true }
+      made.push(one)
+      return reply(200, { session_id: one.id, cdp_ws_url: far.url })
+    }
+    if (!id)
+      return reply(200, made.filter((s) => s.running).map((s) => ({ session_id: s.id, tags: { browser_relay: s.tag } })))
+    const one = made.find((s) => s.id === id && s.running)
+    if (!one) return reply(404, {})
+    if (req.method === 'DELETE') return (one.running = false), reply(204)
+    reply(200, { session_id: id, cdp_ws_url: far.url })
+  })
+  process.env.BROWSER_RELAY_TEST_PROVIDER = api
+  const running = () => made.filter((s) => s.running).map((s) => s.id)
+  const choose = (choice: string) =>
+    setBackend(dir, 'far', choice, { ask: async () => KEY, say() {}, running: async () => false })
+  await choose('kernel')
+  assert.equal(made.length, 0)
+
+  let stop = await start()
+  assert.deepEqual(running(), ['s1'])
+  const a = await agent()
+  assert.equal((await a.status()).engine, 'kernel')
+  assert.match((await a.inspect()).tree!, /RootWebArea/)
+  a.close()
+  await stop()
+  assert.deepEqual(running(), [])
+
+  // One an earlier run left is stopped at the next start, and with the choice.
+  const state = JSON.parse(readFileSync(join(dir, 'backend-state.json'), 'utf8'))
+  const leave = () => made.push({ id: 's' + (made.length + 1), tag: state.tag, running: true })
+  leave()
+  stop = await start()
+  assert.deepEqual(running(), ['s3'])
+  await stop()
+  leave()
+  refuse = true
+  await assert.rejects(choose('local'), /Nothing was changed.*Kernel refused/)
+  assert.equal(readBackend(dir), 'kernel')
+  refuse = false
+  await choose('local')
+  assert.deepEqual(running(), [])
+  assert.ok(!existsSync(join(dir, 'backend-state.json')))
+  assert.ok((await passwordStore(dir, { op: 'read', backend: 'browser' })).missing)
+  assert.doesNotMatch(everything(base), new RegExp(KEY + '|' + TOKEN))
+})
