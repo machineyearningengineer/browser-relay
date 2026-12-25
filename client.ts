@@ -43,7 +43,8 @@ export function agentName() {
 function callerTag(meta?: Record<string, unknown>) {
   const tag =
     process.env.ACP_SESSION_TAG ?? meta?.['org.job-harness/acp-session']
-  return typeof tag === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(tag)
+  return typeof tag === 'string' &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(tag)
     ? tag
     : undefined
 }

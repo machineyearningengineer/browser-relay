@@ -57,7 +57,7 @@ A native agent can speak WebSocket over the private Unix socket ~/.browser-relay
 {"id":3,"op":"click","selector":"@e2","epoch":"FROM_INSPECT","ticket":"FROM_LAST_NEXT"}
 ```
 
-Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, and in a session [latch decides for](#leases-from-latch) what its receipt needs, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations, and older ones latch has yet to ack a receipt for. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
+Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, the caller's tag if it sent one (`caller`, see [ACP hosts](#acp-tag)), and in a session [latch decides for](#leases-from-latch) what its receipt needs, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations, and older ones latch has yet to ack a receipt for. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
 
 | Operation | Fields |
 |---|---|
@@ -263,7 +263,7 @@ Use `events/poll` with the same parameters for periodic checks. Save the cursor 
 
 Each payload contains `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). The optional `purpose` on `hand_off` accepts `authentication`, `verification` or `question`. It appears on the handoff event and paused status, then clears on takeover. Never include page text or personal information. An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
 
-ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass the UUID in `params._meta["org.job-harness/acp-session"]` on `hand_off`. The environment takes precedence. Events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval.
+<a id="acp-tag"></a>ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass a tag in `params._meta["org.job-harness/acp-session"]` on any tool call. The environment takes precedence. A tag is 1 to 128 letters, digits, `.`, `_`, `:` or `-`, starting with a letter or digit (SEAM's `CallerTag`); any other is dropped and the call goes on without it. The adapter sends it as `acpSession` with every message of the call. The host records it with the operation in its log and, where latch agreed to it, in what [latch](#leases-from-latch) is told. After a `hand_off`, events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval, and the page never sees it.
 
 ## Luau
 
@@ -333,7 +333,10 @@ and nothing else, and a person in the viewer is not affected.
 
 The host (`src/latch.rs`) connects to that socket, which must belong to the same
 OS user, and both sides prove their keys (SEAM C1, `seam.provider`). It refuses a
-latch that speaks another generation or lacks `seam.core` or `seam.provider`. It
+latch that speaks another generation or lacks `seam.core` or `seam.provider`. With
+a latch that offers `seam.caller_meta` it takes that up too, and the descriptors
+and receipts it sends then name the [caller's tag](#acp-tag) as `caller`, except
+for requests a page makes by itself. Any other latch is never sent it. It
 then follows latch's revocation log from the start and admits agents only while
 it has all of it and a heartbeat less than 15 seconds old (C5). A revoke ends the
 connections it covers at once. Revoking an Identity ends every lease that covers
