@@ -38,6 +38,8 @@ mod policy;
 // session with nobody to revoke by hand and no page requests yet leaves some
 // of the provider to its tests and the shared suite.
 #[cfg(not(fuzzing))]
+mod devices;
+#[cfg(not(fuzzing))]
 mod host;
 #[cfg(not(fuzzing))]
 #[allow(dead_code)]
@@ -91,6 +93,12 @@ mod host {
     #[derive(Clone, Copy)]
     pub struct Level;
     pub struct Judge;
+    pub fn answers(_: &Path, _: Option<&str>) -> bool {
+        true
+    }
+    pub fn origin(_: &str) -> Option<String> {
+        None
+    }
     pub fn enforced(_: &Path) -> Option<Result<Level, &'static str>> {
         Some(Ok(Level))
     }
@@ -111,7 +119,14 @@ mod host {
                 _ => Ruling::Refuse("no"),
             }
         }
-        pub fn answer(&mut self, _: &Operation<'_>, _: &Question, yes: bool, _: u64) -> bool {
+        pub fn answer(
+            &mut self,
+            _: &Operation<'_>,
+            _: &Question,
+            yes: bool,
+            _: Option<&str>,
+            _: u64,
+        ) -> bool {
             yes
         }
         pub fn read(
@@ -131,7 +146,7 @@ mod host {
         pub fn reading(&self, _: u64) -> Option<V> {
             None
         }
-        pub fn answer_read(&mut self, _: &str, _: bool, _: u64) -> Option<bool> {
+        pub fn answer_read(&mut self, _: &str, _: bool, _: Option<&str>, _: u64) -> Option<bool> {
             None
         }
         pub fn forget_reads(&mut self) {}
@@ -190,6 +205,9 @@ struct Peer {
     watch: bool,
     // The lease and grant an agent proved; none outside an account directory.
     bound: Option<Bound>,
+    // The paired device a viewer connection is for, or that it is for none;
+    // nothing if it did not say.
+    from: Option<String>,
 }
 enum Event {
     Join(Id, Peer),
@@ -208,6 +226,8 @@ const NOT_GRANTED: &str = "Not granted now: this agent's grant or lease ended. C
 /// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`: a
 /// label, only recorded. The lease names the agent (src/handshake.rs).
 const AGENT_HEADER: &str = "x-browser-relay-agent";
+/// Which paired device a viewer connection is for, as view.ts checked it.
+const DEVICE_HEADER: &str = "x-browser-relay-device";
 async fn connection(
     stream: UnixStream,
     id: Id,
@@ -221,16 +241,20 @@ async fn connection(
         .max_message_size(Some(131072))
         .max_frame_size(Some(131072));
     let mut agent = None;
+    let mut from = None;
     // Grants live in the account directory: a session outside one, such as
     // a test's or an embedder's, has none to check and no handshake.
     let enforced =
         role == Role::Agent && dir.parent().is_some_and(|a| a.ends_with(".browser-relay"));
     let named = |request: &Request, mut response: Response| {
-        agent = request
-            .headers()
-            .get(AGENT_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
+        let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
+        agent = header(AGENT_HEADER).map(String::from);
+        from = match role {
+            Role::Agent => None,
+            Role::Viewer => header(DEVICE_HEADER).and_then(host::origin),
+            // It never serves a paired device.
+            Role::Approver => host::origin("viewer"),
+        };
         // A client that knows the handshake waits for hello.
         if enforced {
             response
@@ -285,6 +309,7 @@ async fn connection(
                 waiting: false,
                 watch: false,
                 bound: bound.clone(),
+                from,
             },
         ))
         .await?;
@@ -380,6 +405,8 @@ struct Asked {
     /// What the driver said the action is. It must say the same again.
     said: V,
     approved: bool,
+    // Where it was approved.
+    from: Option<String>,
 }
 impl Asked {
     /// One latch has yet to decide, which nobody can be shown.
@@ -960,6 +987,11 @@ impl Session {
     /// driver look again and ask once more; it dispatches nothing itself.
     fn answer(&mut self, id: Id, a: &V) -> Result<()> {
         let key = &a["id"];
+        let from = self.peers.get(&id).and_then(|p| p.from.clone());
+        if !host::answers(&self.dir, from.as_deref()) {
+            self.reject(id, key, "This device is no longer paired");
+            return Ok(());
+        }
         #[cfg(not(fuzzing))]
         if let Some(yes) = a["approve"].as_bool()
             && let Some(done) = self.answer_passkey(id, &a["step"], yes)
@@ -980,7 +1012,9 @@ impl Session {
             a["approve"].as_bool(),
         ) else {
             let read = match (&mut self.judge, a["step"].as_str(), a["approve"].as_bool()) {
-                (Some(j), Some(step), Some(yes)) => j.answer_read(step, yes, now_ms()),
+                (Some(j), Some(step), Some(yes)) => {
+                    j.answer_read(step, yes, from.as_deref(), now_ms())
+                }
                 _ => None,
             };
             match read {
@@ -1005,9 +1039,10 @@ impl Session {
         let approved = self
             .judge
             .as_mut()
-            .is_some_and(|j| j.answer(&operation, &asked.question, yes, now_ms()));
+            .is_some_and(|j| j.answer(&operation, &asked.question, yes, from.as_deref(), now_ms()));
         if approved {
             asked.approved = true;
+            asked.from = from;
             self.pipe
                 .try_send(json!({"dispatch":self.last["operation_id"],"again":true}))?;
         } else {
@@ -1038,6 +1073,9 @@ impl Session {
             Some(Ok(level)) => level,
         };
         if let Some(asked) = asked {
+            if asked.approved && !host::answers(&self.dir, asked.from.as_deref()) {
+                return Ok(Judged::No(Some("the device that approved it was removed")));
+            }
             // The approval is for what was described then, and is used up here.
             return Ok(
                 if asked.approved && asked.said == *said && now_ms() < asked.question.until_ms {
@@ -1076,6 +1114,7 @@ impl Session {
                     question,
                     said: said.clone(),
                     approved: false,
+                    from: None,
                 });
                 Judged::Wait
             }
@@ -1085,6 +1124,7 @@ impl Session {
                     question: host::Question::undecided(now_ms()),
                     said: said.clone(),
                     approved: false,
+                    from: None,
                 });
                 Judged::Wait
             }
@@ -2629,6 +2669,7 @@ mod tests {
             waiting: false,
             watch,
             bound: None,
+            from: None,
         };
         let quiet = Duration::from_secs(600);
         assert!(s.idle(quiet));
@@ -2733,6 +2774,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: Some(handshake::granted(&account, "a")?),
+                from: None,
             },
         ))?;
         let epoch = s.epoch.clone();
@@ -2784,6 +2826,74 @@ mod tests {
             }
         }
         fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    /// An action's yes, from a device removed before the driver asks again.
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_yes_counts_only_while_its_device_is_paired() -> Result<()> {
+        let phone = "0a1b2c3d";
+        for (from, removed_first, removed_then, acts) in [
+            (Some(phone), false, false, true),
+            (Some(phone), false, true, false),
+            (Some(phone), true, true, false),
+            (Some("viewer"), true, true, true),
+            (None, true, true, true),
+        ] {
+            let (account, mut s, mut driver, _replies) = admitted()?;
+            let dir = account.join("work");
+            s.guards = true;
+            fs::write(
+                dir.join(host::FILE),
+                r#"{"enforced":true,"level":"default"}"#,
+            )?;
+            let paired = |removed: bool| {
+                let (on, off) = if removed {
+                    (json!([]), json!([{"id":phone}]))
+                } else {
+                    (json!([{"id":phone}]), json!([]))
+                };
+                let file = json!({"devices":on,"removed":off});
+                fs::write(dir.join("devices.json"), file.to_string())
+            };
+            paired(removed_first)?;
+            let (tx, _person) = mpsc::channel(64);
+            s.event(Event::Join(
+                2,
+                Peer {
+                    role: Role::Viewer,
+                    tx,
+                    sent: 0,
+                    waiting: false,
+                    watch: false,
+                    bound: None,
+                    from: from.map(String::from),
+                },
+            ))?;
+            let said = json!({"class":"submit","site":"https://s.example"});
+            let ask = json!({"dispatch":s.last["operation_id"],"policy":said});
+            s.driver_event(ask.clone())?;
+            let step = s.question()["step"].clone();
+            assert!(step.is_string());
+            let epoch = s.epoch.clone();
+            s.request(
+                2,
+                json!({"op":"answer","epoch":epoch,"id":9,"step":step,"approve":true}),
+            )?;
+            if removed_first && from == Some(phone) {
+                // The question is still open to whoever is paired.
+                assert_eq!(s.question()["step"], step);
+            } else {
+                paired(removed_then)?;
+                while driver.try_recv().is_ok() {}
+                s.driver_event(ask)?;
+                let sent = std::iter::from_fn(|| driver.try_recv().ok());
+                let ok = sent.into_iter().any(|m| m["ok"] == true);
+                assert_eq!(ok, acts, "{from:?} {removed_then}");
+            }
+            fs::remove_dir_all(account)?;
+        }
         Ok(())
     }
 
@@ -2934,7 +3044,10 @@ mod tests {
         }
         fn answer(&mut self, s: &mut Session, step: &V, yes: bool) -> Result<()> {
             let step = step.as_str().context("no question")?;
-            let out = self.provider.answer(step, yes, now_ms()).expect("open");
+            let out = self
+                .provider
+                .answer(step, yes, None, now_ms())
+                .expect("open");
             self.pump(s, out)
         }
         fn described(&self) -> usize {
@@ -3031,6 +3144,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
+                    from: None,
                 };
                 s.event(Event::Join(id, peer))?;
                 let here =
@@ -3086,6 +3200,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(2, peer))?;
         // By the last gate latch gave, which it links to.
@@ -3143,6 +3258,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(3, peer))?;
         for (id, rx) in [(1, &mut agent), (3, &mut approver)] {
@@ -3516,6 +3632,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: None,
+                from: None,
             },
         ))?;
         assert_eq!(drove(&s), "handoff", "watching is not driving");
@@ -3680,6 +3797,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
+                    from: None,
                 },
             ))?;
         }
@@ -3715,6 +3833,7 @@ mod tests {
                     waiting: false,
                     watch: false,
                     bound: None,
+                    from: None,
                 },
             ))?;
         }
@@ -3755,6 +3874,7 @@ mod tests {
                 waiting: false,
                 watch: false,
                 bound: None,
+                from: None,
             },
         ))?;
         let epoch = s.epoch.clone();
@@ -3809,6 +3929,7 @@ mod tests {
             waiting: false,
             watch: false,
             bound: None,
+            from: None,
         };
         s.event(Event::Join(1, peer(Role::Agent)))?;
         s.event(Event::Join(2, peer(Role::Viewer)))?;

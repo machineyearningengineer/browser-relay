@@ -375,6 +375,7 @@ impl P4 {
             waiting: false,
             watch: false,
             bound,
+            from: None,
         };
         self.session()?.event(Event::Join(id, peer))
     }
@@ -868,6 +869,7 @@ mod props {
                 waiting: false,
                 watch: false,
                 bound: None,
+                from: None,
             };
             s.event(Event::Join(1, peer)).unwrap();
             Self { dir, s, pipe, rx }

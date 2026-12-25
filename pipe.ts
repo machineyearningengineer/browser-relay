@@ -2,6 +2,9 @@
 import { spawn } from 'node:child_process'
 import { once, type EventEmitter } from 'node:events'
 import type { Readable, Writable } from 'node:stream'
+import { basename, dirname } from 'node:path'
+import { answerProxy } from './fetch.js'
+import { launchOptions, proxyLogin, readProxy } from './proxy.js'
 import { connect, pipeTransport } from './transport.js'
 
 // Tests and disposable profiles: never touch the OS keychain or keyring,
@@ -19,9 +22,16 @@ export async function launch(
   executable: string,
   profile: string,
   headed: boolean,
+  // For tests: a password store of their own.
+  store?: Parameters<typeof proxyLogin>[2],
   // A directory to load as an extension (passkeys.ts).
   extension?: string,
 ) {
+  // Only an Identity's own profile sits in a session directory (layout.ts).
+  const dir = basename(profile) === 'profile' ? dirname(profile) : undefined
+  const proxy = dir ? readProxy(dir) : undefined
+  if (dir && proxy?.login) answerProxy(proxyLogin(dir, proxy, store))
+  const { args, env } = launchOptions(proxy)
   const child = spawn(
     executable,
     [
@@ -34,10 +44,14 @@ export async function launch(
       '--disable-blink-features=AutomationControlled',
       ...mockKeychain(),
       ...(extension ? ['--load-extension=' + extension] : []),
+      ...args,
       '--user-data-dir=' + profile,
       'about:blank',
     ],
-    { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] },
+    {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+      ...(env && { env: { ...process.env, ...env } }),
+    },
   )
   const exited = once(child, 'exit')
   const cdp = connect(
