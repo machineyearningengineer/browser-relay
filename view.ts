@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { createServer as createSocket, type Server } from 'node:net'
 import { randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,7 +10,7 @@ import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
 import { latchDecides } from './latch.js'
 import { deviceStore, VIEWER_INVITE } from './devices.js'
-import { VIEWER_DOWN, viewerDown } from './layout.js'
+import { VIEWER_DOWN, viewerDown, viewerSocket } from './layout.js'
 import { bridge } from './bridge.js'
 
 export async function viewer(
@@ -228,7 +229,15 @@ export async function viewer(
     '127.0.0.1:' + (server.address() as import('node:net').AddressInfo).port
   let dir: string | undefined
   let file: string
+  let answer: Server | undefined
   try {
+    if (origin) {
+      // Left behind by a viewer that was killed: this one holds the port now.
+      rmSync(viewerSocket(deviceDir!, port), { force: true })
+      answer = createSocket((s) => s.on('error', () => {}).end(origin))
+      answer.listen(viewerSocket(deviceDir!, port))
+      await once(answer, 'listening')
+    }
     dir = mkdtempSync(join(tmpdir(), 'browser-relay-'))
     file = join(dir, 'open.html')
     writeFileSync(
@@ -245,6 +254,8 @@ export async function viewer(
       ws.terminate()
     onIdle = undefined
     clearTimeout(idle)
+    // Before the port is anyone else's.
+    answer?.close()
     server.close()
     if (dir) rmSync(dir, { recursive: true, force: true })
   }

@@ -53,7 +53,12 @@ import {
 } from './latch.js'
 import { syncReport } from './sync.js'
 import { passkeyState } from './passkeys.js'
-import { CLI_INVITE, deviceStore, pairOrigin } from './devices.js'
+import {
+  CLI_INVITE,
+  deviceStore,
+  notListening,
+  pairOrigin,
+} from './devices.js'
 import type { grantStore } from './grants.js'
 
 export type Host = {
@@ -71,6 +76,8 @@ export type Host = {
   ) => { status: number | null; stdout: string; stderr?: string }
   // Whether nothing listens on this loopback port. Absent: assume free.
   free?: (port: number) => boolean
+  // Whether the session's viewer listens as `view` says, or soon does.
+  listens: (dir: string, view: View) => boolean
   which: (command: string) => string | undefined
   log: (line: string) => void
 }
@@ -115,6 +122,18 @@ export function localHost(): Host {
           `require('net').createServer().once('error',()=>process.exit(1)).listen(${port},'127.0.0.1',function(){this.close()})`,
         ],
         { stdio: 'ignore', timeout: 5000 },
+      ).status === 0,
+    // Long enough for a service that has just started.
+    listens: (dir, view) =>
+      spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import { viewerListens } from ${JSON.stringify(new URL('./layout.js', import.meta.url).href)}
+process.exit((await viewerListens(${JSON.stringify(dir)}, ${JSON.stringify(view)}, 20000)) ? 0 : 1)`,
+        ],
+        { stdio: 'ignore', timeout: 30000 },
       ).status === 0,
   }
 }
@@ -425,11 +444,6 @@ function foreignDirs(host: Host, shown: string) {
   return problems
 }
 
-// What up and pair say instead of offering to pair.
-export function notListening(why: string) {
-  return `Phone viewer is not listening: ${why}. To start it, run browser-relay down, then up (closes open tabs)`
-}
-
 // What a message tells the person to run again. After `up --latch` it is never
 // plain `up`, which sets up agents and asks to grant them.
 const UP = 'up'
@@ -496,17 +510,26 @@ function bringUp(
       (session === 'default' ? '' : ' --session ' + session),
   )
   const stale = !!(viewer.changed && viewer.running)
+  const dir = join(host.home, '.browser-relay', session)
+  let down = viewer.down
+  let listens = !!viewer.origin && !stale && !down
+  if (listens && !host.listens(dir, readView(host, session))) {
+    listens = false
+    down = viewerDown(dir)
+  }
   if (stale && again === UP)
     host.log(
       'The phone viewer starts after browser-relay down, then up (closes open tabs)',
     )
-  else if (viewer.down)
+  else if (down || (viewer.origin && !stale && !listens))
     host.log(
       again === UP
-        ? notListening(viewer.down)
-        : `Phone viewer is not listening: ${viewer.down}`,
+        ? notListening(down)
+        : down
+          ? `Phone viewer is not listening: ${down}`
+          : `Phone viewer is not listening yet. Run ${again} again in a moment`,
     )
-  else if (viewer.origin && !stale)
+  else if (listens)
     host.log(
       `Phone viewer: ${viewer.origin}. Pair a device with: browser-relay pair` +
         (session === 'default' ? '' : ' --session ' + session),
@@ -514,9 +537,9 @@ function bringUp(
   return {
     origin: viewer.origin,
     // Whether the viewer answers there now, so a device can pair.
-    listens: !!viewer.origin && !stale && !viewer.down,
+    listens,
     // Whether the service's new definition or the phone viewer waits for a restart.
-    stale: stale || !!viewer.down || waits,
+    stale: stale || !!down || waits,
   }
 }
 
@@ -843,6 +866,8 @@ function phone(
   let origin: string
   let published = false
   let why = running ? viewerDown(dir) : undefined
+  // Left behind by a service that is no longer running, it says nothing.
+  if (!running) rmSync(join(dir, VIEWER_DOWN), { force: true })
   // A custom origin, given now or by an earlier up, is the user's own route.
   const custom =
     host.env.BROWSER_RELAY_PAIR_ORIGIN || (!kept.served && kept.origin)

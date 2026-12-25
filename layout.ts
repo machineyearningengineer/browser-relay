@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { connect } from 'node:net'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -148,6 +149,32 @@ export function viewerDown(dir: string) {
   try {
     return readFileSync(join(dir, VIEWER_DOWN), 'utf8')
   } catch {}
+}
+
+// Where a viewer with a phone address says which one, only while it listens on
+// that loopback port (view.ts). So an answer shows that the port is its own.
+export const viewerSocket = (dir: string, port: number) =>
+  join(dir, `v${port}.sock`)
+
+/** Whether this session's viewer listens on `port` for `origin`, or does so within `wait` ms. */
+export async function viewerListens(
+  dir: string,
+  { origin, port }: { origin?: string; port?: number },
+  wait = 0,
+) {
+  if (!origin || !port) return false
+  const until = Date.now() + wait
+  for (;;) {
+    let said = ''
+    try {
+      const answer = connect(viewerSocket(dir, port)).setEncoding('utf8')
+      answer.setTimeout(2000, () => answer.destroy())
+      for await (const part of answer) said += part
+    } catch {}
+    if (said === origin) return true
+    if (Date.now() >= until || viewerDown(dir)) return false
+    await new Promise((r) => setTimeout(r, 200))
+  }
 }
 
 // Password managers by Chrome Web Store ID.

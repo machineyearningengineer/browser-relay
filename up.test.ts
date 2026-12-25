@@ -13,7 +13,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
-import { execFile, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
@@ -23,7 +23,8 @@ import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { deviceStore } from './devices.js'
 import type { Status } from './protocol.js'
-import { admit, agents, checkUpLatch, doctor, down, service, up, upLatch, type Host } from './up.js'
+import { sync } from './sync.js'
+import { admit, agents, checkUpLatch, doctor, down, localHost, service, up, upLatch, type Host } from './up.js'
 
 // Units run from enable to disable. Returns the status of a systemctl call.
 function units() {
@@ -60,6 +61,7 @@ function fake(
       const stdout = args[1] === 'get' && status === 1 ? `No MCP server named "${args[2]}"` : ''
       return { status, stdout }
     },
+    listens: () => true,
     which: (command) => (tools.includes(command) ? '/usr/bin/' + command : undefined),
     log: (line) => lines.push(line),
   }
@@ -983,12 +985,50 @@ test("up does not offer pairing when the running service has yet to start its vi
     // What the message says to do works.
     down(host, 'default')
     assert.ok(up(host, 'default').origin)
-    rmSync(join(host.home, '.browser-relay', 'default', 'viewer.down')) // as serve does when it starts
-    assert.ok(up(host, 'default').origin)
     refused({ ...host.env, BROWSER_RELAY_PAIR_ORIGIN: 'https://relay.test' })
     assert.ok(lines.includes(later))
   } finally {
     cleanup()
+  }
+})
+
+test('up offers pairing only once the viewer listens', () => {
+  for (const platform of ['linux', 'darwin'] as const) {
+    const { host, lines, cleanup } = fake(platform)
+    host.env.BROWSER_RELAY_PAIR_ORIGIN = 'https://relay.test'
+    const dir = join(host.home, '.browser-relay', 'default')
+    const refused = (line: RegExp) => {
+      lines.length = 0
+      assert.equal(up(host, 'default').origin, undefined)
+      assert.ok(lines.some((l) => line.test(l)), lines.join('\n'))
+      assert.ok(!lines.some((l) => l.includes('Pair a device')))
+    }
+    try {
+      const asked: unknown[] = []
+      host.listens = (...args) => {
+        asked.push(args)
+        return false
+      }
+      up(host, 'default')
+      rmSync(join(dir, 'viewer.down'), { force: true }) // as serve does when it starts
+      asked.length = 0
+      // The service manager has the service; its viewer is not there, however often up asks.
+      refused(/^Phone viewer is not listening yet\. /)
+      refused(/^Phone viewer is not listening yet\. /)
+      const { origin, port } = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+      assert.deepEqual(asked, [[dir, { origin, port }], [dir, { origin, port }]])
+      // The service said why meanwhile.
+      host.listens = () => {
+        writeFileSync(join(dir, 'viewer.down'), 'some reason')
+        return false
+      }
+      refused(/^Phone viewer is not listening: some reason\. /)
+      rmSync(join(dir, 'viewer.down'))
+      host.listens = () => true
+      assert.equal(up(host, 'default').origin, 'https://relay.test')
+    } finally {
+      cleanup()
+    }
   }
 })
 
@@ -1040,11 +1080,70 @@ test('pair does not offer pairing while the viewer of a running service is down'
     assert.equal(refused.stdout, '')
     assert.match(refused.stderr, /Phone viewer is not listening: some reason\. To start it/)
     assert.ok(!existsSync(join(dir, 'devices.json')))
+    // Nor once that service is gone.
     await stop()
-    // Left behind by a service that is no longer running, it says nothing.
-    const offered = await pair()
-    assert.match(offered.stdout, /https:\/\/viewer\.invalid\/#/)
+    rmSync(join(dir, 'viewer.down'))
+    assert.match((await pair()).stderr, /Phone viewer is not listening yet\. /)
+    assert.ok(!existsSync(join(dir, 'devices.json')))
+    // A person's own viewer at another address is theirs to check.
+    const own = await pair('--pair-origin', 'https://own.invalid')
+    assert.match(own.stdout, /https:\/\/own\.invalid\/#/)
   } finally {
+    await cleanup()
+  }
+})
+
+test('pair and sync pair go on only while the viewer itself listens', { timeout: 60000 }, async () => {
+  const { dir, pair, stop, cleanup } = await answering()
+  await stop()
+  const other = createServer((_, res) => res.end())
+  other.listen(0, '127.0.0.1')
+  await once(other, 'listening')
+  const { port } = other.address() as import('node:net').AddressInfo
+  await new Promise((r) => other.close(r))
+  const view = { origin: 'https://viewer.invalid', port }
+  writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
+  // As in the service, in a process of its own.
+  const child = spawn(
+    process.execPath,
+    ['--input-type=module', '-e', `import { phoneViewer } from ${JSON.stringify(new URL('./view.js', import.meta.url).href)}
+await phoneViewer(${JSON.stringify(dir)}, ${JSON.stringify(view)})
+console.log('listening')`],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  )
+  const said: string[] = []
+  const syncPair = (origin?: string) =>
+    sync(dir, 'default', 'pair', { origin }, { ask: async () => '', say: (line) => said.push(line) })
+  const waits = /Phone viewer is not listening yet\. /
+  try {
+    await once(child.stdout, 'data')
+    assert.equal(localHost().listens(dir, view), true)
+    assert.match((await pair()).stdout, /https:\/\/viewer\.invalid\/#/)
+    // No session runs here to give a code, but the viewer is no reason to stop.
+    await assert.rejects(syncPair(), (e: Error) => !/not listening/.test(e.message))
+    // One that serves another address than the one recorded since.
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ ...view, origin: 'https://moved.invalid' }))
+    assert.match((await pair()).stderr, waits)
+    writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
+    child.kill('SIGKILL')
+    await once(child, 'exit')
+    rmSync(join(dir, 'devices.json'))
+    // Something else on its port is not the viewer.
+    other.listen(port, '127.0.0.1')
+    await once(other, 'listening')
+    const refused = await pair()
+    assert.ok(refused.failed)
+    assert.equal(refused.stdout, '')
+    assert.match(refused.stderr, waits)
+    for (const origin of [undefined, view.origin, view.origin + '/']) await assert.rejects(syncPair(origin), waits)
+    assert.ok(!existsSync(join(dir, 'devices.json')))
+    writeFileSync(join(dir, 'viewer.down'), 'some reason')
+    assert.equal(localHost().listens(dir, view), false)
+    await assert.rejects(syncPair(), /Phone viewer is not listening: some reason\. /)
+    assert.deepEqual(said, [])
+  } finally {
+    child.kill('SIGKILL')
+    other.close()
     await cleanup()
   }
 })
@@ -1350,6 +1449,11 @@ test('up --latch offers no pairing link while the running service has no viewer'
     assert.ok(!lines.some((l) => /then up\b|Pair a device/.test(l)), lines.join('\n'))
     rmSync(join(dir, 'viewer.down')) // as serve does when it starts
     assert.ok((await run()).pair)
+    // Nothing to restart for: it may still be starting.
+    host.listens = () => false
+    lines.length = 0
+    assert.deepEqual(await run(), { ...first, pair: null })
+    assert.match(lines.find((l) => l.startsWith('Phone viewer is not'))!, /^Phone viewer is not listening yet\. Run browser-relay up --latch /)
   } finally {
     cleanup()
   }

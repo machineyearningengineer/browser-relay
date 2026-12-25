@@ -39,7 +39,6 @@ import {
   doctor,
   down,
   localHost,
-  notListening,
   passwordKey,
   up,
   upLatch,
@@ -136,8 +135,10 @@ const unasked = (name: string) =>
 const WAITING =
   'a newer Browser Relay is installed. The service starts it once no agent or person has used the session for ten minutes; restarting the service starts it now and closes open tabs'
 async function showPair(dir: string, given?: string) {
-  const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
+  const { checkListens, deviceStore, CLI_INVITE, pairOrigin } =
+    await import('./devices.js')
   const origin = pairOrigin(dir, given)
+  await checkListens(dir, origin)
   const url = origin + '/#' + deviceStore(dir).invite(CLI_INVITE)
   const { default: qr } = await import('qrcode')
   console.log(await qr.toString(url, { type: 'terminal', small: true }))
@@ -721,13 +722,6 @@ async function main() {
         browsers,
         say: console.log,
       })
-    }
-    const why = viewerDown(dir)
-    if (why) {
-      // Left behind by a service that is no longer running, it says nothing.
-      const { sessions } = await import('./sdk.js')
-      if ((await sessions()).some((s) => s.name === v.session))
-        throw Error(notListening(why))
     }
     return showPair(dir, v['pair-origin'])
   }

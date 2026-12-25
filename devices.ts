@@ -13,6 +13,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import type { Approval } from './grants.js'
+import { viewerDown, viewerListens } from './layout.js'
 
 export type Device = { id: string; label: string; paired: number }
 type Store = {
@@ -303,4 +304,26 @@ export function pairOrigin(dir: string, given?: string) {
       'Use an exact HTTPS origin, such as https://host.example.ts.net',
     )
   return origin
+}
+
+// What up and pair say instead of offering to pair.
+export function notListening(why?: string) {
+  return why
+    ? `Phone viewer is not listening: ${why}. To start it, run browser-relay down, then up (closes open tabs)`
+    : 'Phone viewer is not listening yet. Run browser-relay up again in a moment. If it stays so, run browser-relay down, then up (closes open tabs)'
+}
+
+/**
+ * Throws unless the viewer browser-relay up set up for `origin` listens. An
+ * address up did not record is the person's own, and nothing here can check it.
+ */
+export async function checkListens(dir: string, origin: string) {
+  let view
+  try {
+    view = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+  } catch {}
+  if (!view?.origin || new URL(origin).origin !== view.origin) return
+  // A service that has just started opens its viewer after its browser.
+  if (!(await viewerListens(dir, view, 5000)))
+    throw Error(notListening(viewerDown(dir)))
 }
