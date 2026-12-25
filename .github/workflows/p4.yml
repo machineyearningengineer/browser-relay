@@ -1,6 +1,18 @@
 name: P4
 on:
+  # What these jobs compile, check or run. Pushes to main always run, so a path
+  # missing here shows there.
   pull_request:
+    paths:
+      - 'src/**'
+      - 'spec/**'
+      - 'fuzz/**'
+      - 'luau/**'
+      - 'examples/**'
+      - 'seam/v1/**'
+      - 'Cargo.*'
+      - 'scripts/formal-tools.sh'
+      - '.github/workflows/p4.yml'
   workflow_dispatch:
   # A merge can break main even when each PR was green on its own base.
   push:
