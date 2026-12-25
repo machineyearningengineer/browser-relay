@@ -11,6 +11,8 @@ npm run browsers
 npm test
 ```
 
+`npm test` and the release build can each take longer than two minutes, a common limit for one command. Run them in the background and wait for them to exit.
+
 Changes to the session actor also run the P4 model checks. They install pinned Quint, Java and cargo-fuzz under target/formal; [spec/p4](spec/p4/README.md) explains them.
 
 ```sh
