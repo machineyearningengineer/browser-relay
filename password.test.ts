@@ -665,9 +665,20 @@ test(
     // The helper is running and waiting on stdin: its argv and environment
     // are fixed by now, and the secret is in neither.
     const store = openStore(home)
-    const pid = store.child.pid!
-    const argv = readFileSync(`/proc/${pid}/cmdline`, 'latin1')
-    const environ = readFileSync(`/proc/${pid}/environ`, 'latin1')
+    // It waits for as long as its stdin is open, and this file with it, even
+    // after a failure below.
+    t.after(() => store.child.kill())
+    const read = (file: string) =>
+      readFileSync(`/proc/${store.child.pid}/${file}`, 'latin1')
+    // Both are empty for a moment while the helper takes this process's place.
+    let argv = '',
+      environ = ''
+    for (let i = 0; i < 500 && !(argv && environ); i++) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, 10))
+      argv = read('cmdline')
+      environ = read('environ')
+    }
+    assert.match(environ, /CREDENTIALS_DIRECTORY=/)
     assert.match(argv, /--password-store/)
     assert.ok(!argv.includes(secret) && !environ.includes(secret))
     assert.deepEqual(await store.send({ op: 'create', ...entry, secret }), {
