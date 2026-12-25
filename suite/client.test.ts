@@ -207,6 +207,7 @@ test('a session set to latch takes its leases and revokes from it alone', { time
   const held = lease(keys)
   const one = await agent(dir, held)
   assert.equal(one.response['x-browser-relay-provider'], 'latch')
+  assert.equal(one.response['x-browser-relay-identity'], 'work')
   assert.equal(one.answer.type, 'welcome', JSON.stringify(one.answer))
   assert.equal(one.answer.agent, 'claude-code')
   // One the built-in provider would sign means nothing here, and it signs none.
@@ -315,6 +316,7 @@ test('without that setting nothing changes, and a damaged one never means that',
   const c = await open(join(dir, 'agent.sock'), { 'x-browser-relay-agent': 'claude-code' })
   assert.equal(c.response['x-browser-relay-seam'], seam.GENERATION)
   assert.ok(!('x-browser-relay-provider' in c.response))
+  assert.ok(!('x-browser-relay-identity' in c.response))
   assert.ok(!existsSync(join(a.base, 'host.key')))
   // Set under a running session: it stops, and says to restart.
   writeFileSync(join(dir, 'provider.json'), '{')

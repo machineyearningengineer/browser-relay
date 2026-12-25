@@ -28,7 +28,7 @@ use serde_json::{Value as V, json};
 use std::collections::{BTreeMap, VecDeque};
 use uuid::Uuid;
 
-const OFFERED: [&str; 2] = ["seam.core", "seam.provider"];
+pub const OFFERED: [&str; 2] = ["seam.core", "seam.provider"];
 /// How long a decision or approval may be used, and a gate answered.
 const DECISION_MS: u64 = 5 * 60 * 1000;
 /// How long a standing grant an approval leaves lasts: a grant's default.
@@ -129,6 +129,8 @@ pub struct Provider {
     approvals: VecDeque<(String, String)>,
     /// Every revoke, signed, in sequence order from 1.
     log: Vec<Envelope>,
+    /// `OFFERED`, unless a test has it play a newer latch.
+    pub offers: Vec<&'static str>,
 }
 
 fn id(prefix: &str) -> String {
@@ -139,8 +141,8 @@ fn text<'a>(v: &'a V, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
-fn offered() -> Result<Vec<Capability>, ErrorTag> {
-    serde_json::from_value(json!(OFFERED)).map_err(|_| ErrorTag::SchemaInvalid)
+fn offered(names: &[&str]) -> Result<Vec<Capability>, ErrorTag> {
+    serde_json::from_value(json!(names)).map_err(|_| ErrorTag::SchemaInvalid)
 }
 
 fn failure(tag: ErrorTag, operation: Option<&str>) -> V {
@@ -164,6 +166,7 @@ impl Provider {
             gates: BTreeMap::new(),
             approvals: VecDeque::new(),
             log: vec![],
+            offers: OFFERED.to_vec(),
         }
     }
 
@@ -224,7 +227,7 @@ impl Provider {
             "type": "hello",
             "generation": GENERATION,
             "tool": {"name": "browser-relay", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": OFFERED,
+            "capabilities": self.offers,
             "nonce": b64url_encode(&nonce),
             "binding": "unix",
         });
@@ -279,7 +282,7 @@ impl Provider {
         if auth["type"] != "auth" {
             return Err(ErrorTag::SchemaInvalid);
         }
-        let ours = offered()?;
+        let ours = offered(&self.offers)?;
         let theirs: Vec<Capability> = serde_json::from_value(auth["capabilities"].clone())
             .map_err(|_| ErrorTag::SchemaInvalid)?;
         let host_nonce = b64url_decode(text(&auth, "nonce"))?;
@@ -655,7 +658,7 @@ mod tests {
         let [Out::Send(_, hello)] = &out[..] else {
             panic!("{out:?}")
         };
-        let ours = offered().unwrap();
+        let ours = offered(&OFFERED).unwrap();
         let nonce = b64url_decode(text(hello, "nonce")).unwrap();
         let kid = key_id(&host.verifying_key());
         let proof = sign_provider_transcript(
