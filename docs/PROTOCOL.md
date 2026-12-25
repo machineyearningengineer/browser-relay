@@ -336,7 +336,8 @@ OS user, and both sides prove their keys (SEAM C1, `seam.provider`). It refuses 
 latch that speaks another generation or lacks `seam.core` or `seam.provider`. It
 then follows latch's revocation log from the start and admits agents only while
 it has all of it and a heartbeat less than 15 seconds old (C5). A revoke ends the
-connections it covers at once. A lease latch issued after an agent's revoke stays
+connections it covers at once. Revoking an Identity ends every lease that covers
+it, also on the browsers of other Identities the lease covers. A lease latch issued after an agent's revoke stays
 good, also when the log is read again from the start. It reconnects by itself,
 after at most 5 seconds.
 
