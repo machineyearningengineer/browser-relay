@@ -17,9 +17,10 @@
 //   asked TOKEN_FILE CLASS        wait until the agent needs this device's yes
 //   answer TOKEN_FILE CLASS yes|no  answer that question
 //   drive TOKEN_FILE              take control and hand it back
-//   busy SECONDS                  as an agent's adapter: look at the page every 3 seconds
+//   busy FILE                     as an agent's adapter: look at the page every second
+//                                 until FILE exists, for two minutes at most
 import { createServer } from 'node:http'
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
@@ -74,9 +75,10 @@ if (cmd === 'site') {
     // Subscribed, as the MCP adapter is, so only its calls show that it works.
     let state = await c.call({ op: 'status', watch: true })
     console.log('working')
-    for (const end = Date.now() + args[0] * 1000; Date.now() < end; ) {
+    for (const end = Date.now() + 120000; !existsSync(args[0]); ) {
+      if (Date.now() > end) fail('Nobody told the agent to finish')
       state = await c.call({ op: 'inspect', epoch: state.epoch })
-      await new Promise((r) => setTimeout(r, 3000))
+      await new Promise((r) => setTimeout(r, 1000))
     }
     c.close()
     console.log('done')
