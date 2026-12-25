@@ -1058,6 +1058,7 @@ impl Session {
                     question: host::Question::undecided(now_ms()),
                     said: said.clone(),
                     approved: false,
+                    from: None,
                 });
                 Judged::Wait
             }
