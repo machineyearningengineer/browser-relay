@@ -1,0 +1,86 @@
+name: Nightly compatibility
+# The pin proves which latch Relay chose, not that Relay works with latch today
+# (latch docs/SEAM.md, "Pinned is not compatible"). This runs the shared suite
+# against latch's main and its last release. latch runs the other direction.
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  latch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        latch: [main, last release]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Choose the latch commit
+        id: latch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ matrix.latch }}
+        run: |
+          repository=machineyearningengineer/latch
+          ref=main
+          if [ "$WANT" != main ]; then
+            ref=$(gh release list -R "$repository" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName -q '.[0].tagName // empty')
+            if [ -z "$ref" ]; then
+              echo "::notice::latch has no release yet, so there is nothing to run."
+              exit 0
+            fi
+          fi
+          git clone --quiet --depth 1 --branch "$ref" "https://github.com/$repository" latch
+          git -C latch log -1 --format="latch $ref is %H"
+          if [ "$WANT" != main ] && [ ! -e latch/crates/latch/examples/provider.rs ]; then
+            echo "::notice::latch $ref is older than its provider channel, so there is nothing to run."
+            exit 0
+          fi
+          echo "run=yes" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - if: steps.latch.outputs.run
+        run: npm ci
+      - if: steps.latch.outputs.run
+        run: cargo build --locked
+      - name: Build latch's provider
+        if: steps.latch.outputs.run
+        working-directory: latch
+        run: cargo build --locked -p latch --example provider
+      - name: Shared suite against latch
+        if: steps.latch.outputs.run
+        run: node suite/latch.check.ts --any-skips
+        env:
+          LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
+      - name: Relay's core keeps a connection to latch
+        if: steps.latch.outputs.run && !cancelled()
+        run: node --test --test-reporter=spec suite/client.test.ts
+        env:
+          LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
+
+  report:
+    needs: latch
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue for lane S
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Lane S: Relay and latch are no longer compatible"
+          n=$(gh issue list --state open --search "\"$title\" in:title" --json number,title -q "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "The nightly compatibility job failed: $RUN_URL"
+          fi
