@@ -582,7 +582,7 @@ export function sharedSuite(make: () => ProviderUnderTest) {
 
       it('refuses intents and drops gates the revoke covers', async (t) => {
         const w = twoAgents()
-        w.spendCaps.push({ identity: IDENTITY, currency: 'USD', remaining: '100000' })
+        if (money) w.spendCaps.push({ identity: IDENTITY, currency: 'USD', remaining: '100000' })
         w.siteGrants.push({ agent: AGENT, identity: IDENTITY, origin: ORIGIN }, { agent: OTHER_AGENT, identity: IDENTITY, origin: ORIGIN })
         const { provider, channel } = await connect(t, make, w)
         const submit = action('op-1', 'submit')
