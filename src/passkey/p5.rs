@@ -326,10 +326,16 @@ fn replay(args: &[&str]) -> Result<BTreeMap<String, usize>> {
         }
         let trace: itf::Trace<itf::Value> = serde_json::from_slice(&fs::read(&path)?)?;
         let mut real = Real::new()?;
+        let last = trace.states.len() - 1;
         for (n, state) in trace.states.into_iter().enumerate() {
             let itf::Value::Record(mut state) = state.value else {
                 bail!("{name}: state {n} is not a record")
             };
+            // A scenario that ends with a step the model forbids leaves an
+            // empty state for it. `seen` tries every such step anyway.
+            if n == last && n > 0 && state.is_empty() {
+                continue;
+            }
             let mut field = |f: &str| state.remove(f).with_context(|| format!("{name}: no {f}"));
             let act = Act::deserialize(field("act")?)?;
             let model = Model::deserialize(field("s")?)?.seen();

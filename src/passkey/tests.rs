@@ -101,6 +101,10 @@ fn refused(request: u64) -> V {
     json!({"request":request,"error":"NotAllowedError"})
 }
 fn person(s: &mut Session, id: Id) -> Result<mpsc::Receiver<Message>> {
+    person_at(s, id, None)
+}
+/// A person whose viewer runs on the paired device `from`.
+fn person_at(s: &mut Session, id: Id, from: Option<&str>) -> Result<mpsc::Receiver<Message>> {
     let (tx, rx) = mpsc::channel(64);
     let peer = Peer {
         role: Role::Viewer,
@@ -109,6 +113,7 @@ fn person(s: &mut Session, id: Id) -> Result<mpsc::Receiver<Message>> {
         waiting: false,
         watch: false,
         bound: None,
+        from: from.map(String::from),
     };
     s.event(Event::Join(id, peer))?;
     Ok(rx)
@@ -215,6 +220,34 @@ fn one_yes_in_the_viewer_gives_one_signature() -> Result<()> {
 }
 
 #[test]
+fn a_removed_device_approves_nothing() -> Result<()> {
+    let (account, mut s, mut driver, _replies) = admitted()?;
+    give(&mut s, &[("site.example", "agent")])?;
+    let file = s.dir.join("devices.json");
+    let phone = "0a1b2c3d";
+    fs::write(
+        &file,
+        json!({"devices":[{"id":phone}],"removed":[]}).to_string(),
+    )?;
+    let _viewer = person_at(&mut s, 2, Some(phone))?;
+    s.driver_event(get(7, json!({})))?;
+    let step = s.question()["step"].clone();
+    fs::write(
+        &file,
+        json!({"devices":[],"removed":[{"id":phone}]}).to_string(),
+    )?;
+    answer_as(&mut s, 2, &step, true)?;
+    assert_eq!(told(&mut driver), Vec::<V>::new());
+    assert!(read(&s.dir)?.used.is_empty());
+    // It still waits for someone who may.
+    let _viewer = person(&mut s, 3)?;
+    answer_as(&mut s, 3, &step, true)?;
+    assert_eq!(told(&mut driver).len(), 1);
+    fs::remove_dir_all(account)?;
+    Ok(())
+}
+
+#[test]
 fn a_request_nobody_may_approve_is_refused_at_once() -> Result<()> {
     let (account, mut s, mut driver, _replies) = admitted()?;
     let all = give(
@@ -259,6 +292,7 @@ fn a_request_nobody_may_approve_is_refused_at_once() -> Result<()> {
     assert!(on(&s.dir), "so that the browser still asks here");
     no(&mut s, only(&all[0]), OFF)?;
     // A person signs in with their own, on their own device.
+    fs::remove_file(s.dir.join(FILE))?;
     let all = give(&mut s, &[("site.example", "one")])?;
     s.change(Control::Human(2), "take")?;
     no(&mut s, only(&all[0]), ELSEWHERE)?;
@@ -366,10 +400,18 @@ fn a_revoke_just_before_the_yes_wins() -> Result<()> {
     Ok(())
 }
 
-/// The session as it starts again on what a crash left.
+/// Relay started again on what is on disk now: a copy, so `s` can go on.
 fn restarted(s: &Session) -> Result<(Session, Lines)> {
+    let dir = s.dir.with_file_name(format!("again-{}", fresh()));
+    fs::create_dir(&dir)?;
+    for file in fs::read_dir(&s.dir)? {
+        let file = file?;
+        if file.file_type()?.is_file() {
+            fs::copy(file.path(), dir.join(file.file_name()))?;
+        }
+    }
     let (tx, rx) = mpsc::channel(64);
-    Ok((Session::new(s.dir.clone(), tx, vec!["inspect".into()])?, rx))
+    Ok((Session::new(dir, tx, vec!["inspect".into()])?, rx))
 }
 
 #[test]
@@ -383,8 +425,6 @@ fn a_crash_never_gives_a_second_signature() -> Result<()> {
     let (again, _) = restarted(&s)?;
     assert_eq!(states(&again)?.last().context("line")?.0, "refused");
     assert!(again.control == Control::Agent);
-    fs::remove_file(s.dir.join(oplog::FILE))?;
-    drop(again);
 
     let step = s.question()["step"].clone();
     answer_as(&mut s, 2, &step, true)?;
@@ -461,7 +501,7 @@ fn latch_approves_one_signature() -> Result<()> {
     s.driver_event(get(4, json!({})))?;
     assert_eq!(told(&mut driver), [refused(4)], "it did not offer to ask");
     assert_eq!(s.status()["passkey"]["refused"], CANNOT_ASK);
-    latch.agree(CAPABILITY);
+    latch.agree(Some(CAPABILITY));
     let required = json!({"userVerification":"required"});
     s.driver_event(get(5, required.clone()))?;
     let request = sent(&mut far.rx, "passkey_request").remove(0);
@@ -505,7 +545,6 @@ fn latch_approves_one_signature() -> Result<()> {
             "meaning.wrong_operation",
         ),
         (json!({"ceremony.epoch":99}), "meaning.stale_epoch"),
-        (json!({"expires_at_ms":now_ms()}), "meaning.expired"),
     ] {
         hear(&mut s, &approval(&request, &more)?)?;
         let error = sent(&mut far.rx, "error").remove(0);
@@ -560,7 +599,7 @@ fn latch_approves_one_signature() -> Result<()> {
 fn a_site_that_needs_the_person_verified_gets_nothing_less() -> Result<()> {
     let (account, mut s, mut driver, mut far) = latched()?;
     give(&mut s, &[("site.example", "agent")])?;
-    s.latch.clone().context("latch")?.agree(CAPABILITY);
+    s.latch.clone().context("latch")?.agree(Some(CAPABILITY));
     s.driver_event(get(5, json!({"userVerification":"required"})))?;
     let request = sent(&mut far.rx, "passkey_request").remove(0);
     hear(
@@ -578,7 +617,7 @@ fn a_request_outlives_a_new_channel_but_not_a_lost_latch() -> Result<()> {
     let (account, mut s, mut driver, mut far) = latched()?;
     give(&mut s, &[("site.example", "agent")])?;
     let latch = s.latch.clone().context("latch")?;
-    latch.agree(CAPABILITY);
+    latch.agree(Some(CAPABILITY));
     s.driver_event(get(5, json!({})))?;
     let first = sent(&mut far.rx, "passkey_request").remove(0);
     s.wired(latch::Wire::Down)?;
@@ -588,16 +627,76 @@ fn a_request_outlives_a_new_channel_but_not_a_lost_latch() -> Result<()> {
     let ours = |v: &&V| v["type"] == "passkey_request";
     assert_eq!(far.heard.iter().find(ours), Some(&first), "asked again");
     assert_eq!(told(&mut driver), [refused(5)]);
-    latch.agree(CAPABILITY);
+    // latch comes back as one that takes no such request.
     s.driver_event(get(6, json!({})))?;
     s.wired(latch::Wire::Down)?;
-    s.lapse()?;
+    latch.agree(None);
+    far.connect(&mut s)?;
     assert_eq!(told(&mut driver), [refused(6)]);
+    // It does not come back.
+    latch.agree(Some(CAPABILITY));
+    s.driver_event(get(7, json!({})))?;
+    s.wired(latch::Wire::Down)?;
+    s.lapse()?;
+    assert_eq!(told(&mut driver), [refused(7)]);
     let log = states(&s)?;
     assert_eq!(
         log.last().context("line")?.1["reason"],
         "provider_unreachable"
     );
+    fs::remove_dir_all(account)?;
+    Ok(())
+}
+
+/// latch sends the answer it holds before its first heartbeat, and only once.
+#[test]
+fn an_answer_that_comes_as_latch_comes_back_is_used() -> Result<()> {
+    let (account, mut s, mut driver, mut far) = latched()?;
+    let p = give(&mut s, &[("site.example", "agent")])?.remove(0);
+    let latch = s.latch.clone().context("latch")?;
+    latch.agree(Some(CAPABILITY));
+    s.driver_event(get(5, json!({})))?;
+    let request = sent(&mut far.rx, "passkey_request").remove(0);
+    s.wired(latch::Wire::Down)?;
+    far.deaf = true;
+    far.greet(&mut s)?;
+    hear(&mut s, &approval(&request, &json!({}))?)?;
+    assert_eq!(told(&mut driver), Vec::<V>::new(), "latch is not back yet");
+    assert!(read(&s.dir)?.used.is_empty());
+    far.beat(&mut s)?;
+    let lines = told(&mut driver);
+    assert_eq!(lines.len(), 1);
+    verify(&p, &lines[0]["response"], 5)?;
+    fs::remove_dir_all(account)?;
+    Ok(())
+}
+
+/// latch answers a request once, so a yes that cannot be used ends it.
+#[test]
+fn a_yes_from_latch_that_cannot_be_used_ends_the_request() -> Result<()> {
+    let (account, mut s, mut driver, mut far) = latched()?;
+    give(&mut s, &[("site.example", "agent")])?;
+    s.latch.clone().context("latch")?.agree(Some(CAPABILITY));
+    s.driver_event(get(5, json!({})))?;
+    let request = sent(&mut far.rx, "passkey_request").remove(0);
+    let late = json!({"expires_at_ms":now_ms()});
+    hear(&mut s, &approval(&request, &late)?)?;
+    assert_eq!(sent(&mut far.rx, "error")[0]["tag"], "meaning.expired");
+    assert_eq!(told(&mut driver), [refused(5)]);
+    let reason =
+        |s: &Session| -> Result<V> { Ok(states(s)?.pop().context("line")?.1["reason"].clone()) };
+    assert_eq!(reason(&s)?, "approval_expired");
+    // Turned off while latch asked.
+    s.driver_event(get(6, json!({})))?;
+    let request = sent(&mut far.rx, "passkey_request").remove(0);
+    change(&s.dir, |book| {
+        book.on = false;
+        Ok(())
+    })?;
+    hear(&mut s, &approval(&request, &json!({}))?)?;
+    assert_eq!(told(&mut driver), [refused(6)]);
+    assert_eq!(reason(&s)?, "revalidation_failed");
+    assert!(!s.passkeys.busy() && read(&s.dir)?.used.is_empty());
     fs::remove_dir_all(account)?;
     Ok(())
 }
@@ -660,11 +759,23 @@ fn only_a_person_in_control_adds_a_passkey() -> Result<()> {
     s.driver_event(create(6, json!({})))?;
     let step = s.question()["step"].clone();
     answer_as(&mut s, 2, &step, true)?;
-    let made = told(&mut driver).remove(0);
+    let mut made = told(&mut driver).remove(0);
     s.driver_event(json!({"passkey":{"request":6,"returned":true}}))?;
+    let old = read(&s.dir)?.passkeys.remove(0);
+    // The site forgot that one. The next takes its place, once the site has it.
+    for (request, ok) in [(9, false), (10, true)] {
+        s.driver_event(create(request, json!({})))?;
+        let step = s.question()["step"].clone();
+        answer_as(&mut s, 2, &step, true)?;
+        made = told(&mut driver).remove(0);
+        s.driver_event(json!({"passkey":{"request":request,"returned":ok}}))?;
+        let kept = read(&s.dir)?.passkeys;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].credential == old.credential, !ok);
+    }
     let p = read(&s.dir)?.passkeys.remove(0);
     assert_eq!(made["response"]["id"], *p.id);
-    assert_eq!(keys.names(), [p.credential.clone()]);
+    assert_eq!(keys.names(), std::slice::from_ref(&p.credential));
     let excluded = json!({"excludeCredentials":[{"type":"public-key","id":p.id}]});
     s.driver_event(create(7, excluded))?;
     assert_eq!(told(&mut driver)[0]["error"], "InvalidStateError");

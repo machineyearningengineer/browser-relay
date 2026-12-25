@@ -8,8 +8,9 @@
 // extension, not a flag that opens anything: it is loaded at launch from the
 // session's directory, and only while a person has turned passkeys on there.
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { browsers } from './layout.js'
 import type { launch } from './pipe.js'
 import type { Person } from './policy.js'
 import { executable } from './relay.js'
@@ -52,6 +53,35 @@ P.onCreateRequest.addListener(ask('create', (a) => P.completeCreateRequest(a)))
 P.onGetRequest.addListener(ask('get', (a) => P.completeGetRequest(a)))
 P.onRequestCanceled.addListener((requestId) => tell('cancel', requestId))
 `,
+}
+
+/** Whether this is Google's own Chrome, which ignores --load-extension. */
+export function googleChrome(binary: string) {
+  let path = binary
+  try {
+    path = realpathSync(binary)
+  } catch {}
+  return /\/google-chrome|\/google\/chrome|\/Google Chrome( Beta| Dev| Canary)?\.app\//.test(
+    path,
+  )
+}
+
+/** Why agent passkeys cannot start in this session on this host, if so. */
+export function unfit(
+  dir: string,
+  name: string,
+  binary = browsers().full,
+  platform: string = process.platform,
+) {
+  if (binary && googleChrome(binary))
+    return 'Google Chrome does not take the extension that agent passkeys need. Install Chromium or Chrome for Testing, set BROWSER_RELAY_FULL to it, and use a new session'
+  let engine
+  try {
+    engine = readFileSync(join(dir, 'engine'), 'utf8').trim()
+  } catch {}
+  // Changing it there would lose the session's sign-ins (cdp.ts).
+  if (platform === 'darwin' && engine === 'shell')
+    return `${name} uses the headless shell, which has no agent passkeys, and on macOS a session keeps its browser. Start a new session with browser-relay serve --engine full --session NAME`
 }
 
 /** Writes the extension for one session's browser and says where it is. */
@@ -98,8 +128,14 @@ export function proxy(
   })
   async function hook(targetId: string) {
     try {
-      worker = await attach(targetId)
-      await session(worker)('Runtime.addBinding', { name: 'relay' })
+      const mine = (worker = await attach(targetId))
+      await session(mine)('Runtime.addBinding', { name: 'relay' })
+      // The browser reports a worker before its script has run.
+      for (let tries = 200; !(await run("typeof P === 'object'")); tries--) {
+        if (!tries) throw Error('No script')
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        if (worker !== mine) return
+      }
       // "attached" already, after its worker started again.
       const problem = await run('P.attach().catch(() => {}).then((e) => (flush(), e))')
       if (problem) process.stderr.write(`passkeys: ${problem}\n`)
@@ -235,6 +271,8 @@ export async function setPasskeys(
     say(`Agent passkeys are already ${to.op} for ${name}.`)
     return false
   } else if (to.op === 'on') {
+    const why = unfit(dir, name)
+    if (why) throw Error(why)
     say(
       `In ${name}, an agent can ask to sign in with passkeys kept on this host, and a person approves each sign-in. You add each passkey yourself: take over in the viewer and add it to an account made for the agent. Pages in this browser can no longer use a security key or a passkey from your phone.`,
     )

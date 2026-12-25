@@ -107,7 +107,7 @@ The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so t
 
 [How a person uses them](HANDOFF.md#an-agents-own-passkey). `browser-relay passkey on` writes `passkeys.json` in the session directory (mode 0600): the switch, each passkey's opaque name, credential ID, RP ID, account, public key and signature counter, and the last 1024 used approvals. A file that cannot be read refuses every use and is never replaced. Private keys are in the same store as [passwords](#passwords-the-agent-never-sees), as backend secrets the driver cannot name.
 
-With the switch on, the core starts the driver with `BROWSER_RELAY_AGENT_PASSKEYS=1`. The driver loads a small extension (written to `passkey-extension` in the session directory, with `--load-extension`; no flag opens the browser to more) and its greeting says `"passkeys":true` once the extension listens. Chrome's `webAuthenticationProxy` then gives the extension every WebAuthn request, and the driver passes each on:
+With the switch on, the core starts the driver with `BROWSER_RELAY_AGENT_PASSKEYS=1`. The driver loads a small extension (written to `passkey-extension` in the session directory, with `--load-extension`; no flag opens the browser to more. Google Chrome ignores that flag, and the headless shell has no extensions, so neither can use this) and its greeting says `"passkeys":true` once the extension listens. Chrome's `webAuthenticationProxy` then gives the extension every WebAuthn request, and the driver passes each on:
 
 | Line | Meaning |
 |---|---|

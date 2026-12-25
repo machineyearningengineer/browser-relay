@@ -122,7 +122,7 @@ These steps come from the vendors' documentation and a test with a synthetic ext
 
 Experimental, and off until you switch it on. The agent gets a passkey of its own for an account you made for it, and you approve each sign-in. Relay keeps the key on the browser host and signs there, outside the browser: a page gets one finished answer for each yes, and there is nothing it could use again.
 
-1. On the browser host, run `browser-relay passkey on --session work` in a terminal, then restart the session. It needs the full Chromium that Relay installs, which `--engine auto` then picks.
+1. On the browser host, run `browser-relay passkey on --session work` in a terminal, then restart the session. It needs Chromium or Chrome for Testing: Google Chrome does not take the extension Relay uses for this. If Google Chrome is what Relay finds, set `BROWSER_RELAY_FULL` to the other browser and use a new session. On macOS a session that began on the headless shell cannot change either: begin a new one with `browser-relay serve --engine full --session NAME`.
 2. Take control in the viewer, sign in to the agent's account and add a passkey in its settings. The viewer asks whether to add it. Say yes, then return control.
 3. When the agent signs in, the viewer shows which agent asks, the site and the account. **Allow** signs once. **Refuse**, taking over, a change of page, a revoked agent or 5 minutes without an answer sign nothing. If [latch decides](PROTOCOL.md#leases-from-latch) for the session, it asks you instead.
 
@@ -132,7 +132,7 @@ Experimental, and off until you switch it on. The agent gets a passkey of its ow
 
 - Use an account that is the agent's own. Whoever controls that account can add and remove passkeys.
 - While it is on, sites in that browser cannot use a security key or a passkey from your phone or computer. Do not switch it on for a session where you sign in with your own.
-- Relay's viewer knows your device, not you. A site that demands user verification, such as many banks, is refused there. latch can verify you, so it can approve those.
+- Relay's viewer knows your device, not you. A site that demands user verification, such as many banks, is refused there. latch can verify you, so it can approve those. A site that demands it when you add the passkey is refused either way, so it cannot have one here.
 - A passkey is chosen only if the site says which account it wants or has one passkey here. Relay does not guess. Sign-in by autofill, where the browser offers passkeys in a text field, is not supported.
 - Sites that accept only certified hardware refuse it.
 

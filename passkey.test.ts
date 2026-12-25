@@ -4,14 +4,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { verifyAuthenticationResponse, verifyRegistrationResponse, type WebAuthnCredential } from '@simplewebauthn/server'
 import { socket } from './client.js'
-import { passkeyReport, setPasskeys } from './passkeys.js'
+import { googleChrome, passkeyReport, proxy, setPasskeys, unfit } from './passkeys.js'
 import { chrome, launchViewer, visible } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
@@ -312,7 +312,7 @@ test('an agent signs in with its own passkey, once for each yes', { skip: !chrom
   assert.equal(now().asks.step, step, 'the first still waits')
   await answer(true)
   await verify((await signing).ok, c)
-  assert.deepEqual((await answer(true, step)).error?.slice(0, 30), 'This question is no longer open')
+  assert.match((await answer(true, step)).error, /no longer open/)
   // The same challenge again is another question.
   signing = shop.run(get(c), tab + 1)
   assert.notEqual((await asked()).step, step)
@@ -368,6 +368,49 @@ test('an agent signs in with its own passkey, once for each yes', { skip: !chrom
   await setPasskeys(dir, 'work', { op: 'remove', credential: first.split(' ')[0] }, { ...at, ask: async () => 'y' })
   assert.equal(passkeyReport(dir, 'work').length, 2)
   assert.deepEqual(says.slice(-1), ['Saved.'], 'its key went too')
+})
+
+test('only a browser that takes the extension can have agent passkeys', () => {
+  for (const path of [
+    '/opt/google/chrome/chrome',
+    '/usr/bin/google-chrome-stable',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ]) assert.equal(googleChrome(path), true, path)
+  const others = [
+    '/x/bin/chromium',
+    '/x/chrome-linux64/chrome',
+    '/x/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  ]
+  for (const path of others) assert.equal(googleChrome(path), false, path)
+  const dir = mkdtempSync('/tmp/br-passkey-')
+  try {
+    assert.equal(unfit(dir, 'work', others[0], 'darwin'), undefined)
+    writeFileSync(join(dir, 'engine'), 'shell\n')
+    assert.equal(unfit(dir, 'work', others[0], 'linux'), undefined)
+    assert.match(unfit(dir, 'work', others[0], 'darwin')!, /headless shell/)
+    assert.match(unfit(dir, 'work', '/opt/google/chrome/chrome')!, /Chrome for Testing/)
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
+})
+
+test('the driver waits for the extension to have started', async () => {
+  let asked = 0
+  const ran: string[] = []
+  const events = new EventEmitter()
+  const session = () => async (method: string, params: { expression?: string }) => {
+    if (method !== 'Runtime.evaluate') return {}
+    const looks = params.expression!.startsWith('typeof')
+    if (!looks) ran.push(params.expression!)
+    return { result: { value: looks ? ++asked > 3 : undefined } }
+  }
+  const fake = { attach: async () => 's', session, events } as unknown as Parameters<typeof proxy>[0]
+  const { ready } = proxy(fake, () => {})
+  const url = 'chrome-extension://jphinbbcmjbjlbbmpfiekapinohcmnfi/background.js'
+  events.emit('Target.targetCreated', { targetInfo: { type: 'service_worker', url, targetId: 't' } })
+  await ready
+  assert.equal(asked, 4)
+  assert.equal(ran.length, 1)
 })
 
 /** The processes of the extension in this session's own browser. */

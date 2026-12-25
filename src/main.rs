@@ -698,13 +698,16 @@ impl Session {
                     self.unwire();
                 }
                 if !was && latch.proven() {
-                    self.ask_latch();
+                    self.ask_latch()?;
                 }
                 if out.revoked {
                     self.cut()?;
                 }
                 if let Some(said) = out.said {
                     self.heard(said)?;
+                }
+                if let Some(a) = self.early_passkey() {
+                    self.heard(latch::Said::Passkey(Box::new(a)))?;
                 }
             }
         }
@@ -2970,8 +2973,8 @@ mod tests {
         /// What the session sent, by type, and what latch holds back.
         pub heard: Vec<V>,
         held: Option<Vec<provider::Out>>,
-        /// It loses receipts on their way.
-        deaf: bool,
+        /// It loses receipts and passkey requests on their way.
+        pub deaf: bool,
     }
     #[cfg(not(fuzzing))]
     impl Far {
@@ -3001,12 +3004,19 @@ mod tests {
             }
         }
         pub fn connect(&mut self, s: &mut Session) -> Result<()> {
+            self.greet(s)?;
+            self.beat(s)
+        }
+        /// The handshake alone: until a heartbeat, latch does not count as back.
+        pub fn greet(&mut self, s: &mut Session) -> Result<()> {
             let (tx, rx) = mpsc::channel(64);
             self.rx = rx;
             self.channel += 1;
             s.wired(latch::Wire::Up(tx))?;
             let hello = self.provider.open(self.channel).expect("randomness");
-            self.pump(s, hello)?;
+            self.pump(s, hello)
+        }
+        pub fn beat(&mut self, s: &mut Session) -> Result<()> {
             let beat = self.provider.heartbeat(now_ms()).expect("signed");
             self.pump(s, beat)?;
             assert_eq!(s.blocked(), None);
@@ -3022,7 +3032,7 @@ mod tests {
                     }
                 }
                 while let Ok(v) = self.rx.try_recv() {
-                    if self.deaf && v["type"] == "receipt" {
+                    if self.deaf && (v["type"] == "receipt" || v["type"] == "passkey_request") {
                         continue;
                     }
                     let line = v.to_string();

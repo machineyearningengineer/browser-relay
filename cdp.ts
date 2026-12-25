@@ -25,13 +25,18 @@ import { watch as overhear } from './watch.js'
 import { PAGE_REQUESTS_OFF, enforced } from './policy.js'
 import './fetch-handlers.js'
 import { COVERS, requests } from './requests.js'
-import { extension as passkeyExtension, proxy } from './passkeys.js'
+import { extension as passkeyExtension, googleChrome, proxy } from './passkeys.js'
 import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
 }
-const emit = (msg: object) => process.stdout.write(JSON.stringify(msg) + '\n')
+// The core takes the first line as the greeting, so what happens before it waits.
+let early: object[] | undefined = []
+const emit = (msg: object) => {
+  if (early) early.push(msg)
+  else process.stdout.write(JSON.stringify(msg) + '\n')
+}
 const [dir, uploads, executablePath] = process.argv.slice(2)
 const root = uploads && realpathSync(uploads)
 // Host opt-in for one known public, read-only document. Never infer trust from the page.
@@ -106,7 +111,8 @@ requireThat(
     ? 'Set BROWSER_RELAY_SHELL to the headless shell'
     : 'Install Chrome or Chromium, or set BROWSER_RELAY_FULL',
 )
-if (engine === 'shell') passkeys = false
+// Neither takes the extension, and the core then says so.
+if (engine === 'shell' || googleChrome(binary)) passkeys = false
 const browser = await launch(
   realpathSync(binary),
   profileDir,
@@ -2501,6 +2507,8 @@ if (webauthn)
     webauthn.ready.then(() => true),
     new Promise<boolean>((done) => setTimeout(done, 10000, false)),
   ])
+const queued = early
+early = undefined
 emit({
   protocol: 1,
   passkeys,
@@ -2533,6 +2541,7 @@ emit({
     'key',
   ],
 })
+queued?.forEach(emit)
 browser.ready()
 // Lines are read while an action runs, so the core's answer to `dispatch`
 // reaches commit(); actions still run one at a time, in order.

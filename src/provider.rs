@@ -261,6 +261,7 @@ impl Provider {
                             &message["operation_id"],
                             &message["descriptor"]["operation_id"],
                             &message["receipt"]["operation_id"],
+                            &message["ceremony"]["operation_id"],
                         ]
                         .into_iter()
                         .find_map(V::as_str);

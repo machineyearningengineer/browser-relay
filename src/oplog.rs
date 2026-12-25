@@ -396,7 +396,7 @@ impl Log {
 
     /// The latest action's line, if any. A passkey's use has no ticket.
     pub fn last(&self) -> Option<&V> {
-        self.latest.iter().rev().find(|v| v["ticket"].is_string())
+        self.latest.iter().rev().find(|v| !v["ticket"].is_null())
     }
 
     /// Whether this operation may have had an effect.
@@ -460,7 +460,7 @@ impl Log {
 #[cfg(any(test, fuzzing))]
 pub fn receipt(dir: &Path) -> Result<V> {
     let lines = fold(read(&dir.join(FILE))?.0);
-    Ok(match lines.iter().rfind(|v| v["ticket"].is_string()) {
+    Ok(match lines.iter().rfind(|v| !v["ticket"].is_null()) {
         Some(v) => json!({"ticket":v["ticket"],"state":legacy(v["state"].as_str().unwrap_or("")),
             "operation_id":v["operation_id"]}),
         None => V::Null,

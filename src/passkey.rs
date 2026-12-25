@@ -62,13 +62,14 @@ const NONE: &str = "this browser has no passkey for that site and account";
 const SEVERAL: &str = "this browser has several passkeys for that site, and the site did not say which account it wants. Choose the account on the page first";
 const BUSY: &str = "another passkey request waits for an answer";
 const UNVERIFIED: &str = "the site wants proof of who approves, such as Touch ID, which Relay's own viewer cannot give. A sign-in there needs latch";
+const UNVERIFIED_NEW: &str = "the site wants the person verified, such as with Touch ID, before it takes a passkey. Relay cannot do that for a new passkey, so this browser cannot have one there";
 const PERSON_ADDS: &str = "only a person in control of the browser can add a passkey. Hand off";
 const CANNOT_ASK: &str = "latch cannot ask a person about passkeys yet. Update latch";
 const OFF: &str = "agent passkeys are off for this browser";
 const STORE: &str = "the store of this browser's secrets did not answer";
 const LEFT: &str = "the page stopped waiting for the passkey";
 const MOVED: &str = "control or the page changed while a person was asked";
-const UNSUPPORTED: &str = "agent passkeys are on, but this browser cannot use them. They need the full Chromium that Relay installs";
+const UNSUPPORTED: &str = "agent passkeys are on, but this browser cannot use them. They need Chromium or Chrome for Testing. Google Chrome and the headless shell do not take the extension";
 const UNUSABLE: &str = "a person's approval could not be used";
 
 /// What a person set for the session, and its passkeys. Never a private key.
@@ -388,6 +389,8 @@ struct Get {
     key: Option<SigningKey>,
     /// Asked of latch, rather than in the viewer.
     latch: bool,
+    /// latch's answer, come before latch counts as back after a new channel.
+    early: Option<PasskeyApproval>,
     /// The approval that signed. The browser has yet to say it has the answer.
     signed: Option<String>,
 }
@@ -678,6 +681,7 @@ impl Session {
                 agent: bound.agent.clone(),
                 key: None,
                 latch,
+                early: None,
                 signed: None,
             })),
         });
@@ -740,7 +744,7 @@ impl Session {
             ));
         }
         if wants_verification(&details["authenticatorSelection"]["userVerification"]) {
-            return Err(no(UNVERIFIED));
+            return Err(no(UNVERIFIED_NEW));
         }
         let text = |v: &V| v.as_str().unwrap_or_default().to_owned();
         let account = text(&details["user"]["name"]);
@@ -802,7 +806,7 @@ impl Session {
                 let (id, latch) = (open.id.clone(), get.latch);
                 self.log.record(&id, &V::Null, &["awaiting"], &[])?;
                 if latch {
-                    self.ask_latch();
+                    self.ask_latch()?;
                 }
             }
             Kind::New(new) => {
@@ -830,19 +834,27 @@ impl Session {
     }
 
     /// Sends latch the request that waits for it: first, and again after each
-    /// `welcome`. latch keeps one item for each operation.
-    pub fn ask_latch(&mut self) {
+    /// `welcome`. latch keeps one item for each operation. One that no longer
+    /// takes such requests would never answer.
+    pub fn ask_latch(&mut self) -> Result<()> {
         let Some(Open {
             kind: Kind::Get(get),
             ..
         }) = self.passkeys.open.as_ref()
         else {
-            return;
+            return Ok(());
         };
-        if get.latch && get.key.is_some() && get.signed.is_none() {
+        if !get.latch || get.signed.is_some() {
+            return Ok(());
+        }
+        if self.latch.as_ref().is_some_and(|l| !l.offers(CAPABILITY)) {
+            return self.end_passkey(CANNOT_ASK, "provider_unreachable");
+        }
+        if get.key.is_some() {
             let frame = json!({"type":"passkey_request","ceremony":get.ceremony});
             self.wire_out(frame);
         }
+        Ok(())
     }
 
     /// A person's answer in the viewer; `None` if it is not to such a question.
@@ -925,6 +937,17 @@ impl Session {
             return Ok(None);
         }
         if let Some(why) = self.blocked() {
+            // On a new channel latch sends what it holds before its first
+            // heartbeat, and will not send it again.
+            if self.latch.as_ref().is_some_and(|l| l.proven())
+                && let Some(Open {
+                    kind: Kind::Get(get),
+                    ..
+                }) = self.passkeys.open.as_mut()
+            {
+                get.early = Some(a.clone());
+                return Ok(None);
+            }
             self.end_passkey(why, "provider_unreachable")?;
             return Ok(None);
         }
@@ -953,14 +976,20 @@ impl Session {
         };
         if let Err(e) = self.passkeys.signer.arm(a, &shown, now) {
             eprintln!("Browser Relay: a passkey approval was not used: {e:#}");
-            // It signs nothing and is not used up. latch may still send one
-            // that fits; the viewer's was the only one there will be.
-            if !get.latch {
-                self.end_passkey(UNUSABLE, "revalidation_failed")?;
-                return Ok(None);
+            let tag: Option<ErrorTag> = e.to_string().parse().ok();
+            let expired = tag == Some(ErrorTag::MeaningExpired);
+            // One for something else signs nothing and is not used up, and
+            // latch may still send one that fits. Any other failure is final:
+            // latch answers once, and the viewer's was the only one.
+            if !get.latch || expired || tag.is_none() {
+                let (why, reason) = if expired {
+                    (host::UNANSWERED, "approval_expired")
+                } else {
+                    (UNUSABLE, "revalidation_failed")
+                };
+                self.end_passkey(why, reason)?;
             }
-            let tag = e.to_string().parse();
-            return Ok(Some(tag.unwrap_or(ErrorTag::MeaningWrongOperation)));
+            return Ok(tag);
         }
         // The key goes with its one use.
         let key = get.key.take().context("no key")?;
@@ -989,6 +1018,17 @@ impl Session {
         Ok(None)
     }
 
+    /// latch counts as back: the answer that came before that, to use now.
+    pub fn early_passkey(&mut self) -> Option<PasskeyApproval> {
+        if self.blocked().is_some() {
+            return None;
+        }
+        match &mut self.passkeys.open.as_mut()?.kind {
+            Kind::Get(get) => get.early.take(),
+            Kind::New(_) => None,
+        }
+    }
+
     /// The browser took the answer, or no page waited for it any more.
     fn passkey_returned(&mut self, ok: bool) -> Result<()> {
         let Some(open) = self.passkeys.open.take() else {
@@ -1006,8 +1046,12 @@ impl Session {
                 self.log.record(&open.id, &V::Null, &[state], &[])?;
             }
             Kind::New(new) => {
-                if !ok && let Some((passkey, _)) = new.made {
-                    self.forget_new(&passkey.credential);
+                if let Some((passkey, _)) = new.made {
+                    if ok {
+                        self.replace_older(&passkey);
+                    } else {
+                        self.forget(|p| p.credential == passkey.credential);
+                    }
                 }
             }
         }
@@ -1015,16 +1059,24 @@ impl Session {
         Ok(())
     }
 
-    /// The site never got this one, so it can never be used.
-    fn forget_new(&mut self, credential: &str) {
-        let gone = change(&self.dir, |book| {
-            book.passkeys.retain(|p| p.credential != credential);
-            Ok(())
+    /// As on any authenticator, a new passkey for the same account at a site
+    /// takes the place of the one before it, once the site has the new one.
+    fn replace_older(&mut self, new: &Passkey) {
+        self.forget(|p| {
+            p.credential != new.credential && p.rp_id == new.rp_id && p.user == new.user
         });
-        if let Err(e) = gone {
-            eprintln!("Browser Relay: could not forget an unused passkey: {e:#}");
+    }
+
+    /// Drops passkeys no site will ask for again, and their keys.
+    fn forget(&mut self, unused: impl Fn(&Passkey) -> bool) {
+        let gone = change(&self.dir, |book| {
+            let gone = book.passkeys.extract_if(.., |p| unused(p));
+            Ok(gone.map(|p| p.credential).collect::<Vec<_>>())
+        });
+        match gone {
+            Ok(gone) => gone.iter().for_each(|c| self.passkeys.drop_key(c)),
+            Err(e) => eprintln!("Browser Relay: could not forget an unused passkey: {e:#}"),
         }
-        self.passkeys.drop_key(credential);
     }
 
     /// Refuses the request that is open, if nothing was signed for it. One

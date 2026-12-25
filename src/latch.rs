@@ -180,6 +180,9 @@ struct State {
     host: bool,
     /// What both ends of this channel can do.
     agreed: Vec<Capability>,
+    /// What a test says both ends can do, on every channel.
+    #[cfg(test)]
+    also: Vec<Capability>,
     /// Why there is no channel, for the person.
     problem: Option<&'static str>,
 }
@@ -236,6 +239,8 @@ impl Latch {
                 identities: BTreeMap::new(),
                 host: false,
                 agreed: vec![],
+                #[cfg(test)]
+                also: vec![],
                 problem: None,
             }),
         })))
@@ -314,14 +319,18 @@ impl Latch {
     /// Whether latch can do this too, as this channel or the last one agreed.
     pub fn offers(&self, capability: &str) -> bool {
         let s = self.state();
+        #[cfg(test)]
+        if s.also.iter().any(|c| json!(c) == capability) {
+            return true;
+        }
         s.agreed.iter().any(|c| json!(c) == capability)
     }
 
-    /// As if both ends had agreed on this too.
+    /// As if both ends agreed on this too, or no longer on any such thing.
     #[cfg(test)]
-    pub fn agree(&self, capability: &str) {
-        let capability = serde_json::from_value(json!(capability));
-        self.state().agreed.extend(capability.ok());
+    pub fn agree(&self, capability: Option<&str>) {
+        let capability = capability.map(|c| serde_json::from_value(json!(c)));
+        self.state().also = capability.into_iter().flatten().collect();
     }
 
     /// Whether latch took too long over the handshake.
