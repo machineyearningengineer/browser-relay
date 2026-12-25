@@ -384,6 +384,10 @@ impl Sync {
 
     /// Why no agent may act now, if so.
     pub fn blocked(&self) -> Option<&'static str> {
+        // What is owed is in the browser of this host, which is not this one.
+        if !self.able {
+            return None;
+        }
         let inner = self.inner();
         let owed = inner.disk.logins.sites.values().any(|s| s.todo.is_some());
         owed.then_some(PURGING)
@@ -473,6 +477,9 @@ impl Sync {
     }
 
     async fn ask(&self, op: &str, recipe: &SiteRecipe, items: Option<&Values>) -> Result<V> {
+        if !self.able {
+            bail!("This session's browser cannot take synced logins")
+        }
         let id = {
             let mut inner = self.inner();
             inner.asks += 1;
@@ -527,7 +534,7 @@ impl Sync {
     async fn settle(&self, _: &OwnedMutexGuard<()>, held: Option<&Held>) -> bool {
         let owed = self.inner().disk.logins.todo();
         let mut left = false;
-        if !owed.is_empty() {
+        if !owed.is_empty() && self.able {
             let _held = match held {
                 Some(_) => None,
                 None => match self.hold(true).await {

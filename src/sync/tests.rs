@@ -563,6 +563,31 @@ async fn a_removal_during_an_import_puts_back_the_login_before_it() {
     }
 }
 
+/// A session whose browser is elsewhere (PLAN R6) neither gets a login nor is
+/// held up by one owed to this host's own browser, which stays owed.
+#[tokio::test]
+async fn a_browser_elsewhere_is_no_place_for_a_login() {
+    let mut b = Bench::new();
+    let mut d = Device::paired(&b, 1, None);
+    d.select(&b).await;
+    valid(&b, &["ann"]);
+    d.sync(&b, "ann", false).await;
+    b.sync.removed(&BTreeSet::from([d.kid()])).unwrap();
+    let (orders, mut asked) = unbounded_channel();
+    let away = Sync::open_with(&b.dir, None, false, orders, None).unwrap();
+    assert!(away.blocked().is_none());
+    away.person_in().await;
+    away.restore().await;
+    let turn = away.turn.clone().lock_owned().await;
+    assert!(!away.settle(&turn, None).await);
+    assert!(asked.try_recv().is_err());
+    assert_eq!((b.who().as_str(), b.files()), ("ann", 0));
+    b.restart();
+    assert_eq!(b.sync.blocked(), Some(PURGING));
+    b.settled().await;
+    assert_eq!(b.who(), "");
+}
+
 /// Owen, 2026-12-22 (latch #95): a host that was off when the device was
 /// removed deletes its logins when it catches up, before any agent acts.
 #[tokio::test]

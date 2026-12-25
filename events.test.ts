@@ -10,7 +10,8 @@ import { socket } from './client.js'
 import { eventChannel } from './events.js'
 
 const name = 'browser.control'
-const acpSession = '97520772-0cc8-48c0-bb00-80326321bc45'
+// Any tag SEAM accepts, not only a UUID.
+const acpSession = 'acp:session-41'
 const key = 'io.modelcontextprotocol/subscriptionId'
 const version = 'io.modelcontextprotocol/protocolVersion'
 function connection(path, t) {

@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { readProxy } from './proxy.js'
+import { checkBackend } from './backends/host.js'
 
 const local = (name: string) => fileURLToPath(new URL(name, import.meta.url))
 export function executable(name: string) {
@@ -23,6 +24,9 @@ export async function serve(
     uploads = '',
     executablePath = process.env.BROWSER_RELAY_CHROMIUM || '',
     driver = process.env.BROWSER_RELAY_DRIVER || 'auto',
+    // Given the way to stop a browser elsewhere as soon as one may be starting.
+    // One on this machine ends with the service.
+    onStart = (_: () => Promise<void>) => {},
   } = {},
 ) {
   if (driver === 'auto' || driver === 'cdp') driver = local('cdp.js')
@@ -36,6 +40,10 @@ export async function serve(
     throw Error(
       'This session has a proxy, which only the default driver uses. Turn it off with browser-relay proxy off, or use the default driver',
     )
+  // Said here, as the driver's own errors are not a person's to read.
+  const backend = checkBackend(dir, native || process.env.BROWSER_RELAY_HEADED === '1')
+  if (backend && driver !== local('cdp.js'))
+    throw Error('Only the default driver uses the browser chosen for this session')
   const binary = executable('browser-relay-core')
   const child = spawn(binary, [dir, driver, uploads, executablePath], {
     env: {
@@ -60,17 +68,21 @@ export async function serve(
   let ready = false
   let stopping = false
   const exited = done.then(([code]) => {
+    // Whoever stopped it goes on, not whoever waits for it to start.
+    if (stopping && !ready) return new Promise<never>(() => {})
     if (!ready) throw Error('Browser service failed to start')
     if (stopping) return
     // 75: a new build is installed and the service was idle; its supervisor starts it.
     if (code !== 75) console.error('Browser service stopped')
     process.exit(code === 75 ? 75 : 1)
   })
-  await Promise.race([once(child.stdout, 'data'), exited])
-  ready = true
-  return async () => {
+  const stop = async () => {
     stopping = true
     child.stdin.end()
     await done
   }
+  if (backend) onStart(stop)
+  await Promise.race([once(child.stdout, 'data'), exited])
+  ready = true
+  return stop
 }

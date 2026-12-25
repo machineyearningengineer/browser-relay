@@ -105,6 +105,7 @@ test(
     const server = createServer()
     const ws = new WebSocketServer({ server })
     const calls: string[] = []
+    const tags: unknown[] = []
     let sent: Record<string, unknown>
     let reply: object = {}
     let silent = false
@@ -117,6 +118,7 @@ test(
         sent = rest
         if (silent) return
         calls.push(op)
+        tags.push(rest.acpSession)
         if (delayStatus && op === 'status') {
           reconnect.resolve()
           await new Promise((resolve) => setTimeout(resolve, 50))
@@ -160,6 +162,8 @@ test(
         env: {
           ...process.env,
           HOME: home,
+          // It would take the place of the tags sent below.
+          ACP_SESSION_TAG: undefined,
           BROWSER_RELAY_MCP_TOOLS: allow?.join(','),
         },
         stdio: ['pipe', 'pipe', 'inherit'],
@@ -314,6 +318,32 @@ test(
           await reject(legacy[name], { ...args, unknown: true })
         }
         if (expected === all) {
+          // Every message a tool sends names its caller, or none if SEAM
+          // does not allow the tag.
+          for (const [tag, seen] of [
+            ['acp:session-41', 'acp:session-41'],
+            ['a'.repeat(128), 'a'.repeat(128)],
+            ['a'.repeat(129)],
+            ['a b'],
+            [''],
+            [7],
+          ])
+            for (const name of all) {
+              const from = tags.length
+              const r = await rpc('tools/call', {
+                name,
+                arguments: valid(name),
+                _meta: { 'org.job-harness/acp-session': tag },
+              })
+              assert.ok(!r.isError, JSON.stringify(r))
+              const sent = tags.slice(from)
+              assert.ok(sent.length > 0, name)
+              assert.deepEqual(
+                sent,
+                sent.map(() => seen),
+                name,
+              )
+            }
           // Bounds hold on what the client receives, not only in the helpers.
           reply = { tree: 'x'.repeat(40000) }
           const long = await call('run_workflow', valid('run_workflow'))

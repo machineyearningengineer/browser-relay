@@ -41,6 +41,7 @@ import {
   setSite,
 } from './policy.js'
 import { proxies, setProxy } from './proxy.js'
+import { backends, setBackend } from './backends/host.js'
 import { latchDecides, latchSocket, setLatch } from './latch.js'
 import { removeSynced, sync, syncReport } from './sync.js'
 
@@ -125,6 +126,20 @@ async function showPair(dir: string, given?: string) {
   )
 }
 
+// Without a keyring a secret is sealed with the key the service manager hands
+// the service, which is this file of the person's (up.ts).
+function lendKey() {
+  const { plain } = passwordKey({ env: process.env, home: homedir() }, v.session)
+  if (!process.env.CREDENTIALS_DIRECTORY && existsSync(plain)) {
+    // The terminal closed at a question.
+    process.once('SIGHUP', () => void stop().then(() => process.exit(129)))
+    const held = mkdtempSync(join(tmpdir(), 'browser-relay-'))
+    clean.push(() => rmSync(held, { recursive: true, force: true }))
+    symlinkSync(plain, join(held, PASSWORD_KEY))
+    process.env.CREDENTIALS_DIRECTORY = held
+  }
+}
+
 // Every caller waits for the same cleanup, however many signals arrive.
 let stopped: Promise<void> | undefined
 function stop() {
@@ -175,7 +190,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|latch|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE] [--strict] [ADDRESS|off] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|latch|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -190,6 +205,7 @@ async function main() {
       'grants',
       'policy',
       'proxy',
+      'backend',
       'latch',
       'sync',
       'serve',
@@ -207,7 +223,7 @@ async function main() {
     positionals.length !==
       (/^(policy|latch)$/.test(cmd) && /^(on|off)$/.test(positionals[1] ?? '')
         ? 2
-        : cmd === 'proxy' && positionals[1]
+        : /^(proxy|backend)$/.test(cmd) && positionals[1]
           ? 2
         : cmd === 'sync' && /^(pair|on|off|lock|new-key)$/.test(positionals[1] ?? '')
           ? 2
@@ -305,17 +321,7 @@ async function main() {
       return console.log(lines.join('\n') || 'No session has a proxy')
     }
     const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
-    // Without a keyring the login is sealed with the key the service manager
-    // hands the service, which is this file of the person's (up.ts).
-    const { plain } = passwordKey({ env: process.env, home: homedir() }, v.session)
-    if (!process.env.CREDENTIALS_DIRECTORY && existsSync(plain)) {
-      // The terminal closed at a question.
-      process.once('SIGHUP', () => void stop().then(() => process.exit(129)))
-      const held = mkdtempSync(join(tmpdir(), 'browser-relay-'))
-      clean.push(() => rmSync(held, { recursive: true, force: true }))
-      symlinkSync(plain, join(held, PASSWORD_KEY))
-      process.env.CREDENTIALS_DIRECTORY = held
-    }
+    lendKey()
     try {
       await setProxy(
         join(base, v.session),
@@ -327,6 +333,32 @@ async function main() {
           say: console.log,
         },
       )
+    } finally {
+      await stop()
+    }
+    return
+  }
+  if (cmd === 'backend') {
+    if (Object.keys(v).some((k) => k !== 'session')) throw Error('backend takes only --session')
+    const base = join(homedir(), '.browser-relay')
+    if (!positionals[1]) {
+      const lines = backends(base).map((b) => b.text)
+      return console.log(lines.join('\n') || 'Every session uses the browser on this machine')
+    }
+    const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
+    const dir = join(base, v.session)
+    lendKey()
+    try {
+      await setBackend(dir, v.session, positionals[1], {
+        ask: person ? (question, secret) => prompt(question, secret, true) : undefined,
+        say: console.log,
+        // Its lock is held from the first moment of a start.
+        running: async () => {
+          const { status } = spawnSync(executable('browser-relay-core'), ['--running', dir])
+          if (status !== 0 && status !== 3) throw Error(`Could not tell whether ${v.session} is running`)
+          return status === 0
+        },
+      })
     } finally {
       await stop()
     }
@@ -1006,6 +1038,7 @@ async function main() {
         engine: v.engine,
         uploads: v.uploads,
         executablePath: process.env.BROWSER_RELAY_CHROMIUM,
+        onStart: (stop) => clean.push(stop),
       }),
     )
     // up records the phone viewer's origin and loopback port in view.json.
