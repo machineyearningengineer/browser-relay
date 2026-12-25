@@ -57,7 +57,9 @@ impl Stage {
 /// [`JAR_PLAINTEXT_LIMIT`](crate::recipe::JAR_PLAINTEXT_LIMIT) bytes), a
 /// descriptor's `url` is at its
 /// `origin`, including a descriptor a provider-channel `describe` carries,
-/// a session lease's parent outlives it, and a sync reply's state is one a
+/// only a WebSocket is `reported_only`, a session lease's parent outlives it,
+/// a passkey ceremony's origin is at
+/// or below its RP ID, and a sync reply's state is one a
 /// host can hold.
 pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
     if matches!(target, Target::JarContents) && bytes.len() > crate::recipe::JAR_PLAINTEXT_LIMIT {
@@ -77,9 +79,20 @@ pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
             .iter()
             .filter_map(|field| object[field].as_str())
             .all(canonical_origin);
-        if !origins_canonical || !url_at_origin(object) {
+        let reported = &object["reported_only"];
+        let reported_well =
+            reported.is_null() || (*reported == true && object["op"] == "websocket");
+        if !origins_canonical || !url_at_origin(object) || !reported_well {
             return Err(ErrorTag::SchemaInvalid);
         }
+    }
+    let ceremony = match target {
+        Target::PasskeyApproval => Some(&value["ceremony"]),
+        Target::HostToProvider if value["type"] == "passkey_request" => Some(&value["ceremony"]),
+        _ => None,
+    };
+    if ceremony.is_some_and(|c| !crate::passkey::origin_in_rp(c)) {
+        return Err(ErrorTag::SchemaInvalid);
     }
     if matches!(target, Target::SessionLease) && !parent_outlives(&value) {
         return Err(ErrorTag::SchemaInvalid);

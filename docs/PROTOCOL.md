@@ -336,7 +336,9 @@ OS user, and both sides prove their keys (SEAM C1, `seam.provider`). It refuses 
 latch that speaks another generation or lacks `seam.core` or `seam.provider`. It
 then follows latch's revocation log from the start and admits agents only while
 it has all of it and a heartbeat less than 15 seconds old (C5). A revoke ends the
-connections it covers at once. It reconnects by itself, after at most 5 seconds.
+connections it covers at once. A lease latch issued after an agent's revoke stays
+good, also when the log is read again from the start. It reconnects by itself,
+after at most 5 seconds.
 
 The upgrade response then also carries `x-browser-relay-provider: latch`, and
 `lease.sock` in the session directory answers `unavailable`. `status` carries
@@ -350,8 +352,9 @@ from that descriptor, which must be a Unix stream socket, and names no agent.
 Once latch closes it, the adapter opens no new connection and exits when its last
 lease runs out. Neither way falls back to the other or to built-in grants.
 
-**Not yet:** the host does not ask latch for decisions. The action policy below stays the switch; while it
-is on in such a session, agents are allowed nothing.
+**Not yet:** the host does not ask latch for decisions. The action policy below
+stays the switch; while it is on in such a session, agents are allowed nothing.
+`policy allow` and `policy disallow` refuse there: allow sites in latch.
 
 ## Browser action policy
 
@@ -427,12 +430,20 @@ Some requests are not counted, and the report says so:
 
 `browser-relay policy on --session NAME`, in a terminal on the browser host, says
 what will and won't be stopped and asks. `policy off` switches back to counting.
-`--strict` is refused for now: that level allows an agent only on sites a person
-granted, and nothing can grant one yet (#130). It is off for every session, new ones
+It is off for every session, new ones
 too, until someone does this. No socket, tool or API offers it, so an agent
 cannot do it through Relay, and the command refuses without a terminal or where
 `BROWSER_RELAY_AGENT` is set. A process that already runs as your user on the
 browser host could still write the file.
+
+With `--strict` an agent opens, reads and types only on sites a person allowed it.
+`browser-relay policy allow https://shop.example --agent NAME --session NAME` allows
+one, under the same conditions as the switch, and `policy disallow` takes it back.
+Both count at once. The whole site is allowed, for that agent and session, until its
+grant is revoked, replaced or expires. Submitting a form there still asks each time.
+At `default` it saves the question a new site would raise. The sites are in
+`sites.json` (mode 0600) in the session directory, and `browser-relay policy` lists
+them. While that file cannot be read, agents are allowed nothing.
 
 It counts within a second, with no restart, and what was approved before stays
 approved. `status` then carries `"policy":"enforced"`, and `status`, `doctor` and

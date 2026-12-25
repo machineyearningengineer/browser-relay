@@ -182,6 +182,13 @@ export function grantStore(account: string) {
       ask({ op: 'forget_unnamed', session })
     },
     revoke: (agent: string): boolean => ask({ op: 'revoke', agent }).revoked,
+    /** Sites a person allowed an agent on in a session; true if it changed. */
+    allowSite: (agent: string, session: string, site: string): boolean =>
+      ask({ op: 'allow_site', agent, session, site }).changed,
+    disallowSite: (agent: string, session: string, site: string): boolean =>
+      ask({ op: 'disallow_site', agent, session, site }).changed,
+    sites: (session: string): { agent: string; site: string }[] =>
+      ask({ op: 'sites', session }).sites,
     list: (): Listing => {
       const { grants, ungranted, ineligible } = ask({ op: 'list' })
       return { grants, ungranted, ineligible }

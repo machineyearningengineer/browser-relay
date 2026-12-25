@@ -11,7 +11,8 @@ import { chrome, launchViewer, visible } from './probes.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
 import { client, socket } from './client.js'
-import { enforced, enforcing, policyReport, setPolicy } from './policy.js'
+import { grantStore } from './grants.js'
+import { enforced, enforcing, policyReport, setPolicy, setSite } from './policy.js'
 import { viewer } from './view.js'
 import { grantTestAgent, TEST_AGENT } from './testing.js'
 
@@ -322,10 +323,11 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
     if (path === '/worker.js') return `new WebSocket('ws://' + location.host + '/worker-socket').onerror = () => fetch('/worker-barred')`
     return planted
   })
-  // Answers late with a redirect, to this site or the other.
+  // Answers with a redirect, to this site or the other, once let to.
+  const held: (() => void)[] = []
   site.prependListener('request', (req, res) => {
     const to = /^\/slow\?(.+)/.exec(req.url!)?.[1]
-    if (to) setTimeout(() => res.writeHead(307, { location: decodeURIComponent(to), 'access-control-allow-origin': '*' }).end(), 1000)
+    if (to) held.push(() => res.writeHead(307, { location: decodeURIComponent(to), 'access-control-allow-origin': '*' }).end())
   })
   site.on('upgrade', (req, socket) => {
     hits.push('socket ' + req.url)
@@ -362,7 +364,8 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   await until(() => hits.filter((h) => h.startsWith('POST 127.0.0.1/slow')).length === 2)
   // The agent's next action ends that; a scroll covers nothing.
   await a.act(await inspect(), 'scroll', { dy: 1 })
-  assert.ok(!hits.some((h) => h.includes('/moved')))
+  assert.equal(held.length, 2)
+  for (const go of held) go()
   await until(() => hits.includes('POST 127.0.0.1/moved'))
   await new Promise((r) => setTimeout(r, 300))
   assert.ok(!hits.some((h) => h.includes('localhost/moved')))
@@ -432,18 +435,18 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   assert.equal((await status()).policy, 'recording')
 
   // Nothing an agent, a viewer or an approving device can send does it.
-  for (const op of ['policy', 'enforce', 'guard']) {
-    // Not through `client`, which cannot read the page's pictures.
-    const from = heard.length
-    send(op, { on: true, enforced: true, level: 'default' })
-    await until(() => heard.slice(from).some((m) => m.error))
-  }
+  const ops = ['policy', 'enforce', 'guard']
+  const asks = { on: true, enforced: true, level: 'default' }
+  // The viewer's socket also carries frames, which client() cannot read.
+  const refused = () => heard.filter((m) => m.error).length
+  const before = refused()
+  for (const op of ops) send(op, asks)
+  await until(() => refused() === before + ops.length)
   for (const name of ['agent', 'approval']) {
     const c = await client(join(dir, name + '.sock')).catch(() => undefined)
     if (!c) continue
     const { epoch } = await c.call({ op: 'status' })
-    for (const op of ['policy', 'enforce', 'guard'])
-      await assert.rejects(c.call({ op, epoch, on: true, enforced: true, level: 'default' } as any), name)
+    for (const op of ops) await assert.rejects(c.call({ op, epoch, ...asks } as any), name)
     c.close()
   }
   // Nor the command, for an agent's shell or for any without a terminal.
@@ -474,9 +477,44 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   assert.equal(now().asks ?? null, null)
   await setPolicy(dir, 'judge', undefined, person)
   await until(async () => (await a.status()).policy === 'recording')
-  // Nobody could use `strict` before a person can grant a site.
-  await assert.rejects(setPolicy(dir, 'judge', 'strict', person), /no way to grant one/)
-  assert.equal(enforced(dir), undefined)
+
+  // At `strict` an agent has only the sites a person allowed it.
+  const store = grantStore(join(dir, '..'))
+  await setPolicy(dir, 'judge', 'strict', person)
+  assert.match(said, /only on the sites you allowed them/)
+  await until(async () => (await a.status()).policy === 'enforced')
+  await assert.rejects(a.inspect(), /a person has been asked whether you may read this site/)
+  const site = { agent: TEST_AGENT, address: url + '/some/page?q=1', allow: true }
+  await assert.rejects(setSite(dir, 'judge', site, { say: person.say }, store), /Only a person can allow a site/)
+  await assert.rejects(setSite(dir, 'judge', { ...site, address: 'shop' }, person, store), /Name a site by its address/)
+  await assert.rejects(setSite(dir, 'judge', { ...site, agent: 'stranger' }, person, store), /stranger has no grant for judge/)
+  for (const agent of ['', TEST_AGENT]) {
+    const ran = spawnSync(process.execPath, ['cli.js', 'policy', 'allow', url, '--agent', TEST_AGENT, '--session', 'judge'], {
+      env: { ...process.env, BROWSER_RELAY_AGENT: agent },
+      encoding: 'utf8',
+    })
+    assert.equal(ran.status, 1)
+    assert.match(ran.stderr, /Only a person can allow a site/)
+  }
+  reply = 'n'
+  assert.equal(await setSite(dir, 'judge', site, person, store), false)
+  assert.deepEqual(store.sites('judge'), [])
+  reply = 'y'
+  assert.equal(await setSite(dir, 'judge', site, person, store), true)
+  assert.deepEqual(store.sites('judge'), [{ agent: TEST_AGENT, site: url }])
+  assert.ok(policyReport(join(dir, '..'), store.sites).includes(`In judge, you allowed ${TEST_AGENT} on: ${url}.`))
+  assert.match((await a.inspect()).tree!, /Shop/)
+  await a.act(await a.inspect(), 'goto', { url })
+  assert.match((await a.inspect()).tree!, /Shop/)
+  // Another site still waits for a yes, and what is taken back ends at once.
+  const away = assert.rejects(a.act(await a.inspect(), 'goto', { url: `http://localhost:${port}` }), /a person said no/)
+  await until(() => now().asks?.op === 'goto')
+  await answer(false)
+  await away
+  await setSite(dir, 'judge', { ...site, allow: false }, person, store)
+  await assert.rejects(a.inspect(), /a person has been asked whether you may read this site/)
+  await setPolicy(dir, 'judge', undefined, person)
+  await until(async () => (await a.status()).policy === 'recording')
 
   // Where it could not be kept to, it is refused, and says why.
   enforce(false)

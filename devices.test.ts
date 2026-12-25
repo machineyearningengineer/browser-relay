@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdtempSync,
@@ -54,6 +55,47 @@ test('several devices stay paired; revoking one leaves the others', () => {
     assert.equal(store.check(b.token), undefined)
     const c = store.redeem(store.invite(CLI_INVITE))!
     assert.equal(store.check(c.token), c.id)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// The file an install with one paired device already has. It must keep that
+// device through an upgrade, and take more.
+test('an install with one device keeps it, adds a second and can remove either', () => {
+  const dir = scratch()
+  try {
+    const token = 'ab'.repeat(32)
+    writeFileSync(
+      join(dir, 'devices.json'),
+      JSON.stringify({
+        devices: [
+          {
+            id: '0a1b2c3d',
+            label: 'iPhone',
+            paired: 1766000000000,
+            hash: createHash('sha256').update(token).digest('hex'),
+          },
+        ],
+        invites: [],
+      }),
+    )
+    const store = deviceStore(dir)
+    assert.equal(store.check(token), '0a1b2c3d')
+    const second = store.redeem(store.invite(CLI_INVITE), 'Android')!
+    assert.deepEqual(
+      store.list().map((d) => [d.id, d.label]),
+      [
+        ['0a1b2c3d', 'iPhone'],
+        [second.id, 'Android'],
+      ],
+    )
+    assert.equal(store.check(token), '0a1b2c3d')
+    assert.equal(store.revoke(second.id), 1)
+    assert.equal(store.check(second.token), undefined)
+    assert.equal(store.check(token), '0a1b2c3d')
+    assert.equal(store.revoke('0a1b2c3d'), 1)
+    assert.equal(store.check(token), undefined)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
