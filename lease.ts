@@ -1,11 +1,12 @@
 // The adapter's side of SEAM's lease channel (latch docs/SEAM.md C1): one
 // lease_request on a connected stream, one reply. The stream is Relay's
 // built-in lease socket (<session>/lease.sock), latch's lease.sock (Direct)
-// or the descriptor latch passes with --lease-fd 3 (Fronted, lane D2). The
+// or the descriptor latch passes with --lease-fd 3 (Fronted). The
 // session key is made here and never leaves this process; the lease is
 // delegated to it, and the agent handshake proves it holds the key.
 import { generateKeyPairSync, randomUUID, type KeyObject } from 'node:crypto'
-import { connect } from 'node:net'
+import { fstatSync } from 'node:fs'
+import { Socket, connect } from 'node:net'
 import type { Duplex } from 'node:stream'
 
 // Loaded from beside dist/ so the same path works in a checkout and in the
@@ -169,6 +170,63 @@ export async function leaseFromSocket(
     return await requestLease(socket, key, want, version)
   } finally {
     socket.destroy()
+  }
+}
+
+export type LeaseChannel = {
+  /** Asks on the channel, one request at a time. It names no agent: latch
+   * started this process for one and knows which. */
+  ask: (
+    key: SessionKey,
+    want: { scopes: Scope[] },
+    version: string,
+  ) => Promise<Lease>
+  /** Settles when the channel has closed. */
+  closed: Promise<void>
+}
+
+/** The lease channel latch left open on `fd` (SEAM C1, Fronted). */
+export function leaseChannel(fd: number): LeaseChannel {
+  const wrong = () =>
+    Error(`--lease-fd ${fd} is not a Unix stream socket. Only latch passes it`)
+  let stream: Socket
+  try {
+    if (!fstatSync(fd).isSocket()) throw wrong()
+    stream = new Socket({ fd, readable: true, writable: true })
+  } catch {
+    throw wrong()
+  }
+  // Only an internet socket has a port here.
+  if (stream.remoteAddress || 'port' in stream.address()) {
+    stream.destroy()
+    throw wrong()
+  }
+  let open = true
+  const closed = new Promise<void>((done) => {
+    const end = () => {
+      open = false
+      stream.destroy()
+      done()
+    }
+    stream.on('error', end).on('end', end).on('close', end)
+  })
+  // Read from the start, or its end would go unseen; it keeps no process.
+  stream.resume()
+  stream.unref()
+  let last: Promise<unknown> = Promise.resolve()
+  return {
+    closed,
+    ask(key, want, version) {
+      const next = last.then(() => {
+        if (!open)
+          throw Error(
+            'latch closed the channel this adapter gets its leases on. Start the agent again through latch.',
+          )
+        return requestLease(stream, key, want, version)
+      })
+      last = next.catch(() => {})
+      return next
+    },
   }
 }
 
