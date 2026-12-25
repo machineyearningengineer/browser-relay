@@ -132,6 +132,22 @@ mod sites;
 // alone, so there every agent connection is bound as before grants.
 #[cfg(not(fuzzing))]
 mod handshake;
+// The channel to latch, where a person had latch decide instead of the
+// built-in provider. The fuzzed actor never has one.
+#[cfg(not(fuzzing))]
+mod latch;
+#[cfg(fuzzing)]
+mod latch {
+    use std::{path::Path, sync::Arc};
+    pub enum Wire {}
+    pub struct Latch;
+    impl Latch {
+        pub fn open(_: &Path) -> anyhow::Result<Option<Arc<Self>>> {
+            Ok(None)
+        }
+    }
+    pub async fn connect(_: Arc<Latch>, _: super::Sender<Wire>) {}
+}
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
 mod oplog;
@@ -174,6 +190,7 @@ async fn connection(
     events: Sender<Event>,
     dir: PathBuf,
     epochs: Arc<AtomicU64>,
+    latch: Option<Arc<latch::Latch>>,
 ) -> Result<()> {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(131072))
@@ -194,6 +211,11 @@ async fn connection(
             response
                 .headers_mut()
                 .insert(SEAM_HEADER, SEAM_GENERATION.parse().expect("header"));
+            #[cfg(not(fuzzing))]
+            if latch.is_some() {
+                let latch = "latch".parse().expect("header");
+                response.headers_mut().insert(handshake::PROVIDER, latch);
+            }
         }
         Ok(response)
     };
@@ -213,7 +235,8 @@ async fn connection(
     // An agent proves a lease before anything else (src/handshake.rs); the
     // lease, not the header, names it from here on.
     let bound = if enforced {
-        match handshake(&mut socket, &dir, id, epochs.load(Ordering::SeqCst)).await? {
+        let epoch = epochs.load(Ordering::SeqCst);
+        match handshake(&mut socket, &dir, latch, id, epoch).await? {
             Some(bound) => {
                 agent = Some(bound.agent.clone());
                 Some(bound)
@@ -384,6 +407,13 @@ struct Session {
     judge: Option<host::Judge>,
     // The question the action in flight waits on.
     asked: Option<Asked>,
+    // latch, where a person had it decide, the channel to it while there is
+    // one, and what was last said about why nothing is allowed.
+    latch: Option<Arc<latch::Latch>>,
+    #[cfg(not(fuzzing))]
+    wire: Option<Sender<V>>,
+    #[cfg(not(fuzzing))]
+    told: Option<&'static str>,
     // When an agent or a person last did something here.
     touched: Option<std::time::Instant>,
     // What this install was at start, and its `current` link, when a
@@ -477,6 +507,11 @@ impl Session {
             classed: false,
             judge: None,
             asked: None,
+            latch: None,
+            #[cfg(not(fuzzing))]
+            wire: None,
+            #[cfg(not(fuzzing))]
+            told: None,
             touched: None,
             install: None,
         })
@@ -511,7 +546,98 @@ impl Session {
         // The session name is the browser identity a remote agent sees through duplex.
         // Bump protocol only for a change older peers cannot read.
         let identity = self.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":self.policy()})
+        let mut status = json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":self.policy()});
+        if self.latch.is_some() {
+            status["provider"] = json!("latch");
+        }
+        status
+    }
+    /// The level the policy is enforced at, `None` where it only records, or
+    /// why nothing is allowed.
+    fn enforced(&self) -> Option<Result<Level, &'static str>> {
+        let set = host::enforced(&self.dir)?;
+        Some(match self.blocked() {
+            Some(why) => Err(why),
+            // The built-in provider never answers for latch.
+            #[cfg(not(fuzzing))]
+            None if self.latch.is_some() => set.and(Err(latch::UNDECIDED)),
+            None => set,
+        })
+    }
+    /// Why nothing an agent does may be admitted now, whatever it is: latch
+    /// decides here and cannot, or who decides changed since the start.
+    fn blocked(&self) -> Option<&'static str> {
+        #[cfg(not(fuzzing))]
+        return match &self.latch {
+            Some(latch) => latch.blocked(handshake::uptime_ms()),
+            None => latch::setting(&self.dir).map(|_| latch::CHANGED),
+        };
+        #[cfg(fuzzing)]
+        None
+    }
+    /// What the connection to latch brought.
+    #[cfg(not(fuzzing))]
+    fn wired(&mut self, wire: latch::Wire) -> Result<()> {
+        let Some(latch) = self.latch.clone() else {
+            return Ok(());
+        };
+        match wire {
+            latch::Wire::Up(tx) => {
+                self.wire = Some(tx);
+                latch.up(handshake::uptime_ms());
+            }
+            latch::Wire::Down => {
+                self.wire = None;
+                latch.down();
+            }
+            // One read before the channel was ended here.
+            latch::Wire::Line(_) if self.wire.is_none() => {}
+            latch::Wire::Line(line) => {
+                let out = latch.line(&line, now_ms(), handshake::uptime_ms());
+                let full = |v| self.wire.as_ref().is_none_or(|w| w.try_send(v).is_err());
+                // Never queue without end for a latch that stopped reading.
+                if out.send.into_iter().any(full) || out.close {
+                    self.wire = None;
+                    latch.down();
+                }
+                if out.revoked {
+                    self.cut()?;
+                }
+            }
+        }
+        self.reachable();
+        Ok(())
+    }
+    /// Ends every connection a revoke covers, at once (SEAM C5).
+    #[cfg(not(fuzzing))]
+    fn cut(&mut self) -> Result<()> {
+        let covered: Vec<Id> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.bound.as_ref().is_some_and(Bound::revoked))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in covered {
+            eprintln!("Browser Relay: latch revoked an agent's lease; closing its connection");
+            self.event(Event::Gone(id))?;
+        }
+        Ok(())
+    }
+    /// Says once, in the service's log, why latch lets nothing through, and
+    /// ends a handshake it does not finish.
+    #[cfg(not(fuzzing))]
+    fn reachable(&mut self) {
+        let Some(latch) = &self.latch else { return };
+        let uptime = handshake::uptime_ms();
+        if self.wire.is_some() && latch.stalled(uptime) {
+            self.wire = None;
+            latch.down();
+        }
+        let now = latch.blocked(uptime);
+        if now != self.told {
+            eprintln!("Browser Relay: {}", now.unwrap_or("latch is connected"));
+            self.told = now;
+        }
     }
     /// Whether the browser action policy (SEAM C3) is enforced or only counted.
     fn policy(&self) -> &'static str {
@@ -693,7 +819,10 @@ impl Session {
     /// caller has checked that its agent is granted and in control.
     fn judge(&mut self, said: &V) -> Result<Judged> {
         let asked = self.asked.take();
-        let level = match host::enforced(&self.dir) {
+        if let Some(why) = self.blocked() {
+            return Ok(Judged::No(Some(why)));
+        }
+        let level = match self.enforced() {
             None => return Ok(Judged::Yes),
             Some(Err(why)) => return Ok(Judged::No(Some(why))),
             Some(Ok(level)) => level,
@@ -764,7 +893,7 @@ impl Session {
     /// have: one answer for each, or why none.
     fn readable(&mut self, sites: &V) -> Result<Vec<bool>, &'static str> {
         let sites = sites.as_array().ok_or("nothing says what was read")?;
-        let Some(level) = host::enforced(&self.dir) else {
+        let Some(level) = self.enforced() else {
             return Ok(vec![true; sites.len()]);
         };
         let level = level?;
@@ -973,6 +1102,9 @@ impl Session {
                 if self.damaged {
                     status["policy_damaged"] = json!(true);
                 }
+                if let Some(why) = self.blocked() {
+                    status["blocked"] = json!(why);
+                }
             }
             if subscribe {
                 status["history"] = json!(self.history);
@@ -992,6 +1124,10 @@ impl Session {
             self.reject(id, key, NOT_GRANTED);
             return Ok(());
         };
+        if !human && let Some(why) = self.blocked() {
+            self.reject(id, key, &format!("Refused before acting: {why}."));
+            return Ok(());
+        }
         if a["epoch"] != self.epoch {
             self.reject(id, key, "Control changed. Inspect again.");
             return Ok(());
@@ -1111,7 +1247,7 @@ impl Session {
                 return Ok(());
             }
             let reads = matches!(op, "inspect" | "screenshot");
-            if !(self.guards && (reads || self.dispatch)) && host::enforced(&self.dir).is_some() {
+            if !(self.guards && (reads || self.dispatch)) && self.enforced().is_some() {
                 // It would act without asking, or let a page do it.
                 self.reject(
                     id,
@@ -1138,7 +1274,7 @@ impl Session {
             }
         }
         self.classed = false;
-        let judged = !human && host::enforced(&self.dir).is_some();
+        let judged = !human && self.enforced().is_some();
         self.pending = Some(Pending {
             peer: id,
             human,
@@ -1257,7 +1393,7 @@ impl Session {
                 && !pending.read
                 && matches!(pending.op.as_str(), "inspect" | "screenshot")
                 && cfg!(not(fuzzing))
-                && host::enforced(&self.dir).is_some();
+                && self.enforced().is_some();
             failed |= unasked;
             // The driver refuses only before any input reaches the page.
             let mut refused = v["refused"]
@@ -1418,15 +1554,16 @@ impl Session {
     /// and whether to ask about it: not after a person, or before anyone.
     #[cfg(not(fuzzing))]
     fn guard(&mut self) -> Result<()> {
-        let set = host::enforced(&self.dir);
-        let damaged = matches!(set, Some(Err(_)));
+        let set = self.enforced();
+        let damaged = matches!(set, Some(Err(host::DAMAGED)));
         if damaged && !self.damaged {
             eprintln!("Browser Relay: {}", host::DAMAGED);
         }
         self.damaged = damaged;
         let judge = !matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody);
         // Whether that agent's lease still covers what its pages do.
-        let live = set.is_some() && judge && self.drove.asks(&self.dir, now_ms()).is_some();
+        let live =
+            matches!(set, Some(Ok(_))) && judge && self.drove.asks(&self.dir, now_ms()).is_some();
         let now = set.map(|_| (judge, live));
         if self.guards && now != self.guarded {
             self.pipe
@@ -1448,7 +1585,7 @@ impl Session {
     /// that needs a person fails now, and approving it helps the next.
     #[cfg(not(fuzzing))]
     fn page(&mut self, said: &V) -> Result<bool, &'static str> {
-        let Some(level) = host::enforced(&self.dir) else {
+        let Some(level) = self.enforced() else {
             return Ok(false);
         };
         if matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody) {
@@ -1610,6 +1747,11 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[0] == "--grants" {
         return grants::main(Path::new(&args[1]));
     }
+    // `browser-relay latch` (src/latch.rs).
+    #[cfg(not(fuzzing))]
+    if args.len() == 2 && args[0] == "--latch" {
+        return latch::main(Path::new(&args[1]));
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -1628,6 +1770,12 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .filter(|base| base.ends_with(".browser-relay"))
         .map(reserve)
         .transpose()?;
+    // A setting that cannot be read stops the start: nothing could be done
+    // in the session, and a person reads why here.
+    let latch = latch::Latch::open(&dir)?;
+    if latch.is_some() && lease.is_none() {
+        bail!("Only a session in the account directory can take its decisions from latch")
+    }
     #[cfg(not(fuzzing))]
     let used = drove::used(&dir);
     #[cfg(not(fuzzing))]
@@ -1677,7 +1825,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
     #[cfg(not(fuzzing))]
     {
-        state.drove = drove::load(&session_dir, used);
+        state.latch = latch.clone();
+        state.drove = drove::load(&session_dir, used, latch.as_ref());
         state.guards = hello["guard"] == true;
         state.guarded = guarded;
         state.guard()?;
@@ -1689,6 +1838,13 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             &session_dir,
             hello["visible"] == true,
         ));
+    }
+    let (wires, mut wired) = mpsc::channel(64);
+    if let Some(latch) = &latch {
+        tokio::spawn(latch::connect(latch.clone(), wires));
+    } else {
+        // Nothing will come: the closed channel ends its branch below.
+        drop(wires);
     }
     let (events, mut queue) = mpsc::channel(128);
     let mut next = 0;
@@ -1724,11 +1880,19 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             },
             _=lapse.tick() => {
                 #[cfg(not(fuzzing))]
-                state.guard()?;
+                {
+                    state.reachable();
+                    state.guard()?;
+                }
                 state.lapse()?;
                 continue
             },
             _=tokio::signal::ctrl_c()=>break,
+            Some(_wire)=wired.recv()=>{
+                #[cfg(not(fuzzing))]
+                state.wired(_wire)?;
+                continue
+            },
             event=queue.recv()=>{state.event(event.unwrap())?;continue},
             result=lines.next_line()=>{let line=result?.context("Browser driver exited")?;state.driver_event(serde_json::from_str(&line)?)?;continue},
             s=agent.accept()=>(s?.0,Role::Agent),
@@ -1744,8 +1908,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         let events = events.clone();
         let session_dir = session_dir.clone();
         let epochs = state.epochs.clone();
+        let latch = latch.clone();
         tokio::spawn(async move {
-            let _ = connection(stream, id, role, events.clone(), session_dir, epochs).await;
+            let _ = connection(stream, id, role, events.clone(), session_dir, epochs, latch).await;
             let _ = events.send(Event::Gone(id)).await;
         });
     }
@@ -1795,6 +1960,10 @@ const SEAM_HEADER: &str = handshake::HEADER;
 const SEAM_GENERATION: &str = latch_seam::GENERATION;
 #[cfg(not(fuzzing))]
 type Bound = handshake::Bound;
+#[cfg(fuzzing)]
+use host::Level;
+#[cfg(not(fuzzing))]
+use policy::Level;
 type Socket = tokio_tungstenite::WebSocketStream<UnixStream>;
 /// Sends a last answer, then closes.
 #[cfg(not(fuzzing))]
@@ -1806,7 +1975,13 @@ async fn close(socket: &mut Socket, reply: V) {
 /// ends instead, after any answer it needs. An adapter from before grants
 /// sends a request first; it hears what to update.
 #[cfg(not(fuzzing))]
-async fn handshake(socket: &mut Socket, dir: &Path, id: Id, epoch: u64) -> Result<Option<Bound>> {
+async fn handshake(
+    socket: &mut Socket,
+    dir: &Path,
+    latch: Option<Arc<latch::Latch>>,
+    id: Id,
+    epoch: u64,
+) -> Result<Option<Bound>> {
     let hello = handshake::Hello::new()?;
     timeout(Duration::from_secs(5), socket.send(text(hello.frame()))).await??;
     let frame = loop {
@@ -1829,7 +2004,13 @@ async fn handshake(socket: &mut Socket, dir: &Path, id: Id, epoch: u64) -> Resul
     }
     let dir = dir.to_owned();
     let checked = tokio::task::spawn_blocking(move || {
-        handshake::auth(&dir, &hello, frame.as_bytes(), grants::now_ms())
+        handshake::auth(
+            &dir,
+            latch.as_ref(),
+            &hello,
+            frame.as_bytes(),
+            grants::now_ms(),
+        )
     })
     .await?;
     match checked {
@@ -1874,7 +2055,13 @@ impl Bound {
     }
 }
 #[cfg(fuzzing)]
-async fn handshake(_: &mut Socket, _: &Path, _: Id, _: u64) -> Result<Option<Bound>> {
+async fn handshake(
+    _: &mut Socket,
+    _: &Path,
+    _: Option<Arc<latch::Latch>>,
+    _: Id,
+    _: u64,
+) -> Result<Option<Bound>> {
     Ok(Some(Bound {
         agent: String::new(),
         act: true,
@@ -2134,6 +2321,70 @@ mod tests {
         Ok(())
     }
 
+    /// `admitted`, in a session whose decisions a person gave to latch
+    /// before it started.
+    #[cfg(not(fuzzing))]
+    fn with_latch() -> Result<(PathBuf, Session, mpsc::Receiver<V>, mpsc::Receiver<Message>)> {
+        let (account, mut s, driver, replies) = admitted()?;
+        s.driver_event(json!({"error":true,"refused":"x"}))?;
+        let set = json!({"provider":"latch","socket":"/nowhere",
+            "key":latch_seam::decode::b64url_encode(
+                ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key().as_bytes())});
+        fs::write(s.dir.join(latch::FILE), set.to_string())?;
+        s.latch = latch::Latch::open(&s.dir)?;
+        Ok((account, s, driver, replies))
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn with_latch_away_an_agent_gets_status_and_nothing_else() -> Result<()> {
+        let (account, mut s, mut driver, mut replies) = with_latch()?;
+        s.guards = true;
+        // Agents get nothing either way; what a page does by itself is held
+        // only while the action policy is on.
+        for policy in [None, Some(r#"{"enforced":true,"level":"default"}"#)] {
+            if let Some(policy) = policy {
+                fs::write(s.dir.join(host::FILE), policy)?;
+            }
+            while driver.try_recv().is_ok() {}
+            while replies.try_recv().is_ok() {}
+            let epoch = s.epoch.clone();
+            for op in ["inspect", "click", "handoff"] {
+                let ticket = s.last["next"].clone();
+                s.request(1, json!({"op":op,"epoch":epoch,"ticket":ticket,"id":op}))?;
+                let said: V = serde_json::from_str(&replies.try_recv()?.into_text()?)?;
+                let error = said["error"].as_str().context("refused")?;
+                assert!(error.contains("latch, which cannot be reached"), "{error}");
+            }
+            assert!(driver.try_recv().is_err(), "nothing reached the browser");
+            // One admitted just before the channel went is not dispatched.
+            assert!(matches!(s.judge(&json!({}))?, Judged::No(Some(_))));
+            s.driver_event(
+                json!({"request":"1","class":"read","site":"https://s.example",
+                "method":"GET","navigation":false,"covered":true}),
+            )?;
+            assert_eq!(driver.try_recv()?["ok"], policy.is_none());
+            s.guard()?;
+            if policy.is_some() {
+                assert_eq!(driver.try_recv()?["guard"]["live"], false);
+            }
+            s.request(1, json!({"op":"status","id":1}))?;
+            let said: V = serde_json::from_str(&replies.try_recv()?.into_text()?)?;
+            assert_eq!(said["result"]["provider"], "latch");
+            assert_eq!(said["result"].get("blocked"), None, "for a person only");
+        }
+        // Switched off under it, it still does not fall back.
+        fs::remove_file(s.dir.join(latch::FILE))?;
+        assert_eq!(s.blocked(), Some(latch::CHANGED));
+        // Nor does one that started without latch take it up half-way.
+        s.latch = None;
+        assert_eq!(s.blocked(), None);
+        fs::write(s.dir.join(latch::FILE), "")?;
+        assert_eq!(s.blocked(), Some(latch::CHANGED));
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
     #[test]
     #[cfg(not(fuzzing))]
     fn a_page_sends_only_what_who_drove_last_may() -> Result<()> {
@@ -2248,7 +2499,7 @@ mod tests {
         ask(&mut s, 2, "take")?;
         s.event(Event::Gone(2))?;
         assert_eq!(drove(&s), "person", "their viewer gone too");
-        assert_eq!(drove::load(&s.dir, true), s.drove, "saved");
+        assert_eq!(drove::load(&s.dir, true, None), s.drove, "saved");
         fs::remove_dir_all(account)?;
         Ok(())
     }

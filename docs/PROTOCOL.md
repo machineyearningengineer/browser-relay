@@ -307,6 +307,50 @@ end
 return "done"
 ```
 
+### Leases from latch
+
+A person can have [latch](https://github.com/machineyearningengineer/latch) issue
+and revoke agents' leases for a session, in place of the grants above. Without
+this setting nothing here applies. In a terminal on the browser host:
+
+```sh
+browser-relay latch on --key LATCH_KEY [--socket PATH] [--session NAME]
+browser-relay latch [--session NAME]
+browser-relay latch off [--session NAME]
+```
+
+`latch browser key` prints LATCH_KEY. The socket is latch's `provider.sock`, in
+`$LATCH_HOME` or `~/.latch`. `latch on` prints the command that makes latch trust
+this host's own key, one for the account (`~/.browser-relay/host.key`, mode
+0600). If latch has revoked that key, remove the file and run `latch on` again
+for a new one. A running session must be restarted after either switch, and
+allows agents nothing until it is.
+
+The setting is `provider.json` in the session directory. One that cannot be read
+stops the session from starting. Nothing ever falls back to the built-in
+provider: with this setting, an agent whose latch cannot be reached gets `status`
+and nothing else, and a person in the viewer is not affected.
+
+The host (`src/latch.rs`) connects to that socket, which must belong to the same
+OS user, and both sides prove their keys (SEAM C1, `seam.provider`). It refuses a
+latch that speaks another generation or lacks `seam.core` or `seam.provider`. It
+then follows latch's revocation log from the start and admits agents only while
+it has all of it and a heartbeat less than 15 seconds old (C5). A revoke ends the
+connections it covers at once. Revoking an Identity ends every lease that covers
+it, also on the browsers of other Identities the lease covers. A lease latch issued after an agent's revoke stays
+good, also when the log is read again from the start. It reconnects by itself,
+after at most 5 seconds.
+
+The upgrade response then also carries `x-browser-relay-provider: latch`, and
+`lease.sock` in the session directory answers `unavailable`. `status` carries
+`"provider":"latch"`, and for a person `blocked`, saying why agents are allowed
+nothing now.
+
+**Not yet:** Relay's own client does not ask latch for a lease, and the host does
+not ask latch for decisions. The action policy below stays the switch; while it
+is on in such a session, agents are allowed nothing. `policy allow` and `policy
+disallow` refuse there: allow sites in latch.
+
 ## Browser action policy
 
 **Nothing is blocked until a person [switches it on](#switching-it-on) for a

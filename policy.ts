@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { latchDecides } from './latch.js'
 import type { Status } from './protocol.js'
 
 export const RECORDING =
@@ -144,6 +145,10 @@ export async function setSite(
       'Only a person can allow a site or take it back. Run this in a terminal on the browser host',
     )
   elsewhere(dir, name)
+  if (latchDecides(dir))
+    throw Error(
+      `latch decides in ${name}, so sites allowed here would not count. Allow ${agent} on the site in latch`,
+    )
   const url = URL.parse(address)
   if (!url || !/^https?:$/.test(url.protocol))
     throw Error('Name a site by its address, such as https://shop.example')
@@ -217,9 +222,15 @@ export function policyReport(
         .sort()
     : []
   const held = names.flatMap((name) => {
+    const latch = latchDecides(join(base, name))
     const level = enforced(join(base, name))
-    if (level === 'damaged') return [`Session ${name}: ${DAMAGED}.`]
-    return level ? [`Session ${name}: ${enforcing(level)}`] : []
+    return [
+      ...(latch ? [`Session ${name}: ${latch.text}.`] : []),
+      ...(level === 'damaged' ? [`Session ${name}: ${DAMAGED}.`] : []),
+      ...(level && level !== 'damaged'
+        ? [`Session ${name}: ${enforcing(level)}`]
+        : []),
+    ]
   })
   const out = [
     ...held,
@@ -232,6 +243,8 @@ export function policyReport(
   ]
   for (const name of names) {
     if (!existsSync(join(base, name, 'sites.json'))) continue
+    // Where latch decides, they do not count (src/host.rs).
+    if (latchDecides(join(base, name))) continue
     let known: { agent: string; site: string }[]
     try {
       known = sites(name)

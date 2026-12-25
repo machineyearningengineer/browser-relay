@@ -31,6 +31,7 @@ import {
   validName,
 } from './layout.js'
 import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
+import { latchDecides } from './latch.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -1000,6 +1001,11 @@ export function doctor(host: Host, live: Set<string>) {
     const level = enforced(join(base, name))
     return level ? [{ name, level }] : []
   })
+  for (const { name } of sessions) {
+    const latch = latchDecides(join(base, name))
+    if (latch)
+      add(latch.damaged ? 'fail' : 'ok', `Session ${name}: ${latch.text}`)
+  }
   for (const { name, level } of held)
     if (level === 'damaged') add('fail', `Session ${name}: ${DAMAGED}`)
     else add('ok', `Session ${name}: ${enforcing(level)}`)
