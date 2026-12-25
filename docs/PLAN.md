@@ -379,7 +379,8 @@ The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
   vault. The vault answers WebAuthn itself, so no key is exported. Docs
   cover unlock and user verification, and `doctor` shows which Identities
   have one.
-- **Agent passkey (experimental, opt-in; off until I2).** Lane I1's gate
+- **Agent passkey (experimental, opt-in; built by I2,
+  [how to use it](HANDOFF.md#an-agents-own-passkey)).** Lane I1's gate
   passed for one mechanism ([result](spikes/agent-passkey.md)): Relay holds a
   separate passkey per Identity and site and signs outside Chrome, and a
   Relay extension passes requests to it through `webAuthenticationProxy`.

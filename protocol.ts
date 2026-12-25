@@ -35,6 +35,9 @@ export interface Status {
   provider?: 'latch'
   // Whether this browser takes logins that people's own browsers sync to it.
   sync?: 'on' | 'off' | 'locked'
+  // A sign-in with the agent's own passkey: a person is being asked about one
+  // for this site, or why the last one was refused.
+  passkey?: { waiting: string } | { refused: string }
   // For a person only: why agents are allowed nothing now.
   blocked?: string
   keys?: string[]
@@ -58,6 +61,8 @@ export interface Asks {
   site: string
   // Allowing it also covers later ones of its class there, for this agent.
   stands: boolean
+  // The account a passkey is for.
+  account?: string
   // latch asks the person. It cannot be answered here.
   latch?: boolean
 }

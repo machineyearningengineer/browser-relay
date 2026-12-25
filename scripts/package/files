@@ -48,6 +48,8 @@ dist/lease.js
 dist/lease.d.ts
 dist/media.js
 dist/media.d.ts
+dist/passkeys.js
+dist/passkeys.d.ts
 dist/passwords.js
 dist/passwords.d.ts
 dist/pipe.js

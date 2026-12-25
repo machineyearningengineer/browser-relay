@@ -13,6 +13,9 @@
 //! Where latch decides, a line also holds what the operation's receipt to
 //! latch needs, under `receipt`: latch's key ID, the epoch, once it finished a
 //! sequence number, and `acked` once latch has it. Built-in sessions write none.
+//! The use of an agent's passkey (src/passkey.rs) is an operation too, with no
+//! ticket. Its `receipt` also names the passkey, the site and the approval,
+//! wherever it was decided.
 //!
 //! `caller` holds the tag its caller sent, if any (SEAM C6), to match an
 //! operation with the caller's own records. Nothing is decided by it.
@@ -408,9 +411,16 @@ impl Log {
         Ok((found, ids))
     }
 
-    /// The latest operation's line, if any.
+    /// The latest action's line, if any. A passkey's use has no ticket.
     pub fn last(&self) -> Option<&V> {
-        self.latest.back()
+        self.latest.iter().rev().find(|v| !v["ticket"].is_null())
+    }
+
+    /// Whether this operation may have had an effect.
+    #[cfg(not(fuzzing))]
+    pub fn dispatched(&self, operation_id: &str) -> bool {
+        let mut lines = self.latest.iter();
+        lines.any(|v| v["operation_id"] == operation_id && v["state"] == "dispatching")
     }
 
     /// Keeps the latest line of the newest operations: a new file, synced, then
@@ -466,7 +476,8 @@ impl Log {
 /// adapter, which compare memory with disk.
 #[cfg(any(test, fuzzing))]
 pub fn receipt(dir: &Path) -> Result<V> {
-    Ok(match fold(read(&dir.join(FILE))?.0).back() {
+    let lines = fold(read(&dir.join(FILE))?.0);
+    Ok(match lines.iter().rfind(|v| !v["ticket"].is_null()) {
         Some(v) => json!({"ticket":v["ticket"],"state":legacy(v["state"].as_str().unwrap_or("")),
             "operation_id":v["operation_id"]}),
         None => V::Null,

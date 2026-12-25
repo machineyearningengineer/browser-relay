@@ -18,6 +18,7 @@ CI covers a fresh Linux VM with software devices and a synthetic site, including
 | Password manager in a profile: a vault answers a passkey and locks | Machine with a screen and Google Chrome; a test account limited to one test vault | Follow [the setup and sign-in steps](HANDOFF.md#a-password-manager-in-the-profile) with a new session and a test site such as `https://webauthn.io`. Pass: `doctor` names the session, the site accepts the passkey, and after locking a second sign-in asks to unlock |
 | A real site for login sync (#92) | Host with Node, in a checkout after `npm run build` and `cargo build --release --locked`; Chrome on your own device; a test account | `sh scripts/live/login-sync.sh RECIPE.json HTTPS_ADDRESS`, after [writing the recipe](#a-site-for-login-sync) |
 | Publish the login sync extension (needs the $5 Web Store account) | Chrome Web Store developer dashboard | [Steps](#publish-the-login-sync-extension) |
+| An agent's own passkey on a real site ([what it is](HANDOFF.md#an-agents-own-passkey)) | Browser host; viewer or paired phone. A throwaway name on `webauthn.io`, no account | `browser-relay grant --agent NAME` once, then `BROWSER_RELAY_AGENT=NAME sh scripts/live/agent-passkey.sh` |
 | Publish the release and the Homebrew formula | Checkout at the release commit; a checkout of the tap | `sh scripts/live/publish.sh v0.1.0 ~/src/homebrew-tap` (asks before pushing the tag; you push the tap) |
 
 ## Page-request recording
