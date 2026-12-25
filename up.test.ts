@@ -1452,8 +1452,8 @@ test('up --latch offers no pairing link while the running service has no viewer'
     // Nothing to restart for: it may still be starting.
     host.listens = () => false
     lines.length = 0
-    assert.deepEqual(await run(), { ...first, pair: null })
-    assert.match(lines.find((l) => l.startsWith('Phone viewer is not'))!, /^Phone viewer is not listening yet\. Run browser-relay up --latch /)
+    assert.deepEqual(await run(), { ...first, pair: null, restart: false })
+    assert.match(lines.find((l) => l.startsWith('Phone viewer is not'))!, /^Phone viewer is not listening yet\. Run this same command again/)
   } finally {
     cleanup()
   }
@@ -1586,12 +1586,26 @@ test('up --latch at a terminal asks nothing and prints one JSON line on stdout',
 }, () => {
   const home = mkdtempSync(join(tmpdir(), 'relay-up-'))
   try {
-    // The only command it can find: a systemctl that knows whether the unit was enabled.
+    // The only command it can find: a systemctl that knows whether the unit was
+    // enabled, and then runs the viewer the service would.
     const bin = join(home, 'bin')
     mkdirSync(bin)
+    const dir = join(home, '.browser-relay', 'default')
+    writeFileSync(
+      join(home, 'viewer.mjs'),
+      `import { readFileSync } from 'node:fs'
+import { phoneViewer } from ${JSON.stringify(new URL('./view.js', import.meta.url).href)}
+await phoneViewer(${JSON.stringify(dir)}, JSON.parse(readFileSync(${JSON.stringify(join(dir, 'view.json'))}, 'utf8')))`,
+    )
     writeFileSync(
       join(bin, 'systemctl'),
-      '#!/bin/sh\non="${0%/*}/on"\ncase "$*" in *enable*) : > "$on" ;; *is-active*) [ -f "$on" ] ;; esac\n',
+      `#!/bin/sh
+on="\${0%/*}/on"
+case "$*" in
+  *enable*) '${process.execPath}' '${join(home, 'viewer.mjs')}' < /dev/null > /dev/null 2>&1 & echo $! > "$on" ;;
+  *is-active*) [ -f "$on" ] ;;
+esac
+`,
       { mode: 0o755 },
     )
     const out = join(home, 'out')
@@ -1643,6 +1657,9 @@ test('up --latch at a terminal asks nothing and prints one JSON line on stdout',
     assert.match(pair, /^https:\/\/relay\.test\/#[0-9a-f]{64}$/)
     assert.deepEqual(rest, { origin: 'https://relay.test', restart: false })
   } finally {
+    try {
+      process.kill(Number(readFileSync(join(home, 'bin', 'on'), 'utf8')))
+    } catch {}
     rmSync(home, { recursive: true, force: true })
   }
 })
