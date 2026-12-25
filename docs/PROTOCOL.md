@@ -356,8 +356,9 @@ lease runs out. Neither way falls back to the other or to built-in grants.
 by default. While it is on in such a session, latch decides instead of the
 built-in provider, on the same descriptions and under the same checks, and the
 level, standing approvals, allowed sites and who is asked are latch's: `policy
-allow` and `policy disallow` refuse there. A question latch puts to a person carries `"latch":true` in `asks`: the viewer shows it without buttons,
-and `answer` refuses it. Every decision goes through the driver's `wait` and
+allow` and `policy disallow` refuse there. A question latch puts to a person
+carries `"latch":true` in `asks`: the viewer shows it without buttons, and
+`answer` refuses it. Every decision goes through the driver's `wait` and
 `again` ([drivers](#driver-protocol-v1)), so an action is dispatched only if the page and
 control are as they were.
 
