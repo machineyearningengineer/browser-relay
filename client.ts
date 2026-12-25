@@ -14,6 +14,7 @@ import {
   SEAM_HEADER,
   frames,
   handshake,
+  IDENTITY_HEADER,
   type Welcome,
 } from './handshake.js'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -63,9 +64,11 @@ export async function client(
   // A host that runs the handshake says so before it opens.
   let seam = false
   let provider: unknown
+  let identity: unknown
   ws.once('upgrade', (res) => {
     seam = !!res.headers[SEAM_HEADER]
     provider = res.headers[PROVIDER_HEADER]
+    identity = res.headers[IDENTITY_HEADER]
   })
   // Collected from the start: hello may arrive with the upgrade response.
   const read = frames(ws)
@@ -74,7 +77,15 @@ export async function client(
   let welcome: Welcome | undefined
   try {
     await once(ws, 'open')
-    if (seam) welcome = await handshake(ws, read, path, agent, provider, signal)
+    if (seam)
+      welcome = await handshake(
+        ws,
+        read,
+        path,
+        agent,
+        { provider, identity },
+        signal,
+      )
   } catch (e) {
     // A refusal already closing sends its error frame first.
     if (ws.readyState !== WebSocket.CLOSING) ws.terminate()

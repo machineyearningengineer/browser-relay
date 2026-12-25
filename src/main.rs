@@ -243,6 +243,9 @@ async fn connection(
             if latch.is_some() {
                 let latch = "latch".parse().expect("header");
                 response.headers_mut().insert(handshake::PROVIDER, latch);
+                if let Some(identity) = grants::identity(&dir).ok().and_then(|i| i.parse().ok()) {
+                    response.headers_mut().insert(handshake::IDENTITY, identity);
+                }
             }
         }
         Ok(response)

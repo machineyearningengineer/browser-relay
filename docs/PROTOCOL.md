@@ -344,13 +344,15 @@ it, also on the browsers of other Identities the lease covers. A lease latch iss
 good, also when the log is read again from the start. It reconnects by itself,
 after at most 5 seconds.
 
-The upgrade response then also carries `x-browser-relay-provider: latch`, and
+The upgrade response then also carries `x-browser-relay-provider: latch` and the
+session's Identity as `x-browser-relay-identity`, and
 `lease.sock` in the session directory answers `unavailable`. `status` carries
 `"provider":"latch"`, and for a person `blocked`, saying why agents are allowed
 nothing now.
 
 Relay's client, seeing that header, asks latch on its own machine for a lease, at
-`lease.sock` beside `provider.sock`, naming `BROWSER_RELAY_AGENT`. When latch
+`lease.sock` beside `provider.sock`, naming `BROWSER_RELAY_AGENT` and that
+Identity, so a grant there may cover Identities by prefix. When latch
 itself starts the adapter it passes `mcp --lease-fd 3`: every lease then comes
 from that descriptor, which must be a Unix stream socket, and names no agent.
 Once latch closes it, the adapter opens no new connection and exits when its last
