@@ -1,0 +1,10 @@
+{
+  "description": "WebAuthn needs https away from this machine.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "message_refused"
+  },
+  "input": "{\"ceremony\":{\"account\":\"agent@shop.example\",\"browser_request\":12,\"browser_run\":\"run-3\",\"challenge\":\"xEug0FxgjMPCmQTz75zLBf5JGFYlKR9eSYkrOH9HAPI\",\"credential\":\"pk-1\",\"epoch\":4,\"identity\":\"work\",\"lease_id\":\"lease-1\",\"operation_id\":\"op-pk-1\",\"origin\":\"http://login.shop.example\",\"rp_id\":\"shop.example\",\"verification_required\":true},\"type\":\"passkey_request\"}",
+  "message": "HostToProvider"
+}

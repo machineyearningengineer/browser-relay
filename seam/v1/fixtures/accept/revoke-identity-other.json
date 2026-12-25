@@ -1,0 +1,28 @@
+{
+  "context": {
+    "cuts": false,
+    "lease": {
+      "agent": "claude-code",
+      "expires_at_ms": 1800003600000,
+      "identities": [
+        "home",
+        "work"
+      ],
+      "issued_at_ms": 1799999940000,
+      "lease_id": "lease-1",
+      "parent_lease_id": "lease-0",
+      "revocation_seq": 6,
+      "scopes": [
+        "act"
+      ],
+      "session_key": "c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI",
+      "type": "session_lease"
+    }
+  },
+  "description": "An Identity the lease does not cover is revoked.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"issued_at_ms\":1799999999500,\"seq\":7,\"target\":{\"identity\":\"bank\",\"type\":\"identity\"},\"type\":\"revoke\"}",
+  "message": "Revoke"
+}

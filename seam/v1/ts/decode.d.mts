@@ -21,6 +21,8 @@ import type {
   SyncOutcome,
   SyncReply,
   Member,
+  PasskeyApproval,
+  PasskeyCeremony,
   SiteRecipe,
   JarContents,
 } from './types.js'
@@ -53,6 +55,7 @@ export type Message =
   | 'SyncFrame'
   | 'SyncReply'
   | 'Member'
+  | 'PasskeyApproval'
   | 'SiteRecipe'
   | 'JarContents'
 
@@ -267,7 +270,7 @@ export interface PageSource {
   /** For a redirect of a request an action covered: that action's origin. */
   redirect_covered_by?: string
 }
-export type PageOutcome = 'let_through' | 'use_approval' | 'ask' | 'refuse'
+export type PageOutcome = 'let_through' | 'use_approval' | 'ask' | 'refuse' | 'report'
 /** What the host does with the request, or null if the descriptor is not a page's. */
 export function pageOutcome(
   descriptor: Descriptor,
@@ -311,6 +314,12 @@ export function decideSync(frame: SyncFrame, host: SyncHost): SyncOutcome | null
 export function checkSyncReply(
   reply: SyncReply,
   open: { key_id: string; seqs: number[]; nonces: string[]; state_seq: number },
+): void
+export function revokeCuts(revoke: Revoke, lease: SessionLease): boolean
+export function checkPasskeyApproval(
+  a: PasskeyApproval,
+  held: { agent: string; ceremony: PasskeyCeremony },
+  clock: Clock,
 ): void
 export function checkMember(member: Member, requested: string[]): void
 /** The largest JarContents plaintext, in bytes (512 KiB less the 16-byte tag). */

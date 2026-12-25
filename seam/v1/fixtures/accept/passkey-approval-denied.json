@@ -1,0 +1,34 @@
+{
+  "context": {
+    "consumed": [
+      "apr-pk-0"
+    ],
+    "held": {
+      "agent": "claude-code",
+      "ceremony": {
+        "account": "agent@shop.example",
+        "browser_request": 12,
+        "browser_run": "run-3",
+        "challenge": "xEug0FxgjMPCmQTz75zLBf5JGFYlKR9eSYkrOH9HAPI",
+        "credential": "pk-1",
+        "epoch": 4,
+        "identity": "work",
+        "lease_id": "lease-1",
+        "operation_id": "op-pk-1",
+        "origin": "https://login.shop.example",
+        "rp_id": "shop.example",
+        "verification_required": true
+      }
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "The person said no: the host refuses the page's request.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"approval\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhZ2VudCI6ImNsYXVkZS1jb2RlIiwiYXBwcm92YWxfaWQiOiJhcHItcGstMSIsImNlcmVtb255Ijp7ImFjY291bnQiOiJhZ2VudEBzaG9wLmV4YW1wbGUiLCJicm93c2VyX3JlcXVlc3QiOjEyLCJicm93c2VyX3J1biI6InJ1bi0zIiwiY2hhbGxlbmdlIjoieEV1ZzBGeGdqTVBDbVFUejc1ekxCZjVKR0ZZbEtSOWVTWWtyT0g5SEFQSSIsImNyZWRlbnRpYWwiOiJway0xIiwiZXBvY2giOjQsImlkZW50aXR5Ijoid29yayIsImxlYXNlX2lkIjoibGVhc2UtMSIsIm9wZXJhdGlvbl9pZCI6Im9wLXBrLTEiLCJvcmlnaW4iOiJodHRwczovL2xvZ2luLnNob3AuZXhhbXBsZSIsInJwX2lkIjoic2hvcC5leGFtcGxlIiwidmVyaWZpY2F0aW9uX3JlcXVpcmVkIjp0cnVlfSwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDA2MDAwMCwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJvdXRjb21lIjoiZGVuaWVkIiwidHlwZSI6InBhc3NrZXlfYXBwcm92YWwiLCJ1c2VyX3ZlcmlmaWVkIjpmYWxzZX0\",\"payload_type\":\"passkey_approval\",\"sig\":\"9CRXCJZyVbKhJAqS2RszvN9IJtRAan8Oi3rco-x-K8S2T18wbedHWQuLWK7nU4WqZQPyRy4BxdOKf_fLld1jBg\"},\"type\":\"passkey_approval\"}",
+  "message": "ProviderToHost"
+}

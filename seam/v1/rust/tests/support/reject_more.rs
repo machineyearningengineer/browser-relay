@@ -184,6 +184,24 @@ pub fn cases() -> Vec<Case> {
             ),
         ),
         value(
+            "descriptor-page-request-reported",
+            Descriptor,
+            E::SchemaInvalid,
+            "A request can always be stopped, so only a WebSocket is reported_only.",
+            with(page.clone(), &["reported_only"], json!(true)),
+        ),
+        value(
+            "descriptor-page-websocket-reported-false",
+            Descriptor,
+            E::SchemaInvalid,
+            "reported_only is absent or true.",
+            with(
+                with(page.clone(), &["op"], json!("websocket")),
+                &["reported_only"],
+                json!(false),
+            ),
+        ),
+        value(
             "decision-origin-default-port",
             Decision,
             E::SchemaInvalid,

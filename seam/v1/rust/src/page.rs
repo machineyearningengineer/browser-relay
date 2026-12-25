@@ -128,6 +128,9 @@ pub enum PageOutcome {
     Ask,
     /// It fails and the provider is not asked.
     Refuse,
+    /// The host could not stop it. It sends the descriptor, once the provider
+    /// channel is up, and gets no answer. Nothing may say it was refused.
+    Report,
 }
 
 /// Decides a `page` descriptor's request, in the order written here. Any other
@@ -146,6 +149,7 @@ pub fn page_outcome(
         url,
         method,
         initiator,
+        reported_only,
         ..
     } = descriptor
     else {
@@ -156,6 +160,7 @@ pub fn page_outcome(
     }
     let (agent, lease_id, ends) = match &host.driver {
         Driver::Person {} | Driver::Nobody {} => return Some(PageOutcome::LetThrough),
+        _ if reported_only.is_some() => return Some(PageOutcome::Report),
         Driver::Unknown {} | Driver::Agent { revoked: true, .. } => {
             return Some(PageOutcome::Refuse);
         }

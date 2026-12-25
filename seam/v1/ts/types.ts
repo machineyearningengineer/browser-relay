@@ -111,7 +111,7 @@ export type AriaRole = string;
  */
 export type CallerTag = string;
 /**
- * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants).
+ * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request), seam.passkey (agent-passkey approvals), seam.websocket (the relay host stops each new WebSocket until its origin is allowed) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Capability".
@@ -246,6 +246,10 @@ export type Descriptor =
       initiator?: Origin;
       epoch: Uint53;
       ticket: Ticket;
+      /**
+       * Present and true only on a WebSocket the relay host did not stop before it could connect. It may be open; the provider records it and sends no decision.
+       */
+      reported_only?: boolean;
       at_ms: Uint53;
     }
   | {
@@ -295,7 +299,7 @@ export type FieldNames = FieldName[];
  */
 export type ObserveOp = "status" | "events";
 /**
- * Something the page does by itself. A WebSocket may already be connected if the browser cannot block it first.
+ * Something the page does by itself. A WebSocket the relay host could not stop first carries reported_only.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "PageOp".
@@ -363,7 +367,8 @@ export type PayloadType =
   | "heartbeat"
   | "sync"
   | "sync_reply"
-  | "member";
+  | "member"
+  | "passkey_approval";
 /**
  * base64url(SHA-256(raw 32-byte Ed25519 public key)), unpadded.
  *
@@ -684,6 +689,10 @@ export type HostToProvider =
       label: DeviceLabel;
     }
   | {
+      type: "passkey_request";
+      ceremony: PasskeyCeremony;
+    }
+  | {
       type: "error";
       tag: ErrorTag;
       message?: ErrorText;
@@ -722,6 +731,20 @@ export type Receipts = Receipt[];
  * via the `definition` "DeviceLabel".
  */
 export type DeviceLabel = string;
+/**
+ * The site's WebAuthn challenge, 16 to 1024 bytes, canonical unpadded base64url.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "PasskeyChallenge".
+ */
+export type PasskeyChallenge = string;
+/**
+ * A WebAuthn relying party ID: a lowercase domain.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "RpId".
+ */
+export type RpId = string;
 /**
  * Every frame the provider sends on the provider channel after the handshake (SEAM C1, C5, Action lifecycle). Needs seam.provider. Decisions, approvals, dispatch acks, revokes and heartbeats are signed envelopes, because the relay host keeps them as evidence.
  *
@@ -767,6 +790,10 @@ export type ProviderToHost =
   | {
       type: "member";
       member: Envelope;
+    }
+  | {
+      type: "passkey_approval";
+      approval: Envelope;
     }
   | {
       type: "error";
@@ -1355,6 +1382,35 @@ export interface Receipt {
   caller?: CallerMeta;
 }
 /**
+ * One request a page made to sign in with an agent passkey (SEAM Passkeys and WebAuthn). browser_run and browser_request name it: another request with the same challenge, or one after a browser restart, is another ceremony. origin is the one the browser filled in, https at or below rp_id.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "PasskeyCeremony".
+ */
+export interface PasskeyCeremony {
+  operation_id: Id;
+  identity: IdentityName;
+  lease_id: Id;
+  epoch: Uint53;
+  browser_run: Id;
+  browser_request: Uint53;
+  challenge: PasskeyChallenge;
+  rp_id: RpId;
+  origin: Origin;
+  /**
+   * A destination or account as the site adapter read it from the page.
+   */
+  account: string;
+  /**
+   * An opaque identifier assigned by the side that creates the object.
+   */
+  credential: string;
+  /**
+   * The site's request sets userVerification to required.
+   */
+  verification_required: boolean;
+}
+/**
  * Relay's adapter to latch: asks for a session lease delegated to the adapter's own session key (SEAM C1, lease channel). Fronted: on fd 3, which latch names with --lease-fd 3; agent is absent, because the channel is bound to one agent session. Direct: on the latch daemon's lease socket; agent names the agent from the adapter's launch config. At most one request is outstanding on a channel. Needs seam.lease.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
@@ -1604,4 +1660,27 @@ export interface SessionLease {
    * A non-negative integer that JavaScript represents exactly (at most 2^53 - 1). Larger values, such as money, are decimal strings.
    */
   parent_expires_at_ms?: number;
+  /**
+   * A non-negative integer that JavaScript represents exactly (at most 2^53 - 1). Larger values, such as money, are decimal strings.
+   */
+  revocation_seq?: number;
+}
+/**
+ * A person's single-use, signed answer to a passkey_request (seam.passkey). Carried as a signed envelope payload. It repeats the whole ceremony the person was shown and names the lease's agent. The relay host durably marks approval_id used before it signs, so one approval gives at most one assertion.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "PasskeyApproval".
+ */
+export interface PasskeyApproval {
+  type: "passkey_approval";
+  approval_id: Id;
+  agent: AgentName;
+  ceremony: PasskeyCeremony;
+  outcome: ApprovalOutcome;
+  /**
+   * A yes or no.
+   */
+  user_verified: boolean;
+  issued_at_ms: Uint53;
+  expires_at_ms: Uint53;
 }

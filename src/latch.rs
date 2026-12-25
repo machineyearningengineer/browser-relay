@@ -33,7 +33,7 @@ use latch_seam::{
 };
 use serde_json::{Value as V, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
@@ -170,11 +170,10 @@ struct State {
     syncing: bool,
     /// Revoked leases, and grants whose leases are.
     leases: BTreeSet<String>,
-    /// Revoked agents, and whether this session's Identity was. Each cuts
-    /// every lease, a later grant's too, until leases say which entries of
-    /// the log they come after.
-    agents: BTreeSet<String>,
-    identity: bool,
+    /// The last entry that revoked each agent, and this session's Identity.
+    /// Each cuts the leases issued before it, as `latch_seam::revoke` says.
+    agents: BTreeMap<String, u64>,
+    identity: Option<u64>,
     /// This host itself was. That is permanent for its key.
     host: bool,
     /// Why there is no channel, for the person.
@@ -187,6 +186,8 @@ pub struct Leased<'a> {
     pub lease_id: &'a str,
     /// What it was issued under, or nothing.
     pub parent: &'a str,
+    /// How far latch's log had got when it was issued, if it says.
+    pub after: Option<u64>,
 }
 
 pub struct Latch {
@@ -227,8 +228,8 @@ impl Latch {
                 log: RevocationLog::default(),
                 syncing: false,
                 leases: BTreeSet::new(),
-                agents: BTreeSet::new(),
-                identity: false,
+                agents: BTreeMap::new(),
+                identity: None,
                 host: false,
                 problem: None,
             }),
@@ -273,11 +274,12 @@ impl Latch {
     /// Whether a revoke latch logged covers this lease.
     pub fn revoked(&self, l: &Leased<'_>) -> bool {
         let s = self.state();
+        let before = |seq: &u64| l.after.is_none_or(|after| after < *seq);
         s.host
             || s.leases.contains(l.lease_id)
             || s.leases.contains(l.parent)
-            || s.agents.contains(l.agent)
-            || s.identity
+            || s.agents.get(l.agent).is_some_and(before)
+            || s.identity.as_ref().is_some_and(before)
     }
 
     /// `connect` reached latch's socket.
@@ -524,10 +526,10 @@ impl Latch {
                 s.leases.insert(lease_id.to_string());
             }
             RevokeTarget::Agent { agent } => {
-                s.agents.insert(agent.to_string());
+                s.agents.insert(agent.to_string(), *revoke.seq);
             }
             RevokeTarget::Identity { identity } if identity.as_str() == self.identity => {
-                s.identity = true;
+                s.identity = Some(*revoke.seq);
             }
             RevokeTarget::Device { kid } if kid.as_str() == key_id(&self.host.verifying_key()) => {
                 s.host = true;
@@ -811,6 +813,7 @@ mod tests {
             agent,
             lease_id,
             parent: "grant-1",
+            after: None,
         }
     }
 
@@ -985,6 +988,47 @@ mod tests {
         );
     }
 
+    /// Read from the start, as after a restart, a revoke ends the leases
+    /// issued before it and not one an agent granted again got since.
+    #[test]
+    fn a_revoke_leaves_leases_issued_after_it() {
+        let targets = [
+            json!({"type": "agent", "agent": "a"}),
+            json!({"type": "identity", "identity": "work"}),
+            json!({"type": "lease", "lease_id": "l-a"}),
+        ];
+        for target in targets {
+            let mut b = Bench::new();
+            for t in [&json!({"type": "agent", "agent": "x"}), &target, &target] {
+                b.log(t.clone());
+            }
+            b.connect(0);
+            b.beat(NOW, 0);
+            let revoke: Revoke = serde_json::from_value(json!({"type": "revoke",
+                "seq": 3, "target": target, "issued_at_ms": NOW}))
+            .unwrap();
+            for after in [None, Some(0), Some(2), Some(3), Some(4)] {
+                let mut v = json!({"type": "session_lease", "generation": GENERATION,
+                    "lease_id": "l-a", "parent_lease_id": "grant-1", "agent": "a",
+                    "session_key": b64url_encode(b.key.verifying_key().as_bytes()),
+                    "scopes": ["act"], "identities": ["work"],
+                    "issued_at_ms": NOW, "expires_at_ms": NOW + 1});
+                if let Some(n) = after {
+                    v["revocation_seq"] = json!(n);
+                }
+                let ours = b.latch.revoked(&Leased {
+                    after,
+                    ..lease("a", "l-a")
+                });
+                let whole = serde_json::from_value(v).unwrap();
+                let theirs = latch_seam::revoke::revoke_cuts(&revoke, &whole);
+                assert_eq!(ours, theirs, "{after:?} {target}");
+                let kept = target["type"] != "lease" && after >= Some(3);
+                assert_eq!(ours, !kept, "{after:?} {target}");
+            }
+        }
+    }
+
     #[test]
     fn the_log_is_followed_to_its_end_before_anything_is_admitted() {
         let mut b = Bench::new();
@@ -1096,6 +1140,10 @@ mod tests {
         latchs["provider"] = json!(key_id(&b.latch.key()));
         assert_eq!(live(&latchs, Some(&b.latch)), (true, true));
         assert_eq!(live(&latchs, None), (false, false));
+        // Which revokes it came after is saved with it.
+        latchs["revocation_seq"] = json!(7);
+        let back = crate::handshake::Bound::restore(&latchs, Some(&b.latch));
+        assert_eq!(back.unwrap().saved()["revocation_seq"], 7);
         latchs["provider"] = json!("another latch");
         assert_eq!(live(&latchs, Some(&b.latch)), (false, false));
         // A record from before this was saved is the built-in provider's.
