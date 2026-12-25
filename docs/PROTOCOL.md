@@ -61,7 +61,7 @@ A native agent can speak WebSocket over the private Unix socket ~/.browser-relay
 {"id":3,"op":"click","selector":"@e2","epoch":"FROM_INSPECT","ticket":"FROM_LAST_NEXT"}
 ```
 
-Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
+Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, and in a session [latch decides for](#leases-from-latch) what its receipt needs, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations, and older ones latch has yet to ack a receipt for. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
 
 | Operation | Fields |
 |---|---|
@@ -373,7 +373,29 @@ waits for a decision or a person is refused at once. After a reconnect nothing i
 asked or dispatched again, and an answer to something no longer waiting is
 ignored.
 
-**Not yet:** receipts are not sent to latch.
+**Receipts.** latch gets one for every agent mutation that ended in such a
+session, whether or not the policy is on: `done`, `unknown`, or `refused` with
+the contract's reason, and the approval it used. The operation log keeps what it
+needs under `receipt`, so one is sent again, with the same sequence number, until
+latch acks it: after 30 seconds, a reconnect or a restart. Sending one never runs
+its action again. When latch asks what became of an operation, Relay looks in the
+log of every session of the account. It calls one missing, which latch takes as
+never to be dispatched, only if it could read them all, and otherwise does not
+answer.
+
+**A link to one step.** latch's inbox can open the viewer at the step it is
+about: the viewer's address with the fragment `#step=ID`, where `ID` is the
+`request_id` of latch's gate. The viewer signs the person in as always, with
+the token a paired device keeps, then sends
+`{"op":"step","step":"ID"}` and shows the session, agent and site of what
+waits. `{"step":null}` means nothing does any more, and the viewer just opens.
+The ID allows nothing, and an agent cannot use the operation. A step only a
+person can do waits until its gate ends, its agent is revoked or a person hands
+back.
+
+Relay does not offer `seam.money`: it has no site adapters, and without the
+evidence they read there is no amount to reserve. So it sends no dispatch intent,
+and refuses a `dispatch_ack`.
 
 ## Browser action policy
 

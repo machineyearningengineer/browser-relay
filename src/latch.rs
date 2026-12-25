@@ -119,6 +119,10 @@ pub enum Said {
     /// It refused to decide the operation with this ID.
     Failed(String),
     Approval(Box<Approval>),
+    /// It has the receipt with this operation ID and sequence number.
+    Acked(V, V),
+    /// It asks, under this query ID, what became of these operations.
+    Query(V, Vec<V>),
 }
 impl Out {
     fn send(frame: V) -> Self {
@@ -248,6 +252,11 @@ impl Latch {
         self.setting.key
     }
 
+    /// That key's ID.
+    pub fn kid(&self) -> String {
+        key_id(&self.setting.key)
+    }
+
     /// Why no operation may be admitted now, if so: the setting is not what
     /// the session started with, there is no channel, the revocation log is
     /// behind, or latch has been silent (SEAM C5).
@@ -291,6 +300,11 @@ impl Latch {
         let mut s = self.state();
         s.phase = Phase::Down;
         s.beat = None;
+    }
+
+    /// Whether the handshake is done, so receipts can be sent.
+    pub fn proven(&self) -> bool {
+        matches!(self.state().phase, Phase::Open { .. })
     }
 
     /// Whether latch took too long over the handshake.
@@ -477,6 +491,14 @@ impl Latch {
                 let kind = PayloadType::Approval;
                 let a = self.signed(&m["approval"], kind, Target::Approval)?;
                 Ok(Out::said(Some(Said::Approval(Box::new(a)))))
+            }
+            "receipt_ack" => {
+                let acked = Said::Acked(m["operation_id"].clone(), m["seq"].clone());
+                Ok(Out::said(Some(acked)))
+            }
+            "receipt_query" => {
+                let ids = m["operation_ids"].as_array().cloned().unwrap_or_default();
+                Ok(Out::said(Some(Said::Query(m["query_id"].clone(), ids))))
             }
             // Needs a capability this host did not offer.
             "member" | "dispatch_ack" => Err(ErrorTag::MeaningNoCommonCapability),

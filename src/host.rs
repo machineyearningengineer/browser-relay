@@ -201,6 +201,17 @@ impl Ruled {
     }
 }
 
+/// Something only a person can do, which an agent was refused.
+struct Step {
+    question: Question,
+    op: String,
+    class: String,
+    site: String,
+    bound: Bound,
+}
+/// How many of these are remembered, newest kept.
+const STEPS: usize = 32;
+
 /// A descriptor latch has yet to decide.
 struct Described {
     id: String,
@@ -212,6 +223,7 @@ struct Described {
     class: String,
     site: String,
     level: Level,
+    bound: Bound,
     /// When it was sent, and how long latch has.
     at: u64,
     wait: u64,
@@ -224,17 +236,33 @@ const WAIT_MS: u64 = 5_000;
 const PAGE_WAIT_MS: u64 = 2_500;
 /// Why `read` and `page` have no answer yet.
 pub const LATER: &str = "latch has not answered yet";
-const SILENT: &str = "latch did not answer in time";
+pub const SAID_NO: &str = "a person said no";
+pub const UNANSWERED: &str = "nobody answered in time";
+pub const SILENT: &str = "latch did not answer in time";
 
 pub const PERSON: &str = "a person must do this step. Hand off, saying what is needed";
 const NOT_ALLOWED: &str = "this browser's policy does not allow it";
 const PAGE_ASKED: &str =
     "a person has been asked whether it may. Wait, then repeat the step that led here";
 const PAGE_PERSON: &str = "only a person may do that. Hand off, saying what is needed";
-const ENDED: &str = "the agent's grant or lease ended";
+pub const ENDED: &str = "the agent's grant or lease ended";
 pub const ASKED: &str =
     "a person has been asked whether you may read this site. Wait, then try again";
 const UNKNOWN: &str = "the browser host could not decide whether to allow it";
+
+/// The contract's reason for a refusal said as `why`, for its receipt.
+pub fn reason(why: Option<&str>) -> &'static str {
+    match why {
+        Some(ENDED) => "revoked",
+        Some(SAID_NO) => "approval_denied",
+        Some(UNANSWERED) => "approval_expired",
+        Some(SILENT) => "provider_unreachable",
+        Some(NOT_ALLOWED | PERSON | UNKNOWN) => "denied",
+        // The page or the control was not as described, or the driver found
+        // it could not act.
+        _ => "revalidation_failed",
+    }
+}
 
 pub struct Judge {
     source: Source,
@@ -251,6 +279,7 @@ pub struct Judge {
     sites: (Vec<u8>, Vec<Site>),
     /// What the provider allowed pages, oldest first, and at which level.
     allowed: (Option<Level>, VecDeque<PageAllow>),
+    steps: VecDeque<Step>,
     /// Until when the last decision counts.
     until: u64,
 }
@@ -336,6 +365,7 @@ impl Judge {
             reads: vec![],
             sites: Default::default(),
             allowed: Default::default(),
+            steps: VecDeque::new(),
             until: 0,
         }
     }
@@ -507,6 +537,7 @@ impl Judge {
             class: class.into(),
             site: origin.into(),
             level,
+            bound: bound.clone(),
             at: now,
             wait: if o.op == "request" {
                 PAGE_WAIT_MS
@@ -575,9 +606,8 @@ impl Judge {
         self.until = *d.expires_at_ms;
         let verdict = serde_json::to_value(&d.verdict).map_err(|_| ErrorTag::SchemaInvalid)?;
         let latch = matches!(self.source, Source::Latch(_));
-        Ok(match (verdict["type"].as_str(), verdict["kind"].as_str()) {
-            (Some("allow"), _) => Ruling::Allow,
-            (Some("gate"), Some("ask")) => Ruling::Ask(Question {
+        let gate = |stands| {
+            Ok(Question {
                 request_id: verdict["request_id"]
                     .as_str()
                     .ok_or(ErrorTag::SchemaInvalid)?
@@ -586,11 +616,30 @@ impl Judge {
                 operation_id: asked.id.clone(),
                 ticket: asked.ticket.clone(),
                 until_ms: *d.expires_at_ms,
-                // latch tells the person itself what a yes covers.
-                stands: !latch && asked.level != Level::Strict,
+                stands,
                 latch,
-            }),
-            (Some("gate"), _) => Ruling::Refuse(PERSON),
+            })
+        };
+        Ok(match (verdict["type"].as_str(), verdict["kind"].as_str()) {
+            (Some("allow"), _) => Ruling::Allow,
+            // latch tells the person itself what a yes covers.
+            (Some("gate"), Some("ask")) => {
+                Ruling::Ask(gate(!latch && asked.level != Level::Strict)?)
+            }
+            (Some("gate"), _) => {
+                let question = gate(false)?;
+                if self.steps.len() == STEPS {
+                    self.steps.pop_front();
+                }
+                self.steps.push_back(Step {
+                    question,
+                    op: asked.op.clone(),
+                    class: asked.class.clone(),
+                    site: asked.site.clone(),
+                    bound: asked.bound.clone(),
+                });
+                Ruling::Refuse(PERSON)
+            }
             _ => Ruling::Refuse(NOT_ALLOWED),
         })
     }
@@ -1026,6 +1075,46 @@ impl Judge {
             r.question
                 .shown(Some(&r.agent), &r.op, &r.said["class"], &r.said["site"]),
         )
+    }
+
+    /// What waits for a person under this gate's `request_id`, if it still
+    /// does: a handle to look it up by, which allows nothing (SEAM C4).
+    pub fn step(&self, id: &str, now: u64) -> Option<V> {
+        let read = self
+            .reads
+            .iter()
+            .find(|r| !r.approved && r.question.request_id == id && now < r.question.until_ms)
+            .map(|r| {
+                let (class, site) = (&r.said["class"], &r.said["site"]);
+                r.question.shown(Some(&r.agent), &r.op, class, site)
+            });
+        read.or_else(|| {
+            let s = self.steps.iter().find(|s| {
+                s.question.request_id == id && now < s.question.until_ms && !s.bound.revoked()
+            })?;
+            let (class, site) = (json!(s.class), json!(s.site));
+            let mut v = s.question.shown(Some(&s.bound.agent), &s.op, &class, &site);
+            v["person"] = json!(true);
+            Some(v)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn last_step(&self) -> Option<String> {
+        let last = self.steps.back()?;
+        Some(last.question.request_id.clone())
+    }
+
+    /// A step whose agent was revoked, or whose gate ended, waits no more.
+    pub fn forget_steps(&mut self, now: u64) {
+        self.steps
+            .retain(|s| now < s.question.until_ms && !s.bound.revoked());
+    }
+
+    /// A person had control and gave it back: what waited for them to do has
+    /// had its chance.
+    pub fn handed_back(&mut self) {
+        self.steps.clear();
     }
 
     /// A person answers a question about a read; `None` if there is none such.

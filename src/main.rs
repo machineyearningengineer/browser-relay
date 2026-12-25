@@ -72,6 +72,10 @@ mod host {
         }
     }
     pub const LATER: &str = "";
+    pub const SILENT: &str = "";
+    pub const UNANSWERED: &str = "";
+    pub const ENDED: &str = "";
+    pub const SAID_NO: &str = "";
     pub enum Ruling {
         Allow,
         Ask(Question),
@@ -347,6 +351,23 @@ enum Control {
     Human(Id),
     Paused,
 }
+/// What the receipts to latch need beyond the operation log.
+#[cfg(not(fuzzing))]
+#[derive(Default)]
+struct Owed {
+    /// The approval the action in flight uses, and why it is refused.
+    approval: Option<String>,
+    why: Option<&'static str>,
+    /// When each was last sent on this channel.
+    sent: HashMap<String, u64>,
+}
+/// How long latch has to ack a receipt before it is sent again, and how many
+/// go at a time.
+#[cfg(not(fuzzing))]
+const RESEND_MS: u64 = 30_000;
+#[cfg(not(fuzzing))]
+const RECEIPTS: usize = 16;
+
 /// An action held before its first input while a person is asked about it.
 struct Asked {
     question: host::Question,
@@ -440,6 +461,8 @@ struct Session {
     wire: Option<Sender<V>>,
     #[cfg(not(fuzzing))]
     told: Option<&'static str>,
+    #[cfg(not(fuzzing))]
+    owed: Owed,
     // When an agent or a person last did something here.
     touched: Option<std::time::Instant>,
     // What this install was at start, and its `current` link, when a
@@ -541,6 +564,8 @@ impl Session {
             wire: None,
             #[cfg(not(fuzzing))]
             told: None,
+            #[cfg(not(fuzzing))]
+            owed: Owed::default(),
             touched: None,
             install: None,
         })
@@ -610,6 +635,7 @@ impl Session {
         match wire {
             latch::Wire::Up(tx) => {
                 self.wire = Some(tx);
+                self.owed.sent.clear();
                 latch.up(handshake::uptime_ms());
             }
             latch::Wire::Down => {
@@ -638,6 +664,9 @@ impl Session {
     /// Ends every connection a revoke covers, at once (SEAM C5).
     #[cfg(not(fuzzing))]
     fn cut(&mut self) -> Result<()> {
+        if let Some(judge) = &mut self.judge {
+            judge.forget_steps(now_ms());
+        }
         let covered: Vec<Id> = self
             .peers
             .iter()
@@ -772,9 +801,82 @@ impl Session {
         self.notify();
         self.stream()
     }
+    /// Notes why the action in flight is refused, for its receipt to latch.
+    #[cfg_attr(fuzzing, allow(unused_variables))]
+    fn refusing(&mut self, why: Option<&'static str>) {
+        #[cfg(not(fuzzing))]
+        if self.latch.is_some() && self.owed.why.is_none() {
+            let pending = self.pending.as_ref();
+            let peer = pending.map(|p| p.peer);
+            self.owed.why = Some(if self.control != Control::Agent {
+                "takeover"
+            } else if pending.is_none_or(|p| p.epoch != self.epoch) {
+                "epoch_changed"
+            } else if self.blocked().is_some() {
+                "provider_unreachable"
+            } else if peer.is_none_or(|p| self.granted(p).is_none()) {
+                "revoked"
+            } else {
+                host::reason(why)
+            });
+        }
+    }
+    /// What the operation's receipt to latch needs, as it enters `state`.
+    #[cfg(not(fuzzing))]
+    fn receipt(&mut self, new: bool, state: &str) -> Vec<(&'static str, V)> {
+        let Some(latch) = &self.latch else {
+            return vec![];
+        };
+        let mut add = vec![];
+        if new {
+            self.owed.approval = None;
+            self.owed.why = None;
+            add.push(("latch", json!(latch.kid())));
+            add.push(("epoch", json!(self.epochs.load(Ordering::SeqCst))));
+        }
+        if let Some(id) = self.owed.approval.take() {
+            add.push(("approval_id", json!(id)));
+        }
+        if state == "refused" {
+            add.push(("reason", json!(self.owed.why)));
+        }
+        add
+    }
+    #[cfg(fuzzing)]
+    fn receipt(&mut self, _: bool, _: &str) -> Vec<(&'static str, V)> {
+        vec![]
+    }
+    /// Sends latch the receipts it has not acked: each once on a channel, and
+    /// again if no ack comes. A receipt never runs its action again.
+    #[cfg(not(fuzzing))]
+    fn receipts(&mut self) {
+        let Some(latch) = self.latch.clone().filter(|l| l.proven()) else {
+            return;
+        };
+        let now = handshake::uptime_ms();
+        let unacked = self.log.unacked(&latch.kid());
+        self.owed
+            .sent
+            .retain(|id, _| unacked.iter().any(|r| r["operation_id"] == id.as_str()));
+        let due: Vec<V> = unacked
+            .into_iter()
+            .filter(|r| {
+                let id = r["operation_id"].as_str().unwrap_or("");
+                let at = self.owed.sent.get(id);
+                at.is_none_or(|at| now.saturating_sub(*at) >= RESEND_MS)
+            })
+            .take(RECEIPTS)
+            .collect();
+        for receipt in due {
+            let id = receipt["operation_id"].as_str().unwrap_or("").to_owned();
+            self.owed.sent.insert(id, now);
+            self.wire_out(json!({"type":"receipt","receipt":receipt}));
+        }
+    }
     /// Ends the question the action in flight waits on, refusing the action.
     fn unask(&mut self, why: Option<&'static str>) -> Result<()> {
         if self.asked.take().is_some() {
+            self.refusing(why);
             let op = &self.last["operation_id"];
             self.pipe.try_send(refusal(op, why))?;
         }
@@ -794,14 +896,34 @@ impl Session {
             return Ok(());
         }
         self.unask(Some(if granted && asked.undecided() {
-            "latch did not answer in time"
+            host::SILENT
         } else if granted {
-            "nobody answered in time"
+            host::UNANSWERED
         } else {
-            "the agent's grant or lease ended"
+            host::ENDED
         }))?;
         self.notify();
         Ok(())
+    }
+    /// What waits for a person under this handle, `null` if nothing does.
+    #[cfg(not(fuzzing))]
+    fn step(&self, id: &str) -> V {
+        // Only latch hands these out, so without it nothing has one.
+        if self.latch.is_none() {
+            return V::Null;
+        }
+        let now = now_ms();
+        let asked = self.question();
+        let mut step = if !id.is_empty() && asked["step"] == id {
+            asked
+        } else {
+            let judge = self.judge.as_ref();
+            judge.and_then(|j| j.step(id, now)).unwrap_or_default()
+        };
+        if step.is_object() {
+            step["identity"] = json!(self.dir.file_name().map(|n| n.to_string_lossy()));
+        }
+        step
     }
     /// A person answers the question an action waits on. An approval lets the
     /// driver look again and ask once more; it dispatches nothing itself.
@@ -849,7 +971,7 @@ impl Session {
             self.unask(Some(if yes {
                 "a person's approval could not be used"
             } else {
-                "a person said no"
+                host::SAID_NO
             }))?;
         }
         if yes && !approved {
@@ -1018,6 +1140,10 @@ impl Session {
         self.driver = None;
         if let Some(judge) = &mut self.judge {
             judge.forget_reads();
+            #[cfg(not(fuzzing))]
+            if control == Control::Agent {
+                judge.handed_back();
+            }
         }
         self.rotate()?;
         // Retain 64 transitions plus the preceding cursor. No page data or authority.
@@ -1089,7 +1215,8 @@ impl Session {
             "completed" => &["done"],
             other => &[other],
         };
-        self.log.record(&operation, &ticket, states)?;
+        let add = self.receipt(new, states[states.len() - 1]);
+        self.log.record(&operation, &ticket, states, &add)?;
         self.last = json!({"ticket":ticket,"state":state,"operation_id":operation});
         Ok(())
     }
@@ -1173,6 +1300,13 @@ impl Session {
                 }
             }
             self.reply(id, key, status);
+            return Ok(());
+        }
+        // Which step a link from latch's inbox means. Only told, never done.
+        #[cfg(not(fuzzing))]
+        if op == "step" && human && !approver {
+            let step = self.step(a["step"].as_str().unwrap_or(""));
+            self.reply(id, key, json!({"step":step}));
             return Ok(());
         }
         // Held to the end, so what this admits is recorded and sent first.
@@ -1414,11 +1548,13 @@ impl Session {
                     let operation = op.as_str().unwrap_or("");
                     let undecided = self.asked.as_ref().is_some_and(Asked::undecided);
                     let state = if undecided { "described" } else { "awaiting" };
-                    self.log.record(operation, &self.last["ticket"], &[state])?;
+                    self.log
+                        .record(operation, &self.last["ticket"], &[state], &[])?;
                     self.pipe.try_send(json!({"dispatch":op,"wait":true}))?;
                     self.notify();
                 }
                 Judged::No(why) => {
+                    self.refusing(why);
                     self.pipe.try_send(refusal(op, why))?;
                 }
             }
@@ -1433,6 +1569,8 @@ impl Session {
         } else if let Some(requests) = v.get("requests") {
             self.saw(requests, v["missed"].as_u64().unwrap_or(0));
         } else {
+            // If nothing refused it here, the driver did.
+            self.refusing(None);
             let pending = self.pending.take().context("Unexpected driver event")?;
             self.asked = None;
             self.reading = None;
@@ -1611,6 +1749,7 @@ impl Session {
         for frame in out.into_iter().flatten() {
             self.wire_out(frame);
         }
+        self.receipts();
     }
     /// One latch does not take is a channel to end: it stopped reading.
     #[cfg(not(fuzzing))]
@@ -1645,7 +1784,7 @@ impl Session {
                 asked.question = question;
                 let states = ["decided", "awaiting"];
                 let op = op.as_str().unwrap_or("");
-                self.log.record(op, &self.last["ticket"], &states)?;
+                self.log.record(op, &self.last["ticket"], &states, &[])?;
                 self.notify();
             }
             (host::Ruling::Refuse(why), _) => self.unask(Some(why))?,
@@ -1667,6 +1806,29 @@ impl Session {
                     let mut error = latch::failure(tag);
                     error["operation_id"] = json!(d.operation_id);
                     self.wire_out(error);
+                }
+            }
+            latch::Said::Acked(operation, seq) => {
+                let Some(kid) = self.latch.as_ref().map(|l| l.kid()) else {
+                    return Ok(());
+                };
+                if !self.log.acked(&operation, &seq, &kid)? {
+                    let tag = latch_seam::types::ErrorTag::MeaningUnknownOperation;
+                    self.wire_out(latch::failure(tag));
+                }
+            }
+            latch::Said::Query(query, operations) => {
+                let Some(kid) = self.latch.as_ref().map(|l| l.kid()) else {
+                    return Ok(());
+                };
+                match self.log.find(&operations, &kid) {
+                    Ok((found, missing)) => self.wire_out(json!({"type":"receipt_answer",
+                        "query_id":query,"receipts":found.receipts,"pending":found.pending,
+                        "missing":missing})),
+                    // latch asks again. To call one missing would be a guess.
+                    Err(e) => eprintln!(
+                        "Browser Relay: cannot tell latch what became of its operations: {e:#}"
+                    ),
                 }
             }
             latch::Said::Failed(operation) => {
@@ -1699,10 +1861,11 @@ impl Session {
                 };
                 if judge.latch_approved(&a, &operation, &asked.question, now) {
                     asked.approved = true;
+                    self.owed.approval = Some(a.approval_id.to_string());
                     self.pipe
                         .try_send(json!({"dispatch":self.last["operation_id"],"again":true}))?;
                 } else {
-                    self.unask(Some("a person did not allow it"))?;
+                    self.unask(Some(host::SAID_NO))?;
                 }
                 self.notify();
             }
@@ -1893,7 +2056,7 @@ impl Session {
                 }
             }
             Event::Request(id, a) => {
-                if !matches!(a["op"].as_str(), Some("status" | "ack")) {
+                if !matches!(a["op"].as_str(), Some("status" | "ack" | "step")) {
                     self.touched = Some(std::time::Instant::now());
                 }
                 self.request(id, a)?
@@ -2616,6 +2779,8 @@ mod tests {
         /// What the session sent, by type, and what latch holds back.
         heard: Vec<V>,
         held: Option<Vec<provider::Out>>,
+        /// It loses receipts on their way.
+        deaf: bool,
     }
     #[cfg(not(fuzzing))]
     impl Far {
@@ -2641,6 +2806,7 @@ mod tests {
                 rx: mpsc::channel(1).1,
                 heard: vec![],
                 held: None,
+                deaf: false,
             }
         }
         fn connect(&mut self, s: &mut Session) -> Result<()> {
@@ -2665,6 +2831,9 @@ mod tests {
                     }
                 }
                 while let Ok(v) = self.rx.try_recv() {
+                    if self.deaf && v["type"] == "receipt" {
+                        continue;
+                    }
                     let line = v.to_string();
                     let out = self.provider.line(self.channel, line.as_bytes(), now_ms());
                     let decides = v["type"] == "describe";
@@ -2706,7 +2875,7 @@ mod tests {
         let bound = s.peers[&1].bound.as_ref().context("an agent")?;
         let mut saved = bound.saved();
         let latch = s.latch.clone().context("latch")?;
-        saved["provider"] = json!(latch_seam::sign::key_id(&latch.key()));
+        saved["provider"] = json!(latch.kid());
         let bound = Bound::restore(&saved, Some(&latch));
         s.peers.get_mut(&1).context("an agent")?.bound = bound;
         let mut far = Far::new(&s);
@@ -2820,6 +2989,231 @@ mod tests {
             far.connect(&mut s)?;
             while driver.try_recv().is_ok() {}
         }
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_step_is_shown_by_its_handle_while_it_waits_and_to_a_person_only() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        let (tx, mut viewer) = mpsc::channel(64);
+        let peer = Peer {
+            role: Role::Viewer,
+            tx,
+            sent: 0,
+            waiting: false,
+            watch: false,
+            bound: None,
+        };
+        s.event(Event::Join(2, peer))?;
+        // By the last gate latch gave, which it links to.
+        let gate = |s: &Session| -> Result<String> {
+            let judge = s.judge.as_ref().context("judge")?;
+            judge.last_step().context("a step")
+        };
+        fn said(rx: &mut mpsc::Receiver<Message>) -> V {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|m| serde_json::from_str::<V>(&m.into_text().ok()?).ok())
+                .find(|m| m["id"] == "s")
+                .unwrap_or_default()
+        }
+        let ask = |step: &str| json!({"op":"step","id":"s","step":step});
+        let mut look = |s: &mut Session, step: &str| -> Result<V> {
+            while viewer.try_recv().is_ok() {}
+            s.event(Event::Request(2, ask(step)))?;
+            let said = said(&mut viewer);
+            assert_eq!(said.get("error"), None, "answered");
+            Ok(said["result"]["step"].clone())
+        };
+        let refused = json!({"error":true,"refused":"x"});
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused.clone())?;
+        let pay = gate(&s)?;
+        s.touched = None;
+        let before = (s.epoch.clone(), s.mode(), s.driver, s.drove.clone());
+        let step = look(&mut s, &pay)?;
+        assert_eq!(
+            [&step["identity"], &step["class"], &step["site"]],
+            ["work", "pay", "https://shop.example"]
+        );
+        assert_eq!(step["person"], true);
+        // Looking changes nothing, and no other name finds it.
+        let after = (s.epoch.clone(), s.mode(), s.driver, s.drove.clone());
+        assert_eq!(after, before);
+        assert!(s.touched.is_none(), "nor puts off a newer build");
+        assert!(
+            driver
+                .try_recv()
+                .is_ok_and(|v| v.get("ok") == Some(&json!(false)))
+        );
+        for other in ["", "gone"] {
+            assert_eq!(look(&mut s, other)?, V::Null);
+        }
+        // Neither an agent nor an approval client can ask.
+        let (tx, mut agent) = mpsc::channel(64);
+        s.peers.get_mut(&1).context("an agent")?.tx = tx;
+        let (tx, mut approver) = mpsc::channel(64);
+        let peer = Peer {
+            role: Role::Approver,
+            tx,
+            sent: 0,
+            waiting: false,
+            watch: false,
+            bound: None,
+        };
+        s.event(Event::Join(3, peer))?;
+        for (id, rx) in [(1, &mut agent), (3, &mut approver)] {
+            s.event(Event::Request(id, ask(&pay)))?;
+            let said = said(rx);
+            assert!(
+                said["error"].is_string() && said.get("result").is_none(),
+                "{said}"
+            );
+        }
+        // Still there when the person has taken over to do it, and gone once
+        // they hand back.
+        s.change(Control::Human(2), "take")?;
+        assert_eq!(look(&mut s, &pay)?["class"], "pay");
+        s.change(Control::Agent, "release")?;
+        assert_eq!(look(&mut s, &pay)?, V::Null);
+        // A question latch asks, until it is over.
+        click(&mut s, &mut driver, "submit")?;
+        far.settle(&mut s)?;
+        let id = s.question()["step"].as_str().context("asked")?.to_owned();
+        assert_eq!(look(&mut s, &id)?["identity"], "work");
+        far.answer(&mut s, &json!(id), false)?;
+        assert_eq!(look(&mut s, &id)?, V::Null);
+        s.driver_event(refused.clone())?;
+        // One a page came to by itself, until its gate ends.
+        s.driver_event(
+            json!({"request":"r1","class":"pay","site":"https://bank.example",
+            "from":"https://shop.example","method":"POST","navigation":true,"tab":"t"}),
+        )?;
+        far.settle(&mut s)?;
+        let page = gate(&s)?;
+        assert_eq!(look(&mut s, &page)?["site"], "https://bank.example");
+        let judge = s.judge.as_mut().context("judge")?;
+        assert!(judge.step(&page, now_ms()).is_some());
+        assert!(judge.step(&page, now_ms() + 24 * 3600 * 1000).is_none());
+        // Without latch nothing has a handle.
+        let latch = s.latch.take();
+        assert_eq!(look(&mut s, &page)?, V::Null);
+        s.latch = latch;
+        // Revoked, its agent waits for nothing.
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused)?;
+        let pay = gate(&s)?;
+        assert_eq!(look(&mut s, &pay)?["class"], "pay");
+        let lease = s.peers[&1].bound.as_ref().context("an agent")?.lease_id();
+        let lease = serde_json::from_value(json!({"type":"lease","lease_id":lease}))?;
+        let out = far.provider.revoke(&lease, now_ms()).expect("signed");
+        far.pump(&mut s, out)?;
+        assert_eq!(look(&mut s, &pay)?, V::Null);
+        let judge = s.judge.as_ref().context("judge")?;
+        assert_eq!(judge.last_step(), None, "none kept");
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn latch_gets_one_receipt_for_each_operation() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        let kid = s.latch.as_ref().context("latch")?.kid();
+        let receipts = |far: &Far| -> Vec<V> {
+            let of = far.heard.iter().filter(|v| v["type"] == "receipt");
+            of.map(|v| v["receipt"].clone()).collect()
+        };
+        let refused = json!({"error":true,"refused":"x"});
+        // Allowed and done.
+        let ask = click(&mut s, &mut driver, "read")?;
+        far.settle(&mut s)?;
+        s.driver_event(ask)?;
+        let done = s.last["operation_id"].clone();
+        s.driver_event(json!({"result":{}}))?;
+        // Refused by latch's rules.
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused.clone())?;
+        // Refused by the driver, which found the page changed.
+        click(&mut s, &mut driver, "read")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused.clone())?;
+        // A person said yes, then no.
+        let ask = click(&mut s, &mut driver, "submit")?;
+        far.settle(&mut s)?;
+        let step = s.question()["step"].clone();
+        far.answer(&mut s, &step, true)?;
+        s.driver_event(ask)?;
+        s.driver_event(json!({"result":{}}))?;
+        far.settle(&mut s)?;
+        let said = receipts(&far);
+        let outcomes: Vec<&V> = said.iter().map(|r| &r["outcome"]).collect();
+        let no = |reason: &str| json!({"type":"refused","reason":reason});
+        let yes = json!({"type":"done"});
+        assert_eq!(
+            outcomes,
+            [&yes, &no("denied"), &no("revalidation_failed"), &yes]
+        );
+        assert_eq!(said[0]["operation_id"], done);
+        assert_eq!(said[0].get("approval_id"), None);
+        assert!(said[3]["approval_id"].is_string(), "{said:?}");
+        assert!(s.log.unacked(&kid).is_empty(), "all acked");
+        assert_eq!(s.log.last().context("last")?["state"], "done");
+
+        // The channel goes, and this receipt with it: sent on the next.
+        click(&mut s, &mut driver, "read")?;
+        s.wired(latch::Wire::Down)?;
+        s.driver_event(refused.clone())?;
+        far.deaf = true;
+        far.connect(&mut s)?;
+        assert_eq!(receipts(&far).len(), 4);
+        let owed = s.log.unacked(&kid);
+        assert_eq!(owed[0]["outcome"], no("provider_unreachable"));
+        far.deaf = false;
+        far.connect(&mut s)?;
+        assert_eq!(receipts(&far)[4..], owed);
+        assert!(s.log.unacked(&kid).is_empty());
+        // One lost on a channel that stays: sent again there, in time.
+        far.deaf = true;
+        click(&mut s, &mut driver, "pay")?;
+        far.settle(&mut s)?;
+        s.driver_event(refused.clone())?;
+        far.settle(&mut s)?;
+        far.deaf = false;
+        s.resume()?;
+        far.settle(&mut s)?;
+        assert_eq!(receipts(&far).len(), 5);
+        s.owed.sent.values_mut().for_each(|at| *at = 0);
+        s.resume()?;
+        far.settle(&mut s)?;
+        assert_eq!(receipts(&far).len(), 6);
+
+        // A person takes over while latch is asked.
+        click(&mut s, &mut driver, "submit")?;
+        far.settle(&mut s)?;
+        let pending = s.last["operation_id"].clone();
+        let ask = json!({"type":"receipt_query","query_id":"q",
+            "operation_ids":[done, pending, "gone"]});
+        s.wired(latch::Wire::Line(ask.to_string().into_bytes()))?;
+        let _ = far.settle(&mut s);
+        let answer = far.heard.iter().find(|v| v["type"] == "receipt_answer");
+        let answer = answer.context("answered")?;
+        assert_eq!(answer["receipts"], json!([said[0]]));
+        assert_eq!(answer["pending"], json!([pending]));
+        assert_eq!(answer["missing"], json!(["gone"]));
+        s.change(Control::Paused, "handoff")?;
+        s.driver_event(refused)?;
+        far.settle(&mut s)?;
+        let last = receipts(&far).pop().context("a receipt")?;
+        assert_eq!(last["outcome"], no("takeover"));
+        // One it never sent is refused, not taken.
+        let ack = json!({"type":"receipt_ack","operation_id":"x","seq":1});
+        s.wired(latch::Wire::Line(ack.to_string().into_bytes()))?;
+        assert_eq!(far.rx.try_recv()?["tag"], "meaning.unknown_operation");
         fs::remove_dir_all(account)?;
         Ok(())
     }
