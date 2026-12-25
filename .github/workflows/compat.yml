@@ -49,19 +49,22 @@ jobs:
         run: npm ci
       - if: steps.latch.outputs.run
         run: cargo build --locked
-      - name: Build latch's provider
+      - name: Build latch and its provider
         if: steps.latch.outputs.run
         working-directory: latch
-        run: cargo build --locked -p latch-cli --example provider
+        run: cargo build --locked -p latch-cli --bin latch --example provider
       - name: Shared suite against latch
         if: steps.latch.outputs.run
         run: node suite/latch.check.ts --may-cover-more
         env:
           LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
-      - name: Relay's core keeps a connection to latch
+      - name: Relay's core works with latch
         if: steps.latch.outputs.run && !cancelled()
-        run: node --test --test-reporter=spec suite/client.test.ts
+        run: |
+          npm run build
+          node --test --test-reporter=spec suite/client.test.ts
         env:
+          LATCH_BIN: ${{ github.workspace }}/latch/target/debug/latch
           LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
 
   report:
