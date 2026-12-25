@@ -55,6 +55,8 @@ A page stops while its `alert`, `confirm` or `prompt` is open. In a browser with
 
 In a browser with a window (`--headed`, `--passkeys` or [your own](INSTALL.md#another-browser-for-one-identity)), a person may be looking at the dialog, so Relay leaves it open. The action ends with an error that says so. Until a person answers it in the window, `inspect` returns only that notice and the tabs, and other actions on that tab are refused. The agent can change to another tab meanwhile, except one the page opened and keeps a link to (`window.opener`): Chrome stops those as well.
 
+While a [synced login](LOGIN-SYNC.md) is moved in or deleted, the site's open pages are left without waiting for anyone, also in a window: a page that asks first is told to leave, and one already stopped by a dialog is closed. Unsaved changes there are lost.
+
 ### Native sessions
 
 Use `sessions()` to list local sessions without claiming them. After a disconnect, call `connect(name)`, then `session.resume(ticket)` with the original action ticket. Check `receipt` and the fresh `snapshot` before continuing. A missing snapshot means the browser is busy or waiting for handback. An unknown receipt requires reconciliation.

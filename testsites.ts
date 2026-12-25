@@ -60,6 +60,11 @@ const busy = page.replace('</script>', `setInterval(() => fetch('/me', { cache: 
 setTimeout(() => location.reload(), 400)
 </script>`)
 
+// The same, asking before it is left once it has been used.
+const asks = page + `<button>Use</button>
+<button onclick="setInterval(() => navigator.sendBeacon(confirm('words of the page') ? '/yes' : '/no'), 50)">Keep asking</button>
+<script>onbeforeunload = (e) => e.preventDefault()</script>`
+
 export async function startSites(dir: string) {
   mkdirSync(dir, { recursive: true })
   const keyFile = join(dir, 'key.pem'),
@@ -107,7 +112,7 @@ export async function startSites(dir: string) {
           .writeHead(302, { 'Set-Cookie': `__Host-sid=${value}; Path=/; Secure; HttpOnly; Max-Age=86400`, Location: '/' })
           .end()
       }
-      res.writeHead(200, { 'Content-Type': 'text/html' }).end(url.pathname === '/busy' ? busy : page)
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end(url.pathname === '/busy' ? busy : url.pathname === '/asks' ? asks : page)
     },
   ).listen(0, '127.0.0.1')
   await once(server, 'listening')

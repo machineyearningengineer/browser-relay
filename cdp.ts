@@ -298,15 +298,19 @@ let interrupt: (() => void) | undefined
 events.on('Page.javascriptDialogOpening', (e, session) => {
   if (!mine.has(session)) return
   const { type }: Protocol.Page.JavascriptDialogOpeningEvent = e
+  // A login that changes takes its pages off the site and waits for nobody.
+  const moving = hidden.leaving(shown.get(session))
   // Someone may be looking at the window.
-  if (visible) {
+  if (visible && !moving) {
     dialog = session
     for (const own of [session, ...remote.keys()]) browser.unblock(own)
     interrupt?.()
     return
   }
-  const accept = leaving && type === 'beforeunload'
+  const accept = (leaving || moving) && type === 'beforeunload'
   if (agents) told.add(accept ? LEFT : ANSWERED[type])
+  // logins.ts answers it.
+  if (moving) return
   browser
     .session(session)('Page.handleJavaScriptDialog', { accept })
     .catch(() => {})

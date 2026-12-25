@@ -118,6 +118,8 @@ const soon = <T>(answer: Promise<T>): Promise<T> => {
 export function logins(browser: Browser) {
   // Our tabs, and those reported while one is being made, which could be it.
   const own = new Set<string>()
+  // Tabs being taken off a site. Their dialogs are answered here, not in cdp.ts.
+  const leaving = new Set<string>()
   let making: { targetId: string; keep: () => void }[] | undefined
 
   async function open() {
@@ -318,15 +320,16 @@ export function logins(browser: Browser) {
         await detach()
         continue
       }
-      // A page may ask whether to leave. The answer is yes.
-      const yes = (_: unknown, source: string) => {
+      // A page may ask whether to leave. The answer is yes, and to all else no.
+      const answer = (e: Protocol.Page.JavascriptDialogOpeningEvent, source: string) => {
         if (source === t.session)
-          void send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {})
+          void send('Page.handleJavaScriptDialog', { accept: e.type === 'beforeunload' }).catch(() => {})
       }
-      browser.events.on('Page.javascriptDialogOpening', yes)
+      browser.events.on('Page.javascriptDialogOpening', answer)
       try {
         if (t.stuck) throw new Failed('failed')
         await soon(send('Page.enable'))
+        leaving.add(t.targetId)
         const { errorText, loaderId } = await soon(send('Page.navigate', { url: 'about:blank' }))
         if (errorText) throw new Failed('failed')
         for (let i = 0; ; i++) {
@@ -353,7 +356,8 @@ export function logins(browser: Browser) {
           await new Promise((r) => setTimeout(r, 50))
         }
       } finally {
-        browser.events.off('Page.javascriptDialogOpening', yes)
+        browser.events.off('Page.javascriptDialogOpening', answer)
+        leaving.delete(t.targetId)
       }
     }
     for (const t of targetInfos)
@@ -441,6 +445,7 @@ export function logins(browser: Browser) {
       return true
     },
     has: (targetId: string) => own.has(targetId),
+    leaving: (targetId?: string) => leaving.has(targetId!),
     gone: (targetId: string) => own.delete(targetId),
     async run(ask: Ask): Promise<Told> {
       const { id, op, recipe } = ask

@@ -4,10 +4,11 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { form } from './client.js'
+import { lines as read } from './lines.js'
 import { chrome } from './probes.js'
+import { startSites, testBrowser, testLogin, testRecipe } from './testsites.js'
 
 // In every dialog below, and never in an answer.
 const TEXT = 'words of the page'
@@ -28,24 +29,24 @@ const pages: Record<string, string> = {
   '/loading': `<title>Loading</title><script>alert('${TEXT}')</script><p>Loaded`,
   '/tab': `<title>Tab</title><script>setTimeout(()=>alert('${TEXT}'),3000)</script>`,
 }
-async function start(t: TestContext, env = {}) {
+async function start(t: TestContext, env = {}, executable = chrome!) {
   const home = mkdtempSync('/tmp/br-dialog-')
   const site = createServer((req, res) =>
     res.writeHead(200, { 'Content-Type': 'text/html' }).end(pages[req.url!] ?? ''),
   ).listen(0, '127.0.0.1')
   await once(site, 'listening')
   const { port } = site.address() as import('node:net').AddressInfo
-  const driver = spawn(process.execPath, ['cdp.js', home, '', chrome!], {
+  const driver = spawn(process.execPath, ['cdp.js', home, '', executable], {
     env: { ...process.env, HOME: home, ...env },
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   t.after(async () => {
     driver.stdin.end()
-    if (driver.exitCode === null) await once(driver, 'close')
+    if (driver.exitCode === null) await once(driver, 'exit')
     site.close()
     rmSync(home, { recursive: true, force: true })
   })
-  const lines = createInterface({ input: driver.stdout })[Symbol.asyncIterator]()
+  const lines = read(driver.stdout)[Symbol.asyncIterator]()
   const say = (o: object) => driver.stdin.write(JSON.stringify(o) + '\n')
   // `decide` is the core's answer when an agent's action asks to go ahead.
   async function act(action: object, { human = false, decide = async () => ({ ok: true } as object) } = {}) {
@@ -60,6 +61,15 @@ async function start(t: TestContext, env = {}) {
       else if (v.result || v.error) return v
     }
   }
+  async function login(ask: object) {
+    say({ login: ask })
+    for (;;) {
+      const { value, done } = await lines.next()
+      assert.ok(!done, 'driver ended')
+      const v = JSON.parse(value)
+      if (v.login) return v.login
+    }
+  }
   const tree = async () => {
     const seen = await act({ op: 'inspect' })
     assert.ok(seen.result, JSON.stringify(seen))
@@ -72,7 +82,7 @@ async function start(t: TestContext, env = {}) {
   }
   const goto = (path: string, options = {}) =>
     act({ op: 'goto', url: `http://127.0.0.1:${port}${path}` }, options)
-  return { act, tree, click, goto }
+  return { act, tree, click, goto, login }
 }
 const browser = { skip: !chrome, timeout: 60000 }
 
@@ -209,3 +219,56 @@ test('in a window a dialog is left open, and the agent hears why it cannot go on
     assert.match((await act({ op: 'scroll', dy: 10 }, { decide })).refused, open)
   })
 })
+
+for (const headed of [false, true])
+  test(`a login that changes waits for no dialog${headed ? ' in a window' : ''}`, headed ? window : browser, async (t) => {
+    const dir = mkdtempSync('/tmp/br-dialog-site-')
+    const site = await startSites(dir)
+    t.after(() => {
+      site.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const { act, tree, click, login } = await start(t, headed ? { BROWSER_RELAY_HEADED: '1' } : {}, testBrowser(dir))
+    const recipe = testRecipe(site.port)
+    site.sessions.set('ann', 'Ann').set('bob', 'Bob')
+    const none = { cookies: [], local_storage: [], indexed_db: [], opfs: [] }
+    const of = (who: string) => {
+      const { cookies, local_storage, indexed_db, opfs } = testLogin(recipe, who)
+      return { cookies, local_storage, indexed_db, opfs }
+    }
+    const load = async (items: object) =>
+      assert.deepEqual(await login({ id: 1, op: 'load', recipe, items }), { id: 1, loaded: true })
+    const shows = async (who: string) => {
+      for (const end = Date.now() + 5000; ; await delay(50)) {
+        const seen = (await act({ op: 'inspect' })).result
+        if (seen?.tree.includes(`RootWebArea "${who}"`)) return seen
+        assert.ok(Date.now() < end, JSON.stringify(seen))
+      }
+    }
+    const asks = async (who: string) => {
+      assert.ok((await act({ op: 'goto', url: site.origin + '/asks' })).result)
+      await shows(who)
+    }
+    await load(of('ann'))
+    for (const [before, after, items] of [
+      ['Ann', 'Bob', of('bob')],
+      ['Bob', 'Signed out', none],
+    ] as const) {
+      await asks(before)
+      assert.ok((await click('Use')).result)
+      await load(items)
+      // The same tab, on the site again.
+      assert.equal((await shows(after)).tabs.length, 1)
+    }
+    // The page's other dialogs get no yes, and none is left for a person.
+    await load(of('ann'))
+    await asks('Ann')
+    await click('Keep asking')
+    await delay(200)
+    await load(of('bob'))
+    assert.ok(!site.requests.some((r) => r.path === '/yes'))
+    const { items } = await login({ id: 2, op: 'read', recipe })
+    assert.ok(!JSON.stringify(items).includes('ann'))
+    await asks('Bob')
+    assert.doesNotMatch(await tree(), /dialog open/)
+  })
