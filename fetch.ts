@@ -62,12 +62,25 @@ export function register(handler: FetchHandler) {
   handlers.push(handler)
 }
 
+// A login the browser was asked for, by a proxy or by a site.
+export interface Challenge {
+  source: string
+  origin: string
+}
+export type Login = { username: string; password: string }
+// Gives the proxy's login (proxy.ts), and nothing for any other challenge.
+let login: ((challenge: Challenge) => Promise<Login | undefined>) | undefined
+export function answerProxy(answer: typeof login) {
+  login = answer
+}
+
 // Whether anything needs requests to pause.
-export const wanted = () => handlers.some((h) => h.active?.() ?? true)
+export const wanted = () => !!login || handlers.some((h) => h.active?.() ?? true)
 
 // For tests: drop every registered handler.
 export function reset() {
   handlers.length = 0
+  login = undefined
 }
 
 // Any CDP session's send: the driver's is typed by method.
@@ -166,7 +179,7 @@ export async function guard(
   log: (line: string) => void = () => {},
   stops?: (owner: Owner) => Sockets,
 ) {
-  if (!handlers.length)
+  if (!handlers.length && !login)
     return Object.assign(async () => {}, { refresh: async () => {} })
   // A page can try the same thing many times a second.
   const told = new Map<string, number>()
@@ -252,6 +265,33 @@ export async function guard(
         requestId: event.requestId,
       })
   }
+  // Requests whose proxy was given its login. One it refuses is not tried again.
+  const given = new Set<string>()
+  const challenged = async (
+    event: { requestId: string; authChallenge: Challenge },
+    source: string,
+  ) => {
+    if (!sessions.has(source)) return
+    const { requestId, authChallenge } = event
+    const key = source + requestId
+    // A site's own challenge goes on as if Relay were not here.
+    let response: object = { response: 'Default' }
+    if (authChallenge.source === 'Proxy') {
+      const found = given.has(key) ? undefined : await login?.(authChallenge).catch(() => undefined)
+      if (!found) {
+        say('fetch: the proxy did not accept a login\n')
+        response = { response: 'CancelAuth' }
+      } else {
+        if (given.size >= 1000) given.clear()
+        given.add(key)
+        response = { response: 'ProvideCredentials', ...found }
+      }
+    }
+    await answer(source, 'Fetch.continueWithAuth', {
+      requestId,
+      authChallengeResponse: response,
+    })
+  }
   // Stops one target's WebSockets, or lets them connect again.
   async function apply(sessionId: string, starting = false) {
     const own = sessions.get(sessionId)
@@ -316,6 +356,7 @@ export async function guard(
         if (!worker)
           await send('Fetch.enable', {
             patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+            ...(login && { handleAuthRequests: true }),
           })
         await apply(sessionId, waiting)
         if (
@@ -373,6 +414,7 @@ export async function guard(
     targets.delete(own.target)
   }
   browser.events.on('Fetch.requestPaused', paused)
+  browser.events.on('Fetch.authRequired', challenged)
   browser.events.on('Target.attachedToTarget', attached)
   browser.events.on('Target.detachedFromTarget', detached)
   await browser.root('Target.setAutoAttach', {
@@ -420,6 +462,7 @@ export async function guard(
       })
       .catch(() => {})
     browser.events.off('Fetch.requestPaused', paused)
+    browser.events.off('Fetch.authRequired', challenged)
     browser.events.off('Target.detachedFromTarget', detached)
   }
   return Object.assign(stop, {

@@ -63,6 +63,8 @@ pub struct Standing {
     /// The class it covers; without one, it grants the site.
     pub class: Option<String>,
     pub expires_at_ms: u64,
+    /// Where the approval that left it was given (src/devices.rs), if known.
+    pub from: Option<String>,
 }
 
 /// What a person set for one Identity.
@@ -200,7 +202,15 @@ impl Provider {
             class: None,
             // It ends with the agent's grant, which the host checks.
             expires_at_ms: u64::MAX,
+            from: None,
         }));
+    }
+
+    /// Takes out the standing grants `of` picks.
+    pub fn take(&mut self, of: impl Fn(&Standing) -> bool) -> Vec<Standing> {
+        let (taken, left) = self.standing.drain(..).partition(of);
+        self.standing = left;
+        taken
     }
 
     /// What stands now, for whoever keeps it across restarts.
@@ -479,7 +489,14 @@ impl Provider {
     /// A person answered a gate. Nothing is sent, and nothing granted, for a
     /// gate that expired or that a revoke covered. While no relay host is
     /// connected the gate stays open, so the person can answer again.
-    pub fn answer(&mut self, request: &str, yes: bool, now: u64) -> Result<Vec<Out>, ErrorTag> {
+    /// What it leaves standing keeps where it was answered.
+    pub fn answer(
+        &mut self,
+        request: &str,
+        yes: bool,
+        from: Option<&str>,
+        now: u64,
+    ) -> Result<Vec<Out>, ErrorTag> {
         if !self.connected() {
             return Ok(vec![]);
         }
@@ -515,6 +532,7 @@ impl Provider {
                     origin: text(d, "origin").into(),
                     class: Some(text(d, "class").into()),
                     expires_at_ms: now + STANDING_MS,
+                    from: from.map(String::from),
                 });
             }
         }
@@ -714,7 +732,7 @@ mod tests {
     fn a_page_request_is_decided_as_its_driver_would_be() {
         let mut p = provider();
         let gate = verdict(&mut p, &page("op-1", "submit"), NOW);
-        let out = p.answer(&request(&gate), true, NOW).unwrap();
+        let out = p.answer(&request(&gate), true, None, NOW).unwrap();
         assert_eq!(out.len(), 1);
         // The approval stands for the agent, whoever starts the next one.
         assert_eq!(
@@ -794,14 +812,18 @@ mod tests {
         let mut p = provider();
         let gate = request(&verdict(&mut p, &action("op-1", "submit"), NOW));
         let late = NOW + DECISION_MS;
-        assert_eq!(p.answer(&gate, true, late).unwrap(), vec![]);
+        assert_eq!(p.answer(&gate, true, None, late).unwrap(), vec![]);
         request(&verdict(&mut p, &action("op-2", "submit"), late));
         // Describing the operation again replaces its question.
         let old = request(&verdict(&mut p, &action("op-3", "submit"), late));
         let new = request(&verdict(&mut p, &action("op-3", "submit"), late));
-        assert_eq!(p.answer(&old, true, late).unwrap(), vec![]);
-        assert_eq!(p.answer(&new, true, late).unwrap().len(), 1);
-        assert_eq!(p.answer(&new, true, late).unwrap(), vec![], "answered once");
+        assert_eq!(p.answer(&old, true, None, late).unwrap(), vec![]);
+        assert_eq!(p.answer(&new, true, None, late).unwrap().len(), 1);
+        assert_eq!(
+            p.answer(&new, true, None, late).unwrap(),
+            vec![],
+            "answered once"
+        );
     }
 
     #[test]
@@ -809,9 +831,9 @@ mod tests {
         let mut p = provider();
         let gate = request(&verdict(&mut p, &action("op-1", "submit"), NOW));
         p.closed(1);
-        assert_eq!(p.answer(&gate, true, NOW).unwrap(), vec![]);
+        assert_eq!(p.answer(&gate, true, None, NOW).unwrap(), vec![]);
         connect(&mut p, 2, &SigningKey::from_bytes(&[2; 32]));
-        let out = p.answer(&gate, true, NOW).unwrap();
+        let out = p.answer(&gate, true, None, NOW).unwrap();
         assert!(matches!(&out[..], [Out::Send(2, _)]), "{out:?}");
     }
 
@@ -819,7 +841,7 @@ mod tests {
     fn grants_and_relaxations_end() {
         let mut p = provider();
         let gate = request(&verdict(&mut p, &action("op-1", "submit"), NOW));
-        p.answer(&gate, true, NOW).unwrap();
+        p.answer(&gate, true, None, NOW).unwrap();
         let end = NOW + STANDING_MS;
         assert_eq!(
             verdict(&mut p, &action("op-2", "submit"), end - 1).to_string(),
@@ -850,7 +872,7 @@ mod tests {
         ] {
             let mut p = provider();
             let gate = request(&verdict(&mut p, &action("op-1", "submit"), NOW));
-            p.answer(&gate, true, NOW).unwrap();
+            p.answer(&gate, true, None, NOW).unwrap();
             p.revoke(&target(revoked.clone()), NOW).unwrap();
             let mut again = action("op-2", "submit");
             assert_eq!(verdict(&mut p, &again, NOW)["reason"], "revoked");

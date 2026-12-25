@@ -152,4 +152,18 @@ Duplex prints MCP and Luau commands for the agent machine. Keep the tunnel runni
 
 A duplex session keeps its name on the agent host, so the name is the browser identity: `duplex --session mac-chrome --ssh user@host` appears there as `mac-chrome` in `browser-relay list` run as an agent granted on the browser host, and an agent pins it with `mcp --session mac-chrome`. The browser host answers only a named agent there, so without `BROWSER_RELAY_AGENT`, `list` and `doctor` name the session but do not check it. `get_status` reports it as `identity`. Cookies, passkeys and the profile stay in the browser's own storage on its host; only the agent socket, the lease endpoint for the named agents and the name cross. Duplex refuses a name the agent host already uses for its own browser, and reclaims the socket a dropped tunnel left behind. Run the browser (`serve`) and the tunnel (`duplex` without `--passkeys`) as two services so a dropped connection never closes the browser, and let the service manager restart the tunnel. Status carries a protocol number; the MCP adapter refuses a browser host on another protocol, so update both hosts together.
 
+### A proxy for one identity
+
+Bring your own proxy; Relay sells and recommends none. In a terminal on the browser host:
+
+```sh
+browser-relay proxy http://proxy.example:3128 --session shop --timezone Europe/Berlin --languages de-DE,de
+browser-relay proxy                      # which sessions have one
+browser-relay proxy off --session shop
+```
+
+It asks for the proxy's user name and password and keeps them in the same store as [generated passwords](PROTOCOL.md#passwords-the-agent-never-sees), never in the setting, the browser's arguments or a log. Restart the session afterwards. `http`, `https` and `socks5` proxies work; Chrome cannot log in to a SOCKS one. Set the time zone and languages to fit where the proxy comes out, or they give the browser away. WebRTC media is kept from going around the proxy. Addresses on this machine are still reached directly. If the setting is damaged the browser does not start, rather than going out directly.
+
+On Linux without a keyring, a login can be saved only for a session `browser-relay up` made, and not if its password key is encrypted (`systemd-creds`).
+
 [Pair another device and handle passkeys](HANDOFF.md) · [Design and prior art](DESIGN.md) · [Contribute](../CONTRIBUTING.md)

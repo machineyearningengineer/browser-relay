@@ -9,6 +9,7 @@
 //! Nothing is enforced unless `action-policy.json` in the session directory
 //! says so.
 use crate::{
+    devices::{self, Devices},
     grants,
     handshake::Bound,
     policy::Level,
@@ -81,6 +82,13 @@ pub fn enforced(dir: &Path) -> Option<Result<Level, &'static str>> {
     Some(level.filter(|_| v["enforced"] == true).ok_or(DAMAGED))
 }
 
+/// Whether an answer given there may be used: not once its device is removed,
+/// nor while nobody can tell.
+pub fn answers(dir: &Path, from: Option<&str>) -> bool {
+    devices::device(from).is_none() || Devices::read(dir).is_ok_and(|d| d.paired(from))
+}
+pub use devices::origin;
+
 /// The action the driver is ready to dispatch.
 pub struct Operation<'a> {
     pub id: &'a str,
@@ -152,6 +160,8 @@ struct Read {
     agent: String,
     lease_id: String,
     approved: bool,
+    /// Where it was approved.
+    from: Option<String>,
 }
 
 #[derive(Clone)]
@@ -275,6 +285,8 @@ pub struct Judge {
     /// The same for what pages asked for by themselves, as `request`.
     /// Approving one that leaves a standing grant is not kept here.
     reads: Vec<Read>,
+    /// Standing approvals of devices while `devices.json` cannot be read.
+    unsure: Vec<Standing>,
     /// `sites.json` as last read, and what it says.
     sites: (Vec<u8>, Vec<Site>),
     /// What the provider allowed pages, oldest first, and at which level.
@@ -365,6 +377,7 @@ impl Judge {
             grants: BTreeMap::new(),
             used: VecDeque::new(),
             reads: vec![],
+            unsure: vec![],
             sites: Default::default(),
             allowed: Default::default(),
             steps: VecDeque::new(),
@@ -413,6 +426,7 @@ impl Judge {
                 origin,
                 class: Some(class),
                 expires_at_ms,
+                from: text("from"),
             });
         }
         Ok(())
@@ -422,13 +436,18 @@ impl Judge {
         let standing: Vec<V> = self
             .standing()
             .iter()
+            .chain(&self.unsure)
             // A site a person allowed is kept in a file of its own.
             .filter(|s| s.class.is_some())
             .filter_map(|s| {
-                Some(json!({
+                let mut kept = json!({
                     "agent": s.agent, "grant_id": self.grants.get(&s.agent)?,
                     "origin": s.origin, "class": s.class, "expires_at_ms": s.expires_at_ms,
-                }))
+                });
+                if let Some(from) = &s.from {
+                    kept["from"] = json!(from);
+                }
+                Some(kept)
             })
             .collect();
         let bytes = serde_json::to_vec(&json!({"standing": standing}))?;
@@ -453,10 +472,61 @@ impl Judge {
         Ok(())
     }
 
+    /// Drops what devices removed since had approved: a yes not used yet, and
+    /// what stood where that was ended too. While nobody can tell, no device's
+    /// approval counts, and none is lost.
+    fn devices(&mut self) {
+        let Source::BuiltIn(provider) = &mut self.source else {
+            return;
+        };
+        let device = |from: &Option<String>| devices::device(from.as_deref()).is_some();
+        let unsure = !self.unsure.is_empty();
+        for s in self.unsure.drain(..) {
+            provider.stand(s);
+        }
+        let standing = provider.standing();
+        if !standing.iter().any(|s| device(&s.from)) && !self.reads.iter().any(|r| device(&r.from))
+        {
+            return;
+        }
+        let known = Devices::read(&self.dir);
+        let taken = match &known {
+            Ok(known) => {
+                self.reads.retain(|r| known.paired(r.from.as_deref()));
+                provider.take(|s| !known.keeps(s.from.as_deref()))
+            }
+            Err(_) => {
+                self.reads.retain(|r| !device(&r.from));
+                provider.take(|s| device(&s.from))
+            }
+        };
+        if taken.is_empty() {
+            return;
+        }
+        // What it let pages do no longer counts either.
+        self.allowed.1.clear();
+        if let Err(e) = known {
+            if !unsure {
+                eprintln!("Browser Relay: no paired device's approval counts: {e:#}");
+            }
+            self.unsure = taken;
+        } else if let Err(e) = self.save() {
+            // They are ended again after a restart.
+            eprintln!("Browser Relay: could not save {STANDING}: {e}");
+        }
+    }
+
+    /// What people changed outside the service since the last decision.
+    fn changed(&mut self) -> Result<()> {
+        self.sites()?;
+        self.devices();
+        Ok(())
+    }
+
     /// Tells the provider about the lease the agent acts under. An agent
     /// granted again since starts with nothing standing.
     fn knows(&mut self, bound: &Bound, now: u64) -> Result<()> {
-        self.sites()?;
+        self.changed()?;
         let Source::BuiltIn(provider) = &mut self.source else {
             return Ok(());
         };
@@ -467,6 +537,7 @@ impl Judge {
             provider
                 .revoke(&target, now)
                 .map_err(|e| anyhow!("{e:?}"))?;
+            self.unsure.retain(|s| s.agent != bound.agent);
         }
         self.grants.insert(bound.agent.clone(), grant.into());
         let mine = self.sites.1.iter();
@@ -810,7 +881,7 @@ impl Judge {
         else {
             return Err(PAGE_PERSON);
         };
-        if let Err(e) = self.sites() {
+        if let Err(e) = self.changed() {
             eprintln!("Browser Relay: {e:#}");
             return Err(UNKNOWN);
         }
@@ -926,6 +997,7 @@ impl Judge {
                     agent: bound.agent.clone(),
                     lease_id: bound.lease_id().into(),
                     approved: false,
+                    from: None,
                 });
                 Err(PAGE_ASKED)
             }
@@ -968,7 +1040,7 @@ impl Judge {
         now: u64,
     ) -> Result<Vec<bool>, &'static str> {
         self.reads.retain(|r| now < r.question.until_ms);
-        if let Err(e) = self.sites() {
+        if let Err(e) = self.changed() {
             eprintln!("Browser Relay: {e:#}");
             return Err(UNKNOWN);
         }
@@ -1032,6 +1104,7 @@ impl Judge {
                             agent: bound.agent.clone(),
                             lease_id: bound.lease_id().into(),
                             approved: false,
+                            from: None,
                         });
                     }
                 }
@@ -1123,7 +1196,13 @@ impl Judge {
     }
 
     /// A person answers a question about a read; `None` if there is none such.
-    pub fn answer_read(&mut self, step: &str, yes: bool, now: u64) -> Option<bool> {
+    pub fn answer_read(
+        &mut self,
+        step: &str,
+        yes: bool,
+        from: Option<&str>,
+        now: u64,
+    ) -> Option<bool> {
         let at = self
             .reads
             .iter()
@@ -1136,7 +1215,8 @@ impl Judge {
             op: &r.op,
             said: &r.said,
         };
-        r.approved = self.answer(&o, &r.question, yes, now);
+        r.approved = self.answer(&o, &r.question, yes, from, now);
+        r.from = from.map(String::from);
         let approved = r.approved;
         // One that left a standing grant covers what the page asks for next.
         let stands = r.op == "request"
@@ -1171,8 +1251,15 @@ impl Judge {
 
     /// Puts a person's answer to the provider. True if the operation may go
     /// ahead: the approval is signed, in time and for exactly this question.
-    pub fn answer(&mut self, o: &Operation<'_>, q: &Question, yes: bool, now: u64) -> bool {
-        match self.approved(o, q, yes, now) {
+    pub fn answer(
+        &mut self,
+        o: &Operation<'_>,
+        q: &Question,
+        yes: bool,
+        from: Option<&str>,
+        now: u64,
+    ) -> bool {
+        match self.approved(o, q, yes, from, now) {
             Ok(approved) => approved,
             Err(e) => {
                 eprintln!("Browser Relay: a person's answer could not be used: {e}");
@@ -1181,14 +1268,20 @@ impl Judge {
         }
     }
 
-    fn approved(&mut self, o: &Operation<'_>, q: &Question, yes: bool, now: u64) -> Result<bool> {
-        let before = self.standing().len();
+    fn approved(
+        &mut self,
+        o: &Operation<'_>,
+        q: &Question,
+        yes: bool,
+        from: Option<&str>,
+        now: u64,
+    ) -> Result<bool> {
         let Source::BuiltIn(provider) = &mut self.source else {
             return Err(anyhow!("latch puts this question to the person"));
         };
         let frame = sent(
             provider
-                .answer(&q.request_id, yes, now)
+                .answer(&q.request_id, yes, from, now)
                 .map_err(|e| anyhow!("{e:?}"))?,
         )?;
         let envelope: Envelope = serde_json::from_value(frame["approval"].clone())?;
@@ -1207,7 +1300,8 @@ impl Judge {
             self.reads.retain(|r| r.op != "request" || !same(r));
         }
         // A standing approval that cannot be saved lasts until a restart.
-        if self.standing().len() != before
+        if yes
+            && q.stands
             && let Err(e) = self.save()
         {
             eprintln!("Browser Relay: could not save {STANDING}: {e}");
@@ -1357,8 +1451,8 @@ mod tests {
         let now = grants::now_ms();
         // Not another operation, and only once.
         let op = Bench::op(&id, &submit);
-        assert!(j.answer(&op, &q, true, now));
-        assert!(!j.answer(&op, &q, true, now), "answered once");
+        assert!(j.answer(&op, &q, true, None, now));
+        assert!(!j.answer(&op, &q, true, None, now), "answered once");
         // It outlives the service.
         for _ in 0..2 {
             let mut say = |said: V| {
@@ -1401,9 +1495,136 @@ mod tests {
                 "late" => now = q.until_ms,
                 _ => {}
             }
-            assert!(!j.answer(&op, &q, case != "no", now), "{case}");
+            assert!(!j.answer(&op, &q, case != "no", None, now), "{case}");
         }
         assert!(!b.dir.join(STANDING).exists());
+    }
+
+    /// What `devices.json` says: who is paired, and who is gone but keeps
+    /// what they approved.
+    fn paired(dir: &Path, devices: &[&str], removed: &[&str]) {
+        let ids = |ids: &[&str]| -> V { ids.iter().map(|id| json!({"id":id})).collect() };
+        let file = json!({"devices":ids(devices),"invites":[],"removed":ids(removed)});
+        fs::write(dir.join("devices.json"), file.to_string()).unwrap();
+    }
+    const PHONE: &str = "0a1b2c3d";
+    const TABLET: &str = "4e5f6a7b";
+
+    /// Leaves a standing approval for each place, one site each.
+    fn approved(b: &mut Bench, j: &mut Judge, bound: &Bound, froms: &[Option<&str>]) {
+        for (i, from) in froms.iter().enumerate() {
+            let said = json!({"class":"submit","site":format!("https://s{i}.example")});
+            let (id, asked) = b.ask(j, bound, said.clone(), Level::Default);
+            let Ruling::Ask(q) = asked else {
+                panic!("{}", word(&asked))
+            };
+            assert!(j.answer(&Bench::op(&id, &said), &q, true, *from, grants::now_ms()));
+        }
+    }
+    /// What each of those sites gets now.
+    fn stands(b: &mut Bench, j: &mut Judge, bound: &Bound, n: usize) -> Vec<bool> {
+        (0..n)
+            .map(|i| {
+                let said = json!({"class":"submit","site":format!("https://s{i}.example")});
+                let (_, r) = b.ask(j, bound, said, Level::Default);
+                word(&r) == "allow"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_removed_devices_approvals_stand_until_they_are_ended() {
+        // From a phone, a tablet, a viewer that is no device, and before
+        // Relay recorded where.
+        let froms = [Some(PHONE), Some(TABLET), Some(devices::VIEWER), None];
+        for restart in [false, true] {
+            let (mut b, bound) = Bench::new();
+            paired(&b.dir, &[PHONE, TABLET], &[]);
+            let mut j = Judge::open(&b.dir).unwrap();
+            approved(&mut b, &mut j, &bound, &froms);
+            assert_eq!(stands(&mut b, &mut j, &bound, 4), [true; 4]);
+            let listed = |b: &Bench| -> Vec<V> {
+                let request = json!({"op":"approvals","session":"work"});
+                let got = grants::handle(&b.account, &request, grants::now_ms()).unwrap();
+                let got = got["approvals"].as_array().unwrap();
+                got.iter().map(|a| a["from"].clone()).collect()
+            };
+            assert_eq!(
+                listed(&b),
+                [json!(PHONE), json!(TABLET), json!("viewer"), V::Null]
+            );
+            // Removed only: they stand, and are listed.
+            paired(&b.dir, &[TABLET], &[PHONE]);
+            assert_eq!(stands(&mut b, &mut j, &bound, 4), [true; 4]);
+            assert_eq!(listed(&b).len(), 4);
+            // Ended too, while the service runs or while it is stopped.
+            if restart {
+                drop(j);
+                paired(&b.dir, &[TABLET], &[]);
+                j = Judge::open(&b.dir).unwrap();
+            } else {
+                paired(&b.dir, &[TABLET], &[]);
+            }
+            assert_eq!(listed(&b), [json!(TABLET), json!("viewer"), V::Null]);
+            assert_eq!(stands(&mut b, &mut j, &bound, 4), [false, true, true, true]);
+            // It is gone from the file, so naming the ID again brings nothing back.
+            paired(&b.dir, &[PHONE, TABLET], &[]);
+            j = Judge::open(&b.dir).unwrap();
+            assert_eq!(stands(&mut b, &mut j, &bound, 4), [false, true, true, true]);
+        }
+    }
+
+    #[test]
+    fn a_lost_device_file_ends_approvals_and_a_damaged_one_only_holds_them() {
+        let (mut b, bound) = Bench::new();
+        let froms = [Some(PHONE), None];
+        paired(&b.dir, &[PHONE], &[]);
+        let mut j = Judge::open(&b.dir).unwrap();
+        approved(&mut b, &mut j, &bound, &froms);
+        // Damaged: the device's does not count, also after a restart, and
+        // what is saved meanwhile still holds it.
+        fs::write(b.dir.join("devices.json"), "{").unwrap();
+        assert_eq!(stands(&mut b, &mut j, &bound, 2), [false, true]);
+        j.save().unwrap();
+        j = Judge::open(&b.dir).unwrap();
+        assert_eq!(stands(&mut b, &mut j, &bound, 2), [false, true]);
+        j.save().unwrap();
+        paired(&b.dir, &[PHONE], &[]);
+        assert_eq!(stands(&mut b, &mut j, &bound, 2), [true, true], "repaired");
+        // Removed as the error says to, and another device paired since.
+        fs::remove_file(b.dir.join("devices.json")).unwrap();
+        paired(&b.dir, &[TABLET], &[]);
+        assert_eq!(stands(&mut b, &mut j, &bound, 2), [false, true]);
+    }
+
+    #[test]
+    fn an_unused_yes_ends_with_its_device() {
+        let (b, bound) = Bench::new();
+        let mut j = Judge::open(&b.dir).unwrap();
+        let now = grants::now_ms();
+        let read = |j: &mut Judge| {
+            let page = [Captured {
+                site: Some(SITE),
+                needed: true,
+            }];
+            j.read("inspect", "t-1", 3, &page, (&bound, Level::Strict), now)
+        };
+        for (from, removed, used) in [
+            (PHONE, false, true),
+            (PHONE, true, false),
+            (TABLET, true, true),
+        ] {
+            paired(&b.dir, &[PHONE, TABLET], &[]);
+            assert_eq!(read(&mut j), Err(ASKED));
+            let step = j.reading(now).unwrap()["step"].as_str().unwrap().to_owned();
+            assert_eq!(j.answer_read(&step, true, Some(from), now), Some(true));
+            if removed {
+                // Its approvals for later are kept; this one was for once.
+                paired(&b.dir, &[TABLET], &[PHONE]);
+            }
+            assert_eq!(read(&mut j).is_ok(), used, "{from} {removed}");
+            j.forget_reads();
+        }
     }
 
     #[test]
@@ -1456,8 +1677,8 @@ mod tests {
             (&json!(SITE), &json!("a"))
         );
         let step = asked["step"].as_str().unwrap().to_owned();
-        assert_eq!(j.answer_read("rq-other", true, now), None);
-        assert_eq!(j.answer_read(&step, true, now), Some(true));
+        assert_eq!(j.answer_read("rq-other", true, None, now), None);
+        assert_eq!(j.answer_read(&step, true, None, now), Some(true));
         assert!(j.reading(now).is_none(), "asked once");
         // Another operation, or a read that fails anyway, does not use it up.
         assert_eq!(
@@ -1473,7 +1694,7 @@ mod tests {
         assert_eq!(read(&mut j, "inspect", &page, Level::Strict), Err(ASKED));
         // A no, and a change of control, leave nothing.
         let step = j.reading(now).unwrap()["step"].as_str().unwrap().to_owned();
-        assert_eq!(j.answer_read(&step, false, now), Some(false));
+        assert_eq!(j.answer_read(&step, false, None, now), Some(false));
         j.forget_reads();
         assert!(j.reading(now).is_none());
     }
@@ -1502,7 +1723,7 @@ mod tests {
             ["request", "navigate", new]
         );
         let step = asked["step"].as_str().unwrap();
-        assert_eq!(j.answer_read(step, true, now), Some(true));
+        assert_eq!(j.answer_read(step, true, None, now), Some(true));
         // It left a standing grant, so nothing is kept to use up.
         assert!(j.reads.is_empty());
         for _ in 0..3 {
@@ -1535,14 +1756,14 @@ mod tests {
             assert_eq!(page(j, "GET"), Err(PAGE_ASKED));
             assert_eq!(j.waiting(), 1);
             let step = j.reading(now).unwrap()["step"].as_str().unwrap().to_owned();
-            assert_eq!(j.answer_read(&step, yes, now), Some(yes));
+            assert_eq!(j.answer_read(&step, yes, None, now), Some(yes));
             assert_eq!(j.waiting(), 0);
         };
         ask(&mut j, true);
         // Another method is another question, and leaves the approval alone.
         assert_eq!(page(&mut j, "HEAD"), Err(PAGE_ASKED));
         let step = j.reading(now).unwrap()["step"].as_str().unwrap().to_owned();
-        assert_eq!(j.answer_read(&step, false, now), Some(false));
+        assert_eq!(j.answer_read(&step, false, None, now), Some(false));
         assert_eq!(page(&mut j, "GET"), Ok(false));
         // Used up; a no gives nothing; nor does one from before a change.
         ask(&mut j, false);

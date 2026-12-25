@@ -311,6 +311,8 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   never put in argv. Timezone, locale and `Accept-Language` follow the exit
   country. `doctor` shows the exit IP per Identity. Bring your own provider;
   Relay sells nothing.
+  Built, except the exit IP: finding it means asking a service outside, and
+  none has been chosen. The person names the time zone and languages.
 - **Fingerprint without a fork.** The industry split: hosted vendors fork
   Chromium in C++; self-hosted tools win by being a real headed Chrome on real
   hardware with a home IP and a small CDP footprint. A fork means rebasing
@@ -348,6 +350,13 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   4. **The person** takes over in the viewer (shipped: Take over, Return
      control, `hand_off`), through the one inbox when latch is
      present.
+  Built differently: the agent clicks the checkbox itself, told
+  to by `inspect`, so the click is admitted, judged and logged like any other;
+  and it gets the puzzle's place in the ordinary screenshot rather than a
+  cropped one, so `click_point` needs no other coordinates. `inspect` reports
+  it, not `get_status`. An agent gets 2 clicks on a checkbox and 24 in a
+  puzzle, which is about two rounds. Tests use local pages only, as the
+  providers' test keys load their real scripts from the internet.
   `strict` skips steps 2 and 3. Tests use the challenge providers'
   published test site keys and local fixtures. On cloud backends the provider's built-in
   solving is off unless the person turns it on for that backend (Browserbase

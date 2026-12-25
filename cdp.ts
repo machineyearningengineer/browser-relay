@@ -22,9 +22,10 @@ import { passwordStore } from './passwords.js'
 import { guard, wanted } from './fetch.js'
 import { FACTS, classify, type Facts } from './classify.js'
 import { watch as overhear } from './watch.js'
-import { PAGE_REQUESTS_OFF } from './policy.js'
+import { PAGE_REQUESTS_OFF, enforced } from './policy.js'
 import './fetch-handlers.js'
 import { COVERS, requests } from './requests.js'
+import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -571,26 +572,23 @@ const owned = (frame?: Frame): boolean =>
   !!frame && (foreign.has(frame.id) || owned(frame.owner?.frame))
 // The extension frames in the page. All must be found: one that is not could be
 // where the agent's input is about to land.
-async function extensions(send: Send) {
+function extensions(all: Frame[]) {
   const held = [...remote.values()].filter((r) => foreign.has(r.target))
   if (!held.length) return
-  const { all } = await frames(send, id)
   if (held.some((r) => foreign.has(r.target) && !all.some((f) => f.id === r.target)))
     throw new Refused('A frame an extension added to the page did not answer')
   return all
 }
 const NOT_YOURS =
   'That part of the page belongs to a browser extension, so only a person can use it. Do not retry. Hand off'
-// Refuses a click that would land in an extension's frame.
+// Refuses a click that would land in an extension's frame, or in a check for a
+// person that was tried enough. Answers with a check it may land in.
 async function clear(send: Send, x: number, y: number) {
-  const all = await extensions(send)
-  if (!all) return
-  // It takes a place in the document, not in the view.
-  const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
-  const { backendNodeId } = await send('DOM.getNodeForLocation', {
-    x: Math.round(x + view.pageX),
-    y: Math.round(y + view.pageY),
-  })
+  const { all } = await frames(send, id)
+  const shown = await checkAt(send, all, x, y)
+  if (shown) mayTry(shown)
+  if (!extensions(all)) return shown
+  const { backendNodeId } = await topmost(send, x, y)
   const at = all.find(
     (f) => f.owner?.frame.send === send && f.owner.node === backendNodeId,
   )
@@ -598,33 +596,47 @@ async function clear(send: Send, x: number, y: number) {
   // extension's frame is refused whole.
   const within = (f?: Frame): boolean => !!f && (f === at || within(f.owner?.frame))
   if (at && all.some((f) => foreign.has(f.id) && within(f))) throw new Refused(NOT_YOURS)
+  return shown
 }
-// Refuses keys and text while an extension's frame has the focus. Asked of the
-// element that holds it, where the page's own script cannot answer.
-async function unfocused(send: Send) {
-  for (const { id: frame, owner } of (await extensions(send)) ?? []) {
-    if (!foreign.has(frame) || !owner) continue
-    const own = owner.frame.send
-    const { executionContextId } = await own('Page.createIsolatedWorld', {
-      frameId: owner.frame.id,
-      worldName: 'browser-relay-focus',
-    })
-    const { object } = await own('DOM.resolveNode', {
-      backendNodeId: owner.node,
-      executionContextId,
-    })
-    const { result } = await own('Runtime.callFunctionOn', {
-      objectId: object.objectId,
-      functionDeclaration: 'function(){return this.getRootNode().activeElement===this}',
-      returnByValue: true,
-    })
-    if (result.value !== false) throw new Refused(NOT_YOURS)
+// Whether a frame's element holds the focus of the document it is in. Asked of
+// the element, where the page's own script cannot answer.
+async function focused({ frame, node }: NonNullable<Frame['owner']>) {
+  const own = frame.send
+  const { executionContextId } = await own('Page.createIsolatedWorld', {
+    frameId: frame.id,
+    worldName: 'browser-relay-focus',
+  })
+  const { object } = await own('DOM.resolveNode', { backendNodeId: node, executionContextId })
+  const { result } = await own('Runtime.callFunctionOn', {
+    objectId: object.objectId,
+    functionDeclaration: 'function(){return this.getRootNode().activeElement===this}',
+    returnByValue: true,
+  })
+  return result.value !== false
+}
+// Refuses keys and text while an extension's frame has the focus. What would
+// answer a check for a person counts as a try, and is refused after the last.
+async function unfocused(send: Send, answers: boolean) {
+  const { all } = await frames(send, id)
+  for (const { id: frame, owner } of extensions(all) ?? [])
+    if (foreign.has(frame) && owner && (await focused(owner))) throw new Refused(NOT_YOURS)
+  if (!answers) return
+  for (const frame of all) {
+    const shown = checkIn(frame)
+    if (!shown) continue
+    let holds = true
+    for (let o = frame.owner; o && holds; o = o.frame.owner) holds = await focused(o)
+    if (!holds) continue
+    mayTry(shown)
+    return shown
   }
 }
 // Such a check, made now and again if a person is asked before the action.
-async function avoid(check: () => Promise<void>) {
-  if (about) about.clear = check
-  await check()
+// They only look, so one that fails has sent nothing.
+async function avoid<T>(check: () => Promise<T>) {
+  const look = () => before(check())
+  if (about) about.clear = look
+  return look()
 }
 // The accessibility nodes of the page, then of each frame it shows.
 async function* trees(send: Send, missed = { any: false }) {
@@ -798,14 +810,133 @@ async function tabNames() {
   const tabs = open()
   return nameable(tabs, await readable(tabs.map(nameOf)))
 }
+// Checks for a person (challenge.ts). What an inspection found a frame to be,
+// where its address does not tell, and which were still asking then.
+type Check = { provider: string; kind: 'checkbox' | 'puzzle'; site: string }
+const kinds = new Map<string, Check['kind']>()
+const unanswered = new Set<string>()
+const tried = tries()
+// The page they are for, whatever frame they are in.
+const asking = () => siteOf(pages.get(page.targetId) ?? '') ?? ''
+function checkIn(frame: Frame): Check | undefined {
+  const of = frame.owner && challengeOf(frame.url)
+  if (!of) return
+  const kind = kinds.get(frame.id) ?? (of.puzzle ? 'puzzle' : 'checkbox')
+  return { provider: of.provider, kind, site: asking() }
+}
+// At `strict` they are left to a person from the start.
+const leaves = () => judged && enforced(dir) !== 'default'
+function mayTry({ site, kind }: Check) {
+  if (leaves()) throw new Refused(PERSONS)
+  if (!tried.left(site, kind)) throw new Refused(HANDOFF)
+}
+// The upright box around a node's content or border.
+function around(q: number[]) {
+  const xs = q.filter((_, i) => i % 2 === 0),
+    ys = q.filter((_, i) => i % 2 === 1)
+  const x = Math.min(...xs),
+    y = Math.min(...ys)
+  return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y }
+}
+// Where a frame is in the view, however many frames it is in. A process gives
+// places in its own view, so each is moved to where that one is shown.
+async function boxOf(frame: Frame) {
+  let owner = frame.owner!
+  const model = async () =>
+    (await owner.frame.send('DOM.getBoxModel', { backendNodeId: owner.node })).model
+  let box = around((await model()).content)
+  for (;;) {
+    let root = owner.frame
+    while (root.owner?.frame.send === root.send) root = root.owner.frame
+    if (!root.owner) return box
+    owner = root.owner
+    const { content, border, width, height } = await model()
+    const at = around(content),
+      whole = around(border)
+    const sx = whole.width / width || 1,
+      sy = whole.height / height || 1
+    box = {
+      x: at.x + box.x * sx,
+      y: at.y + box.y * sy,
+      width: box.width * sx,
+      height: box.height * sy,
+    }
+  }
+}
+// What the page itself has on top at a place in the view.
+async function topmost(send: Send, x: number, y: number) {
+  // It takes a place in the document, not in the view.
+  const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
+  return send('DOM.getNodeForLocation', {
+    x: Math.round(x + view.pageX),
+    y: Math.round(y + view.pageY),
+  })
+}
+// The check a click there would land in. One that is hidden, or covered by the
+// page's own content, takes no click. Inside another site's frame that cannot
+// be told, so its place alone counts there.
+async function checkAt(send: Send, all: Frame[], x: number, y: number) {
+  const here: { shown: Check; frame: Frame }[] = []
+  for (const frame of all) {
+    const shown = checkIn(frame)
+    const box = shown && (await within(1500, boxOf(frame)).catch(() => undefined))
+    if (box && x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height)
+      here.push({ shown, frame })
+  }
+  if (!here.length) return
+  const top = await topmost(send, x, y).catch(() => undefined)
+  const hit = here.filter(({ frame }) => {
+    if (!top) return true
+    for (let f: Frame | undefined = frame; f; f = f.owner?.frame)
+      if (f.owner && (f.id === top.frameId || (f.owner.frame.send === send && f.owner.node === top.backendNodeId)))
+        return true
+    return false
+  })
+  // A puzzle opens over its own checkbox.
+  return (hit.find(({ shown }) => shown.kind === 'puzzle') ?? hit[0])?.shown
+}
+// What an inspection says of a check: nothing once it is passed, or if it is a
+// badge or still at work.
+type Asked = { frame: Frame; passed: boolean; open: boolean; key?: string }
+async function describeCheck({ frame, passed, open, key }: Asked) {
+  const { provider, puzzle } = challengeOf(frame.url)!
+  if (passed && unanswered.delete(frame.id)) tried.passed(asking())
+  if (passed || open) kinds.set(frame.id, 'checkbox')
+  else if (puzzle) kinds.set(frame.id, 'puzzle')
+  if (passed || !(open || puzzle)) return
+  unanswered.add(frame.id)
+  const { kind, site } = checkIn(frame)!
+  if (leaves()) return `Note: ${provider} asks for a person. ${PERSONS}.`
+  const left = tried.left(site, kind)
+  if (!left) return `Note: ${provider} still asks for a person. ${HANDOFF}.`
+  if (kind === 'checkbox')
+    return `Note: ${provider} asks for a person here. Click ${key ?? 'its checkbox'}, wait a few seconds and inspect again. Clicks left: ${left}.`
+  const box = await within(1500, boxOf(frame)).catch(() => undefined)
+  const [x, y, width, height] = box ? [box.x, box.y, box.width, box.height].map(Math.round) : []
+  return `Note: ${provider} shows a puzzle${box ? ` at ${x},${y}, ${width} by ${height} pixels` : ''}. Take a screenshot, answer it with clicks and inspect again. Clicks left in it: ${left}. If you cannot tell the answer, hand off.`
+}
 async function inspect(send: Send, offset = 0) {
   refs.clear()
+  const asked: Asked[] = []
   let tree = ''
   let line = 0
   const missed = { any: false }
   const checked = judged ? await allowed(send, missed) : undefined
   for await (const { frame, nodes } of checked?.shown ?? trees(send, missed)) {
     const names = new Map<string, string>()
+    // One with nothing in it shows nothing yet.
+    let check: Asked | undefined
+    let box: (typeof nodes)[number] | undefined
+    if (nodes.length > 1 && checkIn(frame)) {
+      const boxes = nodes.filter((n) => !n.ignored && n.role?.value === 'checkbox')
+      box = boxes.find(
+        (n) => !n.properties?.some((p) => p.name === 'checked' && String(p.value.value) === 'true'),
+      )
+      check = { frame, open: !!box, passed: !box && boxes.length > 0 }
+      asked.push(check)
+    }
+    // The rest is for a later part. Only checks are still looked for.
+    if (tree.length >= 30000) continue
     for (const n of nodes) {
       const outer = names.get(n.parentId ?? '')
       if (n.ignored) {
@@ -862,6 +993,7 @@ async function inspect(send: Send, offset = 0) {
           doc: nodes[0].backendDOMNodeId,
         })
       }
+      if (check && n === box) check.key = key || undefined
       tree +=
         [
           // First, as a long value is cut at its end.
@@ -876,7 +1008,10 @@ async function inspect(send: Send, offset = 0) {
           .join(' ') + '\n'
       if (tree.length >= 30000) break
     }
-    if (tree.length >= 30000) break
+  }
+  for (const check of asked) {
+    const note = await describeCheck(check)
+    if (note && tree.length < 30000 && line++ >= offset) tree += note + '\n'
   }
   // A line like any other, so paging past the end still ends.
   if (missed.any && tree.length < 30000 && line++ >= offset)
@@ -996,7 +1131,7 @@ let about:
       reading?: Promise<void>
       again?: () => void
       // Checks again that no extension's frame is where the input would go.
-      clear?: () => Promise<void>
+      clear?: () => Promise<unknown>
       // Where `back`, `tab` or `close` goes, or which tab it is about.
       url?: string
     }
@@ -1108,8 +1243,12 @@ async function target(send: Send, selector: string) {
 async function point(send: Send, x: number, y: number) {
   if (!(x >= 0 && x < width && y >= 0 && y < height))
     throw new Refused('Bounds')
-  if (using) await avoid(() => clear(send, x, y))
+  const shown = using && (await avoid(() => clear(send, x, y)))
   await commit()
+  await strike(send, x, y, shown)
+}
+async function strike(send: Send, x: number, y: number, shown?: Check) {
+  if (shown) tried.count(shown.site, shown.kind)
   for (const type of ['mousePressed', 'mouseReleased'] as const)
     await send('Input.dispatchMouseEvent', {
       type,
@@ -1731,7 +1870,9 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
   // Poll for up to 2 s; a change ends the wait at once.
   return async (polls = 20) => {
     try {
-      for (const end = Date.now() + polls * 100; Date.now() < end; ) {
+      const end = Date.now() + polls * 100
+      // No last look with too little time left for its answer.
+      while (Date.now() < end - 100) {
         if (page.targetId !== start.target || pages.size !== start.tabs)
           return true
         for (const { send, objectId } of seen) {
@@ -1941,8 +2082,17 @@ async function click(
   if (seen && using) await avoid(() => clear(input, seen.x, seen.y))
   await commit()
   if (!seen) await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
-  const { x, y } = await find(true)
-  await point(input, x, y)
+  // Looking for what must not be clicked can take a while, if a frame is slow.
+  // So the place must be the same after it.
+  let at = await find(true)
+  for (let i = 0; using; i++) {
+    const { x, y } = at
+    const shown = await clear(input, x, y)
+    at = await find(true)
+    if (at.x === x && at.y === y) return strike(input, x, y, shown)
+    if (i === 3) throw new Refused('It is still moving')
+  }
+  await strike(input, at.x, at.y)
 }
 const KINDS = `['text','textarea','email','tel','search','url','password','number','date','month','time','week','datetime-local']`
 // Some fields empty themselves of a value they cannot hold, such as a date in
@@ -2079,7 +2229,8 @@ async function press(
   // (A viewer always says its platform; its code is empty for some keyboards.)
   if (a.mac === undefined && !agentKeys.test(a.key))
     throw new Refused('Unknown key')
-  if (using) await avoid(() => unfocused(send))
+  // Enter presses the button that has the focus.
+  const shown = using && (await avoid(() => unfocused(send, a.key === 'Enter')))
   const code = a.code || a.key,
     vk = /^(Key[A-Z]|Digit[0-9])$/.test(code)
       ? code.charCodeAt(code.length - 1)
@@ -2126,6 +2277,7 @@ async function press(
     modifiers: m,
   }
   await commit()
+  if (shown) tried.count(shown.site, shown.kind)
   await send('Input.dispatchKeyEvent', {
     ...event,
     type: text ? 'keyDown' : 'rawKeyDown',
@@ -2173,6 +2325,8 @@ async function operate(a: DriverAction, human: boolean) {
     !['point', 'key', 'text', 'scroll', 'goto', 'back'].includes(a.op)
   )
     throw Error('Viewer operation')
+  // A person is at it, so an agent's earlier tries no longer count.
+  if (human && ['point', 'key', 'text'].includes(a.op)) tried.passed(asking())
   if (a.op === 'inspect')
     try {
       await webOnly(send)
@@ -2238,8 +2392,9 @@ async function operate(a: DriverAction, human: boolean) {
   if (a.op === 'key' || a.op === 'text') look(send, page.targetId)
   if (a.op === 'key') return press(send, a)
   if (a.op === 'text') {
-    if (!human) await avoid(() => unfocused(send))
+    const shown = human ? undefined : await avoid(() => unfocused(send, true))
     await commit()
+    if (shown) tried.count(shown.site, shown.kind)
     await send('Input.insertText', { text: a.text })
     return
   }
@@ -2258,6 +2413,9 @@ async function operate(a: DriverAction, human: boolean) {
   if (!('selector' in a)) throw Error('Unsupported')
   const { own, backendNodeId, frame } = await target(send, a.selector)
   look(own, frame?.id ?? page.targetId, backendNodeId)
+  // Where a click lands is looked at again before it is sent (point).
+  const shown = frame && checkIn(frame)
+  if (shown) mayTry(shown)
   if (a.op === 'password') return password(own, backendNodeId, a, !!frame)
   if (a.op === 'upload') {
     const lexical = root && !isAbsolute(a.file) && join(root, a.file)
@@ -2308,7 +2466,11 @@ async function operate(a: DriverAction, human: boolean) {
         'Expected a text field. If this is a cell that opens one, inspect, click it and inspect again. Its editor should be marked focused. Check that it is the right one, then fill it. That replaces all its text. For several cells, a script can do these steps if you have run_workflow',
       )
     }
-    return fillField(own, backendNodeId, a)
+    try {
+      return await fillField(own, backendNodeId, a)
+    } finally {
+      if (shown && committed) tried.count(shown.site, shown.kind)
+    }
   }
   const changed = await watch(own, backendNodeId, frame)
   try {
