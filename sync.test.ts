@@ -24,7 +24,7 @@ function* files(dir: string): Generator<string> {
 
 test('a login follows its person to the host and back out', { timeout: 60000 }, async (t) => {
   const b = await syncBench(t)
-  const { home, dir, site, recipe, mine, host, page, shop, status, press, signIn, stored } = b
+  const { home, dir, site, recipe, mine, host, page, shop, status, press, sendInstead, signIn, stored } = b
 
   await t.test('pairing takes the code the host shows', async () => {
     const said = await b.pair()
@@ -91,7 +91,7 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
     await status('sync')
     assert.match(await host(), /dora/)
     await page('location.reload()')
-    await until('the question', () => press('Send this one instead').catch(() => false))
+    await until('the question', () => sendInstead().catch(() => false))
     await until('carol there', async () => /carol/.test(await host()))
   })
 

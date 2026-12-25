@@ -123,6 +123,8 @@ export async function sealJar(
   sealingKey: string,
   aad: Uint8Array,
   plain: Uint8Array,
+  // For the fixed run only.
+  ephemeral?: CryptoKeyPair,
 ) {
   const suite = new CipherSuite({
     kem: new DhkemX25519HkdfSha256(),
@@ -135,6 +137,7 @@ export async function sealJar(
         fromB64(sealingKey) as any,
       ),
       info: utf8(INFO),
+      ...(ephemeral && { ekm: ephemeral }),
     },
     plain as any,
     aad as any,

@@ -1,0 +1,25 @@
+{
+  "about": "One sealed login with every input fixed (latch #92). enc and ct were computed from RFC 9180 with a separate program, not by the libraries the extension and the host use.",
+  "frame": {
+    "kid": "GbV7_xF4r95_uI0AH7M02Ly6T9XQU862Iu6HYJKtPSs",
+    "site": "shop.test",
+    "epoch": 2,
+    "recipe_version": 12,
+    "logouts": 3,
+    "exported_at_ms": 1766000000000
+  },
+  "recipient": {
+    "private": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "public": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw"
+  },
+  "ephemeral": {
+    "private": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+    "public": "WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns"
+  },
+  "aad": "6c617463682d7365616d2f76312f73796e632d6a6172000000002b476256375f7846347239355f7549304148374d30324c7936543958515538363249753648594a4b745053730000000973686f702e74657374000000013200000002313200000001330000000d31373636303030303030303030",
+  "plain": "{\"type\":\"jar_contents\",\"site\":\"shop.test\",\"recipe_version\":12,\"cookies\":[{\"name\":\"sid\",\"domain\":\"shop.test\",\"host_only\":true,\"path\":\"/\",\"secure\":true,\"http_only\":true,\"same_site\":\"lax\",\"value\":\"known-answer\"}],\"local_storage\":[],\"indexed_db\":[],\"opfs\":[]}",
+  "sealed": {
+    "enc": "WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns",
+    "ct": "LtCuHeZG3zADcpT_UZxRkUVI16p7uJX11TzRdIV4mdtincgMBpD6ZhfOtyYl5gx14XAXRjHXqnU6NkqEczbbZAt5BAEbHPg7H3LejJ4rXx92f7RPrEA4YhNXVPyovj1hDBfiR3t8nSxaEffjC6B8uJsK-wpl4H_hccVuExtjdI6X32-R-TBAAsx0ktL_n_Sf8AtXKhwyTeD1IfJWfpA5Hy0mHtXQYuMzsKGsKGDwjHPKdGSo979PImfff1zcVKAPSLVIQWXpVJiW6RYLfkkSNSOJcO1tdzM6F1S4PcqpozK7r4czukzAkOZNNmR67wdEUBmhFlCcv-B7McaMqn17UqzsZ2WY76vL0kAkTJZF7A"
+  }
+}

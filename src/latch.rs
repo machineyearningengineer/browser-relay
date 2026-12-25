@@ -290,6 +290,11 @@ impl Latch {
         key_id(&self.setting.key)
     }
 
+    /// The ID of this host's own key, by which latch knows it.
+    pub fn host_kid(&self) -> String {
+        key_id(&self.host.verifying_key())
+    }
+
     /// Why no operation may be admitted now, if so: the setting is not what
     /// the session started with, there is no channel, the revocation log is
     /// behind, or latch has been silent (SEAM C5).

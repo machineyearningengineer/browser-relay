@@ -12,7 +12,7 @@ import { testLogin } from './testsites.js'
 
 test('no browser that dies brings an old login back', { timeout: 90000 }, async (t) => {
   const b = await syncBench(t)
-  const { dir, site, recipe, mine, host, page, shop, status, press, stored, restart, killHost } = b
+  const { dir, site, recipe, mine, host, page, shop, status, press, sendInstead, stored, restart, killHost } = b
   await b.pair()
   await until('the host’s word', async () => (await status()).contacted)
 
@@ -27,7 +27,7 @@ test('no browser that dies brings an old login back', { timeout: 90000 }, async 
     await until(who + ' there', async () => {
       // The first is chosen by hand, and it asks only if the host is signed in.
       await press('Sync this login').catch(() => false)
-      await press('Send this one instead').catch(() => false)
+      await sendInstead().catch(() => false)
       return (await host()).includes(who + '-local')
     })
   }
