@@ -56,8 +56,11 @@ function account(t: TestContext) {
   writeFileSync(driver, DRIVER, { mode: 0o700 })
   const stops: (() => Promise<unknown> | void)[] = []
   t.after(async () => {
-    for (const stop of stops.reverse()) await stop()
+    // One that fails must not leave the rest running.
+    const failed: unknown[] = []
+    for (const stop of stops.reverse()) await Promise.resolve().then(stop).catch((error) => failed.push(error))
     rmSync(home, { recursive: true, force: true })
+    if (failed.length) throw failed[0]
   })
   const said = { log: '', argv: '' }
   return {
@@ -338,7 +341,12 @@ const noBinary = LATCH_BIN ? false : 'LATCH_BIN is not set'
 test('latch itself leases, decides and records whose call it was', { timeout: 60_000, skip: noBinary }, async (t) => {
   const a = account(t)
   const root = join(a.home, 'latch')
-  const env: NodeJS.ProcessEnv = { ...process.env, LATCH_HOME: root, LATCH_MASTER_KEY_FILE: join(a.home, 'key') }
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    LATCH_HOME: root,
+    LATCH_MASTER_KEY_FILE: join(a.home, 'key'),
+    LATCH_HTTP_PORT: '0',
+  }
   delete env.LATCH_LEASE
   delete env.ACP_SESSION_TAG
   const latch = (...args: string[]) => {
@@ -346,7 +354,9 @@ test('latch itself leases, decides and records whose call it was', { timeout: 60
     assert.equal(r.status, 0, `latch ${args.join(' ')}: ${r.stderr}`)
     return r.stdout.trim()
   }
-  a.stops.push(() => void latch('up', '--stop'))
+  // `up` can give up on a daemon that then starts, so stopping it may take a while.
+  const stopped = async () => spawnSync(LATCH_BIN!, ['up', '--stop'], { env, timeout: 30_000 }).status === 0
+  a.stops.push(() => until('latch stopped', stopped))
   latch('up')
   const name = 'jobs-app-x'
   const { host_key } = a.latch(name, { op: 'on', key: latch('browser', 'key'), socket: join(root, 'provider.sock') })
@@ -369,21 +379,31 @@ test('latch itself leases, decides and records whose call it was', { timeout: 60
   const c = await agent(dir, held)
   assert.equal(c.answer.type, 'welcome', JSON.stringify(c.answer))
   const { epoch } = await status(dir)
-  for (const acpSession of ['acp:session-41', undefined]) {
+  const calls = [['read', 'acp:session-41'], ['read', undefined], ['pay', 'acp:session-42']]
+  for (const [selector, acpSession] of calls) {
     const page = await c.call({ op: 'inspect', epoch, acpSession })
     assert.equal(page.result?.page, 'tree', JSON.stringify(page))
-    const got = await c.call({ op: 'click', selector: 'read', epoch, ticket: page.result.last.next, acpSession })
-    assert.equal(got.result?.clicked, true, JSON.stringify(got))
+    const got = await c.call({ op: 'click', selector, epoch, ticket: page.result.last.next, acpSession })
+    if (selector === 'read') assert.equal(got.result?.clicked, true, JSON.stringify(got))
+    else assert.match(got.error, /a person must do this step/)
   }
   const db = new DatabaseSync(join(root, 'state.db'), { readOnly: true })
   a.stops.push(() => db.close())
-  const tags = (table: string) => db.prepare(`SELECT acp_session FROM ${table} ORDER BY rowid`).all().map((r) => r.acp_session)
-  await until('receipts', async () => tags('browser_receipts').length === 2)
-  assert.deepEqual(tags('browser_receipts'), ['acp:session-41', null])
-  // Each read and each click was decided, and reported as whose it was.
-  const decided = tags('browser_decisions')
-  assert.equal(decided.filter((tag) => tag === 'acp:session-41').length, 2, JSON.stringify(decided))
-  assert.equal(decided.filter((tag) => tag === null).length, 2, JSON.stringify(decided))
+  const rows = (sql: string) => db.prepare(sql).all().map((row) => Object.values(row).join(' '))
+  const receipts = () => rows("SELECT outcome, ifnull(acp_session, '-') FROM browser_receipts ORDER BY seq")
+  await until('receipts', async () => receipts().length === 3)
+  assert.deepEqual(receipts(), ['done acp:session-41', 'done -', 'refused acp:session-42'])
+  // Each read and each click was decided, for whose call it was.
+  const decided = rows("SELECT agent, identity, class, verdict, ifnull(acp_session, '-') FROM browser_decisions")
+  const by = `claude-code ${name}`
+  assert.deepEqual(decided.sort(), [
+    `${by} pay gate acp:session-42`,
+    `${by} read allow -`,
+    `${by} read allow -`,
+    `${by} read allow acp:session-41`,
+    `${by} read allow acp:session-41`,
+    `${by} read allow acp:session-42`,
+  ])
 })
 
 test('without that setting nothing changes, and a damaged one never means that', { timeout: 60_000 }, async (t) => {

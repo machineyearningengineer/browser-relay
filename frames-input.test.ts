@@ -235,17 +235,24 @@ test('text and choices go only into the field that was named', { timeout: 60000 
 
 test('a frame that changes or hangs is noticed', { timeout: 60000 }, async (t) => {
   const { a, said, wait, see, open, ref, on, heard } = await frameBench(t)
+  // As in on(): a frame can finish loading while it is read.
+  const fillName = async (what: string, tries = 3): Promise<[Result, string]> => {
+    const s = await see(/button "Go"[^]*textbox "Name"/)
+    const selector = ref(s.tree!, 'textbox "Name"')
+    return a.act(s, 'fill', { selector, text: 'x' }).then(
+      (after) => [after, ref(s.tree!, what)],
+      (e: Error) => {
+        if (!/: Inspect again\. Nothing/.test(e.message) || !tries) throw e
+        return fillName(what, tries - 1)
+      },
+    )
+  }
 
   await t.test('a frame that navigates after inspection is refused', async () => {
     for (const path of ['/leaves', '/leaves?cross']) {
       await open(path)
-      const s = await see(/button "Go"/)
-      const go = ref(s.tree!, 'button "Go"')
       // Filling keeps refs, and here it makes the frame load a lookalike.
-      const after = await a.act(s, 'fill', {
-        selector: ref(s.tree!, 'textbox "Name"'),
-        text: 'x',
-      })
+      const [after, go] = await fillName('button "Go"')
       for (let i = 0; i < 40 && !said.includes('loaded'); i++) await wait(25)
       said.length = 0
       await assert.rejects(
@@ -263,19 +270,7 @@ test('a frame that changes or hangs is noticed', { timeout: 60000 }, async (t) =
     for (const path of ['/hoists', '/lowers'])
       for (const [op, what] of [['click', 'button "Go"'], ['fill', 'textbox "Extra"']]) {
         await open(path)
-        // As in on(): a frame can finish loading while it is read.
-        const first = async (tries = 3): Promise<[Result, string]> => {
-          const s = await see(/button "Go"[^]*textbox "Name"/)
-          const selector = ref(s.tree!, 'textbox "Name"')
-          return a.act(s, 'fill', { selector, text: 'x' }).then(
-            (after) => [after, ref(s.tree!, what)],
-            (e: Error) => {
-              if (!/: Inspect again\. Nothing/.test(e.message) || !tries) throw e
-              return first(tries - 1)
-            },
-          )
-        }
-        const [after, selector] = await first()
+        const [after, selector] = await fillName(what)
         await assert.rejects(
           a.act(after, op, { selector, ...(op === 'fill' && { text: 'Secret' }) }),
           /Inspect again. Nothing reached/,

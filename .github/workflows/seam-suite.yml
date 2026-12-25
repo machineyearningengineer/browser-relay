@@ -37,7 +37,7 @@ jobs:
         run: node --test --test-reporter=spec suite/client.test.ts
 
   # The same suite against latch, built from the commit seam.lock pins, and
-  # Relay's own core connecting to it.
+  # Relay's own core working with it and with latch itself.
   latch:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
