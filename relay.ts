@@ -16,6 +16,20 @@ export function executable(name: string) {
   return path
 }
 
+// Whether a service manager started this process and will start it again. A
+// systemd unit's shells inherit INVOCATION_ID, so its SYSTEMD_EXEC_PID, which
+// systemd sets from version 248, must name this process.
+export function supervised(
+  env: NodeJS.ProcessEnv,
+  pid: number,
+  ppid: number,
+  platform: NodeJS.Platform,
+) {
+  if (env.SYSTEMD_EXEC_PID !== undefined)
+    return env.SYSTEMD_EXEC_PID === String(pid)
+  return !!env.INVOCATION_ID || (platform === 'darwin' && ppid === 1)
+}
+
 export async function serve(
   dir: string,
   {
@@ -55,9 +69,12 @@ export async function serve(
       BROWSER_RELAY_ENGINE: engine,
       BROWSER_RELAY_NATIVE: native ? '1' : '0',
       // systemd or launchd starts it again, so it may stop for a newer install.
-      ...((process.env.INVOCATION_ID || process.ppid === 1) && {
-        BROWSER_RELAY_SWITCH: '1',
-      }),
+      ...(supervised(
+        process.env,
+        process.pid,
+        process.ppid,
+        process.platform,
+      ) && { BROWSER_RELAY_SWITCH: '1' }),
     },
     stdio: ['pipe', 'pipe', 'inherit'],
   })
