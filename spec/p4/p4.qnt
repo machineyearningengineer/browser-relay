@@ -27,7 +27,7 @@
  * in order of first appearance. Peers are four fixed slots (two agents, one
  * viewer, one approver); a reconnect gets a new connection id, as in Rust.
  * Replies are compared by recipient and kind, not text. Status requests, acks,
- * frame delivery, history and the ACP tag are not modelled, nor whether the
+ * hidden viewers, frame delivery, history and the ACP tag are not modelled, nor whether the
  * enforced policy lets a read be returned (Session::readable), which moves no
  * control, epoch or ticket; property tests in
  * src/p4.rs cover the caps (128 queued keys, 65 history entries) and malformed
@@ -181,13 +181,14 @@ module p4 {
     if (roleOf(st.slots, dest) == "") st
     else { ...st, replies: st.replies.append({ to: dest, reply: r }) }
 
+  pure def seen(st: Sess): bool = match st.control {
+    | Paused => st.preview and st.slots.v1 != 0
+    | Agent => st.slots.v1 != 0
+    | Human(id) => roleOf(st.slots, id) == "viewer"
+  }
+
   pure def stream(st: Sess): Sess =
-    val on = match st.control {
-      | Paused => st.preview and st.slots.v1 != 0
-      | Agent => st.slots.v1 != 0
-      | Human(id) => roleOf(st.slots, id) == "viewer"
-    }
-    { ...st, frame: false, toDriver: st.toDriver.append(Stream({ on: on, epoch: st.epoch })) }
+    { ...st, frame: false, toDriver: st.toDriver.append(Stream({ on: seen(st), epoch: st.epoch })) }
 
   // The question ends and the action it holds is refused.
   pure def unask(st: Sess): Sess =
@@ -543,7 +544,7 @@ module p4 {
   action driverChanged = all { s' = rotate(begin(s)), act' = DriverChanged }
 
   action doFrame(current: bool): bool = all {
-    s' = if (current) { ...begin(s), frame: true } else begin(s),
+    s' = if (current and seen(s)) { ...begin(s), frame: true } else begin(s),
     act' = DriverFrame({ current: current }),
   }
 

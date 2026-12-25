@@ -21,6 +21,28 @@ interface Capture {
     },
   ): Promise<unknown>
 }
+/** Stream changes, each made once and in the order read. */
+export function ordered<M extends { epoch: string }>(make: (msg: M) => void) {
+  const held = new Set<() => void>()
+  let epoch: string | undefined
+  const flush = () => {
+    for (const change of [...held]) change()
+  }
+  return {
+    flush,
+    /** Makes a change, or returns it to be made after the action before it. */
+    add(msg: M, now: boolean) {
+      const change = () => {
+        if (!held.delete(change)) return
+        epoch = msg.epoch
+        make(msg)
+      }
+      held.add(change)
+      if (!now && msg.epoch !== epoch) return change
+      flush()
+    },
+  }
+}
 export function media<P extends { isClosed(): boolean }>(
   context: { newCDPSession(page: P): Promise<Capture> },
   tabs: () => Tab[],

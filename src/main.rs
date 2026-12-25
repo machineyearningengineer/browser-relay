@@ -215,6 +215,8 @@ struct Peer {
     sent: u64,
     waiting: bool,
     watch: bool,
+    // Its page is in the background, so nobody sees what it is sent.
+    hidden: bool,
     // The lease and grant an agent proved; none outside an account directory.
     bound: Option<Bound>,
     // The paired device a viewer connection is for, or that it is for none;
@@ -332,6 +334,7 @@ async fn connection(
                 sent: 0,
                 waiting: false,
                 watch: false,
+                hidden: false,
                 bound: bound.clone(),
                 from,
             },
@@ -969,6 +972,10 @@ impl Session {
                 let mut v = s.clone();
                 v["mine"] = json!(self.control == Control::Human(id));
                 v["asks"] = asks.clone();
+                if !self.blind {
+                    // It may say when its page is hidden, and is told when that is known.
+                    v["looking"] = json!(true);
+                }
                 // Only agent actions are a takeover barrier. Human keystrokes serialize.
                 // One that waits for a person has not begun.
                 v["busy"] = json!(
@@ -984,13 +991,18 @@ impl Session {
             }
         }
     }
+    /// Whether anybody who may see the page is looking.
+    fn seen(&self) -> bool {
+        let sees = |p: &Peer| p.role == Role::Viewer && !p.hidden;
+        match self.control {
+            Control::Paused => self.preview && self.peers.values().any(sees),
+            Control::Agent => self.peers.values().any(sees),
+            Control::Human(id) => self.peers.get(&id).is_some_and(sees),
+        }
+    }
     fn stream(&mut self) -> Result<()> {
         self.frame = None;
-        let on = match self.control {
-            Control::Paused => self.preview && self.peers.values().any(|p| p.role == Role::Viewer),
-            Control::Agent => self.peers.values().any(|p| p.role == Role::Viewer),
-            Control::Human(id) => self.peers.get(&id).is_some_and(|p| p.role == Role::Viewer),
-        };
+        let on = self.seen();
         self.pipe
             .try_send(json!({"stream":on,"epoch":self.epoch}))?;
         Ok(())
@@ -1411,6 +1423,7 @@ impl Session {
             return;
         };
         if p.role != Role::Viewer
+            || p.hidden
             || p.waiting
             || p.sent == self.number
             || matches!(self.control,Control::Human(who) if who!=id)
@@ -1509,6 +1522,28 @@ impl Session {
         }
         if op == "ack" && human {
             p.waiting = false;
+            self.deliver(id);
+            return Ok(());
+        }
+        if op == "looking" && human {
+            // Not while its answers go unread or the driver is behind. A viewer
+            // that is cut off connects again.
+            if p.tx.is_closed() || self.pipe.capacity() < 32 {
+                p.tx = mpsc::channel(1).0;
+                return Ok(());
+            }
+            // A page shown again always gets a picture, the one on hand included.
+            // The answer goes first: what was sent before it may be old.
+            let hidden = a["on"] == false;
+            let before = self.seen();
+            if let Some(p) = self.peers.get_mut(&id) {
+                p.hidden = hidden;
+                p.sent = 0;
+            }
+            if self.seen() != before {
+                self.stream()?;
+            }
+            self.reply(id, key, json!({"looking":!hidden}));
             self.deliver(id);
             return Ok(());
         }
@@ -1792,7 +1827,8 @@ impl Session {
             return self.passkey(said);
         }
         if let Some(data) = v["frame"].as_str() {
-            if v["epoch"] != self.epoch {
+            // One on its way as filming stopped must not pass for a new one later.
+            if v["epoch"] != self.epoch || !self.seen() {
                 return Ok(());
             }
             self.number += 1;
@@ -2363,12 +2399,20 @@ impl Session {
                 } else if self.driver == Some(id) {
                     self.driver = None;
                     self.rotate()?
-                } else if human && !self.peers.values().any(|p| p.role == Role::Viewer) {
+                } else if human
+                    && !self
+                        .peers
+                        .values()
+                        .any(|p| p.role == Role::Viewer && !p.hidden)
+                {
                     self.stream()?
                 }
             }
             Event::Request(id, a) => {
-                if !matches!(a["op"].as_str(), Some("status" | "ack" | "step")) {
+                if !matches!(
+                    a["op"].as_str(),
+                    Some("status" | "ack" | "step" | "looking")
+                ) {
                     self.touched = Some(std::time::Instant::now());
                 }
                 self.request(id, a)?
@@ -2955,6 +2999,7 @@ mod tests {
             sent: 0,
             waiting: false,
             watch,
+            hidden: false,
             bound: None,
             from: None,
         };
@@ -3060,6 +3105,7 @@ mod tests {
                 sent: 0,
                 waiting: false,
                 watch: false,
+                hidden: false,
                 bound: Some(handshake::granted(&account, "a")?),
                 from: None,
             },
@@ -3154,6 +3200,7 @@ mod tests {
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    hidden: false,
                     bound: None,
                     from: from.map(String::from),
                 },
@@ -3437,6 +3484,7 @@ mod tests {
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    hidden: false,
                     bound: None,
                     from: None,
                 };
@@ -3493,6 +3541,7 @@ mod tests {
             sent: 0,
             waiting: false,
             watch: false,
+            hidden: false,
             bound: None,
             from: None,
         };
@@ -3551,6 +3600,7 @@ mod tests {
             sent: 0,
             waiting: false,
             watch: false,
+            hidden: false,
             bound: None,
             from: None,
         };
@@ -4079,6 +4129,7 @@ mod tests {
                 sent: 0,
                 waiting: false,
                 watch: false,
+                hidden: false,
                 bound: None,
                 from: None,
             },
@@ -4244,6 +4295,7 @@ mod tests {
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    hidden: false,
                     bound: None,
                     from: None,
                 },
@@ -4280,6 +4332,7 @@ mod tests {
                     sent: 0,
                     waiting: false,
                     watch: false,
+                    hidden: false,
                     bound: None,
                     from: None,
                 },
@@ -4318,6 +4371,7 @@ mod tests {
                         sent: 0,
                         waiting: false,
                         watch: false,
+                        hidden: false,
                         bound: None,
                         from: None,
                     };
@@ -4374,6 +4428,7 @@ mod tests {
                 sent: 0,
                 waiting: false,
                 watch: false,
+                hidden: false,
                 bound: None,
                 from: None,
             },
@@ -4399,6 +4454,206 @@ mod tests {
         );
         assert_eq!(disk["operation_id"], s.last["operation_id"]);
         assert!(!s.observed);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn filming_stops_while_every_viewer_is_hidden() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        let (tx, mut driver) = mpsc::channel(64);
+        let mut s = Session::new(dir.clone(), tx, vec![])?;
+        let join = |s: &mut Session, id| -> Result<_> {
+            let (tx, rx) = mpsc::channel(64);
+            let peer = Peer {
+                role: Role::Viewer,
+                tx,
+                sent: 0,
+                waiting: false,
+                watch: false,
+                hidden: false,
+                bound: None,
+                from: None,
+            };
+            s.event(Event::Join(id, peer))?;
+            Ok(rx)
+        };
+        // Whether the driver was last told to film, if it was told anything.
+        let mut film = || {
+            let mut last = None;
+            while let Ok(v) = driver.try_recv() {
+                last = v["stream"].as_bool().or(last)
+            }
+            last
+        };
+        // The answers and pictures a viewer got, in order.
+        let got = |rx: &mut mpsc::Receiver<Message>| {
+            let mut out = vec![];
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    Message::Binary(b) => out.push(String::from_utf8(b.to_vec()).unwrap()),
+                    Message::Text(t) => {
+                        let v: V = serde_json::from_str(&t).unwrap();
+                        if let Some(on) = v["result"]["looking"].as_bool() {
+                            out.push(format!("{} {on}", v["id"]))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+        let look = |s: &mut Session, id, n: u8, on: bool| {
+            s.event(Event::Request(id, json!({"op":"looking","id":n,"on":on})))
+        };
+        let ack = |s: &mut Session, id| s.event(Event::Request(id, json!({"op":"ack"})));
+        let picture = |s: &mut Session, name: &str| {
+            let epoch = s.epoch.clone();
+            s.driver_event(json!({"frame":STANDARD.encode(name),"tabs":[],"epoch":epoch}))
+        };
+        let mut a = join(&mut s, 1)?;
+        let first = |rx: &mut mpsc::Receiver<Message>| match rx.try_recv() {
+            Ok(Message::Text(t)) => serde_json::from_str::<V>(&t).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(first(&mut a)["looking"], true);
+        assert_eq!(film(), Some(true));
+        picture(&mut s, "one")?;
+        assert_eq!(got(&mut a), ["one"]);
+
+        // Hidden with a picture on its way. One the driver had already sent is dropped.
+        look(&mut s, 1, 1, false)?;
+        assert_eq!(film(), Some(false));
+        picture(&mut s, "late")?;
+        ack(&mut s, 1)?;
+        assert_eq!(got(&mut a), ["1 false"]);
+
+        // Another viewer starts it again, with nothing old, and the hidden one gets none.
+        let mut b = join(&mut s, 2)?;
+        assert_eq!(film(), Some(true));
+        assert_eq!(got(&mut b), [] as [&str; 0]);
+        picture(&mut s, "two")?;
+        assert_eq!(got(&mut b), ["two"]);
+        assert_eq!(got(&mut a), [] as [&str; 0]);
+
+        // Shown again on a still page: the answer, then the picture on hand.
+        look(&mut s, 1, 2, true)?;
+        assert_eq!(got(&mut a), ["2 true", "two"]);
+        assert_eq!(film(), None, "it never stopped for the other viewer");
+        // Shown again before it confirmed the last one: that comes first.
+        look(&mut s, 1, 3, false)?;
+        look(&mut s, 1, 4, true)?;
+        assert_eq!(got(&mut a), ["3 false", "4 true"]);
+        ack(&mut s, 1)?;
+        assert_eq!(got(&mut a), ["two"]);
+        ack(&mut s, 1)?;
+
+        // The only one looking leaves.
+        look(&mut s, 1, 5, false)?;
+        assert_eq!(film(), None);
+        s.event(Event::Gone(2))?;
+        assert_eq!(film(), Some(false));
+        look(&mut s, 1, 6, true)?;
+        assert_eq!(film(), Some(true));
+
+        // Only the person in control is filmed for. Hidden, they keep control.
+        let _c = join(&mut s, 3)?;
+        let epoch = s.epoch.clone();
+        s.event(Event::Request(1, json!({"id":9,"op":"take","epoch":epoch})))?;
+        assert_eq!(film(), Some(true));
+        look(&mut s, 1, 7, false)?;
+        assert_eq!(film(), Some(false));
+        assert_eq!(s.control, Control::Human(1));
+        look(&mut s, 1, 8, true)?;
+        assert_eq!(film(), Some(true));
+        // A connection starts out shown, whatever the last one said.
+        look(&mut s, 1, 9, false)?;
+        s.event(Event::Gone(1))?;
+        s.event(Event::Gone(3))?;
+        let _a = join(&mut s, 4)?;
+        let epoch = s.epoch.clone();
+        s.event(Event::Request(4, json!({"id":9,"op":"take","epoch":epoch})))?;
+        assert_eq!(film(), Some(true));
+        // A browser that cannot show its pages never sends the picture to wait for.
+        s.blind = true;
+        assert!(first(&mut join(&mut s, 5)?).get("looking").is_none());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn a_viewer_that_floods_the_host_is_cut_off_alone() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        // As full as the real ones get, and nobody reads them meanwhile.
+        let (tx, mut driver) = mpsc::channel(64);
+        let mut s = Session::new(dir.clone(), tx, vec![])?;
+        let (tx, mut rx) = mpsc::channel(32);
+        let peer = Peer {
+            role: Role::Viewer,
+            tx,
+            sent: 0,
+            waiting: false,
+            watch: false,
+            hidden: false,
+            bound: None,
+            from: None,
+        };
+        s.event(Event::Join(1, peer))?;
+        for n in 0..128 {
+            s.event(Event::Request(
+                1,
+                json!({"op":"looking","id":n,"on":n % 2 == 1}),
+            ))?;
+        }
+        while rx.try_recv().is_ok() {}
+        assert!(rx.is_closed(), "it is cut off");
+        s.event(Event::Gone(1))?;
+        let mut film = None;
+        while let Ok(v) = driver.try_recv() {
+            film = v["stream"].as_bool().or(film)
+        }
+        assert_eq!(film, Some(false));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn the_host_carries_on_while_the_driver_is_behind() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        fs::create_dir(&dir)?;
+        let (tx, mut driver) = mpsc::channel(64);
+        let mut s = Session::new(dir.clone(), tx, vec![])?;
+        let mut screens = vec![];
+        for id in 1..=3 {
+            let (tx, rx) = mpsc::channel(32);
+            screens.push(rx);
+            let peer = Peer {
+                role: Role::Viewer,
+                tx,
+                sent: 0,
+                waiting: false,
+                watch: false,
+                hidden: false,
+                bound: None,
+                from: None,
+            };
+            s.event(Event::Join(id, peer))?;
+        }
+        for rx in &mut screens {
+            while rx.try_recv().is_ok() {}
+        }
+        while driver.try_recv().is_ok() {}
+        let look = |s: &mut Session, id, on: bool| {
+            s.event(Event::Request(id, json!({"op":"looking","id":1,"on":on})))
+        };
+        for id in 1..=3 {
+            look(&mut s, id, false)?;
+        }
+        // Nothing is read, by the viewers or the driver.
+        for id in 1..=3 {
+            for n in 0..40 {
+                look(&mut s, id, n % 2 == 0)?;
+            }
+        }
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -4429,6 +4684,7 @@ mod tests {
             sent: 0,
             waiting: false,
             watch: false,
+            hidden: false,
             bound: None,
             from: None,
         };

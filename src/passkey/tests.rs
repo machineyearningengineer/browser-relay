@@ -112,6 +112,7 @@ fn person_at(s: &mut Session, id: Id, from: Option<&str>) -> Result<mpsc::Receiv
         sent: 0,
         waiting: false,
         watch: false,
+        hidden: false,
         bound: None,
         from: from.map(String::from),
     };

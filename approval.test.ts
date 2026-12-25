@@ -211,6 +211,7 @@ function checkApproval(dedicated) {
           'screenshot',
           'goto',
           'ack',
+          'looking',
         ])
           await assert.rejects(
             restricted.call({ op, epoch }),

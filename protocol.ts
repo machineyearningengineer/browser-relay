@@ -22,6 +22,8 @@ export interface Status {
   operations: string[]
   // Set if this browser cannot show a person its pages.
   no_view?: true
+  // For a viewer only: it may say when its page is hidden (`looking`).
+  looking?: true
   // Whether the browser action policy blocks anything (latch docs/SEAM.md C3):
   // `recording` counts what it would decide and blocks nothing.
   policy?: 'recording' | 'enforced'

@@ -242,20 +242,38 @@ function ask(asks?: Asks | null) {
   }, 600)
 }
 function send(op: string, params = {}) {
+  const leaves = op === 'tab' || op === 'goto'
+  if (
+    old &&
+    !leaves &&
+    !['take', 'release', 'device_approval', 'check_resume'].includes(op)
+  )
+    return false
   if (active && !['scroll', 'check_resume'].includes(op)) touched = true
   if (invitation && !['device_approval', 'scroll'].includes(op)) forget()
   if (ws.readyState === 1 && (active || op === 'take')) {
     if (op === 'take' || op === 'release')
       $('#stage').toggleAttribute('data-pending', true)
+    if (old && leaves) {
+      // Nor does one still being decoded count.
+      frame++
+      params = { ...params, id: (leaving = crypto.randomUUID()) }
+    }
     ws.send(JSON.stringify({ op, epoch: session.epoch, ...params }))
   }
+  return true
 }
 function render(s: Status & { mine: boolean; asks?: Asks | null }) {
   const changed = session.epoch !== s.epoch
   if (changed) {
     clear()
     touched = !(s.mine && session.mode === 'agent' && !s.busy)
+    // Its pictures start only once the action before it is done.
+    leaving = ''
+    expect()
   }
+  // A host that cannot be told, or has no picture to send, works as before.
+  if (!s.looking) current()
   const wasActive = active
   session = s
   ask(s.asks)
@@ -306,6 +324,59 @@ function render(s: Status & { mine: boolean; asks?: Asks | null }) {
       'This browser cannot show its pages here. Taking control still keeps the agent out'
   if (!s.mine && s.mode === 'human') clear()
 }
+// A hidden page is sent nothing, and the host stops filming if nobody else looks.
+// Shown again, it always gets a picture. Until then the one here is `old`, and
+// nothing done on it reaches the page, then or later. A tab or an address can
+// still be opened, and then only a picture made after that counts.
+const LATE = 'The current picture has not arrived.'
+let looking = true,
+  old = false,
+  looks = 0,
+  answered = 0,
+  leaving = '',
+  late: ReturnType<typeof setTimeout> | undefined
+function look() {
+  if (session.mode && !session.looking) return
+  if (document.hidden) {
+    old = true
+    seen = false
+    clearTimeout(late)
+  }
+  if (!session.looking || looking !== document.hidden || ws.readyState !== 1)
+    return
+  looking = !document.hidden
+  // One still being decoded is from before.
+  frame++
+  ws.send(JSON.stringify({ op: 'looking', id: ++looks, on: looking }))
+  expect()
+}
+// The tab or address asked for is open, or was refused: film afresh.
+function arrived() {
+  leaving = ''
+  if (!looking) return
+  for (const on of [false, true])
+    ws.send(JSON.stringify({ op: 'looking', id: ++looks, on }))
+  expect()
+}
+function expect() {
+  clearTimeout(late)
+  if (!old || document.hidden) return
+  late = setTimeout(() => {
+    if (!old) return
+    if (session.mine)
+      $('#feedback').textContent =
+        LATE +
+        ' Until it does, clicks, keys, scrolling and Back do not reach the page. You can still change tab or open an address.'
+    else if ($('#shade').hidden)
+      $('#feedback').textContent = LATE + ' This one may be old.'
+  }, 3000)
+}
+function current() {
+  clearTimeout(late)
+  old = false
+  if ($('#feedback').textContent!.startsWith(LATE)) $('#feedback').textContent = ''
+}
+document.addEventListener('visibilitychange', look)
 function connect() {
   ws = new WebSocket(
     (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/',
@@ -315,6 +386,10 @@ function connect() {
     clear()
     ask()
     active = false
+    // Anything a new connection brings is current.
+    looking = true
+    answered = looks
+    clearTimeout(late)
     session = {}
     $('#state').textContent = 'Disconnected'
     $('#control').disabled = true
@@ -337,12 +412,15 @@ function connect() {
   }
   ws.onmessage = async ({ data }) => {
     if (typeof data !== 'string') {
+      // One sent before the page was hidden can arrive after it is shown.
       const n = ++frame,
+        now = looking && answered === looks && !leaving,
         image = await createImageBitmap(data)
-      if (n === frame) {
+      if (n === frame && now) {
         ctx.drawImage(image, 0, 0)
         $('#shade').hidden = true
         seen = true
+        current()
       }
       image.close()
       if (ws.readyState === 1) ws.send(JSON.stringify({ op: 'ack' }))
@@ -354,6 +432,11 @@ function connect() {
     if (msg.paired)
       sessionStorage.relay = localStorage.relay = secret = msg.paired
     if (msg.id === 'step') return tell(msg.result?.step ?? null)
+    if (msg.result?.looking !== undefined) {
+      answered = msg.id
+      return
+    }
+    if (leaving && msg.id === leaving) arrived()
     if (msg.error) $('#feedback').textContent = msg.error
     if (msg.devices) {
       $('#devices').replaceChildren(
@@ -461,6 +544,7 @@ function connect() {
     }
     if (msg.mode) {
       render(msg)
+      look()
       lookUp()
     }
     if (msg.tabs && msg.epoch === session.epoch) {
@@ -529,13 +613,13 @@ $('#back').onclick = () => {
 }
 $('#tools').onsubmit = function (e) {
   e.preventDefault()
-  send('goto', { url: $('#tools input').value })
+  if (!send('goto', { url: $('#tools input').value })) return
   $('#tools').reset()
   $('#navigation').hidePopover()
 }
 $('#typing').onsubmit = function (e) {
   e.preventDefault()
-  send('text', { text: $('#typing input').value })
+  if (!send('text', { text: $('#typing input').value })) return
   $('#typing').reset()
 }
 $('#typing').ontoggle = (e) => {
