@@ -116,7 +116,12 @@ export async function launch(
       try {
         await request.catch(() => {})
         const [code] = await exited
-        return code === 0
+        // A process the browser left behind can hold its ends of the pipes
+        // open, which would keep this one from exiting.
+        child.stdio[3]!.destroy()
+        child.stdio[4]!.destroy()
+        // Chromium exits 0 on a kill it can catch, with less written.
+        return code === 0 && !child.killed
       } finally {
         for (const timer of timers) clearTimeout(timer)
       }

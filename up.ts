@@ -29,6 +29,8 @@ import {
   inspect,
   passwordManagers,
   validName,
+  VIEWER_DOWN,
+  viewerDown,
 } from './layout.js'
 import { proxies } from './proxy.js'
 import { backends } from './backends/host.js'
@@ -423,6 +425,11 @@ function foreignDirs(host: Host, shown: string) {
   return problems
 }
 
+// What up and pair say instead of offering to pair.
+export function notListening(why: string) {
+  return `Phone viewer is not listening: ${why}. To start it, run browser-relay down, then up (closes open tabs)`
+}
+
 // What a message tells the person to run again. After `up --latch` it is never
 // plain `up`, which sets up agents and asks to grant them.
 const UP = 'up'
@@ -456,8 +463,16 @@ function prepare(host: Host, session: string, again: string) {
 }
 
 export function up(host: Host, session: string) {
-  const { origin } = bringUp(host, session, prepare(host, session, UP), UP)
-  return { origin, added: agents(host, session) }
+  const { origin, listens } = bringUp(
+    host,
+    session,
+    prepare(host, session, UP),
+    UP,
+  )
+  return {
+    origin: listens ? origin : undefined,
+    added: agents(host, session),
+  }
 }
 
 function bringUp(
@@ -476,20 +491,32 @@ function bringUp(
     unpublish(host, session)
     throw e
   }
+  host.log(
+    'Check that the browser answers with: browser-relay status' +
+      (session === 'default' ? '' : ' --session ' + session),
+  )
   const stale = !!(viewer.changed && viewer.running)
   if (stale && again === UP)
     host.log(
       'The phone viewer starts after browser-relay down, then up (closes open tabs)',
     )
-  if (viewer.origin)
+  else if (viewer.down)
+    host.log(
+      again === UP
+        ? notListening(viewer.down)
+        : `Phone viewer is not listening: ${viewer.down}`,
+    )
+  else if (viewer.origin && !stale)
     host.log(
       `Phone viewer: ${viewer.origin}. Pair a device with: browser-relay pair` +
         (session === 'default' ? '' : ' --session ' + session),
     )
   return {
     origin: viewer.origin,
+    // Whether the viewer answers there now, so a device can pair.
+    listens: !!viewer.origin && !stale && !viewer.down,
     // Whether the service's new definition or the phone viewer waits for a restart.
-    stale: stale || waits,
+    stale: stale || !!viewer.down || waits,
   }
 }
 
@@ -622,9 +649,9 @@ export async function upLatch(
     host.log(
       `${session} is still running as it was${blocked ? ' and allows agents nothing until you restart it' : ''}. When its open tabs may close, run browser-relay down${flag}, then ${SAME} again`,
     )
-  let origin, stale
+  let origin, listens, stale
   try {
-    ;({ origin, stale } = bringUp(host, session, ready, SAME))
+    ;({ origin, listens, stale } = bringUp(host, session, ready, SAME))
   } catch (e) {
     if (old) waits()
     host.log(
@@ -636,7 +663,7 @@ export async function upLatch(
   if (restart) waits()
   const devices = deviceStore(dir)
   const pair =
-    origin && !devices.list().length
+    listens && !devices.list().length
       ? origin + '/#' + devices.invite(CLI_INVITE)
       : null
   return { host_key, origin: origin ?? null, pair, restart }
@@ -801,7 +828,7 @@ function phone(
   host: Host,
   session: string,
   again: string,
-): { origin?: string; changed?: boolean; running?: boolean } {
+): { origin?: string; changed?: boolean; running?: boolean; down?: string } {
   const dir = join(host.home, '.browser-relay', session)
   const file = viewFile(host, session)
   let before = read(file)
@@ -815,6 +842,7 @@ function phone(
   let port: number
   let origin: string
   let published = false
+  let why = running ? viewerDown(dir) : undefined
   // A custom origin, given now or by an earlier up, is the user's own route.
   const custom =
     host.env.BROWSER_RELAY_PAIR_ORIGIN || (!kept.served && kept.origin)
@@ -846,6 +874,8 @@ function phone(
         ? kept.port
         : undefined
     port = ownPort ?? viewPort(host, session, kept, running)
+    if (ownPort && !running && host.free && !host.free(ownPort))
+      why = `port ${ownPort} is in use`
     const proxy = 'http://127.0.0.1:' + port
     if (Object.values(handlers).some((h) => h.Proxy !== proxy))
       return none(
@@ -893,13 +923,18 @@ function phone(
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       if (!writeAtomic(file, text, 0o600, before))
         throw Error(`${file} changed while up ran; run ${again} again`)
+      // The running service read its settings when it started.
+      if (running)
+        writeFileSync(join(dir, VIEWER_DOWN), 'its settings changed', {
+          mode: 0o600,
+        })
     } catch (e) {
       // Unrecorded, the route would outlive down: take it back now.
       if (published) takeBack(host, new URL(origin).host, port)
       throw e
     }
   }
-  return { origin, changed, running }
+  return { origin, changed, running, down: why }
 }
 
 // Turn off what up published for this session, only if Tailscale Serve still
@@ -1203,6 +1238,9 @@ export function doctor(host: Host, live: Set<string>) {
       add('fail', `${dir} is readable by others. Run: chmod 700 ${dir}`)
     for (const problem of inspect(dir))
       add('fail', `Session ${name}: ${problem}`)
+    const why = live.has(name) && viewerDown(dir)
+    if (why)
+      add('fail', `Session ${name}: phone viewer is not listening: ${why}`)
     if (Buffer.byteLength(join(dir, 'approval.sock')) >= 103)
       add(
         'fail',
@@ -1292,7 +1330,7 @@ export function doctor(host: Host, live: Set<string>) {
       'fail',
       `Phone viewer: Tailscale Serve no longer publishes ${kept.origin} for this session. Run: browser-relay up`,
     )
-  else
+  else if (!live.has('default') || !viewerDown(join(base, 'default')))
     add(
       kept.origin || net.dns ? 'ok' : 'warn',
       kept.origin

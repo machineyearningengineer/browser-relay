@@ -135,3 +135,19 @@ test('stopping ends a browser that hangs', { timeout: 40000 }, async (t) => {
   await stop()
   assert.ok(!alive(), 'the browser outlived Relay')
 })
+
+test('stopping does not wait for a process the browser left behind', { timeout: 40000 }, async (t) => {
+  const home = mkdtempSync('/tmp/br-left-')
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const wrapper = join(home, 'chrome')
+  // `tee` passes the commands on. It keeps the driver's own pipes open, and
+  // ends only once the driver has closed them.
+  writeFileSync(wrapper, `#!/bin/bash\nexec 3< <(exec tee <&3)\nexec '${chrome}' "$@"\n`, { mode: 0o755 })
+  const dir = join(home, 'work')
+  mkdirSync(dir)
+  const stop = await serve(dir, { executablePath: wrapper })
+  const started = Date.now()
+  await stop()
+  const took = Date.now() - started
+  assert.ok(took < 10000, `stopping took ${took} ms`)
+})

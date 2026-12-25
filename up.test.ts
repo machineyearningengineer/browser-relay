@@ -13,14 +13,28 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
+import { execFile, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { WebSocketServer } from 'ws'
 import { deviceStore } from './devices.js'
 import type { Status } from './protocol.js'
 import { admit, agents, checkUpLatch, doctor, down, service, up, upLatch, type Host } from './up.js'
+
+// Units run from enable to disable. Returns the status of a systemctl call.
+function units() {
+  const running = new Set<string>()
+  return (args: string[]) => {
+    const name = args[args.length - 1]
+    if (args.includes('enable')) running.add(name)
+    if (args.includes('disable')) running.delete(name)
+    return args.includes('is-active') && !running.has(name) ? 3 : 0
+  }
+}
 
 // A temporary home and recorded commands: no real service, agent or setting is touched.
 function fake(
@@ -32,6 +46,7 @@ function fake(
   const home = mkdtempSync(join(tmpdir(), 'relay-up-'))
   const calls: string[] = []
   const lines: string[] = []
+  const unit = units()
   const host: Host = {
     home,
     platform,
@@ -40,7 +55,7 @@ function fake(
     env: { XDG_RUNTIME_DIR: '/run/user/501' },
     run: (command, args, options) => {
       calls.push([command, ...args].join(' '))
-      const status = answer(command, args, options?.input)
+      const status = answer(command, args, options?.input) || (command === 'systemctl' ? unit(args) : 0)
       // What claude and codex print for a server they do not have.
       const stdout = args[1] === 'get' && status === 1 ? `No MCP server named "${args[2]}"` : ''
       return { status, stdout }
@@ -126,6 +141,10 @@ test('up installs and starts the unit once, then leaves a running service alone'
     assert.ok(!calls.includes('systemctl --user daemon-reload'))
     assert.ok(!calls.some((c) => c.includes('restart')))
     assert.ok(lines.includes('Service browser-relay-default.service unchanged, running'))
+    active = false
+    up(host, 'work')
+    const started = lines.indexOf('Started browser-relay-work.service')
+    assert.equal(lines[started + 1], 'Check that the browser answers with: browser-relay status --session work')
   } finally {
     cleanup()
   }
@@ -617,6 +636,7 @@ function tailscaleHost(
   const made = fake('linux', () => 0, ['systemctl', 'tailscale'])
   const dns = 'box.tail1.ts.net'
   const timeouts: (number | undefined)[] = []
+  const unit = units()
   const host: Host = {
     ...made.host,
     run: (command, args, options) => {
@@ -628,7 +648,8 @@ function tailscaleHost(
       )
         timeouts.push(options?.timeout)
       if (command === 'systemctl' && args[1] === 'enable')
-        return { status: enable, stdout: '' }
+        return { status: enable || unit(args), stdout: '' }
+      if (command === 'systemctl') return { status: unit(args), stdout: '' }
       if (command === 'tailscale' && args.includes('--bg') && publish)
         return publish()
       if (command === 'tailscale' && args[0] === 'status')
@@ -881,6 +902,169 @@ test('doctor fails when Serve no longer publishes the route up recorded', () => 
     assert.equal(gone?.level, 'fail')
   } finally {
     cleanup()
+  }
+})
+
+test('doctor fails when a running service could not start its phone viewer', () => {
+  const { host, cleanup } = tailscaleHost({})
+  try {
+    up(host, 'default')
+    writeFileSync(join(host.home, '.browser-relay', 'default', 'viewer.down'), 'port 41000 is in use')
+    const said = (live: string[]) =>
+      doctor(host, new Set(live)).filter((c) => /phone viewer/i.test(c.text))
+    assert.deepEqual(said(['default']), [
+      { level: 'fail', text: 'Session default: phone viewer is not listening: port 41000 is in use' },
+    ])
+    // Left behind by a service that is no longer running, it says nothing.
+    assert.deepEqual(said([]).map((c) => c.level), ['ok'])
+  } finally {
+    cleanup()
+  }
+})
+
+test("up does not offer pairing while the running service's viewer is down", () => {
+  const { host, lines, cleanup } = tailscaleHost({})
+  try {
+    assert.ok(up(host, 'default').origin)
+    writeFileSync(join(host.home, '.browser-relay', 'default', 'viewer.down'), 'some reason')
+    lines.length = 0
+    assert.equal(up(host, 'default').origin, undefined)
+    assert.ok(lines.some((l) => l.startsWith('Phone viewer is not listening: some reason. To start it, run browser-relay down, then up')))
+    assert.ok(!lines.some((l) => l.includes('Pair a device')))
+    // Left behind by a service that is no longer running, it says nothing.
+    const run = host.run
+    host.run = (command, args, options) =>
+      args.includes('is-active') ? { status: 3, stdout: '' } : run(command, args, options)
+    assert.ok(up(host, 'default').origin)
+  } finally {
+    cleanup()
+  }
+})
+
+test("up does not offer pairing when the stopped service's viewer cannot start", () => {
+  const { host, lines, cleanup } = tailscaleHost({})
+  const run = host.run
+  host.run = (command, args, options) =>
+    args.includes('is-active') ? { status: 3, stdout: '' } : run(command, args, options)
+  const port = () =>
+    JSON.parse(readFileSync(join(host.home, '.browser-relay', 'default', 'view.json'), 'utf8')).port
+  try {
+    assert.ok(up(host, 'default').origin)
+    const kept = port()
+    host.free = (p) => p !== kept
+    lines.length = 0
+    assert.equal(up(host, 'default').origin, undefined)
+    assert.ok(lines.some((l) => l.startsWith('Phone viewer is not listening: ')))
+    assert.ok(!lines.some((l) => l.includes('Pair a device')))
+    // What the message says to do works.
+    down(host, 'default')
+    assert.ok(up(host, 'default').origin)
+    assert.notEqual(port(), kept)
+  } finally {
+    cleanup()
+  }
+})
+
+test("up does not offer pairing when the running service has yet to start its viewer", () => {
+  const { host, lines, cleanup } = tailscaleHost({})
+  const refused = (env = host.env) => {
+    lines.length = 0
+    assert.equal(up({ ...host, env }, 'default').origin, undefined)
+    assert.ok(!lines.some((l) => l.includes('Pair a device')))
+  }
+  const later = 'The phone viewer starts after browser-relay down, then up (closes open tabs)'
+  try {
+    host.run('systemctl', ['--user', 'enable', '--now', 'browser-relay-default.service'])
+    refused()
+    assert.ok(lines.includes(later))
+    // Nor does the next up, which changes nothing.
+    refused()
+    assert.ok(lines.some((l) => l.startsWith('Phone viewer is not listening: ')))
+    // What the message says to do works.
+    down(host, 'default')
+    assert.ok(up(host, 'default').origin)
+    rmSync(join(host.home, '.browser-relay', 'default', 'viewer.down')) // as serve does when it starts
+    assert.ok(up(host, 'default').origin)
+    refused({ ...host.env, BROWSER_RELAY_PAIR_ORIGIN: 'https://relay.test' })
+    assert.ok(lines.includes(later))
+  } finally {
+    cleanup()
+  }
+})
+
+// A session whose service answers, and `pair` run on it.
+async function answering() {
+  const home = mkdtempSync('/tmp/br-pair-')
+  const dir = join(home, '.browser-relay', 'default')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const cli = fileURLToPath(new URL('./cli.js', import.meta.url))
+  const pair = (...args: string[]) =>
+    new Promise<{ failed: boolean; stdout: string; stderr: string }>((resolve) =>
+      execFile(process.execPath, [cli, 'pair', ...args], { env: { ...process.env, HOME: home }, timeout: 20000 }, (e, stdout, stderr) =>
+        resolve({ failed: !!e, stdout, stderr }),
+      ),
+    )
+  // Stands in for the running service: it answers status.
+  const http = createServer()
+  const wss = new WebSocketServer({ server: http })
+  wss.on('connection', (ws) =>
+    ws.on('message', (raw) =>
+      ws.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { mode: 'idle', busy: false, engine: 'full' } })),
+    ),
+  )
+  http.listen(join(dir, 'approval.sock'))
+  await once(http, 'listening')
+  const stop = async () => {
+    for (const ws of wss.clients) ws.terminate()
+    if (http.listening) await new Promise((r) => http.close(r))
+  }
+  return {
+    home,
+    dir,
+    pair,
+    stop,
+    cleanup: async () => {
+      await stop()
+      rmSync(home, { recursive: true, force: true })
+    },
+  }
+}
+
+test('pair does not offer pairing while the viewer of a running service is down', async () => {
+  const { dir, pair, stop, cleanup } = await answering()
+  try {
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ origin: 'https://viewer.invalid', port: 41000 }))
+    writeFileSync(join(dir, 'viewer.down'), 'some reason')
+    const refused = await pair()
+    assert.ok(refused.failed)
+    assert.equal(refused.stdout, '')
+    assert.match(refused.stderr, /Phone viewer is not listening: some reason\. To start it/)
+    assert.ok(!existsSync(join(dir, 'devices.json')))
+    await stop()
+    // Left behind by a service that is no longer running, it says nothing.
+    const offered = await pair()
+    assert.match(offered.stdout, /https:\/\/viewer\.invalid\/#/)
+  } finally {
+    await cleanup()
+  }
+})
+
+test('pair does not offer pairing when the running service has yet to start its viewer', async () => {
+  const { home, dir, pair, cleanup } = await answering()
+  const made = fake('linux')
+  try {
+    made.host.run('systemctl', ['--user', 'enable', '--now', 'browser-relay-default.service'])
+    up({ ...made.host, home, env: { ...made.host.env, BROWSER_RELAY_PAIR_ORIGIN: 'https://viewer.invalid' } }, 'default')
+    for (const args of [[], ['--pair-origin', 'https://viewer.invalid']]) {
+      const refused = await pair(...args)
+      assert.ok(refused.failed)
+      assert.equal(refused.stdout, '')
+      assert.match(refused.stderr, /Phone viewer is not listening: /)
+    }
+    assert.ok(!existsSync(join(dir, 'devices.json')))
+  } finally {
+    made.cleanup()
+    await cleanup()
   }
 })
 
@@ -1150,6 +1334,27 @@ test('up --latch tells of the viewer when Tailscale comes later', async () => {
   }
 })
 
+test('up --latch offers no pairing link while the running service has no viewer', async () => {
+  const { host, lines, cleanup } = tailscaleHost({})
+  try {
+    const dir = join(host.home, '.browser-relay', 'default')
+    const now = { policy: 'enforced', provider: 'latch' } as Status
+    const run = () => upLatch(host, 'default', KEY, true, async () => now)
+    const first = await run()
+    assert.ok(first.pair)
+    writeFileSync(join(dir, 'viewer.down'), 'port 41000 is in use')
+    lines.length = 0
+    assert.deepEqual(await run(), { ...first, pair: null, restart: true })
+    assert.ok(lines.includes('Phone viewer is not listening: port 41000 is in use'))
+    assert.match(lines.at(-1)!, /run browser-relay down, then this same command again$/)
+    assert.ok(!lines.some((l) => /then up\b|Pair a device/.test(l)), lines.join('\n'))
+    rmSync(join(dir, 'viewer.down')) // as serve does when it starts
+    assert.ok((await run()).pair)
+  } finally {
+    cleanup()
+  }
+})
+
 test('up --latch that is refused leaves every setting as it was', async () => {
   const running = { policy: 'recording', engine: 'shell' } as Status
   // Two characters off, so it still looks like a key.
@@ -1277,10 +1482,14 @@ test('up --latch at a terminal asks nothing and prints one JSON line on stdout',
 }, () => {
   const home = mkdtempSync(join(tmpdir(), 'relay-up-'))
   try {
-    // The only commands it can find: a systemctl that does nothing.
+    // The only command it can find: a systemctl that knows whether the unit was enabled.
     const bin = join(home, 'bin')
     mkdirSync(bin)
-    writeFileSync(join(bin, 'systemctl'), '#!/bin/sh\n', { mode: 0o755 })
+    writeFileSync(
+      join(bin, 'systemctl'),
+      '#!/bin/sh\non="${0%/*}/on"\ncase "$*" in *enable*) : > "$on" ;; *is-active*) [ -f "$on" ] ;; esac\n',
+      { mode: 0o755 },
+    )
     const out = join(home, 'out')
     const cli = fileURLToPath(new URL('cli.js', import.meta.url))
     const run = (key: string, env = {}) =>
@@ -1328,8 +1537,7 @@ test('up --latch at a terminal asks nothing and prints one JSON line on stdout',
     const { host_key, pair, ...rest } = JSON.parse(text)
     assert.match(host_key, /^[\w-]{43}$/)
     assert.match(pair, /^https:\/\/relay\.test\/#[0-9a-f]{64}$/)
-    // The stand-in systemctl calls every service active.
-    assert.deepEqual(rest, { origin: 'https://relay.test', restart: true })
+    assert.deepEqual(rest, { origin: 'https://relay.test', restart: false })
   } finally {
     rmSync(home, { recursive: true, force: true })
   }

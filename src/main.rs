@@ -2692,14 +2692,20 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             let _ = events.send(Event::Gone(id)).await;
         });
     }
+    // A driver blocked on a full pipe neither reads nor ends, so keep emptying it.
+    let mut output = lines.into_inner();
+    tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
     #[cfg(not(fuzzing))]
     let sync = state.sync.take();
     drop(state);
-    writer.await??;
     // The driver ends once the browser has let go of the profile, and kills one
     // that hangs after 15 seconds (pipe.ts).
     // It fails if the browser was killed or did not end well.
-    let _ended = timeout(Duration::from_secs(18), child.wait()).await??;
+    let _ended = timeout(Duration::from_secs(18), async {
+        writer.await??;
+        anyhow::Ok(child.wait().await?)
+    })
+    .await??;
     #[cfg(not(fuzzing))]
     if _ended.success()
         && let Some(sync) = sync

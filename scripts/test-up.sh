@@ -263,6 +263,36 @@ echo "Second device passed"
 main_pid() { as systemctl --user show -p MainPID --value browser-relay-default.service; }
 restarts() { as systemctl --user show -p NRestarts --value browser-relay-default.service; }
 answering() { for _ in $(seq 60); do as browser-relay status >/dev/null 2>&1 && return; sleep 0.5; done; fail "The service does not answer"; }
+
+# Something else holds the phone viewer's port as the service starts: the
+# browser still runs, status and doctor say so, a stop is prompt, and the
+# viewer starts once the port is free.
+listening() { [ -n "$(ss -Hltn "sport = :$port")" ]; }
+state() { as systemctl --user show -p "$1" --value browser-relay-default.service; }
+as systemctl --user stop browser-relay-default.service
+bg "$dev/taken.out" site "$port" "$dev/taken.log"
+held=$!
+for _ in $(seq 40); do listening && break; sleep 0.25; done
+as systemctl --user start browser-relay-default.service
+answering
+case $(as browser-relay status 2>&1) in *"Phone viewer is not listening: port $port is in use"*) ;; *) fail "status did not say the phone viewer is not listening" ;; esac
+if report=$(as browser-relay doctor); then fail "doctor passed without a phone viewer"; fi
+case $report in *"phone viewer is not listening: port $port is in use"*) ;; *) echo "$report"; fail "doctor did not say the phone viewer is not listening" ;; esac
+as timeout 10 systemctl --user stop browser-relay-default.service || fail "The service did not stop while its viewer waited"
+[ "$(state Result)" = success ] || fail "The service did not stop cleanly while its viewer waited"
+as systemctl --user start browser-relay-default.service
+answering
+before=$(main_pid)
+count=$(restarts)
+sleep 5
+kill "$held"; wait "$held" 2>/dev/null || true
+held=
+for _ in $(seq 80); do listening && break; sleep 0.5; done
+[ "$(device devices "$dev/key-c")" = "$c" ] || fail "The phone viewer did not start once its port was free"
+[ "$(main_pid)" = "$before" ] && [ "$(restarts)" = "$count" ] || fail "The service restarted over its phone viewer's port"
+case $(as browser-relay status 2>&1) in *'not listening'*) fail "status still says the phone viewer is not listening" ;; esac
+echo "Phone viewer port passed"
+
 mkdir "$work/next" "$work/next-release"
 tar -xzf "$work/release/browser-relay-$platform.tar.gz" -C "$work/next"
 sed -i 's/"version": "[^"]*"/"version": "99.0.0"/' "$work/next/browser-relay/package.json"
@@ -323,6 +353,18 @@ as browser-relay grants | grep -q '^cursor  act,observe  .*  live  ' || fail "A 
 
 as browser-relay doctor || fail "doctor found a problem on a fresh install"
 as browser-relay doctor | grep -q 'browser-relay-default.service is running' || fail "doctor did not see the service"
+
+# With another address the running service has no viewer yet: no pairing until
+# it starts again.
+moved=$(as env BROWSER_RELAY_PAIR_ORIGIN=https://moved.test browser-relay up)
+case $moved in *'Pair a device'*) echo "$moved"; fail "up offered pairing before the viewer started" ;; esac
+if as browser-relay pair >/dev/null 2>&1; then fail "pair offered pairing before the viewer started"; fi
+as browser-relay down
+as browser-relay up
+offered=
+for _ in $(seq 60); do offered=$(as browser-relay pair 2>/dev/null) && listening && break; sleep 0.5; done
+case $offered in *'https://moved.test/#'*) ;; *) fail "pair did not offer pairing once the viewer had started" ;; esac
+echo "Changed phone address passed"
 
 as browser-relay down
 [ ! -e "$unit" ] || fail "down left the unit"
