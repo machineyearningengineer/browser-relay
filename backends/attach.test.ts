@@ -32,6 +32,14 @@ const pages = async (b: Awaited<ReturnType<typeof attachBrowser>>) =>
 const value = async (send: any, expression: string) =>
   (await send('Runtime.evaluate', { expression, returnByValue: true, userGesture: true }))
     .result.value
+// Until a tab shows its page, what a test runs in it can meet the blank one it
+// started on, or fail as that goes. The server hears of the page before then.
+const loaded = (send: any, path: string) =>
+  until(
+    () => value(send, `document.readyState+location.pathname`).then((at) => at === 'complete' + path, () => false),
+    path,
+    5000,
+  )
 
 test('borrows a browser without touching or stopping what is not its own', { timeout: 40000 }, async (t) => {
   const { url, child, owner } = await borrowed(t)
@@ -67,7 +75,7 @@ test('borrows a browser without touching or stopping what is not its own', { tim
   await b.root('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
   const send = b.session(await b.attach(mine.targetId))
   await send('Page.navigate', { url: web.url + '/mine' })
-  await until(async () => web.hits.includes('/mine'), 'page', 5000)
+  await loaded(send, '/mine')
   const popups: any[] = []
   b.events.on('Target.attachedToTarget', (p) => p.targetInfo.type === 'page' && popups.push(p))
   await value(send, `void open('/popup','_blank','noopener')`)
@@ -106,7 +114,7 @@ test('a reconnect finds the same tab, and sends nothing twice', { timeout: 40000
   const old = await b.attach(targetId)
   const send = b.session(old)
   await send('Page.navigate', { url: web.url + '/form' })
-  await until(async () => (await value(send, `document.readyState+location.pathname`)) === 'complete/form', 'page', 5000)
+  await loaded(send, '/form')
   await value(send, `document.querySelector('input').focus()`)
   // A tab the page closes while Relay is away.
   await value(send, `void(globalThis.other=open('/other'))`)
@@ -162,6 +170,7 @@ test("someone else's tab held when Relay dies runs on by itself", { timeout: 300
   const web = await site(t)
   const { targetId } = await owner('Target.createTarget', { url: web.url + '/host' })
   const { sessionId } = await owner('Target.attachToTarget', { targetId, flatten: true })
+  await loaded(session(sessionId), '/host')
   const wire = await proxy(t, url)
   const b = await attachBrowser(source(wire.url), memory(), { patience: 0 })
   await b.root('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
@@ -296,7 +305,7 @@ test("the driver's interception holds Relay's tabs only, and starts again after 
     assert.deepEqual(result.value, ['blocked', 'sent', 'stopped'], name)
   }
   await send('Page.navigate', { url: web.url + '/mine' })
-  await until(async () => (await value(send, `document.readyState+location.pathname`)) === 'complete/mine', 'page', 5000)
+  await loaded(send, '/mine')
   await tries('first')
   // Someone else's tab is none of its business, new or old.
   const { targetId } = await owner('Target.createTarget', { url: web.url + '/theirs' })
@@ -304,6 +313,7 @@ test("the driver's interception holds Relay's tabs only, and starts again after 
   const { sessionId } = await owner('Target.attachToTarget', { targetId, flatten: true })
   // Let go first, if Relay was given it for a moment.
   await new Promise((resolve) => setTimeout(resolve, 500))
+  await loaded(session(sessionId), '/theirs')
   await session(sessionId)('Runtime.evaluate', { expression: `fetch('/blocked-theirs').catch(()=>{})`, awaitPromise: true })
 
   let back: Promise<number> | undefined
