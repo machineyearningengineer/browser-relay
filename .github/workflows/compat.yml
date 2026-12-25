@@ -52,7 +52,7 @@ jobs:
       - name: Build latch's provider
         if: steps.latch.outputs.run
         working-directory: latch
-        run: cargo build --locked -p latch --example provider
+        run: cargo build --locked -p latch-cli --example provider
       - name: Shared suite against latch
         if: steps.latch.outputs.run
         run: node suite/latch.check.ts --any-skips

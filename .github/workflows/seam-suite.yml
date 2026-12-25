@@ -70,7 +70,7 @@ jobs:
       - run: cargo build --locked
       - name: Build latch's provider
         working-directory: latch
-        run: cargo build --locked -p latch --example provider
+        run: cargo build --locked -p latch-cli --example provider
       - name: Shared suite against latch, with exactly the skips listed
         run: node suite/latch.check.ts
         env:

@@ -28,7 +28,7 @@ Run it with Node 24, which runs the TypeScript directly:
 node --test suite/reference.test.ts
 cargo build --example provider && node --test suite/builtin.test.ts
 cargo build && node --test suite/client.test.ts
-# In a latch checkout: cargo build -p latch --example provider
+# In a latch checkout: cargo build -p latch-cli --example provider
 LATCH_PROVIDER=<latch>/target/debug/examples/provider node suite/latch.check.ts
 npx tsc -p suite/tsconfig.json
 ```
