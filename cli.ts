@@ -35,6 +35,7 @@ import {
   policyReport,
   setPolicy,
   type Person,
+  setSite,
 } from './policy.js'
 import { latchDecides, latchSocket, setLatch } from './latch.js'
 
@@ -158,7 +159,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|latch|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off] [--strict] [--key LATCH_KEY] [--socket PATH] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|latch|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE] [--strict] [--key LATCH_KEY] [--socket PATH] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -186,8 +187,11 @@ async function main() {
       'duplex',
     ].includes(cmd) ||
     positionals.length !==
-      (/^(policy|latch)$/.test(cmd) &&
-      /^(on|off)$/.test(positionals[1] ?? '') ? 2 : 1)
+      (/^(policy|latch)$/.test(cmd) && /^(on|off)$/.test(positionals[1] ?? '')
+        ? 2
+        : cmd === 'policy' && /^(dis)?allow$/.test(positionals[1] ?? '')
+          ? 3
+          : 1)
   )
     throw Error('Unknown command')
   if (v.strict && !(cmd === 'policy' && positionals[1] === 'on'))
@@ -223,6 +227,31 @@ async function main() {
     const skipped: string[] = []
     console.log(JSON.stringify(await sessions((name) => skipped.push(name))))
     for (const name of skipped.sort()) console.error(unasked(name))
+    return
+  }
+  if (cmd === 'policy' && positionals[2]) {
+    const agents = v.agent ?? []
+    if (
+      agents.length !== 1 ||
+      Object.keys(v).some((k) => !['session', 'agent'].includes(k))
+    )
+      throw Error(
+        'Use policy allow|disallow SITE --agent NAME [--session NAME]',
+      )
+    const base = join(homedir(), '.browser-relay')
+    const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
+    const { grantStore } = await import('./grants.js')
+    await setSite(
+      join(base, v.session),
+      v.session,
+      {
+        agent: agents[0],
+        address: positionals[2],
+        allow: positionals[1] === 'allow',
+      },
+      { ask: person ? prompt : undefined, say: console.log },
+      grantStore(base),
+    )
     return
   }
   if (positionals[1]) {
@@ -272,9 +301,9 @@ async function main() {
       process.argv.length !== 3
     )
       throw Error('policy takes no arguments')
-    return console.log(
-      policyReport(join(homedir(), '.browser-relay')).join('\n'),
-    )
+    const base = join(homedir(), '.browser-relay')
+    const { grantStore } = await import('./grants.js')
+    return console.log(policyReport(base, grantStore(base).sites).join('\n'))
   }
   if (cmd === 'up' || cmd === 'down' || cmd === 'doctor') {
     if (Object.keys(v).some((k) => k !== 'session'))

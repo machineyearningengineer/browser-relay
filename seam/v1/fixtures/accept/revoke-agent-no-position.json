@@ -1,0 +1,27 @@
+{
+  "context": {
+    "cuts": true,
+    "lease": {
+      "agent": "claude-code",
+      "expires_at_ms": 1800003600000,
+      "identities": [
+        "home",
+        "work"
+      ],
+      "issued_at_ms": 1799999940000,
+      "lease_id": "lease-1",
+      "parent_lease_id": "lease-0",
+      "scopes": [
+        "act"
+      ],
+      "session_key": "c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI",
+      "type": "session_lease"
+    }
+  },
+  "description": "A lease that does not say when it was issued is cut.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"issued_at_ms\":1799999999500,\"seq\":1,\"target\":{\"agent\":\"claude-code\",\"type\":\"agent\"},\"type\":\"revoke\"}",
+  "message": "Revoke"
+}

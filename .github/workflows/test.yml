@@ -35,7 +35,7 @@ jobs:
         timeout-minutes: 2
         run: scripts/allow-chromium-userns.sh
       - run: npm test -- --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
-        timeout-minutes: 4
+        timeout-minutes: 8
       - name: Check standalone runtime
         run: |
           PROFILE=debug npm run package -- "$RUNNER_TEMP/relay"

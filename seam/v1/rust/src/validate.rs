@@ -49,6 +49,8 @@ pub enum Target {
     SyncReply,
     /// The payload of an envelope whose `payload_type` is `member`.
     Member,
+    /// The payload of an envelope whose `payload_type` is `passkey_approval`.
+    PasskeyApproval,
     /// A checked-in site recipe (SEAM C2).
     SiteRecipe,
     /// The plaintext of a sealed jar.
@@ -57,7 +59,7 @@ pub enum Target {
 
 impl Target {
     /// Every target, in schema order.
-    pub const ALL: [Target; 23] = [
+    pub const ALL: [Target; 24] = [
         Target::Handshake,
         Target::Envelope,
         Target::SessionLease,
@@ -79,6 +81,7 @@ impl Target {
         Target::SyncFrame,
         Target::SyncReply,
         Target::Member,
+        Target::PasskeyApproval,
         Target::SiteRecipe,
         Target::JarContents,
     ];
@@ -107,6 +110,7 @@ impl Target {
             Target::SyncFrame => "SyncFrame",
             Target::SyncReply => "SyncReply",
             Target::Member => "Member",
+            Target::PasskeyApproval => "PasskeyApproval",
             Target::SiteRecipe => "SiteRecipe",
             Target::JarContents => "JarContents",
         }
@@ -141,6 +145,7 @@ impl Target {
             Target::SyncFrame => SyncFrame::is_valid(value),
             Target::SyncReply => SyncReply::is_valid(value),
             Target::Member => Member::is_valid(value),
+            Target::PasskeyApproval => PasskeyApproval::is_valid(value),
             Target::SiteRecipe => SiteRecipe::is_valid(value),
             Target::JarContents => JarContents::is_valid(value),
         }
@@ -182,6 +187,7 @@ validators! {
     SyncFrame => "/$defs/SyncFrame",
     SyncReply => "/$defs/SyncReply",
     Member => "/$defs/Member",
+    PasskeyApproval => "/$defs/PasskeyApproval",
     SiteRecipe => "/$defs/SiteRecipe",
     JarContents => "/$defs/JarContents",
 }

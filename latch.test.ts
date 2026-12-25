@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { latchDecides, latchSocket, setLatch } from './latch.js'
-import { policyReport } from './policy.js'
+import { policyReport, setSite } from './policy.js'
 
 const KEY = 'c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI'
 
@@ -38,6 +38,17 @@ test('only a person at a terminal changes who decides', async (t) => {
   assert.match(said, /until you restart it/)
   assert.equal(latchDecides(dir)?.damaged, false)
   assert.ok(policyReport(base)[0].startsWith("Session work: latch issues and revokes agents' leases"))
+  // Sites are allowed in latch there, and ones allowed here say nothing.
+  for (const allow of [true, false])
+    await assert.rejects(
+      setSite(dir, 'work', { agent: 'a', address: 'https://shop.example', allow }, person, {
+        allowSite: () => assert.fail('allowed'),
+        disallowSite: () => assert.fail('taken back'),
+      }),
+      /Allow a on the site in latch/,
+    )
+  writeFileSync(join(dir, 'sites.json'), '{')
+  assert.doesNotMatch(policyReport(base).join('\n'), /sites\.json/)
   // Damaged is never read as off, and either switch mends it.
   writeFileSync(file, '{')
   assert.equal(latchDecides(dir)?.damaged, true)

@@ -203,15 +203,29 @@ export function decodeBytes(message, bytes) {
   if (!check(value)) fail('schema.invalid')
   // A describe message carries a descriptor, checked as one.
   const checked = ORIGIN_MESSAGES.has(message) ? value : message === 'HostToProvider' && value.type === 'describe' ? value.descriptor : null
-  if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked))) {
+  if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked) && reportedWell(checked))) {
     fail('schema.invalid')
   }
+  const ceremony = message === 'PasskeyApproval' || (message === 'HostToProvider' && value.type === 'passkey_request') ? value.ceremony : null
+  if (ceremony && !originInRp(ceremony)) fail('schema.invalid')
   if (message === 'SessionLease' && !parentOutlives(value)) fail('schema.invalid')
   if (message === 'SyncReply' && !syncStateConsistent(value.state)) fail('schema.invalid')
   if ((message === 'SiteRecipe' || message === 'JarContents') && !(recipeOriginsCanonical(value) && recipeWellFormed(message, value))) {
     fail('schema.invalid')
   }
   return value
+}
+
+/**
+ * Whether a schema-valid ceremony's origin may use its RP ID: canonical, its
+ * host is the RP ID or below it, and its scheme is https, or http on
+ * localhost. The browser applies the whole WebAuthn rule first.
+ */
+function originInRp({ origin, rp_id: rpId }) {
+  const [scheme, authority] = origin.split('://')
+  const host = authority.split(':')[0]
+  const below = (parent) => host === parent || host.endsWith(`.${parent}`)
+  return canonicalOrigin(origin) && below(rpId) && (scheme === 'https' || below('localhost'))
 }
 
 /** A session lease that gives its parent's expiry names that parent and does not outlive it. */
@@ -224,6 +238,9 @@ function syncStateConsistent(state) {
   const sites = state.sites.map((s) => s.site)
   return new Set(sites).size === sites.length
 }
+
+/** Only a WebSocket is reported_only, and the field is absent or true. */
+const reportedWell = (d) => d.reported_only === undefined || (d.reported_only === true && d.op === 'websocket')
 
 const ORIGIN_MESSAGES = new Set(['Decision', 'Approval', 'Descriptor'])
 
@@ -719,6 +736,7 @@ export function pageOutcome(descriptor, source, host, nowMs) {
   if (!source.touched) return 'let_through'
   const { driver } = host
   if (driver.type === 'person' || driver.type === 'nobody') return 'let_through'
+  if (descriptor.reported_only) return 'report'
   if (driver.type !== 'agent' || driver.revoked) return 'refuse'
   const ends = (driver.handoff_unresolved ? driver.parent_expires_at_ms : undefined) ?? driver.expires_at_ms
   if (nowMs >= ends || !host.provider_current) return 'refuse'
@@ -823,6 +841,35 @@ export function checkSyncReply(reply, open) {
   const answers = reply.type === 'outcome' ? open.seqs.includes(reply.seq) : open.nonces.includes(reply.nonce)
   if (reply.key_id !== open.key_id || !answers) fail('meaning.unknown_operation')
   if (reply.state.state_seq < open.state_seq) fail('meaning.stale_sequence')
+}
+
+/**
+ * Whether a revoke, an entry in the provider's log, cuts this lease payload. An
+ * agent or identity target cuts the leases issued before it was logged, by log
+ * position and never by clock; a lease without one is cut.
+ */
+export function revokeCuts(revoke, lease) {
+  const { target } = revoke
+  const before = lease.revocation_seq === undefined || lease.revocation_seq < revoke.seq
+  if (target.type === 'lease') return lease.lease_id === target.lease_id || lease.parent_lease_id === target.lease_id
+  if (target.type === 'agent') return before && lease.agent === target.agent
+  if (target.type === 'identity') return before && lease.identities.includes(target.identity)
+  return false
+}
+
+/**
+ * The relay host's check of a verified passkey_approval against the ceremony
+ * it would sign now ({agent, ceremony}), immediately before it signs. If it
+ * passes and the outcome is approved, the host durably marks approval_id used
+ * and reserves the next counter value in one write, then signs once.
+ */
+export function checkPasskeyApproval(a, held, clock) {
+  if (clock.nowMs >= a.expires_at_ms) fail('meaning.expired')
+  const sameButEpoch = { ...a.ceremony, epoch: held.ceremony.epoch }
+  const unverified = a.outcome === 'approved' && held.ceremony.verification_required && !a.user_verified
+  if (a.agent !== held.agent || !jsonEqual(sameButEpoch, held.ceremony) || unverified) fail('meaning.wrong_operation')
+  if (a.ceremony.epoch !== held.ceremony.epoch) fail('meaning.stale_epoch')
+  if (clock.consumed.includes(a.approval_id)) fail('meaning.replay')
 }
 
 /** The relay host's check of a member grant: it names a key it asked about. */
