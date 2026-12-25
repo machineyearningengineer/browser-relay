@@ -32,9 +32,6 @@ jobs:
       - run: cargo build --locked --example provider
       - name: Shared suite against the built-in provider
         run: node --test --test-reporter=spec suite/builtin.test.ts
-      - run: cargo build --locked
-      - name: Relay takes its leases and revokes from the reference provider
-        run: node --test --test-reporter=spec suite/client.test.ts
 
   # The same suite against latch, built from the commit seam.lock pins, and
   # Relay's own core working with it and with latch itself.
@@ -75,7 +72,7 @@ jobs:
         run: node suite/latch.check.ts
         env:
           LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
-      - name: Relay's core works with latch
+      - name: Relay's core works with the reference provider and with latch
         run: |
           npm run build
           node --test --test-reporter=spec suite/client.test.ts
