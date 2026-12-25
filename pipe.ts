@@ -42,6 +42,8 @@ export async function launch(
       '--disable-background-networking',
       '--disable-sync',
       '--disable-blink-features=AutomationControlled',
+      // A page kept for Back would hold a login that has since been deleted.
+      '--disable-back-forward-cache',
       ...mockKeychain(),
       ...(extension ? ['--load-extension=' + extension] : []),
       ...args,
@@ -101,7 +103,8 @@ export async function launch(
         },
       }
     },
-    async close() {
+    /** Says whether it ended by itself, so what it held is on disk. */
+    async close(): Promise<boolean | void> {
       const request = root('Browser.close')
       cdp.close()
       // Whoever starts next needs the profile, so one that hangs is killed
@@ -112,11 +115,12 @@ export async function launch(
       ]
       try {
         await request.catch(() => {})
-        await exited
+        const [code] = await exited
         // A process the browser left behind can hold its ends of the pipes
         // open, which would keep this one from exiting.
         child.stdio[3]!.destroy()
         child.stdio[4]!.destroy()
+        return code === 0
       } finally {
         for (const timer of timers) clearTimeout(timer)
       }

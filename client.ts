@@ -1,3 +1,4 @@
+import { lines } from './lines.js'
 import {
   catalog,
   scope,
@@ -18,7 +19,6 @@ import {
   type Welcome,
 } from './handshake.js'
 import { WebSocket, WebSocketServer } from 'ws'
-import { createInterface } from 'node:readline'
 import { setTimeout } from 'node:timers/promises'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
@@ -283,7 +283,7 @@ export async function mcp(path: string, query = '') {
       ))
   }
   try {
-    for await (const line of createInterface({ input: process.stdin })) {
+    for await (const line of lines(process.stdin)) {
       let req
       try {
         req = JSON.parse(line)

@@ -33,6 +33,8 @@ export interface Status {
   policy_damaged?: true
   // Who decides, where that is not the built-in provider.
   provider?: 'latch'
+  // Whether this browser takes logins that people's own browsers sync to it.
+  sync?: 'on' | 'off' | 'locked'
   // A sign-in with the agent's own passkey: a person is being asked about one
   // for this site, or why the last one was refused.
   passkey?: { waiting: string } | { refused: string }

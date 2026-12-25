@@ -36,6 +36,7 @@ import { proxies } from './proxy.js'
 import { backends } from './backends/host.js'
 import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
 import { latchDecides } from './latch.js'
+import { syncReport } from './sync.js'
 import { passkeyState } from './passkeys.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
@@ -1041,6 +1042,17 @@ export function doctor(host: Host, live: Set<string>) {
     const latch = latchDecides(join(base, name))
     if (latch)
       add(latch.damaged ? 'fail' : 'ok', `Session ${name}: ${latch.text}`)
+    try {
+      const synced = syncReport(join(base, name))
+      if (synced)
+        add(
+          synced.problem ? 'fail' : 'ok',
+          `Session ${name}: login sync is ${synced.sync === 'locked' ? 'locked off' : synced.sync}` +
+            (synced.problem ? `, and stored logins cannot be opened: ${synced.problem}` : ''),
+        )
+    } catch (e) {
+      add('warn', `Session ${name}: login sync: ${(e as Error).message}`)
+    }
     const passkeys = passkeyState(join(base, name))
     if (passkeys)
       add(passkeys.ok ? 'ok' : 'fail', `Session ${name}: ${passkeys.text}`)

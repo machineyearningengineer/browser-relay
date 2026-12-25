@@ -182,6 +182,18 @@ mod latch {
     }
     pub async fn connect(_: Arc<Latch>, _: super::Sender<Wire>) {}
 }
+// Logins that people's devices sync to this host (SEAM C2). The fuzzed actor
+// has none.
+#[cfg(not(fuzzing))]
+mod logins;
+#[cfg(not(fuzzing))]
+mod sync;
+#[cfg(fuzzing)]
+mod sync {
+    pub enum Order {}
+}
+#[cfg(not(fuzzing))]
+mod vault;
 // The password store helper. Not part of the fuzzed actor (fuzz/ builds this
 // file without the store's dependencies).
 mod oplog;
@@ -411,6 +423,17 @@ const RESEND_MS: u64 = 30_000;
 #[cfg(not(fuzzing))]
 const RECEIPTS: usize = 16;
 
+/// A login on its way in or out of the browser, while agents wait.
+#[cfg(not(fuzzing))]
+struct Moving {
+    /// Who hears that the browser is at rest, until then.
+    ready: Option<tokio::sync::oneshot::Sender<bool>>,
+    must: bool,
+    until: std::time::Instant,
+    /// A person who asked for control meanwhile. They get it right after.
+    asked: Option<(Id, V)>,
+}
+
 /// An action held before its first input while a person is asked about it.
 struct Asked {
     question: host::Question,
@@ -513,6 +536,14 @@ struct Session {
     told: Option<&'static str>,
     #[cfg(not(fuzzing))]
     owed: Owed,
+    // Login sync, in an account directory, what it asked of the driver, and
+    // whether it has the browser now.
+    #[cfg(not(fuzzing))]
+    sync: Option<Arc<sync::Sync>>,
+    #[cfg(not(fuzzing))]
+    asks: HashMap<u64, tokio::sync::oneshot::Sender<V>>,
+    #[cfg(not(fuzzing))]
+    moving: Option<Moving>,
     #[cfg(not(fuzzing))]
     passkeys: passkey::Desk,
     // When an agent or a person last did something here.
@@ -622,6 +653,12 @@ impl Session {
             told: None,
             #[cfg(not(fuzzing))]
             owed: Owed::default(),
+            #[cfg(not(fuzzing))]
+            sync: None,
+            #[cfg(not(fuzzing))]
+            asks: HashMap::new(),
+            #[cfg(not(fuzzing))]
+            moving: None,
             touched: None,
             install: None,
         })
@@ -641,6 +678,81 @@ impl Session {
             && self.parked.is_none()
             && self.peers.values().all(|p| p.watch)
             && self.question().is_null()
+            && !self.is_moving()
+    }
+    #[cfg(not(fuzzing))]
+    fn is_moving(&self) -> bool {
+        self.moving.is_some() || self.sync.as_ref().is_some_and(|s| !s.idle())
+    }
+    #[cfg(fuzzing)]
+    fn is_moving(&self) -> bool {
+        false
+    }
+    /// What login sync asks (src/sync.rs).
+    #[cfg(not(fuzzing))]
+    fn order(&mut self, order: sync::Order) -> Result<()> {
+        match order {
+            sync::Order::Hold { must, ready } => {
+                self.moving = Some(Moving {
+                    ready: Some(ready),
+                    must,
+                    until: std::time::Instant::now() + sync::PATIENCE,
+                    asked: None,
+                });
+                // What must go does not wait for a question to be answered, and an
+                // agent hears nothing of what it was still doing under it.
+                if must && self.pending.as_ref().is_some_and(|p| !p.human) {
+                    self.rotate()?;
+                }
+                self.rest()?;
+            }
+            sync::Order::Ask { ask, told } => {
+                self.asks.insert(ask["id"].as_u64().unwrap_or(0), told);
+                self.pipe.try_send(json!({"login":ask}))?;
+            }
+            sync::Order::Free => {
+                if let Some((id, mut a)) = self.moving.take().and_then(|m| m.asked) {
+                    // It was good when they asked. The move changed it since.
+                    a["epoch"] = json!(self.epoch);
+                    self.request(id, a)?;
+                }
+                self.notify();
+            }
+            sync::Order::Latch(frame) => {
+                if self.wire.is_some() {
+                    self.wire_out(frame);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Gives login sync the browser once nothing is happening in it. A login
+    /// does not come in under a person's hands; one that must go does not wait.
+    #[cfg(not(fuzzing))]
+    fn rest(&mut self) -> Result<()> {
+        let person = matches!(self.control, Control::Human(_));
+        let busy = self.pending.is_some();
+        let Some(m) = self.moving.as_mut().filter(|m| m.ready.is_some()) else {
+            return Ok(());
+        };
+        let late = std::time::Instant::now() >= m.until;
+        let go = if m.must {
+            !busy || late
+        } else {
+            !busy && !person
+        };
+        if !go && (m.must || !(late || person)) {
+            return Ok(());
+        }
+        let ready = m.ready.take();
+        if go && !person {
+            // What the agent saw was read under the login before.
+            self.rotate()?;
+        }
+        if let Some(ready) = ready {
+            let _ = ready.send(go);
+        }
+        Ok(())
     }
     /// A newer install waits for this service to be idle. Only a change after
     /// start counts, so a service run from an older package never loops.
@@ -663,6 +775,10 @@ impl Session {
         let mut status = json!({"protocol":1,"identity":identity,"engine":self.engine,"slot":self.slot,"epoch":self.epoch,"mode":self.mode(),"purpose":self.purpose,"busy":self.pending.is_some(),"last":self.reported(),"operations":self.ops,"policy":self.policy()});
         if self.latch.is_some() {
             status["provider"] = json!("latch");
+        }
+        #[cfg(not(fuzzing))]
+        if let Some(sync) = &self.sync {
+            status["sync"] = json!(sync.switch());
         }
         #[cfg(not(fuzzing))]
         if let Some(told) = self.passkeys.told() {
@@ -689,7 +805,8 @@ impl Session {
         return match &self.latch {
             Some(latch) => latch.blocked(handshake::uptime_ms()),
             None => latch::setting(&self.dir).map(|_| latch::CHANGED),
-        };
+        }
+        .or_else(|| self.sync.as_ref().and_then(|s| s.blocked()));
         #[cfg(fuzzing)]
         None
     }
@@ -713,6 +830,13 @@ impl Session {
             latch::Wire::Line(line) => {
                 let was = latch.proven();
                 let out = latch.line(&line, now_ms(), handshake::uptime_ms());
+                // First, so nothing goes on with what a removed device sent.
+                if let Some(sync) = &self.sync {
+                    sync.removed(&out.removed)?;
+                    if let Some(kid) = &out.granted {
+                        sync.granted(kid);
+                    }
+                }
                 for frame in out.send {
                     self.wire_out(frame);
                 }
@@ -1448,6 +1572,23 @@ impl Session {
             self.reject(id, key, "Control changed. Inspect again.");
             return Ok(());
         }
+        #[cfg(not(fuzzing))]
+        if let Some(moving) = &mut self.moving {
+            if !human {
+                self.reject(id, key, "Refused before acting: a person's login is being moved into or out of this browser. Inspect again in a few seconds.");
+                return Ok(());
+            }
+            // Putting back what was there would undo what a person does now.
+            // Before the move has begun they go first, and it does not begin.
+            if matches!(op, "take" | "device_approval")
+                && moving.ready.is_none()
+                && !moving.must
+                && !matches!(self.control, Control::Human(_))
+            {
+                moving.asked = Some((id, a));
+                return Ok(());
+            }
+        }
         // Answering takes no control: the agent keeps it.
         if human && op == "answer" {
             return self.answer(id, &a);
@@ -1467,6 +1608,13 @@ impl Session {
         }
         if human && op == "take" && !matches!(self.control, Control::Human(_)) {
             self.change(Control::Human(id), "takeover")?;
+            #[cfg(not(fuzzing))]
+            {
+                self.rest()?;
+                if let Some(sync) = self.sync.clone() {
+                    tokio::spawn(async move { sync.person_in().await });
+                }
+            }
             return Ok(());
         }
         if matches!(op, "device_approval" | "check_resume")
@@ -1545,7 +1693,14 @@ impl Session {
                 }
                 self.acp_session = tag.map(String::from);
                 self.purpose = purpose;
+                #[cfg(not(fuzzing))]
+                let signs_in = purpose_is_login(&self.purpose);
                 self.change(Control::Paused, "handoff")?;
+                // A login a device synced may spare the person this one.
+                #[cfg(not(fuzzing))]
+                if signs_in && let Some(sync) = self.sync.clone() {
+                    tokio::spawn(async move { sync.restore().await });
+                }
                 if self.parked.is_none() {
                     self.reply(id, key, self.status());
                 }
@@ -1613,7 +1768,19 @@ impl Session {
         Ok(())
     }
     fn driver_event(&mut self, v: V) -> Result<()> {
+        #[cfg(not(fuzzing))]
+        if v["login"].is_object() {
+            let told = v["login"]["id"]
+                .as_u64()
+                .and_then(|id| self.asks.remove(&id));
+            if let Some(told) = told {
+                let _ = told.send(v["login"].clone());
+            }
+            return Ok(());
+        }
         self.driven(v)?;
+        #[cfg(not(fuzzing))]
+        self.rest()?;
         // What latch has to decide goes to it at once.
         #[cfg(not(fuzzing))]
         self.describe();
@@ -2215,6 +2382,10 @@ impl Session {
         Ok(())
     }
 }
+#[cfg(not(fuzzing))]
+fn purpose_is_login(purpose: &Option<String>) -> bool {
+    purpose.as_deref() == Some("authentication")
+}
 /// The action a `dispatch` line describes, or none if it says too little.
 #[cfg(not(fuzzing))]
 fn acted(v: &V) -> Option<latch_seam::page::LastAction> {
@@ -2299,6 +2470,11 @@ fn main() -> Result<()> {
     #[cfg(not(fuzzing))]
     if args.len() == 2 && args[0] == "--latch" {
         return latch::main(Path::new(&args[1]));
+    }
+    // `browser-relay sync` (src/sync.rs).
+    #[cfg(not(fuzzing))]
+    if args.len() == 2 && args[0] == "--sync" {
+        return sync::main(Path::new(&args[1]));
     }
     // `browser-relay passkey` (src/passkey.rs).
     #[cfg(not(fuzzing))]
@@ -2417,6 +2593,22 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             hello["visible"] == true,
         ));
     }
+    let (orders, mut ordered) = mpsc::unbounded_channel::<sync::Order>();
+    #[cfg(not(fuzzing))]
+    if lease.is_some() {
+        let able = hello["logins"] == true;
+        let sync = sync::Sync::open(&session_dir, latch.clone(), able, orders)?;
+        sync.listen(
+            bind(&session_dir, sync::DEVICES)?,
+            bind(&session_dir, sync::PERSON)?,
+        );
+        tokio::spawn(sync.clone().run());
+        state.sync = Some(sync);
+    } else {
+        drop(orders);
+    }
+    #[cfg(fuzzing)]
+    drop(orders);
     let (wires, mut wired) = mpsc::channel(64);
     if let Some(latch) = &latch {
         tokio::spawn(latch::connect(latch.clone(), wires));
@@ -2460,6 +2652,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
                 {
                     state.reachable()?;
                     state.guard()?;
+                    state.rest()?;
+                    if let Some(sync) = &state.sync {
+                        sync.locks()?;
+                    }
                 }
                 state.lapse()?;
                 continue
@@ -2468,6 +2664,11 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
             Some(_wire)=wired.recv()=>{
                 #[cfg(not(fuzzing))]
                 state.wired(_wire)?;
+                continue
+            },
+            Some(_order)=ordered.recv()=>{
+                #[cfg(not(fuzzing))]
+                state.order(_order)?;
                 continue
             },
             event=queue.recv()=>{state.event(event.unwrap())?;continue},
@@ -2494,15 +2695,23 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     // A driver blocked on a full pipe neither reads nor ends, so keep emptying it.
     let mut output = lines.into_inner();
     tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
+    #[cfg(not(fuzzing))]
+    let sync = state.sync.take();
     drop(state);
     // The driver ends once the browser has let go of the profile, and kills one
     // that hangs after 15 seconds (pipe.ts).
-    timeout(Duration::from_secs(18), async {
+    // It fails if the browser was killed or did not end well.
+    let _ended = timeout(Duration::from_secs(18), async {
         writer.await??;
-        child.wait().await?;
-        anyhow::Ok(())
+        anyhow::Ok(child.wait().await?)
     })
     .await??;
+    #[cfg(not(fuzzing))]
+    if _ended.success()
+        && let Some(sync) = sync
+    {
+        sync.closed()?;
+    }
     if switching {
         drop(lock);
         drop(lease);
@@ -4089,6 +4298,59 @@ mod tests {
         assert_eq!(s.control, Control::Paused);
         assert!(dir.join("paused").exists());
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[cfg(not(fuzzing))]
+    #[test]
+    fn a_person_goes_before_a_login_that_has_not_begun_and_after_one_that_has() -> Result<()> {
+        for must in [false, true] {
+            for begun in [false, true] {
+                let dir = std::env::temp_dir().join(fresh());
+                fs::create_dir(&dir)?;
+                let (tx, _driver) = mpsc::channel(16);
+                let mut s = Session::new(dir.clone(), tx, vec!["inspect".into()])?;
+                let (agent, mut replies) = mpsc::channel(16);
+                let (human, _screen) = mpsc::channel(16);
+                for (id, role, tx) in [(1, Role::Agent, agent), (2, Role::Viewer, human)] {
+                    let peer = Peer {
+                        role,
+                        tx,
+                        sent: 0,
+                        waiting: false,
+                        watch: false,
+                        bound: None,
+                        from: None,
+                    };
+                    s.event(Event::Join(id, peer))?;
+                }
+                // An agent's read is under way.
+                let epoch = s.epoch.clone();
+                s.request(1, json!({"op":"inspect","epoch":epoch,"id":1}))?;
+                let (ready, mut rest) = tokio::sync::oneshot::channel();
+                s.order(sync::Order::Hold { must, ready })?;
+                if begun {
+                    s.driver_event(json!({"result":{"tree":"page"}}))?;
+                    assert!(rest.try_recv()?);
+                    while replies.try_recv().is_ok() {}
+                    let epoch = s.epoch.clone();
+                    s.request(1, json!({"op":"inspect","epoch":epoch,"id":2}))?;
+                    let msg = replies.try_recv()?.into_text()?;
+                    assert!(msg.contains("Refused before acting"), "{msg}");
+                }
+                let epoch = s.epoch.clone();
+                s.request(2, json!({"op":"take","epoch":epoch}))?;
+                // Only what must go shares the browser with a person.
+                assert_eq!(s.control == Control::Human(2), must || !begun);
+                if !begun {
+                    s.driver_event(json!({"result":{"tree":"page"}}))?;
+                    assert_eq!(rest.try_recv()?, must);
+                }
+                s.order(sync::Order::Free)?;
+                assert_eq!(s.control, Control::Human(2));
+                assert!(s.moving.is_none());
+                fs::remove_dir_all(dir)?;
+            }
+        }
         Ok(())
     }
     #[test]

@@ -54,6 +54,7 @@ import {
 import { proxies, setProxy } from './proxy.js'
 import { backends, setBackend } from './backends/host.js'
 import { latchDecides, latchSocket, setLatch } from './latch.js'
+import { removeSynced, sync, syncReport } from './sync.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -78,6 +79,9 @@ const { positionals, values: v } = parseArgs({
     languages: { type: 'string' },
     key: { type: 'string' },
     socket: { type: 'string' },
+    all: { type: 'boolean' },
+    label: { type: 'string' },
+    replaces: { type: 'string' },
     'lease-fd': { type: 'string' },
     ready: { type: 'boolean' },
     'forget-unnamed': { type: 'string' },
@@ -197,7 +201,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|latch|passkey|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|latch|passkey|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -214,6 +218,7 @@ async function main() {
       'proxy',
       'backend',
       'latch',
+      'sync',
       'passkey',
       'serve',
       'list',
@@ -232,12 +237,45 @@ async function main() {
         ? 2
         : /^(proxy|backend)$/.test(cmd) && positionals[1]
           ? 2
+        : cmd === 'sync' && /^(pair|on|off|lock|new-key)$/.test(positionals[1] ?? '')
+          ? 2
+        : cmd === 'sync' && positionals[1] === 'delete'
+          ? 3
         : (cmd === 'policy' && /^(dis)?allow$/.test(positionals[1] ?? '')) ||
             (cmd === 'passkey' && positionals[1] === 'remove')
           ? 3
           : 1)
   )
     throw Error('Unknown command')
+  if (cmd === 'sync') {
+    const takes: Record<string, string[]> = {
+      pair: ['label', 'replaces', 'pair-origin'],
+      on: ['all'],
+      off: ['all'],
+    }
+    const allowed = ['session', ...(takes[positionals[1] ?? ''] ?? [])]
+    if (Object.keys(v).some((k) => !allowed.includes(k)))
+      throw Error(
+        'Use sync [pair [--label NAME] [--replaces ID] [--pair-origin HTTPS_ORIGIN]|on [--all]|off [--all]|lock|delete SITE|new-key] [--session NAME]',
+      )
+    const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
+    await sync(
+      join(homedir(), '.browser-relay', v.session),
+      v.session,
+      positionals[1],
+      {
+        site: positionals[2],
+        all: v.all,
+        label: v.label,
+        replaces: v.replaces,
+        origin: v['pair-origin'],
+      },
+      { ask: person ? prompt : undefined, say: console.log },
+    )
+    return
+  }
+  if (v.all || v.label !== undefined || v.replaces !== undefined)
+    throw Error('Use --all, --label and --replaces with sync')
   if (v.strict && !(cmd === 'policy' && positionals[1] === 'on'))
     throw Error('Use --strict with policy on')
   if (
@@ -605,15 +643,34 @@ async function main() {
             '  paired ' +
             new Date(d.paired).toISOString(),
         )
+      for (const d of syncReport(dir)?.devices ?? [])
+        console.log(
+          `${d.id}  ${d.label}  paired ${new Date(d.paired).toISOString()}  syncs logins`,
+        )
       return
     }
     if (cmd === 'revoke') {
       const { grantStore } = await import('./grants.js')
+      // One that syncs logins has an ID here too. Failing at that never keeps
+      // a viewer paired.
+      let failed: unknown
+      const browsers = await removeSynced(dir, v.device!, console.log).catch(
+        (e) => {
+          failed = e
+          return 0
+        },
+      )
+      if (failed)
+        console.error(
+          `Synced logins were not deleted: ${(failed as Error).message}. Run this again`,
+        )
+      if (failed) process.exitCode = 1
       return removeDevice(store, v.device!, !!v.approvals, {
         session: v.session,
         standing: () =>
           grantStore(join(homedir(), '.browser-relay')).approvals(v.session),
         latch: !!latchDecides(dir),
+        browsers,
         say: console.log,
       })
     }
