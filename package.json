@@ -11,7 +11,7 @@
     "browser-relay": "dist/cli.js"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "package": "sh scripts/package.sh",

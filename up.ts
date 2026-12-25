@@ -944,11 +944,10 @@ export function doctor(host: Host, live: Set<string>) {
   const add = (level: Check['level'], text: string) =>
     checks.push({ level, text })
   const [major, minor] = process.versions.node.split('.').map(Number)
+  const recent = major > 22 || (major === 22 && minor >= 13)
   add(
-    major > 22 || (major === 22 && minor >= 13) ? 'ok' : 'fail',
-    'Node ' +
-      process.versions.node +
-      (major >= 22 ? '' : ': needs 22.13 or newer'),
+    recent ? 'ok' : 'fail',
+    'Node ' + process.versions.node + (recent ? '' : ': needs 22.13 or newer'),
   )
   // Overrides are shown only once they name an executable file.
   const runnable = (path?: string) => {
