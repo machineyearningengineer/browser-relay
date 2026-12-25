@@ -10,6 +10,7 @@ import { WebSocketServer } from 'ws'
 import { socket } from './client.js'
 import { latchDecides } from './latch.js'
 import { deviceStore, VIEWER_INVITE } from './devices.js'
+import type { viewerAddress } from './up.js'
 import { VIEWER_DOWN, viewerDown, viewerSocket } from './layout.js'
 import { bridge } from './bridge.js'
 
@@ -284,18 +285,22 @@ export async function viewer(
 /**
  * The service's phone viewer, for the session in `dir`. While its port is in
  * use the service goes on without it and tries again after `wait` ms, then
- * less often; VIEWER_DOWN tells status and doctor. Returns its close.
+ * less often; VIEWER_DOWN tells status and doctor. `address` puts the phone
+ * address up once the viewer listens, and takes it down when the viewer
+ * closes. Returns its close.
  */
 export async function phoneViewer(
   dir: string,
   { origin, port }: { origin: string; port: number },
   wait = 1000,
+  address?: ReturnType<typeof viewerAddress>,
 ) {
   const down = join(dir, VIEWER_DOWN)
   let ui: Awaited<ReturnType<typeof viewer>> | undefined
   let timer: NodeJS.Timeout | undefined
   let closed = false
   let said: string | undefined
+  let away = false
   function report(why: string) {
     said = why
     console.error('Phone viewer is not listening: ' + why)
@@ -305,6 +310,19 @@ export async function phoneViewer(
       console.error(`Could not write ${down}: ${(e as Error).message}`)
     }
   }
+  // Tried again until it works: Tailscale may start after this service.
+  function publish(again = 1000) {
+    if (closed) return
+    const why = address?.restore()
+    if (why) {
+      if (why !== said) report(why)
+      timer = setTimeout(publish, again, Math.min(again * 2, 30000))
+      return
+    }
+    // What up wrote meanwhile stands until the service starts again.
+    if (said && viewerDown(dir) === said) rmSync(down, { force: true })
+    console.error('Phone viewer at ' + origin)
+  }
   async function open() {
     try {
       ui = await viewer(join(dir, 'viewer.sock'), undefined, {
@@ -313,8 +331,9 @@ export async function phoneViewer(
         devices: dir,
       })
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw e
       if (closed) return
+      if (!away) away = address?.withdraw() ?? true
+      if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw e
       if (!timer)
         report(`port ${port} is in use. It starts once the port is free`)
       timer = setTimeout(() => open().catch((e) => report(e.message)), wait)
@@ -322,14 +341,14 @@ export async function phoneViewer(
       return
     }
     if (closed) return ui.close()
-    // What up wrote meanwhile stands until the service starts again.
-    if (said && viewerDown(dir) === said) rmSync(down, { force: true })
-    console.error('Phone viewer at ' + origin)
+    publish()
   }
   await open()
   return () => {
+    if (closed) return
     closed = true
     clearTimeout(timer)
+    address?.withdraw()
     ui?.close()
     rmSync(down, { force: true })
   }

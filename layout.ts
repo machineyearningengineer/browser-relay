@@ -151,15 +151,26 @@ export function viewerDown(dir: string) {
   } catch {}
 }
 
+// In the session directory while the address up set up with Tailscale waits for
+// the viewer. The service then puts it up (up.ts).
+export const ADDRESS_WAITS = 'viewer.address'
+
 // Where a viewer with a phone address says which one, while it listens on that
 // loopback port (view.ts).
 export const viewerSocket = (dir: string, port: number) =>
   join(dir, `v${port}.sock`)
 
-/** Whether this session's viewer listens on `port` for `origin`, or does so within `wait` ms. */
+/**
+ * Whether this session's viewer listens on `port` for `origin` and an address
+ * up `served` is up, or both within `wait` ms.
+ */
 export async function viewerListens(
   dir: string,
-  { origin, port }: { origin?: string; port?: number },
+  {
+    origin,
+    port,
+    served,
+  }: { origin?: string; port?: number; served?: boolean },
   wait = 0,
 ) {
   if (!origin || !port) return false
@@ -171,7 +182,8 @@ export async function viewerListens(
       answer.setTimeout(2000, () => answer.destroy())
       for await (const part of answer) said += part
     } catch {}
-    if (said === origin) return true
+    if (said === origin && !(served && existsSync(join(dir, ADDRESS_WAITS))))
+      return true
     if (Date.now() >= until || viewerDown(dir)) return false
     await new Promise((r) => setTimeout(r, 200))
   }

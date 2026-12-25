@@ -29,6 +29,7 @@ import {
   inspect,
   passwordManagers,
   validName,
+  ADDRESS_WAITS,
   VIEWER_DOWN,
   viewerDown,
 } from './layout.js'
@@ -784,11 +785,20 @@ function served(host: Host, dns: string) {
   const status = host.run('tailscale', ['serve', 'status', '--json'])
   if (status.status !== 0) return undefined
   try {
-    const web = JSON.parse(status.stdout || '{}').Web ?? {}
-    return (web[dns + ':443']?.Handlers ?? {}) as Record<
-      string,
-      { Proxy?: string }
-    >
+    const config = JSON.parse(status.stdout || '{}')
+    const handlers: Record<string, { Proxy?: string }> = {
+      ...config.Web?.[dns + ':443']?.Handlers,
+    }
+    // With no web address there, a plain TCP forward or a serve that lasts as
+    // long as its command can still hold the port.
+    const foreground = Object.values(config.Foreground ?? {}) as any[]
+    if (
+      !Object.keys(handlers).length &&
+      (config.TCP?.[443]?.TCPForward ||
+        foreground.some((c) => c?.TCP?.[443] || c?.Web?.[dns + ':443']))
+    )
+      handlers['port 443'] = {}
+    return handlers
   } catch {
     return undefined
   }
@@ -800,6 +810,8 @@ type View = {
   served?: boolean
   // The person's own address has yet to forward to this port.
   moved?: boolean
+  // The tailscale command up found, for the service, whose PATH is shorter.
+  tailscale?: string
 }
 
 function viewFile(host: Host, session: string) {
@@ -853,13 +865,32 @@ function active(host: Host, session: string) {
         .status === 0
 }
 
-// Whether `phone` would have Tailscale Serve publish the viewer.
+const waitsFile = (host: Host, session: string) =>
+  join(host.home, '.browser-relay', session, ADDRESS_WAITS)
+
+// Another session whose viewer gets this address back once it listens.
+function waiting(host: Host, session: string, dns: string) {
+  const base = join(host.home, '.browser-relay')
+  if (!existsSync(base)) return
+  return readdirSync(base).find((name) => {
+    if (name === session || !existsSync(waitsFile(host, name))) return false
+    const view = readView(host, name)
+    return view.served && view.origin === 'https://' + dns
+  })
+}
+
+// Whether `phone` would have Tailscale Serve publish the viewer. Not again once
+// up has left that to the service.
 function publishes(host: Host, session: string) {
   const kept = readView(host, session)
-  if (host.env.BROWSER_RELAY_PAIR_ORIGIN || (!kept.served && kept.origin))
+  if (
+    host.env.BROWSER_RELAY_PAIR_ORIGIN ||
+    (!kept.served && kept.origin) ||
+    existsSync(waitsFile(host, session))
+  )
     return false
   const { dns } = tailnet(host)
-  const handlers = dns && served(host, dns)
+  const handlers = dns && !waiting(host, session, dns) && served(host, dns)
   return !!handlers && !Object.keys(handlers).length
 }
 
@@ -880,11 +911,13 @@ function phone(
   const none = (line: string) => {
     host.log(line)
     if (before !== undefined) rmSync(file, { force: true })
+    rmSync(waitsFile(host, session), { force: true })
     return {}
   }
   let port: number
   let origin: string
   let published = false
+  let later = false
   let why = running ? viewerDown(dir) : undefined
   // Left behind by a service that is no longer running, it says nothing.
   if (!running) rmSync(join(dir, VIEWER_DOWN), { force: true })
@@ -926,7 +959,23 @@ function phone(
       return none(
         `Phone viewer: Tailscale Serve already publishes something else at https://${net.dns}; left as is. Set BROWSER_RELAY_PAIR_ORIGIN to another HTTPS origin that forwards to ${proxy}`,
       )
-    if (!handlers['/']) {
+    const other = !handlers['/'] && waiting(host, session, net.dns)
+    if (other)
+      return none(
+        `Phone viewer: session ${other} uses https://${net.dns} whenever its viewer runs. To free it, run browser-relay down --session ${other}. Or set BROWSER_RELAY_PAIR_ORIGIN to another HTTPS origin that forwards to ${proxy}`,
+      )
+    // The address goes up only to a viewer that listens. A service that has
+    // yet to start puts it up itself.
+    if (
+      !handlers['/'] &&
+      !(
+        running &&
+        kept.port === port &&
+        host.listens(dir, { origin: 'https://' + net.dns, port })
+      )
+    )
+      later = true
+    else if (!handlers['/']) {
       // Tailscale reads its status and changes it in separate steps, so a
       // change made by someone else in between cannot be ruled out.
       const result = host.run(
@@ -959,15 +1008,19 @@ function phone(
     origin = 'https://' + net.dns
   }
   const view: View = { origin, port }
-  if (published || (kept.served && kept.port === port && !custom))
+  if (published || later || (kept.served && kept.port === port && !custom))
     view.served = true
+  const command = view.served && host.which('tailscale')
+  if (command) view.tailscale = resolve(command)
   const same = kept.origin === origin && kept.port === port
   if (custom && ((kept.port && kept.port !== port) || (kept.moved && !same)))
     view.moved = true
   const text = JSON.stringify(view) + '\n'
   // Running up again says the address forwards to the new port. The service
-  // does not read that.
-  const changed = text !== before && !(kept.moved && same)
+  // does not read that, and reads the tailscale command each time.
+  const changed =
+    text !== before &&
+    !(same && (kept.moved || (kept.served && view.served)))
   if (text !== before) {
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -984,6 +1037,9 @@ function phone(
       throw e
     }
   }
+  const wait = waitsFile(host, session)
+  if (later) writeFileSync(wait, '', { mode: 0o600 })
+  else rmSync(wait, { force: true })
   return { origin, changed, running, down: why }
 }
 
@@ -993,7 +1049,10 @@ function phone(
 function unpublish(host: Host, session: string) {
   const view = readView(host, session)
   if (!view.served) return
-  const forget = () => rmSync(viewFile(host, session), { force: true })
+  const forget = () => {
+    rmSync(viewFile(host, session), { force: true })
+    rmSync(waitsFile(host, session), { force: true })
+  }
   const net = tailnet(host)
   if (!view.port || !net.dns) {
     if (net.installed && !net.dns)
@@ -1015,7 +1074,13 @@ function unpublish(host: Host, session: string) {
 
 // Turn off the route at https://DNS/ to PORT if it is all Serve holds there.
 // 'kept' means the route is still there; 'gone' means it no longer is.
-function takeBack(host: Host, dns: string, port: number): 'gone' | 'kept' {
+// `first` runs just before it is turned off.
+function takeBack(
+  host: Host,
+  dns: string,
+  port: number,
+  first = () => {},
+): 'gone' | 'kept' {
   const proxy = 'http://127.0.0.1:' + port
   const handlers = served(host, dns)
   if (!handlers) {
@@ -1029,6 +1094,7 @@ function takeBack(host: Host, dns: string, port: number): 'gone' | 'kept' {
     host.log('Tailscale Serve now holds more than the phone viewer; left as is')
     return 'kept'
   }
+  first()
   if (
     host.run('tailscale', ['serve', '--https=443', 'off'], {
       timeout: SERVE_TIMEOUT,
@@ -1040,6 +1106,116 @@ function takeBack(host: Host, dns: string, port: number): 'gone' | 'kept' {
     return 'kept'
   }
   return 'gone'
+}
+
+// Limits for the service, which waits for each command when it stops.
+const READ_TIMEOUT = 3000
+const CHANGE_TIMEOUT = 5000
+
+/**
+ * The service's hold on the address up set up with Tailscale: it is up only
+ * while the viewer listens. Only that exact route is taken down, and only a
+ * route taken down here, or left to the service by up, is put up. A custom
+ * origin is the person's own and is not touched.
+ */
+export function viewerAddress(given: Host, session: string) {
+  // The one up found, else one on the PATH or where the service's PATH does
+  // not look.
+  const which = (command: string) => {
+    const { tailscale } = readView(given, session)
+    if (command === 'tailscale' && tailscale && existsSync(tailscale))
+      return tailscale
+    return (
+      given.which(command) ??
+      ['/opt/homebrew/bin', '/run/current-system/sw/bin']
+        .map((dir) => join(dir, command))
+        .find((path) => existsSync(path))
+    )
+  }
+  const told = new Set<string>()
+  const log = (line: string) => {
+    if (!told.has(line)) console.error(line)
+    told.add(line)
+  }
+  const host: Host = {
+    ...given,
+    log,
+    which,
+    run: (command, args, options) =>
+      given.run(which(command) ?? command, args, {
+        ...options,
+        timeout: args.includes('--json') ? READ_TIMEOUT : CHANGE_TIMEOUT,
+      }),
+  }
+  const mark = waitsFile(host, session)
+  const missing = (net: ReturnType<typeof tailnet>) =>
+    net.installed
+      ? 'Tailscale does not answer or is not connected'
+      : 'the tailscale command was not found'
+  return {
+    /** Takes the address down. False if it may still be up. */
+    withdraw(): boolean {
+      const view = readView(host, session)
+      if (!view.served || !view.port) return true
+      let why = 'see above'
+      try {
+        const net = tailnet(host)
+        if (!net.dns) why = missing(net)
+        else if (view.origin !== 'https://' + net.dns)
+          why = `this host is now ${net.dns}`
+        else if (
+          takeBack(host, net.dns, view.port, () =>
+            writeFileSync(mark, '', { mode: 0o600 }),
+          ) === 'gone'
+        )
+          return true
+      } catch (e) {
+        why = (e as Error).message
+      }
+      log(
+        `Phone viewer: could not take ${view.origin} down, so it may still be up: ${why}. Check it with: tailscale serve status. To keep it off, run: browser-relay down${session === 'default' ? '' : ' --session ' + session}`,
+      )
+      return false
+    },
+    /** Puts the address up if it waits for the viewer. Returns why it could not. */
+    restore(): string | undefined {
+      const view = readView(host, session)
+      if (!view.served || !existsSync(mark)) return
+      const off = (why: string) => `its address is off: ${why}`
+      try {
+        const net = tailnet(host)
+        if (!net.dns) return off(missing(net))
+        if (view.origin !== 'https://' + net.dns)
+          return off(`this host is now ${net.dns}`)
+        const handlers = served(host, net.dns)
+        if (!handlers) return off('could not read tailscale serve status')
+        const proxy = 'http://127.0.0.1:' + view.port
+        if (Object.values(handlers).some((h) => h.Proxy !== proxy))
+          return off('Tailscale Serve publishes something else there')
+        if (!handlers['/']) {
+          const made = host.run('tailscale', [
+            'serve',
+            '--bg',
+            '--https=443',
+            proxy,
+          ])
+          if (made.status !== 0) {
+            const said = (made.stdout + '\n' + (made.stderr ?? '')).trim()
+            return off(
+              (made.status === null
+                ? 'tailscale serve did not finish.'
+                : 'tailscale serve failed.') +
+                ' Enable HTTPS certificates in the Tailscale admin console' +
+                (said ? '. It said: ' + said : ''),
+            )
+          }
+        }
+        rmSync(mark, { force: true })
+      } catch (e) {
+        return off((e as Error).message)
+      }
+    },
+  }
 }
 
 export function down(host: Host, session: string) {
@@ -1375,7 +1551,12 @@ export function doctor(host: Host, live: Set<string>) {
   const net = tailnet(host)
   const route =
     kept.served && net.dns ? served(host, net.dns)?.['/']?.Proxy : undefined
-  if (kept.served && route !== 'http://127.0.0.1:' + kept.port)
+  if (kept.served && !route && existsSync(waitsFile(host, 'default')))
+    add(
+      'warn',
+      `Phone viewer: ${kept.origin} is off until the viewer of the service listens`,
+    )
+  else if (kept.served && route !== 'http://127.0.0.1:' + kept.port)
     add(
       'fail',
       `Phone viewer: Tailscale Serve no longer publishes ${kept.origin} for this session. Run: browser-relay up`,

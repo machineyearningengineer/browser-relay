@@ -19,14 +19,14 @@ import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { deviceStore } from './devices.js'
 import type { Status } from './protocol.js'
 import { sync } from './sync.js'
 import { phoneViewer } from './view.js'
-import { admit, agents, checkUpLatch, doctor, down, localHost, service, up, upLatch, type Host } from './up.js'
+import { admit, agents, checkUpLatch, doctor, down, localHost, service, up, upLatch, viewerAddress, type Host } from './up.js'
 
 // Units run from enable to disable. Returns the status of a systemctl call.
 function units() {
@@ -643,7 +643,14 @@ function tailscaleHost(
   const unit = units()
   const host: Host = {
     ...made.host,
-    run: (command, args, options) => {
+    // As the service does once its viewer listens.
+    listens: (dir) => {
+      const why = viewerAddress(host, basename(dir)).restore()
+      if (why) writeFileSync(join(dir, 'viewer.down'), why)
+      return !why
+    },
+    run: (path, args, options) => {
+      const command = basename(path)
       made.calls.push([command, ...args].join(' '))
       if (
         command === 'tailscale' &&
@@ -822,7 +829,8 @@ test('a conflict or a failed serve leaves no view.json, and no QR origin', () =>
   try {
     const file = stale(hung.host)
     assert.equal(up(hung.host, 'default').origin, undefined)
-    assert.ok(!existsSync(file))
+    // The service tries again, at this host's own address.
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).origin, 'https://' + hung.dns)
     assert.ok(
       hung.timeouts.every((t) => typeof t === 'number' && t > 0),
       'tailscale serve has a time limit',
@@ -841,8 +849,7 @@ test('a service that fails to start leaves nothing published', () => {
   const { host, calls, cleanup } = tailscaleHost({}, undefined, 1)
   try {
     assert.throws(() => up(host, 'default'), /Could not start/)
-    assert.ok(calls.some((c) => c.includes('--bg')))
-    assert.ok(calls.includes('tailscale serve --https=443 off'))
+    assert.ok(!calls.some((c) => c.includes('--bg')))
     assert.ok(
       !existsSync(join(host.home, '.browser-relay', 'default', 'view.json')),
     )
@@ -1159,21 +1166,22 @@ async function freePort() {
   return port
 }
 
-test('sync pair asks for a code only while the viewer listens', { timeout: 60000 }, async () => {
-  const home = mkdtempSync('/tmp/br-sync-')
-  const dir = join(home, '.browser-relay', 'default')
-  // A copy of the build whose core gives a code and notes that it was asked.
-  const asked = join(home, 'asked')
+// A copy of the build in `home` that runs `core` as its browser-relay-core.
+function copyBuild(home: string, core: string) {
   cpSync(fileURLToPath(new URL('.', import.meta.url)), join(home, 'dist'), { recursive: true })
   cpSync(fileURLToPath(new URL('../package.json', import.meta.url)), join(home, 'package.json'))
   for (const name of ['node_modules', 'seam'])
     symlinkSync(fileURLToPath(new URL('../' + name, import.meta.url)), join(home, name))
   mkdirSync(join(home, 'bin'))
-  writeFileSync(
-    join(home, 'bin', 'browser-relay-core'),
-    `#!/bin/sh\ntouch '${asked}'\necho '{"code":"some-code","until":0}'\necho '{"paired":"some-id","member":true}'\n`,
-    { mode: 0o755 },
-  )
+  writeFileSync(join(home, 'bin', 'browser-relay-core'), core, { mode: 0o755 })
+}
+
+test('sync pair asks for a code only while the viewer listens', { timeout: 60000 }, async () => {
+  const home = mkdtempSync('/tmp/br-sync-')
+  const dir = join(home, '.browser-relay', 'default')
+  // Its core gives a code and notes that it was asked.
+  const asked = join(home, 'asked')
+  copyBuild(home, `#!/bin/sh\ntouch '${asked}'\necho '{"code":"some-code","until":0}'\necho '{"paired":"some-id","member":true}'\n`)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const view = { origin: 'https://viewer.invalid', port: await freePort() }
   writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
@@ -1193,6 +1201,256 @@ test('sync pair asks for a code only while the viewer listens', { timeout: 60000
     assert.match(said[0], /Address: https:\/\/viewer\.invalid\n  Code:    some-code/)
   } finally {
     close?.()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('the service takes down and puts up only the address up made', () => {
+  const { host, calls, cleanup, dns, set } = tailscaleHost({})
+  const address = viewerAddress(host, 'default')
+  const routes = () => JSON.parse(host.run('tailscale', ['serve', 'status', '--json']).stdout).Web[dns + ':443'].Handlers
+  const changes = () => calls.filter((c) => c.includes('--https=443')).length
+  const dir = join(host.home, '.browser-relay', 'default')
+  try {
+    assert.ok(up(host, 'default').origin)
+    const ours = routes()
+    assert.ok(ours['/'].Proxy)
+    assert.equal(address.withdraw(), true)
+    assert.deepEqual(routes(), {})
+    assert.equal(doctor(host, new Set()).find((c) => c.text.startsWith('Phone viewer'))?.level, 'warn')
+    // Another session does not take the address meanwhile.
+    assert.equal(up(host, 'other').origin, undefined)
+    assert.ok(!existsSync(join(host.home, '.browser-relay', 'other', 'view.json')))
+    // Nor does this one take it from someone who has it now.
+    const theirs = { '/': { Proxy: 'http://127.0.0.1:3000' } }
+    set(theirs)
+    let before = changes()
+    assert.match(address.restore()!, /publishes something else/)
+    assert.equal(address.withdraw(), true)
+    assert.deepEqual(routes(), theirs)
+    assert.equal(changes(), before)
+    set({})
+    assert.equal(address.restore(), undefined)
+    assert.deepEqual(routes(), ours)
+    // With a route of someone else's beside it, all of it stays.
+    set({ ...ours, '/app': { Proxy: 'http://127.0.0.1:3000' } })
+    before = changes()
+    assert.equal(address.withdraw(), false)
+    assert.equal(changes(), before)
+    // A person turned it off: it stays off until up runs again.
+    set({})
+    assert.equal(address.withdraw(), true)
+    assert.equal(address.restore(), undefined)
+    assert.deepEqual(routes(), {})
+    assert.ok(up(host, 'default').origin)
+    assert.deepEqual(routes(), ours)
+    // Tailscale fails, is logged out or is gone.
+    const { run, which } = host
+    host.run = (command, args, options) => (args.at(-1) === 'off' ? { status: null, stdout: '' } : run(command, args, options))
+    assert.equal(address.withdraw(), false)
+    host.run = (command, args, options) =>
+      args[0] === 'status' ? { status: 0, stdout: '{"BackendState":"NeedsLogin"}' } : run(command, args, options)
+    assert.equal(address.withdraw(), false)
+    host.run = run
+    assert.equal(address.withdraw(), true)
+    host.which = () => undefined
+    assert.match(address.restore()!, /command was not found/)
+    host.which = which
+    assert.equal(address.restore(), undefined)
+    assert.deepEqual(routes(), ours)
+    down(host, 'default')
+    assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith('view')), [])
+  } finally {
+    cleanup()
+  }
+})
+
+test('the service uses the tailscale command up found', () => {
+  const { host, cleanup, dns } = tailscaleHost({})
+  const { run, which } = host
+  try {
+    // Somewhere only the person's PATH looks.
+    const path = join(host.home, 'own', 'tailscale')
+    mkdirSync(dirname(path))
+    writeFileSync(path, '', { mode: 0o755 })
+    host.which = (c) => (c === 'tailscale' ? path : which(c))
+    const service = { ...host, which: (c: string) => (c === 'tailscale' ? undefined : which(c)) }
+    const used = new Set<string>()
+    service.run = (command, args, options) => {
+      if (basename(command) === 'tailscale') used.add(command)
+      return command === 'tailscale' ? { status: null, stdout: '' } : run(command, args, options)
+    }
+    const address = viewerAddress(service, 'default')
+    host.listens = () => !address.restore()
+    assert.equal(up(host, 'default').origin, 'https://' + dns)
+    assert.equal(address.withdraw(), true)
+    assert.equal(address.restore(), undefined)
+    assert.deepEqual([...used], [path])
+    // One recorded before, without the command: up adds it, and nothing has to restart.
+    const file = join(host.home, '.browser-relay', 'default', 'view.json')
+    const { tailscale, ...before } = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(tailscale, path)
+    writeFileSync(file, JSON.stringify(before) + '\n')
+    assert.equal(up(host, 'default').origin, 'https://' + dns)
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).tailscale, path)
+  } finally {
+    cleanup()
+  }
+})
+
+test('nothing goes up where Tailscale has something else on the port', () => {
+  const { host, calls, cleanup, dns } = tailscaleHost({})
+  const { run } = host
+  const address = viewerAddress(host, 'default')
+  let config = {}
+  try {
+    assert.ok(up(host, 'default').origin)
+    assert.equal(address.withdraw(), true)
+    host.run = (command, args, options) =>
+      args.join(' ') === 'serve status --json' ? { status: 0, stdout: JSON.stringify(config) } : run(command, args, options)
+    const before = calls.filter((c) => c.includes('--bg')).length
+    for (config of [
+      { TCP: { 443: { TCPForward: '127.0.0.1:3000' } } },
+      { Foreground: { some: { TCP: { 443: { HTTPS: true } }, Web: { [dns + ':443']: { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } } } } },
+    ])
+      assert.match(address.restore()!, /publishes something else/)
+    assert.equal(calls.filter((c) => c.includes('--bg')).length, before)
+    // The web server on the port alone is no reason.
+    config = { TCP: { 443: { HTTPS: true } } }
+    assert.equal(address.restore(), undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the address is up only while the viewer of the service listens', { timeout: 120000 }, async () => {
+  const home = mkdtempSync('/tmp/br-address-')
+  const dir = join(home, '.browser-relay', 'default')
+  const tools = join(home, 'tools')
+  const port = await freePort()
+  // Its core stops as the real one does, and with 75 for a newer install.
+  copyBuild(
+    home,
+    `#!${process.execPath}
+import { existsSync } from 'node:fs'
+if (existsSync('${home}/held')) process.exit(1)
+process.stdin.resume().on('end', () => process.exit(0))
+setInterval(() => existsSync('${home}/switch') && process.exit(75), 50)
+console.log('ready')
+`,
+  )
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  mkdirSync(tools)
+  // Notes each change, and whether something listens on the port then.
+  writeFileSync(
+    join(tools, 'tailscale'),
+    `#!/bin/bash
+cd '${home}'
+if [ -e hang ]; then trap '' TERM; while :; do sleep 1; done; fi
+note() { (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo "$1 open" >>changes || echo "$1 closed" >>changes; }
+case "$*" in
+'status --json') echo '{"BackendState":"Running","Self":{"DNSName":"box.test."}}' ;;
+'serve status --json') [ -e route ] && echo '{"Web":{"box.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:${port}"}}}}}' || echo '{}' ;;
+'serve --https=443 off') note off; rm route ;;
+'serve --bg --https=443 http://127.0.0.1:${port}') touch route; note on; [ -e slow ] && sleep 1; true ;;
+*) echo "$*" >>unknown; exit 1 ;;
+esac
+`,
+    { mode: 0o755 },
+  )
+  writeFileSync(join(dir, 'view.json'), JSON.stringify({ origin: 'https://box.test', port, served: true, tailscale: join(tools, 'tailscale') }))
+  const route = () => existsSync(join(home, 'route'))
+  const changes = () => {
+    const file = join(home, 'changes')
+    const said = existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : []
+    rmSync(file, { force: true })
+    return said
+  }
+  let child: ReturnType<typeof spawn> | undefined
+  let said = ''
+  const start = async () => {
+    said = ''
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PATH: '/usr/bin:/bin' }
+    delete env.BROWSER_RELAY_AGENT
+    child = spawn(process.execPath, [join(home, 'dist', 'cli.js'), 'serve'], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+    child.stderr!.on('data', (d) => (said += d))
+    while (!said.includes('Browser ready')) {
+      assert.equal(child.exitCode, null, said)
+      await new Promise((r) => setTimeout(r, 20))
+    }
+  }
+  const stop = async (signal: NodeJS.Signals = 'SIGTERM') => {
+    // Once all it said has been read, too.
+    const ended = once(child!, 'close')
+    child!.kill(signal)
+    await ended
+  }
+  const other = createServer()
+  try {
+    // up leaves the first time to the service.
+    writeFileSync(join(dir, 'viewer.address'), '')
+    await start()
+    assert.ok(route(), said)
+    await stop()
+    assert.ok(!route(), said)
+    assert.deepEqual(changes(), ['on open', 'off open'])
+    // A newer install.
+    await start()
+    const ended = once(child!, 'exit')
+    writeFileSync(join(home, 'switch'), '')
+    assert.deepEqual(await ended, [75, null])
+    rmSync(join(home, 'switch'))
+    assert.ok(!route(), said)
+    // Each start begins with the address down.
+    await start()
+    // One more start beside a running service leaves its address up.
+    changes()
+    writeFileSync(join(home, 'held'), '')
+    const second = spawnSync(process.execPath, [join(home, 'dist', 'cli.js'), 'serve'], {
+      env: { ...process.env, HOME: home, PATH: '/usr/bin:/bin' },
+      timeout: 30000,
+    })
+    assert.equal(second.status, 1)
+    rmSync(join(home, 'held'))
+    assert.deepEqual(changes(), [])
+    await stop('SIGKILL')
+    assert.ok(route())
+    changes()
+    await start()
+    assert.deepEqual(changes(), ['off closed', 'on open'])
+    await stop()
+    // The port is in use, then free.
+    other.listen(port, '127.0.0.1')
+    await once(other, 'listening')
+    writeFileSync(join(home, 'route'), '')
+    await start()
+    assert.ok(!route(), said)
+    await new Promise((r) => other.close(r))
+    for (let i = 0; i < 200 && !route(); i++) await new Promise((r) => setTimeout(r, 100))
+    assert.ok(route(), said)
+    // Told to stop while it starts.
+    await stop()
+    changes()
+    writeFileSync(join(home, 'slow'), '')
+    const starting = start()
+    while (!route()) await new Promise((r) => setTimeout(r, 20))
+    const stopping = stop()
+    await Promise.all([stopping, starting.catch(() => {})])
+    rmSync(join(home, 'slow'))
+    assert.ok(!route(), said)
+    assert.deepEqual(changes(), ['on open', 'off open'])
+    // Tailscale hangs: it still stops, soon, and says what it could not do.
+    await start()
+    assert.ok(route(), said)
+    writeFileSync(join(home, 'hang'), '')
+    const from = Date.now()
+    await stop()
+    assert.ok(Date.now() - from < 10000)
+    assert.match(said, /could not take https:\/\/box\.test down, so it may still be up.* To keep it off, run: browser-relay down/)
+    assert.ok(!existsSync(join(home, 'unknown')))
+  } finally {
+    child?.kill('SIGKILL')
+    other.close()
     rmSync(home, { recursive: true, force: true })
   }
 })
@@ -1353,8 +1611,8 @@ test('a custom origin is remembered by a later up and kept by down', () => {
   }
 })
 
-test('a route up cannot record is taken back; a failed off or a renamed host keeps it safe', () => {
-  // up publishes, then cannot write view.json: the route goes too.
+test('a route up cannot record is not published; a failed off or a renamed host keeps it safe', () => {
+  // up cannot write view.json: nothing is published.
   const unwritable = tailscaleHost({})
   const dir = join(unwritable.host.home, '.browser-relay', 'default')
   try {
@@ -1362,8 +1620,7 @@ test('a route up cannot record is taken back; a failed off or a renamed host kee
       mkdirSync(dirname(dir), { recursive: true })
       mkdirSync(dir, { mode: 0o500 })
       assert.throws(() => up(unwritable.host, 'default'))
-      assert.ok(unwritable.calls.some((c) => c.includes('--bg')))
-      assert.ok(unwritable.calls.some((c) => c.endsWith(' off')))
+      assert.ok(!unwritable.calls.some((c) => c.includes('--bg')))
     }
   } finally {
     if (existsSync(dir)) chmodSync(dir, 0o700)

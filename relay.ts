@@ -41,6 +41,8 @@ export async function serve(
     // Given the way to stop a browser elsewhere as soon as one may be starting.
     // One on this machine ends with the service.
     onStart = (_: () => Promise<void>) => {},
+    // Called before this process ends because the browser service did.
+    onEnd = () => {},
   } = {},
 ) {
   if (driver === 'auto' || driver === 'cdp') driver = local('cdp.js')
@@ -91,6 +93,7 @@ export async function serve(
     if (stopping) return
     // 75: a new build is installed and the service was idle; its supervisor starts it.
     if (code !== 75) console.error('Browser service stopped')
+    onEnd()
     process.exit(code === 75 ? 75 : 1)
   })
   const stop = async () => {

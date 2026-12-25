@@ -31,6 +31,7 @@ import {
   runningRoutes,
   validAgent,
   viewerDown,
+  viewerListens,
 } from './layout.js'
 import {
   PASSWORD_KEY,
@@ -42,6 +43,7 @@ import {
   passwordKey,
   up,
   upLatch,
+  viewerAddress,
 } from './up.js'
 import {
   DAMAGED,
@@ -1115,6 +1117,16 @@ async function main() {
     }
   }
   if (cmd === 'serve') {
+    const address = viewerAddress(localHost(), v.session)
+    // up records the phone viewer's origin and loopback port in view.json.
+    const recorded = () => {
+      try {
+        return JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+      } catch {}
+    }
+    // Start with the address down, unless a running service holds it.
+    if (!(await viewerListens(dir, recorded() ?? {}))) address.withdraw()
+    let close: (() => void) | undefined
     clean.push(
       await serve(dir, {
         native: v.passkeys,
@@ -1122,16 +1134,18 @@ async function main() {
         uploads: v.uploads,
         executablePath: process.env.BROWSER_RELAY_CHROMIUM,
         onStart: (stop) => clean.push(stop),
+        onEnd: () => close?.(),
       }),
     )
-    // up records the phone viewer's origin and loopback port in view.json.
-    let view
-    try {
-      view = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
-    } catch {}
+    const view = recorded()
     // Left behind if the last service was killed.
     rmSync(join(dir, VIEWER_DOWN), { force: true })
-    if (view?.origin) clean.push(await phoneViewer(dir, view))
+    if (view?.origin) {
+      close = await phoneViewer(dir, view, undefined, address)
+      clean.push(close)
+      // Told to stop meanwhile.
+      if (stopping) close()
+    }
     console.error('Browser ready for session ' + v.session)
   } else if (cmd === 'terminal') {
     const { terminal } = await import('./terminal.js')
