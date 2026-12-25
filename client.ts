@@ -39,6 +39,14 @@ export function agentName() {
     ? name
     : undefined
 }
+/** The tag that ties browser calls to an ACP session, if SEAM accepts it. */
+function callerTag(meta?: Record<string, unknown>) {
+  const tag =
+    process.env.ACP_SESSION_TAG ?? meta?.['org.job-harness/acp-session']
+  return typeof tag === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(tag)
+    ? tag
+    : undefined
+}
 export async function client(
   path: string,
   events?: ReturnType<typeof eventChannel>,
@@ -385,7 +393,9 @@ export async function mcp(path: string, query = '') {
       if (running && op !== 'status')
         throw Error('A workflow is running. Wait for its result.')
       // Pin workflows and batches to the connection that passed validation.
-      const call = c.call
+      const connection = c
+      const acpSession = callerTag(params._meta)
+      const call = (a: Action) => connection.call({ ...a, acpSession })
       if (op === 'run') {
         // Never reconnect inside a run: a new connection is not the claim it started with.
         running = true
@@ -409,9 +419,6 @@ export async function mcp(path: string, query = '') {
       }
       const epoch =
         op === 'inspect' ? (await call({ op: 'status' })).epoch : args.epoch
-      const acpSession =
-        process.env.ACP_SESSION_TAG ??
-        params._meta?.['org.job-harness/acp-session']
       const data =
         op === 'form'
           ? await form(
@@ -420,12 +427,7 @@ export async function mcp(path: string, query = '') {
               args.ticket as string,
               args.fields as Field[],
             )
-          : await call({
-              ...args,
-              op,
-              epoch,
-              ...(op === 'handoff' ? { acpSession } : {}),
-            })
+          : await call({ ...args, op, epoch })
       out({
         id,
         result: {

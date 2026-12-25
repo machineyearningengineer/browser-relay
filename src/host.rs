@@ -282,6 +282,8 @@ pub struct Judge {
     steps: VecDeque<Step>,
     /// Until when the last decision counts.
     until: u64,
+    /// What to tell latch about the caller of what the agent does now.
+    pub caller: Option<V>,
 }
 
 fn capabilities(v: &V) -> Result<Vec<Capability>> {
@@ -367,6 +369,7 @@ impl Judge {
             allowed: Default::default(),
             steps: VecDeque::new(),
             until: 0,
+            caller: None,
         }
     }
 
@@ -524,7 +527,7 @@ impl Judge {
             key: match o.op {
                 "inspect" | "screenshot" | "read" | "request" => {
                     let mut same = descriptor.clone();
-                    for own in ["operation_id", "ticket", "at_ms"] {
+                    for own in ["operation_id", "ticket", "at_ms", "caller"] {
                         same[own] = V::Null;
                     }
                     same.to_string()
@@ -765,6 +768,8 @@ impl Judge {
             if o.said["from"].is_string() {
                 d["initiator"] = o.said["from"].clone();
             }
+        } else if let (Source::Latch(_), Some(caller)) = (&self.source, &self.caller) {
+            d["caller"] = caller.clone();
         }
         d
     }
