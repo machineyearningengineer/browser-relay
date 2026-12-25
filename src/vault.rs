@@ -283,3 +283,41 @@ pub fn host_key(session: &Path) -> Result<ed25519_dalek::SigningKey> {
     let account = session.parent().context("No account directory")?;
     grants::key_file(account, "host.key")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// latch #92: the login login-extension.test.ts seals, with every input fixed.
+    #[test]
+    fn a_login_opens_as_the_fixed_run_says() {
+        let f: Value = serde_json::from_str(include_str!("sync/sealed-jar.json")).unwrap();
+        let text = |path: &str| f.pointer(path).unwrap().as_str().unwrap().to_owned();
+        let number = |name: &str| f["frame"][name].as_u64().unwrap();
+        let numbers = ["epoch", "recipe_version", "logouts", "exported_at_ms"].map(number);
+        let (kid, site) = (text("/frame/kid"), text("/frame/site"));
+        let aad = jar_aad(&kid, &site, numbers);
+        let hex: String = aad.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, text("/aad"));
+
+        let vault = Vault::new(Path::new("/nowhere/demo"), &[7; 32]).unwrap();
+        let public = text("/recipient/public");
+        let private = b64url_decode(&text("/recipient/private")).unwrap();
+        let sealing = Sealing {
+            private: b64url_encode(&vault.seal("sealing key", &public, &private).unwrap()),
+            public,
+        };
+        let (enc, ct) = (text("/sealed/enc"), text("/sealed/ct"));
+        let opens = |aad: &[u8]| vault.open_jar(&sealing, &enc, &ct, aad);
+        assert!(opens(&aad).unwrap().bytes() == text("/plain").as_bytes());
+        // Under a frame that says anything else, it does not.
+        for i in 0..4 {
+            let mut other = numbers;
+            other[i] += 1;
+            assert!(opens(&jar_aad(&kid, &site, other)).is_none(), "{i}");
+        }
+        assert!(opens(&jar_aad(&kid, "other.test", numbers)).is_none());
+        assert!(opens(&jar_aad("other", &site, numbers)).is_none());
+    }
+}

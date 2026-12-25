@@ -164,6 +164,20 @@ export function send(d: Device, item: Item): [Device, number] {
 }
 
 /**
+ * The choices the host never got, to be sent again: it counts fewer frames
+ * than the select had. Only for a state read while none is on its way.
+ */
+export const lostSelects = (d: Device, state: SyncState): Item[] =>
+  Object.entries(d.sites)
+    .filter(
+      ([name, s]) =>
+        s.selected &&
+        s.asked > state.last_seq &&
+        !d.queue.some((q) => q.kind === 'select' && q.site === name),
+    )
+    .map(([site, { epoch }]) => ({ kind: 'select', site, epoch, logouts: d.logouts }))
+
+/**
  * Applies the host's signed state, from a state read or with any answer. One
  * older than the last is ignored. A removed browser forgets what it queued.
  */
