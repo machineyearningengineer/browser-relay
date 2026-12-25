@@ -31,6 +31,7 @@ import {
   validName,
 } from './layout.js'
 import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
+import { latchDecides } from './latch.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -944,11 +945,10 @@ export function doctor(host: Host, live: Set<string>) {
   const add = (level: Check['level'], text: string) =>
     checks.push({ level, text })
   const [major, minor] = process.versions.node.split('.').map(Number)
+  const recent = major > 22 || (major === 22 && minor >= 13)
   add(
-    major > 22 || (major === 22 && minor >= 13) ? 'ok' : 'fail',
-    'Node ' +
-      process.versions.node +
-      (major >= 22 ? '' : ': needs 22.13 or newer'),
+    recent ? 'ok' : 'fail',
+    'Node ' + process.versions.node + (recent ? '' : ': needs 22.13 or newer'),
   )
   // Overrides are shown only once they name an executable file.
   const runnable = (path?: string) => {
@@ -1001,6 +1001,11 @@ export function doctor(host: Host, live: Set<string>) {
     const level = enforced(join(base, name))
     return level ? [{ name, level }] : []
   })
+  for (const { name } of sessions) {
+    const latch = latchDecides(join(base, name))
+    if (latch)
+      add(latch.damaged ? 'fail' : 'ok', `Session ${name}: ${latch.text}`)
+  }
   for (const { name, level } of held)
     if (level === 'damaged') add('fail', `Session ${name}: ${DAMAGED}`)
     else add('ok', `Session ${name}: ${enforcing(level)}`)

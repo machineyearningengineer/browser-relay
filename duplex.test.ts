@@ -9,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -38,7 +39,9 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === '-L') forwards.push(args[++i].split(':'))
   else if (!args[i].startsWith('-')) rest.push(args[i])
 }
-if (forwards.length) {
+if (forwards.length && process.env.FAIL_FORWARD) {
+  process.exit(255)
+} else if (forwards.length) {
   if (process.env.TUNNEL_PID) writeFileSync(process.env.TUNNEL_PID, String(process.pid))
   let left = forwards.length
   for (const [listen, to] of forwards)
@@ -220,6 +223,73 @@ test(
     run.child.kill('SIGTERM')
     await run.exit()
     assert.deepEqual(openRoutes(join(local, '.browser-relay')), [])
+  },
+)
+
+test(
+  'a duplex run cleans up only what it still holds',
+  { timeout: 30000 },
+  async (t) => {
+    const root = mkdtempSync('/tmp/br-ov-')
+    const runs: ReturnType<typeof duplex>[] = []
+    let stop: (() => unknown) | undefined
+    t.after(async () => {
+      for (const { child } of runs)
+        if (child.exitCode === null && child.kill('SIGTERM'))
+          await once(child, 'exit')
+      await stop?.()
+      rmSync(root, { recursive: true, force: true })
+    })
+    const [local, remote, bin] = ['l', 'r', 'b'].map((d) => join(root, d))
+    for (const d of [local, remote, bin]) mkdirSync(d)
+    writeFileSync(join(bin, 'ssh'), fakeSsh)
+    chmodSync(join(bin, 'ssh'), 0o755)
+    const start = (more = {}) => {
+      const env = {
+        ...process.env,
+        HOME: local,
+        REMOTE_HOME: remote,
+        PATH: bin + ':' + process.env.PATH,
+        ...more,
+      }
+      const run = duplex(env, 'mac', '--agent', TEST_AGENT)
+      runs.push(run)
+      return run
+    }
+    mkdirSync(join(local, '.browser-relay', 'mac'), { recursive: true })
+    grantTestAgent(join(local, '.browser-relay'))
+    stop = await serve(join(local, '.browser-relay', 'mac'))
+    const named = join(remote, '.browser-relay', 'mac')
+
+    // A supervisor starts the replacement before the old run has cleaned up.
+    const older = start()
+    await older.ready()
+    const newer = start()
+    await newer.ready()
+    older.child.kill('SIGTERM')
+    await older.exit()
+    for (const file of ['duplex', 'agent.sock', 'lease.sock'])
+      assert.ok(existsSync(join(named, file)), `the newer run keeps ${file}`)
+    const c = await client(join(named, 'agent.sock'))
+    assert.equal((await c.call({ op: 'status' })).identity, 'mac')
+    c.close()
+    newer.child.kill('SIGTERM')
+    await newer.exit()
+    assert.ok(!existsSync(named), 'the last run removes the session')
+
+    // A failed start removes its own reservation, never one made since.
+    const failed = start({ FAIL_FORWARD: '1' })
+    assert.match(await failed.exit(), /SSH forwarding failed/)
+    assert.ok(!existsSync(named), 'a failed start leaves nothing behind')
+    // Here the newer run reserves between the check and the move.
+    writeFileSync(
+      join(bin, 'mv'),
+      '#!/bin/sh\necho newer > "$1" && echo > agent.sock && exec /bin/mv "$@"\n',
+    )
+    chmodSync(join(bin, 'mv'), 0o755)
+    await start({ FAIL_FORWARD: '1' }).exit()
+    assert.deepEqual(readdirSync(named).sort(), ['agent.sock', 'duplex'])
+    assert.equal(readFileSync(join(named, 'duplex'), 'utf8'), 'newer\n')
   },
 )
 

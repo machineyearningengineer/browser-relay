@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { parseArgs } from 'node:util'
 import {
@@ -13,6 +13,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { spawnSync, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { agentName, client, mcp, run } from './client.js'
 import { viewer } from './view.js'
@@ -34,8 +35,10 @@ import {
   enforcing,
   policyReport,
   setPolicy,
+  type Person,
   setSite,
 } from './policy.js'
+import { latchDecides, latchSocket, setLatch } from './latch.js'
 
 process.umask(0o077)
 const { positionals, values: v } = parseArgs({
@@ -55,6 +58,9 @@ const { positionals, values: v } = parseArgs({
     agent: { type: 'string', multiple: true },
     observe: { type: 'boolean' },
     strict: { type: 'boolean' },
+    key: { type: 'string' },
+    socket: { type: 'string' },
+    'lease-fd': { type: 'string' },
     ready: { type: 'boolean' },
     'forget-unnamed': { type: 'string' },
     days: { type: 'string' },
@@ -155,7 +161,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE] [--strict] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|latch|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE] [--strict] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -169,6 +175,7 @@ async function main() {
       'grant',
       'grants',
       'policy',
+      'latch',
       'serve',
       'list',
       'terminal',
@@ -182,17 +189,32 @@ async function main() {
       'duplex',
     ].includes(cmd) ||
     positionals.length !==
-      (cmd !== 'policy'
-        ? 1
-        : /^(on|off)$/.test(positionals[1] ?? '')
-          ? 2
-          : /^(dis)?allow$/.test(positionals[1] ?? '')
-            ? 3
-            : 1)
+      (/^(policy|latch)$/.test(cmd) && /^(on|off)$/.test(positionals[1] ?? '')
+        ? 2
+        : cmd === 'policy' && /^(dis)?allow$/.test(positionals[1] ?? '')
+          ? 3
+          : 1)
   )
     throw Error('Unknown command')
   if (v.strict && !(cmd === 'policy' && positionals[1] === 'on'))
     throw Error('Use --strict with policy on')
+  if (
+    (v.key !== undefined || v.socket !== undefined) &&
+    !(cmd === 'latch' && positionals[1] === 'on')
+  )
+    throw Error('Use --key and --socket with latch on')
+  if (v['lease-fd'] !== undefined) {
+    // latch started this adapter and issues its leases on that descriptor.
+    if (cmd !== 'mcp' || v['lease-fd'] !== '3')
+      throw Error('Use --lease-fd 3 with mcp. Only latch passes it')
+    const { leaseChannel } = await import('./lease.js')
+    const { useLeaseChannel } = await import('./handshake.js')
+    useLeaseChannel(leaseChannel(3), () => {
+      console.error('latch ended this adapter')
+      process.exitCode = 1
+      void stop().then(() => process.exit())
+    })
+  }
   if (
     (cmd === 'duplex' && !v.ssh) ||
     (cmd === 'serve' && v.ssh) ||
@@ -246,30 +268,46 @@ async function main() {
     )
     return
   }
-  if (cmd === 'policy' && positionals[1]) {
-    if (Object.keys(v).some((k) => !['session', 'strict'].includes(k)))
-      throw Error('policy on and off take only --session and --strict')
+  if (positionals[1]) {
+    const taken = cmd === 'policy' ? ['strict'] : ['key', 'socket']
+    if (Object.keys(v).some((k) => !['session', ...taken].includes(k)))
+      throw Error(
+        `${cmd} on and off take only --session${taken.map((t) => ' and --' + t).join('')}`,
+      )
+    const on = positionals[1] === 'on'
     const dir = join(homedir(), '.browser-relay', v.session)
     const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
-    await setPolicy(
-      dir,
-      v.session,
-      positionals[1] === 'off' ? undefined : v.strict ? 'strict' : 'default',
-      {
-        ask: person ? prompt : undefined,
-        say: console.log,
-        status: async () => {
-          const path = join(dir, 'approval.sock')
-          const c = await client(path).catch(() => undefined)
-          try {
-            return await c?.call({ op: 'status' })
-          } finally {
-            c?.close()
-          }
-        },
+    const at: Person = {
+      ask: person ? prompt : undefined,
+      say: console.log,
+      status: async () => {
+        const path = join(dir, 'approval.sock')
+        const c = await client(path).catch(() => undefined)
+        try {
+          return await c?.call({ op: 'status' })
+        } finally {
+          c?.close()
+        }
       },
-    )
+    }
+    if (cmd === 'policy') {
+      const level = v.strict ? 'strict' : 'default'
+      await setPolicy(dir, v.session, on ? level : undefined, at)
+      return
+    }
+    if (on && !v.key)
+      throw Error("Give latch's key with --key. latch browser key prints it")
+    const to = { key: v.key!, socket: resolve(v.socket ?? latchSocket()) }
+    await setLatch(dir, v.session, on ? to : undefined, at)
     return
+  }
+  if (cmd === 'latch') {
+    if (Object.keys(v).some((k) => k !== 'session'))
+      throw Error('latch takes only --session')
+    const decides = latchDecides(join(homedir(), '.browser-relay', v.session))
+    return console.log(
+      `Session ${v.session}: ${decides?.text ?? 'the built-in provider decides'}`,
+    )
   }
   if (cmd === 'policy') {
     if (
@@ -753,12 +791,16 @@ async function main() {
     // The remote session keeps this name, so the agent host can list and pin it.
     // It may only replace an earlier duplex: never a browser of the remote host.
     // A dropped tunnel leaves its socket behind, which would block the forward.
+    // The marker holds this run's token, so an older run's cleanup spares it.
+    const token = randomUUID()
     const reserve = reverse
       ? ' && mkdir -p "$HOME/' +
         remoteDir +
         '" && cd "$HOME/' +
         remoteDir +
-        '" && { [ -e duplex ] || [ -z "$(ls -A)" ]; } && : > duplex && rm -f agent.sock lease.sock && pwd'
+        '" && { [ -e duplex ] || [ -e duplex.old ] || [ -z "$(ls -A)" ]; } && rm -f duplex.old agent.sock lease.sock && echo ' +
+        token +
+        ' > duplex && pwd'
       : ' && printf %s "$HOME/' + remoteDir + '"'
 
     const setup = spawnSync(
@@ -813,6 +855,20 @@ async function main() {
     clean.push(() => {
       if (tunnel.exitCode === null) tunnel.kill()
     })
+    // Set before the wait, so a failed start cleans up too. Moving the marker
+    // is atomic: a newer run that took over since the check gets its own back.
+    if (reverse)
+      clean.push(() =>
+        spawnSync(
+          'ssh',
+          [
+            ...opts,
+            v.ssh!,
+            `cd "$HOME/${remoteDir}" && [ "$(cat duplex)" = ${token} ] && mv duplex duplex.old && { if [ "$(cat duplex.old)" = ${token} ]; then rm -f agent.sock lease.sock; else ln duplex.old duplex; fi; rm -f duplex.old; cd .. && rmdir ${v.session}; }`,
+          ],
+          { timeout: 5000 },
+        ),
+      )
     tunnel.on('exit', () => {
       if (!stopping) {
         process.exitCode = 1
@@ -825,20 +881,6 @@ async function main() {
       throw Error('SSH forwarding failed')
     if (reverse) {
       const name = v.session
-      clean.push(() =>
-        spawnSync(
-          'ssh',
-          [
-            ...opts,
-            v.ssh!,
-            'cd "$HOME/' +
-              remoteDir +
-              '" && rm -f agent.sock lease.sock duplex && cd .. && rmdir ' +
-              name,
-          ],
-          { timeout: 5000 },
-        ),
-      )
       console.error('Remote agent command: browser-relay mcp --session ' + name)
       console.error(
         'Remote workflow command: browser-relay luau --session ' + name,
@@ -895,6 +937,11 @@ async function main() {
     c.close()
     if (status.new_build) console.error(WAITING)
     if (status.policy === 'recording') console.error(RECORDING)
+    if (status.provider === 'latch')
+      console.error(
+        "latch issues agents' leases here" +
+          (status.blocked ? `. Now ${status.blocked}` : ''),
+      )
     if (status.policy === 'enforced')
       console.error(
         status.policy_damaged ? `This session: ${DAMAGED}` : enforcing(),

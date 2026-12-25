@@ -353,6 +353,23 @@ test('doctor reports open session directories, two profiles and a missing servic
   }
 })
 
+test('doctor says which Node it needs when this one is too old', () => {
+  const { host, cleanup } = fake('linux', () => 0, [])
+  const real = Object.getOwnPropertyDescriptor(process.versions, 'node')!
+  try {
+    for (const [version, expected] of [
+      ['22.12.0', { level: 'fail', text: 'Node 22.12.0: needs 22.13 or newer' }],
+      ['22.13.0', { level: 'ok', text: 'Node 22.13.0' }],
+    ] as const) {
+      Object.defineProperty(process.versions, 'node', { ...real, value: version })
+      assert.deepEqual(doctor(host, new Set())[0], expected)
+    }
+  } finally {
+    Object.defineProperty(process.versions, 'node', real)
+    cleanup()
+  }
+})
+
 test('doctor names the sessions with a password manager and opens nothing of it', () => {
   const { host, cleanup } = fake('linux', () => 0, [])
   const line = () =>

@@ -11,13 +11,15 @@
     "browser-relay": "dist/cli.js"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "package": "sh scripts/package.sh",
     "install-local": "node scripts/install-local.mjs",
     "build": "tsc && cp viewer.html dist/ && cp examples/demo.html dist/examples/ && chmod +x dist/cli.js dist/cdp.js dist/examples/reader.js",
-    "test": "npm run build && node --test scripts/install-local.test.mjs && tsc -p tsconfig.test.json && cd dist && BROWSER_RELAY_MOCK_KEYCHAIN=1 node --test",
+    "test": "npm run build && npm run test:install && npm run test:suite --",
+    "test:install": "node --test scripts/install-local.test.mjs",
+    "test:suite": "tsc -p tsconfig.test.json && cd dist && BROWSER_RELAY_MOCK_KEYCHAIN=1 node --test",
     "browsers": "sh scripts/browsers.sh"
   },
   "dependencies": {

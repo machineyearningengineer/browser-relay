@@ -8,10 +8,12 @@ import { createHash, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { WebSocket } from 'ws'
 import { leaseSocket } from './layout.js'
+import { latchLeases } from './latch.js'
 import {
   LeaseRefused,
   leaseFromSocket,
   sessionKey,
+  type LeaseChannel,
   type Envelope,
   type Scope,
   type SessionKey,
@@ -23,6 +25,8 @@ const seam: typeof import('./seam/v1/ts/decode.mjs') = await import(
 
 /** Set by a host that runs the handshake; its value is the generation. */
 export const SEAM_HEADER = 'x-browser-relay-seam'
+/** Set beside it to `latch` by a host that believes only latch's leases. */
+export const PROVIDER_HEADER = 'x-browser-relay-provider'
 /** What this client offers on an agent connection. */
 export const CORE = ['seam.core']
 const WAIT_MS = 10000
@@ -72,16 +76,30 @@ export function toolVersion() {
 let key: SessionKey | undefined
 const leases = new Map<string, Promise<Held>>()
 
+// The channel latch started this process with, if it did. Then every lease
+// comes from there, whatever a host says, and never from a socket.
+let channel: LeaseChannel | undefined
+let lastExpiry = 0
+/**
+ * Takes every lease from `from`. Once it closes, no new connection is
+ * admitted, and `done` runs when the last lease has run out.
+ */
+export function useLeaseChannel(from: LeaseChannel, done: () => void) {
+  channel = from
+  void from.closed.then(() => {
+    leases.clear()
+    setTimeout(done, Math.max(0, lastExpiry - Date.now())).unref()
+  })
+}
+
 // A full grant first; an agent granted only `observe` gets that.
-async function ask(path: string, agent: string): Promise<Held> {
+async function ask(path: string, agent: string | undefined): Promise<Held> {
   key ??= sessionKey()
   const want = async (scopes: Scope[]) => {
-    const lease = await leaseFromSocket(
-      path,
-      key!,
-      { agent, scopes },
-      toolVersion(),
-    )
+    const lease = channel
+      ? await channel.ask(key!, { scopes }, toolVersion())
+      : await leaseFromSocket(path, key!, { agent, scopes }, toolVersion())
+    lastExpiry = Math.max(lastExpiry, lease.expiresAtMs)
     return {
       lease: lease.lease,
       leaseId: lease.leaseId,
@@ -97,8 +115,10 @@ async function ask(path: string, agent: string): Promise<Held> {
   }
 }
 
-function lease(path: string, agent: string) {
-  const id = path + '\0' + agent
+const leaseId = (path: string, agent: string | undefined) =>
+  channel ? '' : path + '\0' + agent
+function lease(path: string, agent: string | undefined) {
+  const id = leaseId(path, agent)
   const cached = leases.get(id)
   const fresh = (held: Held) => held.expiresAtMs - Date.now() > MARGIN_MS
   const next = async () => {
@@ -112,8 +132,24 @@ function lease(path: string, agent: string) {
   return pending
 }
 /** Forgets a lease the host refused, so the next connection asks again. */
-function forget(path: string, agent: string) {
-  leases.delete(path + '\0' + agent)
+function forget(path: string, agent: string | undefined) {
+  leases.delete(leaseId(path, agent))
+}
+
+/** Why latch issued no lease, as something a person can act on. */
+function latchRefused(e: unknown, agent: string | undefined): Error {
+  const code = (e as { code?: string }).code
+  if (code === 'ENOENT' || code === 'ECONNREFUSED')
+    return Error(
+      'This browser takes its leases from latch, and latch is not running on this machine. Start latch.',
+    )
+  if (!(e instanceof LeaseRefused)) return e as Error
+  if (e.reason === 'unavailable')
+    return Error('latch cannot issue a lease now, for example while locked.')
+  return Error(
+    (agent ?? 'This agent') +
+      ' has no grant in latch that covers this browser. Ask the person to grant it there.',
+  )
 }
 
 /** Frames received on `ws` from now on, read one at a time. */
@@ -185,6 +221,7 @@ export async function handshake(
   read: ReturnType<typeof frames>,
   agentSocket: string,
   agent: string | undefined,
+  provider: unknown,
   signal?: AbortSignal,
 ): Promise<Welcome> {
   const refuse = (tag: string, message: string): never => {
@@ -230,13 +267,17 @@ export async function handshake(
       'auth.bad_signature',
       'The browser host asked for a TLS binding on a Unix socket.',
     )
-  if (!agent) {
+  // latch knows which agent it started this process for.
+  if (channel) agent = undefined
+  else if (!agent) {
     ws.close()
     throw Error(
       'Set BROWSER_RELAY_AGENT to the name this agent was granted. On the browser host: browser-relay grant --agent NAME',
     )
   }
-  const path = leaseSocket(agentSocket)
+  // Never one for the other: a lease from the wrong one is worth nothing.
+  const latch = channel || provider === 'latch'
+  const path = latch ? latchLeases() : leaseSocket(agentSocket)
   let held: Held
   try {
     // A caller that gives up stops waiting; the lease, shared with other
@@ -251,6 +292,7 @@ export async function handshake(
     })
   } catch (e) {
     ws.close()
+    if (latch && !signal?.aborted) throw latchRefused(e, agent)
     // Maybe no grant, or one that expired or covers other sessions or only
     // observing: grants says which, and keeps its limits when renewing.
     // A route from another machine (duplex or share) passes leases only for
@@ -313,7 +355,7 @@ export async function handshake(
   }
   if (
     reply.type !== 'welcome' ||
-    reply.agent !== agent ||
+    (agent !== undefined && reply.agent !== agent) ||
     reply.lease_id !== held.leaseId ||
     reply.scope !== held.scope ||
     !reply.capabilities.includes('seam.core') ||

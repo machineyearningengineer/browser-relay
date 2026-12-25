@@ -1,8 +1,10 @@
 //! The relay host's side of SEAM's provider channel (latch docs/SEAM.md C3):
 //! describes an agent's action, checks the signed decision that comes back,
 //! and puts a person's answer to a question to the same checks. The provider
-//! here is the built-in one, run in this process; the messages are the ones
-//! latch gets, so only the transport differs.
+//! is the built-in one, run in this process, or latch at the other end of
+//! src/latch.rs's channel. They get the same messages, and what they answer
+//! meets the same checks. latch's answer comes later: until then a ruling is
+//! `Later`, and the caller asks the same again once `heard` took it in.
 //!
 //! Nothing is enforced unless `action-policy.json` in the session directory
 //! says so.
@@ -28,8 +30,8 @@ use latch_seam::{
         verify_provider_welcome,
     },
     types::{
-        Approval, Capability, ChannelBinding, Decision, Descriptor, Envelope, PayloadType,
-        RevokeTarget,
+        Approval, Capability, ChannelBinding, Decision, Descriptor, Envelope, ErrorTag,
+        PayloadType, RevokeTarget,
     },
     validate::Target,
 };
@@ -57,7 +59,7 @@ const CHANNEL: u64 = 1;
 /// Decision and approval IDs remembered so none is used twice. Each is only
 /// good for five minutes, so only the newest matter.
 const USED: usize = 1024;
-/// How long a decision counts, as the provider signs it.
+/// How long an allow counts for a page at most.
 const ALLOW_MS: u64 = 5 * 60 * 1000;
 
 /// What everything an agent tries meets while its setting is damaged.
@@ -96,9 +98,38 @@ pub struct Operation<'a> {
 pub struct Question {
     pub request_id: String,
     decision_id: String,
+    /// What was described, which an approval must name.
+    operation_id: String,
+    ticket: String,
     pub until_ms: u64,
     /// Approving it also covers later ones of its class by this agent there.
     pub stands: bool,
+    /// latch puts it to the person, so nobody can answer it here.
+    pub latch: bool,
+}
+impl Question {
+    /// Stands in for one latch has yet to decide whether to ask.
+    pub fn undecided(now: u64) -> Self {
+        Self {
+            request_id: String::new(),
+            decision_id: String::new(),
+            operation_id: String::new(),
+            ticket: String::new(),
+            // `overdue` ends it sooner.
+            until_ms: now + 2 * WAIT_MS,
+            stands: false,
+            latch: true,
+        }
+    }
+    /// As a viewer shows it.
+    pub fn shown(&self, agent: Option<&str>, op: &str, class: &V, site: &V) -> V {
+        let mut v = json!({"step":self.request_id,"until":self.until_ms,"agent":agent,
+            "op":op,"class":class,"site":site,"stands":self.stands});
+        if self.latch {
+            v["latch"] = json!(true);
+        }
+        v
+    }
 }
 
 /// One site whose content the driver captured, or the name of a tab there.
@@ -123,12 +154,77 @@ struct Read {
     approved: bool,
 }
 
+#[derive(Clone)]
 pub enum Ruling {
     Allow,
     Ask(Question),
     /// Not to be done, and what to tell the agent.
     Refuse(&'static str),
+    /// latch has been asked. Its answer comes through `heard`.
+    Later,
 }
+
+/// Who decides.
+enum Source {
+    BuiltIn(Box<Provider>),
+    Latch(Remote),
+}
+
+/// What is under way with latch.
+#[derive(Default)]
+struct Remote {
+    /// To be sent.
+    out: Vec<V>,
+    asked: Vec<Described>,
+    /// What it ruled, until whoever asked has asked again, and until when a
+    /// decision counts.
+    ruled: Vec<Ruled>,
+}
+struct Ruled {
+    id: String,
+    key: String,
+    /// Part of a read, which goes on only once all its sites are decided.
+    read: bool,
+    ruling: Ruling,
+    until: u64,
+}
+impl Ruled {
+    fn new(a: Described, ruling: Ruling, until: u64) -> Self {
+        let read = matches!(a.op.as_str(), "inspect" | "screenshot" | "read");
+        Self {
+            id: a.id,
+            key: a.key,
+            read,
+            ruling,
+            until,
+        }
+    }
+}
+
+/// A descriptor latch has yet to decide.
+struct Described {
+    id: String,
+    /// What makes another the same question.
+    key: String,
+    op: String,
+    ticket: String,
+    epoch: u64,
+    class: String,
+    site: String,
+    level: Level,
+    /// When it was sent, and how long latch has.
+    at: u64,
+    wait: u64,
+}
+
+/// How long latch may take over an action or a read, and over what a page
+/// asks for: the driver blocks that itself after 5 seconds, some of them
+/// spent in a queue.
+const WAIT_MS: u64 = 5_000;
+const PAGE_WAIT_MS: u64 = 2_500;
+/// Why `read` and `page` have no answer yet.
+pub const LATER: &str = "latch has not answered yet";
+const SILENT: &str = "latch did not answer in time";
 
 pub const PERSON: &str = "a person must do this step. Hand off, saying what is needed";
 const NOT_ALLOWED: &str = "this browser's policy does not allow it";
@@ -141,7 +237,7 @@ pub const ASKED: &str =
 const UNKNOWN: &str = "the browser host could not decide whether to allow it";
 
 pub struct Judge {
-    provider: Provider,
+    source: Source,
     key: VerifyingKey,
     dir: PathBuf,
     identity: String,
@@ -155,6 +251,8 @@ pub struct Judge {
     sites: (Vec<u8>, Vec<Site>),
     /// What the provider allowed pages, oldest first, and at which level.
     allowed: (Option<Level>, VecDeque<PageAllow>),
+    /// Until when the last decision counts.
+    until: u64,
 }
 
 fn capabilities(v: &V) -> Result<Vec<Capability>> {
@@ -216,8 +314,20 @@ impl Judge {
                 .map_err(|e| anyhow!("No randomness: {e}"))?,
         )?;
         greet(&mut provider, &hello, &key, &host)?;
-        let mut judge = Self {
-            provider,
+        let mut judge = Self::new(dir, identity, key, Source::BuiltIn(Box::new(provider)));
+        judge.restore()?;
+        Ok(judge)
+    }
+
+    /// Has latch decide, whose messages `key` signs.
+    pub fn latch(dir: &Path, key: VerifyingKey) -> Result<Self> {
+        let source = Source::Latch(Remote::default());
+        Ok(Self::new(dir, grants::identity(dir)?, key, source))
+    }
+
+    fn new(dir: &Path, identity: String, key: VerifyingKey, source: Source) -> Self {
+        Self {
+            source,
             key,
             dir: dir.into(),
             identity,
@@ -226,14 +336,24 @@ impl Judge {
             reads: vec![],
             sites: Default::default(),
             allowed: Default::default(),
-        };
-        judge.restore()?;
-        Ok(judge)
+            until: 0,
+        }
+    }
+
+    /// The built-in provider's standing approvals. latch keeps its own.
+    fn standing(&self) -> &[Standing] {
+        match &self.source {
+            Source::BuiltIn(p) => p.standing(),
+            Source::Latch(_) => &[],
+        }
     }
 
     /// Loads what approvals left standing. A damaged file stops the judge
     /// from opening, so nothing is allowed by a guess.
     fn restore(&mut self) -> Result<()> {
+        let Source::BuiltIn(provider) = &mut self.source else {
+            return Ok(());
+        };
         let v: V = match fs::read(self.dir.join(STANDING)) {
             Ok(bytes) => serde_json::from_slice(&bytes).context("standing.json is damaged")?,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -254,7 +374,7 @@ impl Judge {
                 return Err(anyhow!("standing.json is damaged"));
             };
             self.grants.insert(agent.clone(), grant);
-            self.provider.stand(Standing {
+            provider.stand(Standing {
                 agent,
                 identity: self.identity.clone(),
                 origin,
@@ -267,7 +387,6 @@ impl Judge {
 
     fn save(&self) -> Result<()> {
         let standing: Vec<V> = self
-            .provider
             .standing()
             .iter()
             // A site a person allowed is kept in a file of its own.
@@ -284,8 +403,11 @@ impl Judge {
     }
 
     /// Reads the sites a person allowed, if that changed. What pages were let
-    /// do before then no longer counts.
+    /// do before then no longer counts. With latch, sites are allowed there.
     fn sites(&mut self) -> Result<()> {
+        if matches!(self.source, Source::Latch(_)) {
+            return Ok(());
+        }
         let bytes = sites::read(&self.dir)?;
         if bytes != self.sites.0 {
             self.sites = (vec![], vec![]);
@@ -301,21 +423,23 @@ impl Judge {
     /// Tells the provider about the lease the agent acts under. An agent
     /// granted again since starts with nothing standing.
     fn knows(&mut self, bound: &Bound, now: u64) -> Result<()> {
+        self.sites()?;
+        let Source::BuiltIn(provider) = &mut self.source else {
+            return Ok(());
+        };
         let grant = bound.grant_id();
         if self.grants.get(&bound.agent).is_some_and(|g| g != grant) {
             let target: RevokeTarget =
                 serde_json::from_value(json!({"type":"agent","agent":bound.agent}))?;
-            self.provider
+            provider
                 .revoke(&target, now)
                 .map_err(|e| anyhow!("{e:?}"))?;
         }
         self.grants.insert(bound.agent.clone(), grant.into());
-        self.sites()?;
         let mine = self.sites.1.iter();
         let mine = mine.filter(|s| s.agent == bound.agent && s.grant_id == grant);
-        self.provider
-            .sites(&bound.agent, &self.identity, mine.map(|s| s.origin.clone()));
-        self.provider.issued(
+        provider.sites(&bound.agent, &self.identity, mine.map(|s| s.origin.clone()));
+        provider.issued(
             bound.lease_id(),
             Lease {
                 agent: bound.agent.clone(),
@@ -363,18 +487,57 @@ impl Judge {
             descriptor["password_field"] = json!(true);
         }
         self.knows(bound, now)?;
-        self.provider.set(
+        let asked = Described {
+            id: o.id.into(),
+            // An action's ID is its own. A read or a page's request gets
+            // another ID, and maybe ticket, each time it is asked about.
+            key: match o.op {
+                "inspect" | "screenshot" | "read" | "request" => {
+                    let mut same = descriptor.clone();
+                    for own in ["operation_id", "ticket", "at_ms"] {
+                        same[own] = V::Null;
+                    }
+                    same.to_string()
+                }
+                _ => o.id.into(),
+            },
+            op: o.op.into(),
+            ticket: o.ticket.into(),
+            epoch: o.epoch,
+            class: class.into(),
+            site: origin.into(),
+            level,
+            at: now,
+            wait: if o.op == "request" {
+                PAGE_WAIT_MS
+            } else {
+                WAIT_MS
+            },
+        };
+        let frame = json!({"type": "describe", "descriptor": descriptor});
+        let provider = match &mut self.source {
+            Source::BuiltIn(provider) => provider,
+            Source::Latch(remote) => {
+                if let Some(r) = remote.ruled.iter().find(|r| r.key == asked.key) {
+                    self.until = r.until;
+                    return Ok(r.ruling.clone());
+                }
+                // The same question is asked once.
+                if !remote.asked.iter().any(|a| a.key == asked.key) {
+                    remote.asked.push(asked);
+                    remote.out.push(frame);
+                }
+                return Ok(Ruling::Later);
+            }
+        };
+        provider.set(
             &self.identity,
             Settings {
                 level,
                 ..Settings::default()
             },
         );
-        let frame = json!({"type": "describe", "descriptor": descriptor});
-        let reply = sent(
-            self.provider
-                .line(CHANNEL, frame.to_string().as_bytes(), now),
-        )?;
+        let reply = sent(provider.line(CHANNEL, frame.to_string().as_bytes(), now))?;
         let envelope: Envelope = serde_json::from_value(reply["decision"].clone())
             .map_err(|_| anyhow!("no decision, but {}", reply["tag"]))?;
         let decision: Decision = open_as(
@@ -384,14 +547,21 @@ impl Judge {
             Target::Decision,
         )
         .map_err(|e| anyhow!("{e:?}"))?;
+        self.ruling(&decision, &asked, now)
+            .map_err(|e| anyhow!("{e:?}"))
+    }
+
+    /// Checks a decision against what was described, and says what it means.
+    fn ruling(&mut self, d: &Decision, asked: &Described, now: u64) -> Result<Ruling, ErrorTag> {
+        let class = json!(asked.class);
         let used: Vec<&str> = self.used.iter().map(String::as_str).collect();
         let held = Held {
-            operation_id: o.id,
-            origin,
-            class: serde_json::from_value(json!(class))?,
-            epoch: o.epoch,
+            operation_id: &asked.id,
+            origin: &asked.site,
+            class: serde_json::from_value(class).map_err(|_| ErrorTag::MeaningWrongOperation)?,
+            epoch: asked.epoch,
             driver_since: None,
-            ticket: Some(o.ticket),
+            ticket: Some(&asked.ticket),
             request_id: None,
             decision_id: None,
             evidence: None,
@@ -400,20 +570,135 @@ impl Judge {
             now_ms: now,
             consumed: &used,
         };
-        check_decision(&decision, &held, &clock).map_err(|e| anyhow!("{e:?}"))?;
-        let decision_id = decision.decision_id.to_string();
-        self.spend(decision_id.clone());
-        let verdict = serde_json::to_value(&decision.verdict)?;
+        check_decision(d, &held, &clock)?;
+        self.spend(d.decision_id.to_string());
+        self.until = *d.expires_at_ms;
+        let verdict = serde_json::to_value(&d.verdict).map_err(|_| ErrorTag::SchemaInvalid)?;
+        let latch = matches!(self.source, Source::Latch(_));
         Ok(match (verdict["type"].as_str(), verdict["kind"].as_str()) {
             (Some("allow"), _) => Ruling::Allow,
             (Some("gate"), Some("ask")) => Ruling::Ask(Question {
-                request_id: verdict["request_id"].as_str().context("No request")?.into(),
-                decision_id,
-                until_ms: *decision.expires_at_ms,
-                stands: level != Level::Strict,
+                request_id: verdict["request_id"]
+                    .as_str()
+                    .ok_or(ErrorTag::SchemaInvalid)?
+                    .into(),
+                decision_id: d.decision_id.to_string(),
+                operation_id: asked.id.clone(),
+                ticket: asked.ticket.clone(),
+                until_ms: *d.expires_at_ms,
+                // latch tells the person itself what a yes covers.
+                stands: !latch && asked.level != Level::Strict,
+                latch,
             }),
             (Some("gate"), _) => Ruling::Refuse(PERSON),
             _ => Ruling::Refuse(NOT_ALLOWED),
+        })
+    }
+
+    /// What latch is to be sent.
+    pub fn outgoing(&mut self) -> Vec<V> {
+        match &mut self.source {
+            Source::Latch(r) => std::mem::take(&mut r.out),
+            Source::BuiltIn(_) => vec![],
+        }
+    }
+
+    /// Takes in latch's decision, whose signature src/latch.rs checked. One
+    /// that does not fit what was asked changes nothing, and the question
+    /// runs out.
+    pub fn heard(&mut self, d: &Decision, now: u64) -> Result<(), ErrorTag> {
+        let Source::Latch(remote) = &mut self.source else {
+            return Err(ErrorTag::MeaningUnknownOperation);
+        };
+        let at = remote
+            .asked
+            .iter()
+            .position(|a| a.id == *d.operation_id)
+            .ok_or(ErrorTag::MeaningUnknownOperation)?;
+        let asked = remote.asked.remove(at);
+        let ruling = self.ruling(d, &asked, now);
+        let until = self.until;
+        if let Source::Latch(remote) = &mut self.source {
+            match &ruling {
+                Ok(r) => remote.ruled.push(Ruled::new(asked, r.clone(), until)),
+                Err(_) => remote.asked.push(asked),
+            }
+        }
+        ruling.map(|_| ())
+    }
+
+    /// latch could not decide this one.
+    pub fn failed(&mut self, operation_id: &str) {
+        self.end(|a| a.id == operation_id, UNKNOWN);
+    }
+
+    /// Refuses what latch has taken too long over.
+    pub fn overdue(&mut self, now: u64) {
+        // A clock set back is no reason to wait longer.
+        self.end(|a| now < a.at || now - a.at >= a.wait, SILENT);
+    }
+
+    fn end(&mut self, which: impl Fn(&Described) -> bool, why: &'static str) {
+        if let Source::Latch(remote) = &mut self.source {
+            for a in remote.asked.extract_if(.., |a| which(a)) {
+                remote.ruled.push(Ruled::new(a, Ruling::Refuse(why), 0));
+            }
+        }
+    }
+
+    /// latch's ruling on the action with this ID, once, and until when it
+    /// counts.
+    pub fn ruled(&mut self, operation_id: &str) -> Option<(Ruling, u64)> {
+        let Source::Latch(remote) = &mut self.source else {
+            return None;
+        };
+        let at = remote.ruled.iter().position(|r| r.id == operation_id)?;
+        let r = remote.ruled.remove(at);
+        Some((r.ruling, r.until))
+    }
+
+    /// Everyone who waited for these has asked again. A read that still waits
+    /// for another of its sites needs what was ruled on the rest.
+    pub fn spent(&mut self, reading: bool) {
+        if let Source::Latch(remote) = &mut self.source {
+            remote.ruled.retain(|r| reading && r.read);
+        }
+    }
+
+    /// A person's answer to a question latch asked about a read or a page;
+    /// false if there is none such here.
+    pub fn told(&mut self, a: &Approval, now: u64) -> bool {
+        let Some(at) = self.reads.iter().position(|r| {
+            r.question.latch && !r.approved && r.question.request_id == *a.request_id
+        }) else {
+            return false;
+        };
+        let mut r = self.reads.remove(at);
+        let o = Operation {
+            id: &r.id,
+            ticket: &r.ticket,
+            epoch: r.epoch,
+            op: &r.op,
+            said: &r.said,
+        };
+        r.approved = self.latch_approved(a, &o, &r.question, now);
+        if r.approved {
+            self.reads.push(r);
+        }
+        true
+    }
+
+    /// Whether latch's answer to this question lets the operation go ahead.
+    pub fn latch_approved(
+        &mut self,
+        a: &Approval,
+        o: &Operation<'_>,
+        q: &Question,
+        now: u64,
+    ) -> bool {
+        self.check(a, o, q, now).unwrap_or_else(|e| {
+            eprintln!("Browser Relay: a person's answer could not be used: {e}");
+            false
         })
     }
 
@@ -565,7 +850,7 @@ impl Judge {
                     class: *class,
                     origin: site.clone(),
                     initiator: initiator.as_ref().map(|i| i.to_string()),
-                    expires_at_ms: now + ALLOW_MS,
+                    expires_at_ms: self.until.min(now + ALLOW_MS),
                 });
                 Ok(false)
             }
@@ -578,10 +863,10 @@ impl Judge {
                     < PAGES =>
             {
                 self.reads.push(Read {
+                    id: question.operation_id.clone(),
+                    ticket: question.ticket.clone(),
                     question,
-                    id: id.clone(),
                     op: "request".into(),
-                    ticket: ticket.into(),
                     epoch,
                     said: said.clone(),
                     agent: bound.agent.clone(),
@@ -590,6 +875,8 @@ impl Judge {
                 });
                 Err(PAGE_ASKED)
             }
+            Ruling::Later => Err(LATER),
+            Ruling::Refuse(SILENT) => Err(SILENT),
             _ => Err(PAGE_PERSON),
         }
     }
@@ -634,6 +921,7 @@ impl Judge {
         let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
         let mut spent = vec![];
         let mut refused = None;
+        let mut later = false;
         // The needed ones first: whether to ask about a site depends on it.
         let mut order: Vec<&Captured<'_>> = captured.iter().collect();
         order.sort_by_key(|c| !c.needed);
@@ -673,15 +961,18 @@ impl Judge {
             let ruling = self.ask(&o, bound, level, now);
             seen.insert(site, matches!(ruling, Ruling::Allow));
             match ruling {
+                // Nothing is asked of a person until every site is decided.
+                _ if later => {}
+                Ruling::Later => later = true,
                 Ruling::Allow => {}
                 Ruling::Ask(question) if c.needed => {
                     refused = Some(ASKED);
                     if self.reads.len() < READS {
                         self.reads.push(Read {
+                            id: question.operation_id.clone(),
+                            ticket: question.ticket.clone(),
                             question,
-                            id: id.clone(),
                             op: op.into(),
-                            ticket: ticket.into(),
                             epoch,
                             said: said.clone(),
                             agent: bound.agent.clone(),
@@ -694,6 +985,9 @@ impl Judge {
                 Ruling::Refuse(why) if c.needed => refused = refused.or(Some(why)),
                 Ruling::Refuse(_) => {}
             }
+        }
+        if later {
+            return Err(LATER);
         }
         if let Some(why) = refused {
             // Nothing is returned, so no approval is used up.
@@ -729,9 +1023,8 @@ impl Judge {
             // The agent's own comes before a page's.
             .min_by_key(|r| r.op == "request")?;
         Some(
-            json!({"step":r.question.request_id,"until":r.question.until_ms,
-            "agent":r.agent,"op":r.op,"class":r.said["class"],"site":r.said["site"],
-            "stands":r.question.stands}),
+            r.question
+                .shown(Some(&r.agent), &r.op, &r.said["class"], &r.said["site"]),
         )
     }
 
@@ -740,7 +1033,7 @@ impl Judge {
         let at = self
             .reads
             .iter()
-            .position(|r| !r.approved && r.question.request_id == step)?;
+            .position(|r| !r.approved && !r.question.latch && r.question.request_id == step)?;
         let mut r = self.reads.remove(at);
         let o = Operation {
             id: &r.id,
@@ -753,7 +1046,7 @@ impl Judge {
         let approved = r.approved;
         // One that left a standing grant covers what the page asks for next.
         let stands = r.op == "request"
-            && self.provider.standing().iter().any(|s| {
+            && self.standing().iter().any(|s| {
                 s.agent == r.agent
                     && s.identity == self.identity
                     && s.origin == r.said["site"]
@@ -770,6 +1063,9 @@ impl Judge {
     pub fn forget_reads(&mut self) {
         self.reads.clear();
         self.allowed.1.clear();
+        if let Source::Latch(remote) = &mut self.source {
+            *remote = Remote::default();
+        }
     }
 
     fn spend(&mut self, id: String) {
@@ -792,9 +1088,12 @@ impl Judge {
     }
 
     fn approved(&mut self, o: &Operation<'_>, q: &Question, yes: bool, now: u64) -> Result<bool> {
-        let before = self.provider.standing().len();
+        let before = self.standing().len();
+        let Source::BuiltIn(provider) = &mut self.source else {
+            return Err(anyhow!("latch puts this question to the person"));
+        };
         let frame = sent(
-            self.provider
+            provider
                 .answer(&q.request_id, yes, now)
                 .map_err(|e| anyhow!("{e:?}"))?,
         )?;
@@ -806,6 +1105,30 @@ impl Judge {
             Target::Approval,
         )
         .map_err(|e| anyhow!("{e:?}"))?;
+        let approved = self.check(&approval, o, q, now)?;
+        if yes && q.stands {
+            // It answers a page that waits for the same.
+            let same =
+                |r: &Read| r.said["class"] == o.said["class"] && r.said["site"] == o.said["site"];
+            self.reads.retain(|r| r.op != "request" || !same(r));
+        }
+        // A standing approval that cannot be saved lasts until a restart.
+        if self.standing().len() != before
+            && let Err(e) = self.save()
+        {
+            eprintln!("Browser Relay: could not save {STANDING}: {e}");
+        }
+        Ok(approved)
+    }
+
+    /// Checks an approval against the question it answers. True if it is a yes.
+    fn check(
+        &mut self,
+        approval: &Approval,
+        o: &Operation<'_>,
+        q: &Question,
+        now: u64,
+    ) -> Result<bool> {
         let used: Vec<&str> = self.used.iter().map(String::as_str).collect();
         let held = Held {
             operation_id: o.id,
@@ -822,20 +1145,8 @@ impl Judge {
             now_ms: now,
             consumed: &used,
         };
-        check_approval(&approval, &held, &clock).map_err(|e| anyhow!("{e:?}"))?;
+        check_approval(approval, &held, &clock).map_err(|e| anyhow!("{e:?}"))?;
         self.spend(approval.approval_id.to_string());
-        if yes && q.stands {
-            // It answers a page that waits for the same.
-            let same =
-                |r: &Read| r.said["class"] == o.said["class"] && r.said["site"] == o.said["site"];
-            self.reads.retain(|r| r.op != "request" || !same(r));
-        }
-        // A standing approval that cannot be saved lasts until a restart.
-        if self.provider.standing().len() != before
-            && let Err(e) = self.save()
-        {
-            eprintln!("Browser Relay: could not save {STANDING}: {e}");
-        }
         Ok(serde_json::to_value(approval.outcome)? == "approved")
     }
 }
@@ -936,6 +1247,7 @@ mod tests {
             Ruling::Allow => "allow",
             Ruling::Ask(_) => "ask",
             Ruling::Refuse(why) => why,
+            Ruling::Later => "later",
         }
     }
 
@@ -1291,6 +1603,30 @@ mod tests {
         let old = json!([{"agent":bound.agent,"grant_id":"grant-old","origin":SITE}]);
         fs::write(b.dir.join(sites::FILE), old.to_string()).unwrap();
         assert_eq!(ask(&mut j, "navigate"), "ask");
+    }
+
+    #[test]
+    fn sites_allowed_here_change_nothing_where_latch_decides() {
+        let (b, bound) = Bench::new();
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let ours = json!([{"agent":bound.agent,"grant_id":bound.grant_id(),"origin":SITE}]);
+        for file in [ours.to_string(), "{".into()] {
+            fs::write(b.dir.join(sites::FILE), file).unwrap();
+            let mut j = Judge::latch(&b.dir, key).unwrap();
+            let (who, now) = ((&bound, Level::Strict), grants::now_ms());
+            let said = json!({"class":"navigate","site":SITE});
+            let ruling = j.ask(&Bench::op("s-1", &said), &bound, Level::Strict, now);
+            assert_eq!(word(&ruling), "later");
+            let captured = [Captured {
+                site: Some(SITE),
+                needed: true,
+            }];
+            assert_eq!(j.read("inspect", "t-1", 3, &captured, who, now), Err(LATER));
+            let said = json!({"class":"read","site":SITE,"method":"GET","navigation":false});
+            let page = j.page(&said, ("t-1", 3), who, (false, None), now);
+            assert_eq!(page, Err(LATER));
+            assert_eq!(j.outgoing().len(), 3);
+        }
     }
 
     #[test]
