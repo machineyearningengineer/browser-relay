@@ -3,5 +3,5 @@
 # Bump with: cargo xtask seam export --out <dir> in latch at the new commit, then replace seam/ and both lines below.
 # If latch covers more or fewer suite cases there, update suite/latch.skips.json too.
 repository machineyearningengineer/latch
-commit 9e9f9fbc6af1f5910d1a7edf6aeaae538a399429
+commit 9fb8cd5a07ebf6bd4ac349939746d4c3293563b4
 digest cc8bc73776236b0fc4879166c96ede4ca8872fbeee2d276ade03e9fe58ff9ace

@@ -930,6 +930,53 @@ async fn a_jar_opens_only_for_what_it_was_sealed_for() {
     assert_eq!(stranger.send(&b, f).await, "auth.unknown_key");
 }
 
+/// latch grants a device to one key of this host. Where a person replaced that
+/// key, the grants from before say nothing, and latch is asked again.
+#[tokio::test]
+async fn a_new_host_key_ends_every_grant_until_latch_gives_it_again() {
+    let mut b = Bench::new();
+    let provider = SigningKey::from_bytes(&[9; 32]);
+    fs::write(
+        b.dir.join(latch::FILE),
+        json!({"provider": "latch", "socket": "/nowhere/provider.sock",
+            "key": b64url_encode(provider.verifying_key().as_bytes())})
+        .to_string(),
+    )
+    .unwrap();
+    let start = |b: &mut Bench| {
+        let latch = Latch::open(&b.dir).unwrap();
+        b.sync = Bench::start(&b.dir, &b.browser, &b.key, &b.gate, &b.person, latch);
+    };
+    start(&mut b);
+    let (kept, gone) = (Device::paired(&b, 1, None), Device::paired(&b, 2, None));
+    b.sync.removed(&BTreeSet::from([gone.kid()])).unwrap();
+    let is = |b: &Bench| {
+        [&kept, &gone].map(|d| {
+            b.sync.state(&d.kid())["membership"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    start(&mut b);
+    assert_eq!(is(&b), ["member", "removed"], "the same key");
+    fs::remove_file(b.dir.parent().unwrap().join("host.key")).unwrap();
+    start(&mut b);
+    assert_eq!(is(&b), ["pending", "removed"], "another key");
+    start(&mut b);
+    assert_eq!(is(&b), ["pending", "removed"], "and again");
+    b.sync.granted(&kept.kid());
+    start(&mut b);
+    assert_eq!(is(&b), ["member", "removed"], "granted to the new key");
+    // A state from before the key was noted does not say which it was.
+    let path = b.dir.join(FILE);
+    let mut disk: V = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(disk.as_object_mut().unwrap().remove("host").is_some());
+    fs::write(&path, disk.to_string()).unwrap();
+    start(&mut b);
+    assert_eq!(is(&b), ["pending", "removed"], "a key nobody knows");
+}
+
 /// latch #103: whatever prints these, no login comes out.
 #[tokio::test]
 async fn nothing_prints_a_login() {

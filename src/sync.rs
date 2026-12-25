@@ -97,6 +97,10 @@ struct Disk {
     version: u64,
     /// Who grants membership: latch's key ID, or nothing for this host.
     provider: String,
+    /// The key ID of this host's own that latch granted them under. Empty
+    /// where that is not known, which counts as another key.
+    #[serde(default)]
+    host: String,
     sealing: Option<Sealing>,
     /// The recipe each site's logins were last moved with, so a login can
     /// still be deleted once its recipe is gone.
@@ -187,6 +191,7 @@ impl Default for Disk {
         Self {
             version: 1,
             provider: String::new(),
+            host: String::new(),
             sealing: None,
             used: BTreeMap::new(),
             logins: Logins::default(),
@@ -331,14 +336,18 @@ impl Sync {
         let fresh = disk.is_none();
         let mut disk = disk.unwrap_or_default();
         let provider = latch.as_ref().map(|l| l.kid()).unwrap_or_default();
-        if disk.provider != provider {
-            // Another provider's grants say nothing here (SEAM C1).
+        let host = latch.as_ref().map(|l| l.host_kid()).unwrap_or_default();
+        if (&disk.provider, &disk.host) != (&provider, &host) {
+            // Another provider's grants say nothing here (SEAM C1), nor do
+            // latch's to a key this host had before: it lists no device for
+            // that one any more, so it has to be asked about each again.
             if !provider.is_empty() {
                 for key in disk.logins.keys.values_mut() {
                     key.granted = false;
                 }
             }
             disk.provider = provider;
+            disk.host = host;
         }
         disk.logins.reopen();
         if above(dir) == Some(true) && disk.logins.on {

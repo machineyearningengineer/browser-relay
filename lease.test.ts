@@ -1517,6 +1517,18 @@ test('where latch decides, a client asks latch and nobody else', async (t) => {
   )
   latch.asked.length = 1
 
+  // Without a grant, the person hears which command gives one.
+  const ungranted = join(dir, 'ungranted.sock')
+  const identity = 'jobs-three'
+  await seamHost(t, ungranted, latch.key, { provider: 'latch', identity })
+  latch.set.refuse = 'not_granted'
+  await assert.rejects(
+    client(ungranted),
+    /run: latch browser grant claude-code --identity jobs-three --direct\. It replaces/,
+  )
+  latch.set.refuse = ''
+  latch.asked.length = 1
+
   // A host without the header still gets a built-in one.
   const plain = join(dir, 'builtin.sock')
   await seamHost(t, plain, dir)
