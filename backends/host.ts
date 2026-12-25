@@ -33,7 +33,7 @@ const LABELS: Record<Backend, string> = {
 type Ask = (dir: string, request: object) => Promise<StoreReply>
 const store: Ask = async (dir, request) =>
   (await import('../passwords.js')).passwordStore(dir, request)
-const isBackend = (name: unknown): name is Backend => BACKENDS.includes(name as Backend)
+export const isBackend = (name: unknown): name is Backend => BACKENDS.includes(name as Backend)
 
 function save(dir: string, file: string, value: object) {
   const path = join(dir, file)
@@ -194,7 +194,7 @@ export async function borrow(
   // is shown only to who holds the account.
   const windowed = (userAgent: string) => backend === 'cdp' && !/Headless/.test(userAgent)
   const browser = await attachBrowser(source, memory, {
-    strict: level === 'strict' || level === 'damaged',
+    policed: !!level,
     log,
     // The core refuses this too, once there are tabs.
     accept(userAgent) {
@@ -209,6 +209,8 @@ export async function borrow(
     const { userAgent } = await browser.root('Browser.getVersion')
     return Object.assign(browser, {
       visible: windowed(userAgent),
+      // Whether its tabs go with the connection, which is settled as they are made.
+      policed: !!level,
       mac: /Mac OS X/.test(userAgent),
       // Called once the session has stayed up for a while.
       steady() {
