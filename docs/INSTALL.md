@@ -55,6 +55,8 @@ Homebrew owns that copy. The install script refuses to replace a `browser-relay`
 
 `up` adds an MCP server called `browser` (or `browser-NAME`) to Claude Code and Codex when their commands are on PATH, and to Cursor when `~/.cursor` exists. Each entry names its agent (`claude-code`, `codex` or `cursor`) in `BROWSER_RELAY_AGENT`. Before an agent can connect, you must allow it. In a terminal, `up` says what that permits and asks once for the agents it just set up; the answer is no unless you type `y`. Otherwise it allows nothing and prints the commands to run, such as `browser-relay grant --agent claude-code`. It never replaces an entry that already exists. If it finds no agent, it prints the entry to add yourself.
 
+To have [latch](PROTOCOL.md#leases-from-latch) decide what agents may do, `latch up --setup` runs `browser-relay up --latch LATCH_KEY` for you. That starts the same service with latch deciding and the action policy on, and leaves your agents' settings and grants as they are.
+
 `browser-relay down` stops the service and removes it. Session data in `~/.browser-relay/NAME` and agent settings stay.
 
 `browser-relay doctor` checks Node, the browser, session folder permissions, profiles, the service and Tailscale, and exits with status 1 when something needs fixing. It also lists the sessions with [a password manager](HANDOFF.md#a-password-manager-in-the-profile) installed, without reading the vault. On a Linux server without a desktop login, run `sudo loginctl enable-linger $USER` once so the service keeps running after you log out.

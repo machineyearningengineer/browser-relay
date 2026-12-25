@@ -809,20 +809,44 @@ pub fn main(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The key a request to have latch decide names, as sent and as read.
+fn wanted<'a>(dir: &Path, request: &'a V) -> Result<(&'a str, VerifyingKey)> {
+    grants::identity(dir)?;
+    let key = request["key"].as_str().context("Give latch's key")?;
+    let to = public_key(key).map_err(|_| anyhow!("That is not a key latch prints"))?;
+    Ok((key, to))
+}
+
 fn handle(dir: &Path, request: &V) -> Result<V> {
     match request["op"].as_str() {
+        // What "on" would refuse, with nothing written.
+        Some("check") => {
+            wanted(dir, request)?;
+            let account = dir.parent().context("No account directory")?;
+            let host = match account.join(HOST_KEY).try_exists()? {
+                true => Some(grants::key_file(account, HOST_KEY)?),
+                false => None,
+            };
+            let host = host.map(|k| b64url_encode(k.verifying_key().as_bytes()));
+            Ok(json!({"host_key": host}))
+        }
         Some("on") => {
-            grants::identity(dir)?;
-            let key = request["key"].as_str().context("Give latch's key")?;
-            public_key(key).map_err(|_| anyhow!("That is not a key latch prints"))?;
+            let (key, to) = wanted(dir, request)?;
             let socket = request["socket"].as_str().context("Give latch's socket")?;
             if !Path::new(socket).is_absolute() {
                 bail!("Give the socket as an absolute path")
             }
             let account = dir.parent().context("No account directory")?;
             let host = grants::key_file(account, HOST_KEY)?;
-            let set = json!({"provider": "latch", "socket": socket, "key": key});
-            grants::durable_write(dir, FILE, &serde_json::to_vec(&set)?)?;
+            // What is set already is left as it is.
+            let same = Setting {
+                socket: socket.into(),
+                key: to,
+            };
+            if setting(dir) != Some(Ok(same)) {
+                let set = json!({"provider": "latch", "socket": socket, "key": key});
+                grants::durable_write(dir, FILE, &serde_json::to_vec(&set)?)?;
+            }
             Ok(json!({"host_key": b64url_encode(host.verifying_key().as_bytes())}))
         }
         Some("off") => {
@@ -846,6 +870,7 @@ mod tests {
     use super::*;
     use crate::provider::{Out as Sent, Provider};
     use latch_seam::sign::sign_envelope;
+    use std::os::unix::fs::MetadataExt;
 
     const NOW: u64 = 1_800_000_000_000;
 
@@ -1301,8 +1326,22 @@ mod tests {
         let b = Bench::new();
         let other = b.account.join("other");
         fs::create_dir(&other).unwrap();
+        // Checking says what is wrong and writes nothing.
+        let check = |dir: &Path, key: &V| handle(dir, &json!({"op": "check", "key": key}));
+        let key = json!(b64url_encode(b.key.verifying_key().as_bytes()));
+        // `other` has no host key of its own, as an account that never had one.
+        let fresh = other.join("work");
+        assert_eq!(check(&fresh, &key).unwrap(), json!({"host_key": null}));
+        assert!(check(&other, &json!("x")).is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
         let first = set(&b.dir(), &b.key);
+        assert_eq!(check(&other, &key).unwrap(), first);
         assert_eq!(first, set(&other, &b.key));
+        // Set again to the same, the file is not written again.
+        let inode = |dir: &Path| fs::metadata(dir.join(FILE)).unwrap().ino();
+        let before = inode(&other);
+        assert_eq!(first, set(&other, &b.key));
+        assert_eq!(before, inode(&other));
         let secret = fs::read_to_string(b.account.join(HOST_KEY)).unwrap();
         for said in [
             first.to_string(),

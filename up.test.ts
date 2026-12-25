@@ -16,7 +16,11 @@ import {
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { admit, agents, doctor, down, service, up, type Host } from './up.js'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { deviceStore } from './devices.js'
+import type { Status } from './protocol.js'
+import { admit, agents, checkUpLatch, doctor, down, service, up, upLatch, type Host } from './up.js'
 
 // A temporary home and recorded commands: no real service, agent or setting is touched.
 function fake(
@@ -943,5 +947,390 @@ test('a route up cannot record is taken back; a failed off or a renamed host kee
     assert.ok(lines.some((l) => l.startsWith(`This host is now ${dns}`)))
   } finally {
     cleanup()
+  }
+})
+
+const KEY = 'c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI'
+const OTHER = '-YYyNHamhji-F4txop4_PcfB14Ghhgq8eaNTnjrNiUU'
+// Every file under a directory, with what a rewrite would change.
+const files = (dir: string) =>
+  readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((f) => f.isFile())
+    .map((f) => {
+      const path = join(f.parentPath, f.name)
+      const { ino, mtimeMs } = statSync(path)
+      return [path, ino, mtimeMs, readFileSync(path, 'utf8')]
+    })
+    .sort()
+
+test('up --latch has latch decide and the policy on before the service starts, and wires no agent', async () => {
+  const { host, calls, lines, cleanup } = tailscaleHost({})
+  try {
+    const dir = join(host.home, '.browser-relay', 'default')
+    mkdirSync(join(host.home, '.cursor'))
+    const NOTICE = /This is about to:/
+    const notices = () => lines.filter((l) => NOTICE.test(l))
+    let running = false
+    const at: Host = {
+      ...host,
+      log: (line) => {
+        // Read before any setting is there, or before it changes.
+        const to = /decide at (\S+),/.exec(line)?.[1]
+        if (to)
+          assert.ok(!readFileSync(join(dir, 'provider.json'), 'utf8').includes(to))
+        else if (/latch in charge/.test(line)) assert.ok(!existsSync(dir))
+        host.log(line)
+      },
+      env: { ...host.env, LATCH_HOME: '/nowhere' },
+      which: (c) => (c === 'claude' ? '/usr/bin/claude' : host.which(c)),
+      run: (command, args, options) => {
+        if (args.includes('is-active')) {
+          host.run(command, args, options)
+          return { status: running ? 0 : 3, stdout: '' }
+        }
+        if (args.includes('enable')) {
+          assert.ok(
+            existsSync(join(dir, 'provider.json')) &&
+              existsSync(join(dir, 'action-policy.json')),
+          )
+          running = true
+        }
+        return host.run(command, args, options)
+      },
+    }
+    const run = (key = KEY) =>
+      upLatch(at, 'default', key, true, async () => undefined)
+    const check = () => checkUpLatch(at, 'default', KEY, async () => undefined)
+    const off = await check()
+    assert.deepEqual([off.host_key, off.origin, off.on], [null, null, false])
+    assert.deepEqual(off.undo, [
+      'browser-relay latch off',
+      'browser-relay policy off',
+      'browser-relay down',
+    ])
+    assert.ok(!existsSync(join(host.home, '.browser-relay')))
+    const first = await run()
+    assert.deepEqual(await check(), {
+      host_key: first.host_key,
+      origin: first.origin,
+      on: true,
+      does: [],
+      undo: [],
+    })
+    assert.equal(notices().length, 1)
+    for (const line of [...off.does, ...off.undo])
+      assert.ok(notices()[0].includes('\n  ' + line + '\n'), line)
+    for (const part of [
+      /turn on the action policy/,
+      /put latch in charge of what agents can do/,
+      /open its viewer to your own devices through Tailscale/,
+      /\n  browser-relay latch off\n  browser-relay policy off\n  browser-relay down\n/,
+    ])
+      assert.match(notices()[0], part)
+    assert.deepEqual(Object.keys(first), ['host_key', 'origin', 'pair', 'restart'])
+    assert.match(first.host_key, /^[\w-]{43}$/)
+    assert.equal(first.origin, 'https://box.tail1.ts.net')
+    assert.match(first.pair!, /^https:\/\/box\.tail1\.ts\.net\/#[0-9a-f]{64}$/)
+    assert.equal(first.restart, false)
+    assert.equal(statSync(dir).mode & 0o777, 0o700)
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'provider.json'), 'utf8')), {
+      provider: 'latch',
+      socket: '/nowhere/provider.sock',
+      key: KEY,
+    })
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'action-policy.json'), 'utf8')), {
+      enforced: true,
+      level: 'default',
+    })
+    assert.equal(lines.filter((l) => /agents will need your yes/.test(l)).length, 1)
+    assert.equal(lines.filter((l) => /latch will issue and revoke/.test(l)).length, 1)
+    // No entry in any agent, and no grant.
+    assert.ok(!calls.some((c) => c.startsWith('claude')))
+    assert.deepEqual(readdirSync(join(host.home, '.cursor')), [])
+    assert.ok(!existsSync(join(host.home, '.browser-relay', 'grants.json')))
+    assert.ok(!lines.some((l) => l.includes('browser-relay grant ')))
+
+    // Again: a new invite while no device is paired, and nothing else.
+    const invite = first.pair!.split('#')[1]
+    assert.notEqual((await run()).pair, null)
+    assert.ok(deviceStore(dir).redeem(invite))
+    const before = files(host.home)
+    assert.deepEqual(await run(), { ...first, pair: null })
+    assert.deepEqual(files(host.home), before)
+    // Neither run turned anything on.
+    assert.equal(notices().length, 1)
+
+    // The latch of another home, with the same key, is named before it changes.
+    at.env = { ...at.env, LATCH_HOME: '/other' }
+    assert.equal((await check()).on, false)
+    await run()
+    assert.match(notices()[1], /decide at \/other\/provider\.sock, not \/nowhere\/provider\.sock/)
+    assert.match(notices()[1], /--socket '\/nowhere\/provider\.sock'/)
+    assert.doesNotMatch(notices()[1], /policy|put latch in charge/)
+    at.env = { ...at.env, LATCH_HOME: '/nowhere' }
+    await run()
+    before.splice(0, before.length, ...files(host.home))
+
+    // A service that was stopped is started again, and the person is told.
+    running = false
+    assert.equal((await check()).on, false)
+    await run()
+    assert.match(notices()[3], /about to:\n  start the browser as a service\nTo undo it, run:\n  browser-relay down\n/)
+
+    // Another key, or a setting that cannot be read, changes nothing.
+    await assert.rejects(run(OTHER), /Run browser-relay latch off first/)
+    await assert.rejects(run('x'), /not a key latch prints/)
+    assert.deepEqual(files(host.home), before)
+    writeFileSync(join(dir, 'action-policy.json'), '{')
+    await assert.rejects(run(), /action policy setting cannot be read/)
+    writeFileSync(join(dir, 'provider.json'), '{')
+    await assert.rejects(run(), /latch off/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('up --latch keeps a strict policy, and leaves a running session for the person to restart', async () => {
+  const { host, calls, lines, cleanup } = fake('linux')
+  try {
+    const dir = join(host.home, '.browser-relay', 'work')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const policy = join(dir, 'action-policy.json')
+    const strict = '{"enforced":true,"level":"strict"}'
+    writeFileSync(policy, strict)
+    const run = (status?: Partial<Status>) =>
+      upLatch(host, 'work', KEY, true, async () => status as Status | undefined)
+    // It started with the built-in provider.
+    const said = await run({ policy: 'enforced', blocked: 'restart the session' })
+    assert.deepEqual([said.origin, said.pair, said.restart], [null, null, true])
+    assert.equal(readFileSync(policy, 'utf8'), strict)
+    const notices = lines.filter((l) => /This is about to:/.test(l))
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /latch off --session work/)
+    assert.doesNotMatch(notices[0], /action policy|policy off/)
+    // The service it found is not running yet.
+    assert.match(notices[0], /browser-relay down --session work/)
+    assert.match(lines.at(-1)!, /allows agents nothing until you restart it\..*run browser-relay down --session work, then this same command again$/)
+    assert.ok(!calls.some((c) => / (restart|stop|disable|kill) /.test(c)))
+    // Started with latch, but another key or socket than the one set now.
+    const latch = { policy: 'enforced', provider: 'latch' } as const
+    assert.equal(
+      (await run({ ...latch, blocked: 'Ask the person to restart the session' })).restart,
+      true,
+    )
+    // Once restarted there is nothing left to do, also while latch is away.
+    assert.equal((await run({ ...latch, blocked: 'latch cannot be reached' })).restart, false)
+    assert.equal((await run(latch)).restart, false)
+  } finally {
+    cleanup()
+  }
+})
+
+test('up --latch tells of the viewer when Tailscale comes later', async () => {
+  const { host, lines, cleanup } = tailscaleHost({})
+  try {
+    let which: Host['which'] = (c) => (c === 'tailscale' ? undefined : host.which(c))
+    const at = (): Host => ({ ...host, which })
+    const now = { policy: 'enforced', provider: 'latch' } as Status
+    const run = () => upLatch(at(), 'default', KEY, true, async () => now)
+    const notices = () => lines.filter((l) => /This is about to:/.test(l))
+    await run()
+    await run()
+    assert.equal(notices().length, 1)
+    assert.doesNotMatch(notices()[0], /viewer/)
+    which = host.which
+    // The browser is on; only its viewer is not open yet.
+    assert.equal((await checkUpLatch(at(), 'default', KEY, async () => now)).on, true)
+    await run()
+    await run()
+    assert.equal(notices().length, 2)
+    assert.match(notices()[1], /about to:\n  open its viewer[^\n]*\nTo undo it, run:\n  tailscale serve --https=443 off\n/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('up --latch that is refused leaves every setting as it was', async () => {
+  const running = { policy: 'recording', engine: 'shell' } as Status
+  // Two characters off, so it still looks like a key.
+  const typo = KEY.slice(0, -2) + 'zz'
+  const unit = (host: Host) => {
+    const { path } = service(host, 'default')
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, 'mine')
+  }
+  for (const [why, change, key, status, setUp] of [
+    [/not a key latch prints/, {}, typo, running],
+    [/No systemd user session/, { which: () => undefined }, KEY, running],
+    [/^Error: Run this same command through the installed/, { command: '/x/versions/1/bin/browser-relay' }, KEY, running],
+    [/was not made by browser-relay up/, {}, KEY, running, unit],
+    [/exact HTTPS origin/, { env: { BROWSER_RELAY_PAIR_ORIGIN: 'http://x' } }, KEY, running],
+    [/visible browser window/, {}, KEY, { ...running, cannot_enforce: 'window' }],
+  ] as [RegExp, Partial<Host>, string, Status, ((host: Host) => void)?][]) {
+    const { host, cleanup } = fake('linux')
+    try {
+      mkdirSync(join(host.home, '.browser-relay', 'default'), { recursive: true })
+      setUp?.(host)
+      const before = files(host.home)
+      await assert.rejects(
+        upLatch({ ...host, ...change }, 'default', key, true, async () => status),
+        why,
+      )
+      assert.deepEqual(files(host.home), before, String(why))
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('up --latch saves for a running session that only a restart brings to it', async () => {
+  for (const was of [
+    { policy: 'recording', engine: 'kernel' },
+    { policy: 'recording', engine: 'cdp', provider: 'latch' },
+    { engine: 'shell' },
+  ] as Status[]) {
+    const { host, lines, cleanup } = fake('linux')
+    try {
+      const dir = join(host.home, '.browser-relay', 'default')
+      const said = await upLatch(host, 'default', KEY, true, async () =>
+        // A running session reads the policy's setting at once.
+        existsSync(join(dir, 'action-policy.json')) && was.policy
+          ? { ...was, policy: 'enforced' }
+          : was,
+      )
+      assert.equal(said.restart, true)
+      assert.ok(existsSync(join(dir, 'provider.json')) && existsSync(join(dir, 'action-policy.json')))
+      assert.match(lines.at(-1)!, /run browser-relay down, then this same command again$/)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('up --latch reports a service that has yet to take its new definition, and never says to run plain up', async () => {
+  const { host, lines, cleanup } = fake('linux')
+  try {
+    const now = { policy: 'enforced', provider: 'latch' } as Status
+    const run = (at = host) => upLatch(at, 'default', KEY, true, async () => now)
+    await run()
+    assert.equal((await run()).restart, false)
+    const env = { ...host.env, BROWSER_RELAY_FULL: '/opt/chrome' }
+    assert.equal((await run({ ...host, env })).restart, true)
+    // Without Tailscale, and with it but not connected.
+    const which = (c: string) => (c === 'tailscale' ? '/usr/bin/tailscale' : host.which(c))
+    await run({ ...host, which })
+    assert.ok(lines.some((l) => /install Tailscale.*then run this same command again/.test(l)))
+    assert.ok(lines.some((l) => /Run tailscale up, then this same command again/.test(l)))
+    assert.ok(!lines.some((l) => /(run|then) up\b/.test(l)), lines.join('\n'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('up --latch says what is saved when the service does not start', async () => {
+  const { host, lines, cleanup } = fake('linux', (_, args) => (args.includes('enable') ? 1 : 0))
+  try {
+    await assert.rejects(
+      upLatch(host, 'work', KEY, true, async () => undefined),
+      /Could not start/,
+    )
+    assert.match(lines.at(-1)!, /settings are saved.*latch off --session work, then browser-relay policy off --session work, then browser-relay down --session work$/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('up --latch without a person at a terminal changes nothing', async () => {
+  const { host, calls, cleanup } = fake('linux')
+  try {
+    await assert.rejects(
+      upLatch(host, 'default', KEY, false, async () => undefined),
+      /Only a person/,
+    )
+    assert.deepEqual([calls, readdirSync(host.home)], [[], []])
+    const cli = (...args: string[]) =>
+      spawnSync(process.execPath, [fileURLToPath(new URL('cli.js', import.meta.url)), ...args], {
+        encoding: 'utf8',
+        env: { HOME: host.home, PATH: host.home },
+      })
+    for (const [args, why] of [
+      [['up', '--latch', KEY], /^Only a person[^\n]*\n$/],
+      [['up', '--latch', OTHER], /^Only a person[^\n]*\n$/],
+      [['up', '--latch', KEY, '--strict'], /^Use --strict[^\n]*\n$/],
+      [['up', '--latch', KEY, '--engine', 'full'], /^up takes only --session and --latch\n$/],
+      [['down', '--latch', KEY], /^Use --latch with up\n$/],
+      [['up', '--check'], /^Use --check with up --latch\n$/],
+    ] as const) {
+      const r = cli(...args)
+      assert.deepEqual([r.status, r.stdout], [1, ''], args.join(' '))
+      assert.match(r.stderr, why)
+    }
+    assert.deepEqual(readdirSync(host.home), [])
+  } finally {
+    cleanup()
+  }
+})
+
+// script (util-linux) gives the command a terminal; stdout goes to a file.
+test('up --latch at a terminal asks nothing and prints one JSON line on stdout', {
+  skip: process.platform !== 'linux' || !existsSync('/usr/bin/script'),
+}, () => {
+  const home = mkdtempSync(join(tmpdir(), 'relay-up-'))
+  try {
+    // The only commands it can find: a systemctl that does nothing.
+    const bin = join(home, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'systemctl'), '#!/bin/sh\n', { mode: 0o755 })
+    const out = join(home, 'out')
+    const cli = fileURLToPath(new URL('cli.js', import.meta.url))
+    const run = (key: string, env = {}) =>
+      spawnSync(
+        '/usr/bin/script',
+        ['-qec', `'${process.execPath}' '${cli}' up --latch ${key} > '${out}'`, '/dev/null'],
+        {
+          encoding: 'utf8',
+          input: '',
+          timeout: 30000,
+          env: {
+            HOME: home,
+            PATH: bin,
+            SHELL: '/bin/sh',
+            XDG_RUNTIME_DIR: home,
+            BROWSER_RELAY_BIN: '/home/u/.local/bin/browser-relay',
+            BROWSER_RELAY_PAIR_ORIGIN: 'https://relay.test',
+            ...env,
+          },
+        },
+      )
+    for (const env of [{ BROWSER_RELAY_AGENT: 'codex' }, { CLAUDECODE: '1' }, { LATCH_LEASE: 'x' }]) {
+      const agent = run(OTHER, env)
+      assert.equal(agent.status, 1)
+      assert.match(agent.stdout, /^Only a person/)
+      assert.equal(readFileSync(out, 'utf8'), '')
+      assert.ok(!existsSync(join(home, '.browser-relay')))
+    }
+    // Nobody sees what goes to a file.
+    const unseen = spawnSync(
+      '/usr/bin/script',
+      ['-qec', `'${process.execPath}' '${cli}' up --latch ${OTHER} > '${out}' 2> '${out}.err'`, '/dev/null'],
+      { encoding: 'utf8', input: '', timeout: 30000, env: { HOME: home, PATH: bin, SHELL: '/bin/sh' } },
+    )
+    assert.equal(unseen.status, 1)
+    assert.match(readFileSync(out + '.err', 'utf8'), /^Only a person/)
+    assert.ok(!existsSync(join(home, '.browser-relay')))
+    // This key starts with -.
+    const r = run(OTHER)
+    assert.equal(r.status, 0, r.stdout)
+    assert.match(r.stdout, /This is about to:[^]*latch will issue and revoke/)
+    assert.doesNotMatch(r.stdout, /\[y\/N\]|host_key|█|#[0-9a-f]{64}/)
+    const text = readFileSync(out, 'utf8')
+    assert.match(text, /^[^\n]+\n$/)
+    const { host_key, pair, ...rest } = JSON.parse(text)
+    assert.match(host_key, /^[\w-]{43}$/)
+    assert.match(pair, /^https:\/\/relay\.test\/#[0-9a-f]{64}$/)
+    // The stand-in systemctl calls every service active.
+    assert.deepEqual(rest, { origin: 'https://relay.test', restart: true })
+  } finally {
+    rmSync(home, { recursive: true, force: true })
   }
 })

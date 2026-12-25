@@ -2,7 +2,7 @@
 // built-in provider: `browser-relay latch`. The core (src/latch.rs) writes the
 // session's provider.json and this host's key, and does the talking.
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Person } from './policy.js'
@@ -63,6 +63,45 @@ export function latchDecides(
     : { damaged: false, text: "latch issues and revokes agents' leases" }
 }
 
+/** Which latch decides for the session in `dir`: the key it must prove, and where it listens. */
+export function latchSet(
+  dir: string,
+): { key: string; socket: string } | undefined {
+  const decides = latchDecides(dir)
+  if (decides?.damaged) throw Error(decides.text)
+  if (decides) return JSON.parse(readFileSync(join(dir, FILE), 'utf8'))
+}
+export const latchKey = (dir: string) => latchSet(dir)?.key
+
+const means = (name: string) =>
+  `In ${name}, latch will issue and revoke agents' leases, and grants made on this host will not count. Whenever latch cannot be reached, agents are allowed nothing. Its rules decide what agents may do, and it asks you there, only while the session's action policy is on. Switch that with browser-relay policy.`
+
+/** Refuses what `letLatch` would, and writes nothing. Returns this host's public key, once it has one. */
+export const checkLatch = (dir: string, key: string): string | null =>
+  ask(dir, { op: 'check', key }).host_key
+
+/**
+ * For `up --latch`, where the command was the person's yes: says what it means
+ * unless it is set already, and returns this host's public key.
+ */
+export function letLatch(
+  dir: string,
+  name: string,
+  to: { key: string; socket: string },
+  say: Person['say'],
+): string {
+  const before: Setting = ask(dir, { op: 'show' })
+  const { host_key } = ask(dir, { op: 'on', ...to })
+  say(
+    before.provider !== 'latch'
+      ? means(name)
+      : before.socket === to.socket
+        ? `latch already decides for ${name}.`
+        : `latch already decides for ${name}. Its socket there is now ${to.socket}, not ${before.socket}.`,
+  )
+  return host_key
+}
+
 /**
  * Has latch decide for one session (`to`), or the built-in provider again
  * (undefined). Like the action policy's switch, no socket offers this: it
@@ -87,7 +126,7 @@ export async function setLatch(
   }
   say(
     to
-      ? `In ${name}, latch will issue and revoke agents' leases, and grants made on this host will not count. Whenever latch cannot be reached, agents are allowed nothing. Its rules decide what agents may do, and it asks you there, only while the session's action policy is on. Switch that with browser-relay policy.`
+      ? means(name)
       : `In ${name}, grants made on this host will count again, and latch's leases and revokes will not.`,
   )
   const answer = await question(
