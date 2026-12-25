@@ -14,8 +14,10 @@ export type Level = 'strict' | 'default' | 'trusted'
 export interface World {
   /**
    * Session leases the provider issued: the agent each one speaks for, the
-   * lease it was delegated from and the paired device (key ID) it belongs
-   * to, if any. A revoke of a parent, agent or device covers the lease.
+   * lease or grant it was delegated from and the paired device (key ID) it
+   * belongs to, if any. A parent not listed here is a grant, which exists
+   * only to be revoked. A revoke of a parent, agent or device covers the
+   * lease, and so does one of any Identity it covers, on all of them.
    */
   leases: { lease_id: string; agent: string; identities: string[]; parent_lease_id?: string; device?: string }[]
   /** Each Identity's policy level (D7). */
@@ -51,8 +53,12 @@ export interface ProviderUnderTest {
   readonly capabilities: readonly string[]
   /** The provider's raw Ed25519 public key, which the relay host pins. */
   readonly key: Buffer
-  /** Sets up the provider's state and pins the relay host's key, as pairing would. */
-  start(world: World, hostKey: Buffer): Promise<void>
+  /**
+   * Sets up the provider's state and pins the relay host's key, as pairing
+   * would. A provider whose records cannot hold this world returns why, and
+   * the case is skipped with that reason.
+   */
+  start(world: World, hostKey: Buffer): Promise<string | void>
   /** Opens a provider channel. The provider speaks first (`hello`). */
   connect(): Promise<Duplex>
   /**

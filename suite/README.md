@@ -33,9 +33,11 @@ npx tsc -p suite/tsconfig.json
 adds latch, run from the pinned commit.
 `start(world, hostKey)` maps `World` onto the provider's own records and
 pins the host key, as pairing would. `World` names each lease's agent,
-parent lease and paired device (by key ID), so revoke scenarios can check
-that a revoke of a lease, agent, Identity or device covers exactly what it
-should. Cases that need a capability the provider does not offer are
+parent lease or grant and paired device (by key ID), so revoke scenarios can
+check that a revoke of a lease, grant, agent, Identity or device covers exactly
+what it should. An Identity's revoke ends every lease that covers it, on all
+its Identities. If the provider's records cannot hold a world, `start` returns
+why and the case is skipped with that reason. Cases that need a capability the provider does not offer are
 skipped: spend scenarios need `seam.money`, and each matrix case names what
 it needs in `requires` (adapter evidence travels only under `seam.money`).
 

@@ -25,7 +25,7 @@ use latch_seam::{
     validate::Target,
 };
 use serde_json::{Value as V, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use uuid::Uuid;
 
 const OFFERED: [&str; 2] = ["seam.core", "seam.provider"];
@@ -110,9 +110,8 @@ struct Gate {
 
 struct Issued {
     lease: Lease,
+    /// By name, or through its agent, its device or an Identity it covers.
     revoked: bool,
-    /// Identities revoked since it was issued.
-    lost: BTreeSet<String>,
 }
 
 pub struct Provider {
@@ -174,7 +173,6 @@ impl Provider {
             Issued {
                 lease,
                 revoked: false,
-                lost: BTreeSet::new(),
             },
         );
     }
@@ -367,17 +365,15 @@ impl Provider {
         sign_envelope(&self.key, kind, payload.to_string().as_bytes())
     }
 
-    /// Whether a revoke covers this lease on this Identity. A lease it has
-    /// no record of counts as revoked.
-    fn dead(&self, lease_id: &str, identity: &str) -> bool {
+    /// Whether a revoke covers this lease or one it was delegated from. A
+    /// lease it has no record of counts as revoked.
+    fn dead(&self, lease_id: &str) -> bool {
         let mut at = Some(lease_id);
         // A chain longer than the records is a loop.
         for _ in 0..=self.leases.len() {
             let Some(lease_id) = at else { return false };
             match self.leases.get(lease_id) {
-                Some(l) if !l.revoked && !l.lost.contains(identity) => {
-                    at = l.lease.parent.as_deref()
-                }
+                Some(l) if !l.revoked => at = l.lease.parent.as_deref(),
                 _ => return true,
             }
         }
@@ -435,7 +431,7 @@ impl Provider {
             .collect();
         let issued = record.map(|l| IssuedLease {
             identities: &identities,
-            revoked: self.dead(lease_id, identity),
+            revoked: self.dead(lease_id),
             expires_at_ms: l.expires_at_ms,
             parent_expires_at_ms: l.parent_expires_at_ms,
         });
@@ -522,7 +518,8 @@ impl Provider {
         Ok(self.broadcast(&json!({"type": "approval", "approval": signed})))
     }
 
-    /// Logs a revoke, then drops every gate it covers and pushes it. A
+    /// Logs a revoke, then drops every gate it covers and pushes it. An
+    /// Identity's cuts each lease that covers it, on all its Identities. A
     /// revoked agent or Identity also loses its standing grants, so granting
     /// it again starts with none.
     pub fn revoke(&mut self, target: &RevokeTarget, now: u64) -> Result<Vec<Out>, ErrorTag> {
@@ -550,7 +547,7 @@ impl Provider {
             RevokeTarget::Identity { identity } => {
                 let identity = identity.as_str();
                 for l in self.leases.values_mut() {
-                    l.lost.insert(identity.into());
+                    l.revoked |= l.lease.identities.iter().any(|i| i == identity);
                 }
                 self.standing.retain(|g| g.identity != identity);
             }
@@ -561,12 +558,7 @@ impl Provider {
             }
         }
         let mut gates = std::mem::take(&mut self.gates);
-        gates.retain(|_, g| {
-            !self.dead(
-                text(&g.descriptor, "lease_id"),
-                text(&g.descriptor, "identity"),
-            )
-        });
+        gates.retain(|_, g| !self.dead(text(&g.descriptor, "lease_id")));
         self.gates = gates;
         Ok(self.broadcast(&json!({"type": "revoke", "revoke": entry})))
     }
