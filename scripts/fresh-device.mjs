@@ -4,6 +4,7 @@
 // are never printed.
 //
 //   site PORT LOG                 serve the sign-in site; LOG records signed-in visits
+//                                 and each time the signed-in form is saved
 //   pair INVITE_FILE TOKEN_FILE   redeem a pairing link, keep this device's key
 //   hold TOKEN_FILE               stay connected; print the close code
 //   devices TOKEN_FILE            print the paired device ids, this one first
@@ -12,6 +13,11 @@
 //   rejected TOKEN_FILE           succeed only if the viewer refuses this key
 //   signin TOKEN_FILE URL NAME    take control, sign in on URL as NAME, hand back
 //   signed URL NAME               as an agent: open URL and see NAME signed in
+//   submit URL                    as an agent: open URL, press Save, say how it went
+//   asked TOKEN_FILE CLASS        wait until the agent needs this device's yes
+//   answer TOKEN_FILE CLASS yes|no  answer that question
+//   drive TOKEN_FILE              take control and hand it back
+//   busy SECONDS                  as an agent's adapter: look at the page every 3 seconds
 import { createServer } from 'node:http'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -43,10 +49,14 @@ if (cmd === 'site') {
       })
       return
     }
+    if (name && req.method === 'POST' && req.url === '/save') {
+      appendFileSync(log, 'saved ' + name + '\n')
+      return res.writeHead(303, { Location: '/' }).end()
+    }
     if (name) appendFileSync(log, 'signed in ' + name + '\n')
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(
       name
-        ? `<title>Signed in</title><h1>Signed in as ${name}</h1>`
+        ? `<title>Signed in</title><h1>Signed in as ${name}</h1><form method=post action=/save><button>Save</button></form>`
         : `<title>Sign in</title><form method=post action=/login>
 <input name=user autofocus style="position:fixed;inset:0;font-size:40px">
 </form><script>onload = () => document.querySelector('input').focus()</script>`,
@@ -56,7 +66,35 @@ if (cmd === 'site') {
   const pkg = process.env.PKG ?? fail('Set PKG')
   const origin = process.env.ORIGIN ?? fail('Set ORIGIN')
   const port = process.env.PORT ?? fail('Set PORT')
-  if (cmd === 'signed') {
+  if (cmd === 'busy') {
+    const { client } = await import(join(pkg, 'dist', 'client.js'))
+    const c = await client(
+      join(process.env.HOME, '.browser-relay', 'default', 'agent.sock'),
+    )
+    // Subscribed, as the MCP adapter is, so only its calls show that it works.
+    let state = await c.call({ op: 'status', watch: true })
+    console.log('working')
+    for (const end = Date.now() + args[0] * 1000; Date.now() < end; ) {
+      state = await c.call({ op: 'inspect', epoch: state.epoch })
+      await new Promise((r) => setTimeout(r, 3000))
+    }
+    c.close()
+    console.log('done')
+  } else if (cmd === 'submit') {
+    const { connect } = await import(join(pkg, 'dist', 'sdk.js'))
+    const b = await connect()
+    try {
+      await b.act(await b.inspect(), 'goto', { url: args[0] })
+      const page = await b.inspect()
+      const save = /(@e\d+) button "Save"/.exec(page.tree)?.[1]
+      if (!save) throw Error('No Save button:\n' + page.tree.slice(0, 400))
+      await b.act(page, 'click', { selector: save })
+      console.log('done')
+    } catch (e) {
+      console.log('failed: ' + e.message)
+    }
+    b.close()
+  } else if (cmd === 'signed') {
     const [url, name] = args
     const { connect } = await import(join(pkg, 'dist', 'sdk.js'))
     const b = await connect()
@@ -155,6 +193,29 @@ if (cmd === 'site') {
       const msg = await open(key(args[0])).next((m) => m.device || m.closed)
       if (msg.closed !== 4003) fail('A revoked key was accepted')
       console.log('refused with 4003')
+    } else if (cmd === 'asked' || cmd === 'answer') {
+      const [file, kind, say] = args
+      const d = await device(file)
+      const status = await d.next((m) => m.asks?.class === kind, 30000)
+      if (cmd === 'answer') {
+        d.send('answer', status, {
+          id: 1,
+          step: status.asks.step,
+          approve: say === 'yes',
+        })
+        const reply = await d.next((m) => m.id === 1)
+        if (reply.result?.approved !== (say === 'yes'))
+          fail('The answer did not count: ' + JSON.stringify(reply))
+      }
+      console.log(status.asks.agent + ' asked to ' + kind)
+      d.ws.close()
+    } else if (cmd === 'drive') {
+      const d = await device(args[0])
+      d.send('take', await d.next((m) => m.mode && m.mode !== 'human'))
+      d.send('release', await d.next((m) => m.mode === 'human' && m.mine))
+      await d.next((m) => m.mode === 'agent')
+      d.ws.close()
+      console.log('Took control and handed it back')
     } else if (cmd === 'signin') {
       const [file, url, name] = args
       const d = await device(file)

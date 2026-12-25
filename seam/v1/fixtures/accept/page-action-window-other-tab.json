@@ -1,0 +1,36 @@
+{
+  "context": {
+    "outcome": "ask",
+    "page_host": {
+      "allows": [],
+      "approvals": [],
+      "driver": {
+        "agent": "claude-code",
+        "expires_at_ms": 1800000060000,
+        "handoff_unresolved": false,
+        "lease_id": "lease-1",
+        "parent_expires_at_ms": 1800000600000,
+        "revoked": false,
+        "type": "agent"
+      },
+      "last_action": {
+        "class": "submit",
+        "dispatched_at_ms": 1800000000000,
+        "origin": "https://api.shop.example",
+        "tab": "tab-1"
+      },
+      "open_gates": [],
+      "provider_current": true
+    },
+    "page_source": {
+      "tab": "tab-2",
+      "touched": true
+    }
+  },
+  "description": "The action ran in another tab.",
+  "expect": {
+    "accept": true
+  },
+  "input": "{\"at_ms\":1800000000000,\"class\":\"submit\",\"epoch\":4,\"identity\":\"work\",\"initiator\":\"https://shop.example\",\"lease_id\":\"lease-1\",\"method\":\"POST\",\"op\":\"request\",\"operation_id\":\"op-8\",\"origin\":\"https://api.shop.example\",\"ticket\":\"t-4-19\",\"type\":\"page\",\"url\":\"https://api.shop.example/v1/cart\"}",
+  "message": "Descriptor"
+}

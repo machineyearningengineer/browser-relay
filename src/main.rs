@@ -350,6 +350,10 @@ struct Session {
     // What it was last told: whether to, and whether an agent drove last.
     #[cfg(not(fuzzing))]
     guarded: Option<(bool, bool)>,
+    // The last action of the agent that drove last, which covers what its tab
+    // then asks of that site.
+    #[cfg(not(fuzzing))]
+    acted: Option<latch_seam::page::LastAction>,
     // The setting could not be read when last looked at.
     #[cfg(not(fuzzing))]
     damaged: bool,
@@ -378,6 +382,11 @@ struct Session {
     judge: Option<host::Judge>,
     // The question the action in flight waits on.
     asked: Option<Asked>,
+    // When an agent or a person last did something here.
+    touched: Option<std::time::Instant>,
+    // What this install was at start, and its `current` link, when a
+    // supervisor would start the build the link names now.
+    install: Option<(Option<PathBuf>, PathBuf)>,
 }
 /// Whether an action may be dispatched.
 enum Judged {
@@ -447,6 +456,8 @@ impl Session {
             #[cfg(not(fuzzing))]
             guarded: None,
             #[cfg(not(fuzzing))]
+            acted: None,
+            #[cfg(not(fuzzing))]
             damaged: false,
             ops,
             engine: "custom".into(),
@@ -464,15 +475,28 @@ impl Session {
             classed: false,
             judge: None,
             asked: None,
+            touched: None,
+            install: None,
         })
     }
     /// Nothing a person or agent holds would be lost by a restart: agent control with no
-    /// action in flight and nobody connected but watchers, who reconnect.
-    fn idle(&self) -> bool {
-        self.control == Control::Agent
+    /// action in flight, no question open, nobody connected but watchers, who reconnect,
+    /// and nothing done for `quiet`. An agent's adapter watches while it works, so between two of its
+    /// calls only the time since the last tells it from one that is done.
+    fn idle(&self, quiet: Duration) -> bool {
+        self.touched.is_none_or(|t| t.elapsed() >= quiet)
+            && self.control == Control::Agent
             && self.pending.is_none()
             && self.parked.is_none()
             && self.peers.values().all(|p| p.watch)
+            && self.question().is_null()
+    }
+    /// A newer install waits for this service to be idle. Only a change after
+    /// start counts, so a service run from an older package never loops.
+    fn superseded(&self) -> bool {
+        self.install.as_ref().is_some_and(|(started, current)| {
+            fs::canonicalize(current).is_ok_and(|now| Some(&now) != started.as_ref())
+        })
     }
     fn mode(&self) -> &'static str {
         match self.control {
@@ -791,6 +815,7 @@ impl Session {
         self.preview = reason == "handoff";
         #[cfg(not(fuzzing))]
         if matches!(control, Control::Human(_)) {
+            self.acted = None;
             self.drove(drove::Drove::Person);
         } else if let drove::Drove::Agent { bound, .. } = &self.drove {
             let bound = bound.clone();
@@ -936,6 +961,9 @@ impl Session {
             let mut status = self.status();
             if human {
                 status["asks"] = self.question();
+                if self.superseded() {
+                    status["new_build"] = json!(true);
+                }
                 if let Some(why) = self.unsuited() {
                     status["cannot_enforce"] = json!(why);
                 }
@@ -1171,6 +1199,10 @@ impl Session {
             match judged {
                 Judged::Yes => {
                     self.record("pending")?;
+                    #[cfg(not(fuzzing))]
+                    {
+                        self.acted = acted(&v);
+                    }
                     self.pipe.try_send(json!({"dispatch":op,"ok":true}))?;
                 }
                 Judged::Wait => {
@@ -1198,9 +1230,12 @@ impl Session {
             #[cfg(not(fuzzing))]
             {
                 let mut answer = json!({"request":v["request"],"ok":true});
-                if let Err(why) = self.page(&v) {
-                    answer["ok"] = json!(false);
-                    answer["why"] = json!(why);
+                match self.page(&v) {
+                    Ok(covered) => answer["covered"] = json!(covered),
+                    Err(why) => {
+                        answer["ok"] = json!(false);
+                        answer["why"] = json!(why);
+                    }
                 }
                 self.pipe.try_send(answer)?;
             }
@@ -1355,9 +1390,11 @@ impl Session {
         if let Some(bound) = self.peers.get(&id).and_then(|p| p.bound.clone()) {
             // What another agent's page asked for is void now.
             if !matches!(&self.drove, drove::Drove::Agent { bound: was, .. } if was.lease_id() == bound.lease_id())
-                && let Some(judge) = &mut self.judge
             {
-                judge.forget_reads();
+                self.acted = None;
+                if let Some(judge) = &mut self.judge {
+                    judge.forget_reads();
+                }
             }
             self.drove(drove::Drove::Agent {
                 bound,
@@ -1394,18 +1431,26 @@ impl Session {
                 .try_send(json!({"guard":{"on":now.is_some(),"judge":judge,"live":live}}))?;
             self.guarded = now;
         }
+        if now.is_none()
+            && let Some(judge) = &mut self.judge
+            && judge.waiting() > 0
+        {
+            // Nothing waits for these answers any more.
+            judge.forget_reads();
+            self.notify();
+        }
         Ok(())
     }
     /// Whether a request a page made by itself may go ahead (SEAM C3). A
     /// person takes minutes to answer and the browser gives seconds, so one
     /// that needs a person fails now, and approving it helps the next.
     #[cfg(not(fuzzing))]
-    fn page(&mut self, said: &V) -> Result<(), &'static str> {
+    fn page(&mut self, said: &V) -> Result<bool, &'static str> {
         let Some(level) = host::enforced(&self.dir) else {
-            return Ok(());
+            return Ok(false);
         };
         if matches!(self.drove, drove::Drove::Person | drove::Drove::Nobody) {
-            return Ok(());
+            return Ok(false);
         }
         let level = level?;
         let now = now_ms();
@@ -1414,15 +1459,19 @@ impl Session {
             .drove
             .asks(&self.dir, now)
             .ok_or("the agent's grant or lease ended")?;
-        // Part of an action that was allowed.
-        if said["covered"] == true {
-            return Ok(());
-        }
+        let handoff = matches!(self.drove, drove::Drove::Agent { handoff: true, .. });
+        let last = self.acted.clone();
         let ticket = self.ticket();
         let epoch = self.epochs.load(Ordering::SeqCst);
         let judge = self.opened().ok_or("the action policy cannot start")?;
         let before = judge.waiting();
-        let ruling = judge.page(said, &ticket, epoch, (&bound, level), now);
+        let ruling = judge.page(
+            said,
+            (&ticket, epoch),
+            (&bound, level),
+            (handoff, last.as_ref()),
+            now,
+        );
         if judge.waiting() != before {
             self.notify();
         }
@@ -1456,6 +1505,9 @@ impl Session {
                     .peers
                     .remove(&id)
                     .is_some_and(|p| p.role == Role::Viewer);
+                if human {
+                    self.touched = Some(std::time::Instant::now());
+                }
                 if self.parked.as_ref().is_some_and(|(peer, _)| *peer == id) {
                     self.parked = None;
                     if let Control::Human(owner) = self.control
@@ -1479,10 +1531,25 @@ impl Session {
                     self.stream()?
                 }
             }
-            Event::Request(id, a) => self.request(id, a)?,
+            Event::Request(id, a) => {
+                if !matches!(a["op"].as_str(), Some("status" | "ack")) {
+                    self.touched = Some(std::time::Instant::now());
+                }
+                self.request(id, a)?
+            }
         }
         Ok(())
     }
+}
+/// The action a `dispatch` line describes, or none if it says too little.
+#[cfg(not(fuzzing))]
+fn acted(v: &V) -> Option<latch_seam::page::LastAction> {
+    Some(latch_seam::page::LastAction {
+        tab: v["tab"].as_str()?.into(),
+        class: serde_json::from_value(v["policy"]["class"].clone()).ok()?,
+        origin: v["policy"]["site"].as_str()?.into(),
+        dispatched_at_ms: now_ms(),
+    })
 }
 // Reserve before spawning a browser. The kernel releases the slot on exit,
 // including crashes. Keep locks in the account directory, outside profiles.
@@ -1515,6 +1582,14 @@ fn current_link(exe: &Path) -> Option<PathBuf> {
     let versions = exe.parent()?.parent()?.parent()?;
     let current = versions.parent()?.join("current");
     (versions.file_name()? == "versions").then_some(current)
+}
+
+/// How long nothing must happen before an idle service makes way for a newer
+/// install: ten minutes, or BROWSER_RELAY_IDLE_SECONDS if that is a whole
+/// number above zero.
+fn quiet(set: Option<&str>) -> Duration {
+    let set = set.and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+    Duration::from_secs(set.unwrap_or(600))
 }
 
 /// Exit status asking the supervisor to start the build `current` now names.
@@ -1624,21 +1699,21 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         let _ = closed.send(());
     });
     // Under a supervisor, an idle service starts a newer install in its place.
-    let install = std::env::var_os("BROWSER_RELAY_SWITCH")
+    state.install = std::env::var_os("BROWSER_RELAY_SWITCH")
         .and_then(|_| std::env::current_exe().ok()?.canonicalize().ok())
         .and_then(|exe| current_link(&exe))
         .map(|current| (fs::canonicalize(&current).ok(), current));
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let quiet = quiet(std::env::var("BROWSER_RELAY_IDLE_SECONDS").ok().as_deref());
+    let mut tick =
+        tokio::time::interval(quiet.clamp(Duration::from_secs(1), Duration::from_secs(60)));
     let mut lapse = tokio::time::interval(Duration::from_secs(1));
     let mut switching = false;
     println!("Ready");
     loop {
         let (stream, role) = tokio::select! {
             _=&mut end=>break,
-            _=tick.tick(), if install.is_some() => {
-                // Only a change after start counts, so a service run from an older package never loops.
-                let (started, current) = install.as_ref().unwrap();
-                if state.idle() && fs::canonicalize(current).is_ok_and(|now| Some(now) != *started) {
+            _=tick.tick(), if state.install.is_some() => {
+                if state.idle(quiet) && state.superseded() {
                     eprintln!("Browser Relay: a new build is installed; stopping for it");
                     switching = true;
                     break;
@@ -1674,7 +1749,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     drop(state);
     writer.await??;
-    timeout(Duration::from_secs(6), child.wait()).await??;
+    // The driver ends once the browser has let go of the profile, and kills one
+    // that hangs after 15 seconds (pipe.ts).
+    timeout(Duration::from_secs(18), child.wait()).await??;
     if switching {
         drop(lock);
         drop(lease);
@@ -1898,18 +1975,85 @@ mod tests {
             watch,
             bound: None,
         };
-        assert!(s.idle());
+        let quiet = Duration::from_secs(600);
+        assert!(s.idle(quiet));
         s.event(Event::Join(1, peer(Role::Viewer, true)))?;
-        assert!(s.idle(), "a watcher reconnects");
+        assert!(s.idle(quiet), "a watcher reconnects");
         s.event(Event::Join(2, peer(Role::Agent, false)))?;
-        assert!(!s.idle(), "an agent is connected");
+        assert!(!s.idle(quiet), "an agent is connected");
         s.event(Event::Gone(2))?;
-        assert!(s.idle());
+        assert!(s.idle(quiet));
+        // An adapter that only watches may be between two calls of its agent.
+        s.event(Event::Join(3, peer(Role::Agent, true)))?;
+        s.event(Event::Request(3, json!({"op":"status","id":1})))?;
+        assert!(s.idle(quiet), "asking for status is no work");
+        s.event(Event::Request(
+            3,
+            json!({"op":"inspect","epoch":"old","id":2}),
+        ))?;
+        assert!(!s.idle(quiet), "an agent is working");
+        assert!(s.idle(Duration::ZERO), "and later is done");
+        s.touched = None;
+        // A person who has just left may come back to what they were doing.
+        s.event(Event::Join(4, peer(Role::Viewer, false)))?;
+        assert!(!s.idle(quiet), "a person is watching");
+        s.event(Event::Gone(4))?;
+        assert!(!s.idle(quiet), "a person was just here");
+        s.touched = None;
+        assert!(s.idle(quiet));
         s.parked = Some((2, json!(1)));
-        assert!(!s.idle(), "an action is parked");
+        assert!(!s.idle(quiet), "an action is parked");
         s.parked = None;
         s.change(Control::Paused, "handoff")?;
-        assert!(!s.idle(), "a person holds the page");
+        assert!(!s.idle(quiet), "a person holds the page");
+        fs::remove_dir_all(dir)?;
+        assert_eq!(super::quiet(Some("20")), Duration::from_secs(20));
+        for unset in [None, Some(""), Some("0"), Some("-1"), Some("soon")] {
+            assert_eq!(super::quiet(unset), quiet, "{unset:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn an_open_question_about_a_page_is_not_idle() -> Result<()> {
+        let (account, mut s, _driver, _replies) = admitted()?;
+        s.driver_event(json!({"error":true}))?;
+        s.event(Event::Gone(1))?;
+        assert!(s.idle(Duration::ZERO));
+        fs::write(
+            s.dir.join("action-policy.json"),
+            r#"{"enforced":true,"level":"default"}"#,
+        )?;
+        let site = "https://shop.example";
+        let said =
+            json!({"class":"submit","site":site,"method":"POST","from":site,"navigation":false});
+        assert!(s.page(&said).is_err());
+        assert!(s.pending.is_none() && !s.question().is_null());
+        assert!(!s.idle(Duration::ZERO), "a restart would drop it");
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_person_is_told_that_a_newer_install_waits() -> Result<()> {
+        let dir = std::env::temp_dir().join(fresh());
+        for build in ["a", "b"] {
+            fs::create_dir_all(dir.join(build))?;
+        }
+        let current = dir.join("current");
+        let link = |build: &str| {
+            let _ = fs::remove_file(&current);
+            std::os::unix::fs::symlink(dir.join(build), &current)
+        };
+        link("a")?;
+        let (tx, _rx) = mpsc::channel(16);
+        let mut s = Session::new(dir.clone(), tx, vec![])?;
+        assert!(!s.superseded(), "not run by a supervisor");
+        s.install = Some((fs::canonicalize(&current).ok(), current.clone()));
+        assert!(!s.superseded());
+        link("b")?;
+        assert!(s.superseded());
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -1994,11 +2138,17 @@ mod tests {
         let (account, mut s, mut driver, _replies) = admitted()?;
         s.driver_event(json!({"error":true,"refused":"x"}))?;
         let dir = account.join("work");
-        let mut may = |s: &mut Session, class: &str, covered: bool| -> Result<bool> {
+        let mut may = |s: &mut Session, class: &str, acted: bool| -> Result<bool> {
+            s.acted = acted.then(|| latch_seam::page::LastAction {
+                tab: "t".into(),
+                class: latch_seam::types::ConsequenceClass::Submit,
+                origin: "https://s.example".into(),
+                dispatched_at_ms: now_ms(),
+            });
             while driver.try_recv().is_ok() {}
             s.driver_event(
                 json!({"request":"1","class":class,"site":"https://s.example",
-                "method":"GET","navigation":false,"covered":covered}),
+                "method":"GET","navigation":false,"tab":"t"}),
             )?;
             Ok(driver.try_recv()?["ok"] == true)
         };
@@ -2016,6 +2166,7 @@ mod tests {
             panic!("an agent drove");
         };
         s.event(Event::Gone(1))?;
+        assert!(may(&mut s, "unknown", true)?);
         assert!(may(&mut s, "read", false)?);
         assert!(!may(&mut s, "unknown", false)?);
         // Its lease over, nothing goes, unless its handoff waits for a person.

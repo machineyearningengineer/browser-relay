@@ -310,6 +310,51 @@ test('the core records which agents connect, and grants lists who still needs on
   assert.ok(lines.some((l) => l.includes('BROWSER_RELAY_AGENT')))
 })
 
+test('a person can forget a nameless client once it has been gone a while', async (t) => {
+  const base = join(mkdtempSync('/tmp/br-forget-'), '.browser-relay')
+  t.after(() => rmSync(dirname(base), { recursive: true, force: true }))
+  mkdirSync(base)
+  const file = join(base, 'agents-seen.json')
+  const hour = 60 * 60 * 1000
+  const now = Date.now()
+  const record = {
+    since_ms: now - 200 * hour,
+    agents: { jh: { work: now } },
+    acted: {},
+    acted_since_ms: now - 200 * hour,
+    unnamed: { work: now - 4 * hour, busy: now - hour },
+  }
+  writeFileSync(file, JSON.stringify(record))
+  const { BROWSER_RELAY_AGENT: _, ...env } = process.env
+  const forget = (session: string, more = {}) =>
+    spawnSync(
+      process.execPath,
+      ['cli.js', 'grants', '--forget-unnamed', session],
+      { encoding: 'utf8', env: { ...env, HOME: dirname(base), ...more } },
+    )
+  // An agent cannot, and one seen lately may still be connected.
+  const agent = forget('work', { BROWSER_RELAY_AGENT: 'jh' })
+  assert.equal(agent.status, 1)
+  assert.match(agent.stderr, /Only a person/)
+  const busy = forget('busy')
+  assert.equal(busy.status, 1)
+  assert.match(busy.stderr, /may still be connected.*again in \d+ minutes/)
+  const none = forget('other')
+  assert.equal(none.status, 1)
+  assert.match(none.stderr, /No client without a name is recorded on other/)
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), record)
+  const done = forget('work')
+  assert.equal(done.status, 0, done.stderr)
+  assert.ok(
+    done.stdout.includes(new Date(record.unnamed.work).toISOString()),
+    done.stdout,
+  )
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+    ...record,
+    unnamed: { busy: record.unnamed.busy },
+  })
+})
+
 test('grants --ready says whether every agent seen lately has a grant, and what to run', async (t) => {
   const { base, dir } = await core(t)
   const ready = () =>
@@ -411,6 +456,9 @@ test('readiness waits for routes that name no agent and sessions no lease can ca
   assert.equal(nameless.ready, false)
   // It says when the entry clears, since naming the client does not clear it.
   assert.ok(nameless.lines.some((l) => /clears on 2027-01-21/.test(l)))
+  assert.ok(
+    nameless.lines.some((l) => l.includes('grants --forget-unnamed work')),
+  )
   // The record of who acts must cover the week too.
   assert.equal(
     readiness(listing({ acted_since_ms: Date.now() }), [], true).ready,

@@ -41,6 +41,7 @@ fn generated() -> BTreeMap<String, String> {
         .into_iter()
         .chain(support::attribution::cases())
         .chain(support::attribution::read_cases())
+        .chain(support::page::cases())
         .chain(support::reject::cases())
         .chain(support::reject_more::cases())
         .chain(support::provider::accept_cases())

@@ -20,6 +20,7 @@ pub mod attribution;
 pub mod build;
 pub mod ed25519;
 pub mod lease;
+pub mod page;
 pub mod pairing;
 pub mod provider;
 pub mod provider_reject;
@@ -289,6 +290,9 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
             if let Some(st) = ctx.get("lease_state") {
                 lease::check_refusal(&request, st, ctx.get("refusal"));
             }
+        }
+        Target::Descriptor if ctx.get("page_host").is_some() => {
+            page::check(&from(&value), ctx, now_ms);
         }
         Target::Descriptor => attribution::check(&from(&value), ctx, now_ms),
         Target::SyncToHost => {

@@ -10,6 +10,7 @@
 //!   agent handshake transcript and the provider channel transcript;
 //! - [`meaning`]: the reference checks for handshakes, decisions, approvals
 //!   and the provider channel's acks, heartbeats, revokes and receipts;
+//! - [`page`]: what the relay host does with a request a page makes by itself;
 //! - [`pairing`]: SPAKE2+ pairing (RFC 9383) over P-256.
 //!
 //! Licensed MIT OR Apache-2.0 so both repositories can vendor it.
@@ -17,6 +18,7 @@
 pub mod decode;
 pub mod json;
 pub mod meaning;
+pub mod page;
 pub mod pairing;
 pub mod recipe;
 pub mod sign;
