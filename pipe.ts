@@ -120,7 +120,8 @@ export async function launch(
         // open, which would keep this one from exiting.
         child.stdio[3]!.destroy()
         child.stdio[4]!.destroy()
-        return code === 0
+        // Chromium exits 0 on a kill it can catch, with less written.
+        return code === 0 && !child.killed
       } finally {
         for (const timer of timers) clearTimeout(timer)
       }

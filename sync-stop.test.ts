@@ -32,7 +32,7 @@ test('a stop keeps a changed login only if the browser ended well', { timeout: 9
     await b.page('location.reload()')
     await until(who + ' there', async () => {
       await b.press('Sync this login').catch(() => false)
-      await b.press('Send this one instead').catch(() => false)
+      await b.sendInstead().catch(() => false)
       return (await b.host()).includes(who)
     })
     assert.ok(marked(), 'the change was not marked')
@@ -44,6 +44,7 @@ test('a stop keeps a changed login only if the browser ended well', { timeout: 9
     assert.ok(ms < 5000, `stopping took ${ms} ms`)
   }
   await b.pair()
+  await until('the host’s word', async () => (await b.status()).contacted)
 
   await t.test('with a viewer watching a page that moves', async (t) => {
     const site = createServer((_, res) => res.writeHead(200, { 'Content-Type': 'text/html' }).end(moving)).listen(0, '127.0.0.1')
@@ -78,10 +79,21 @@ test('a stop keeps a changed login only if the browser ended well', { timeout: 9
     assert.ok(!marked(), 'the login is still taken for unwritten')
   })
 
+  await t.test('not with a browser that had to be killed', async () => {
+    // It never hears that it should close.
+    browser(`exec 3< <(exec grep -z --line-buffered -v Browser.close <&3)\nexec '${chrome}' "$@"`)
+    await b.restart()
+    assert.match(await b.host(), /bob/)
+    await arrives('dee')
+    await stop()
+    b.wasKilled()
+    assert.ok(marked(), 'the login was taken for written')
+  })
+
   await t.test('not with a browser that failed as it closed', async () => {
     browser(`'${chrome}' "$@"\nexit 1`)
     await b.restart()
-    assert.match(await b.host(), /bob/)
+    assert.match(await b.host(), /dee/)
     await arrives('cid')
     await stop()
     assert.ok(marked(), 'the login was taken for written')
