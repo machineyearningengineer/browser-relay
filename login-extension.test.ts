@@ -61,6 +61,20 @@ test('a login opens only for the site, numbers and device it was sealed for', as
     await assert.rejects(open(other))
 })
 
+test('a login is sealed as the fixed run says (latch #92)', async () => {
+  // src/vault.rs opens the same one.
+  const f = JSON.parse(readFileSync(new URL('../src/sync/sealed-jar.json', import.meta.url), 'utf8'))
+  const { kid, site, epoch, recipe_version, logouts, exported_at_ms } = f.frame
+  const aad = jarAad(kid, site, [epoch, recipe_version, logouts, exported_at_ms])
+  assert.equal(hex(aad), f.aad)
+  const kem = new DhkemX25519HkdfSha256()
+  const ephemeral = {
+    privateKey: await kem.deserializePrivateKey(fromB64(f.ephemeral.private) as any),
+    publicKey: await kem.deserializePublicKey(fromB64(f.ephemeral.public) as any),
+  }
+  assert.deepEqual(await sealJar(f.recipient.public, aad, utf8(f.plain), ephemeral), f.sealed)
+})
+
 test('an envelope counts only from its key, for its type', async () => {
   const me = await newIdentity(),
     other = await newIdentity()
@@ -146,6 +160,27 @@ test('a choice that did not take shows as not chosen, once its answer is in', ()
   d = device.answered(d, select, 'sync_off', state({ state_seq: 2, last_seq: 1 }))
   assert.ok(!d.sites['shop.test']!.selected)
   assert.equal(d.queue.length, 0)
+})
+test('a choice lost on the way is made again (latch #93)', () => {
+  let d = device.select(device.learn(device.pair(device.fresh()), state()), 'shop.test')
+  ;[d] = device.send(d, d.queue[0]!)
+  d = device.exported(d, jar())
+  // The next contact: the host has had no frame from this browser.
+  const read = state({ state_seq: 2 })
+  const next = (d: device.Device, s = read) => device.learn({ ...d, queue: [...device.lostSelects(d, s), ...d.queue] }, s)
+  d = next(d)
+  assert.deepEqual(kinds(d), ['select', 'jar'])
+  assert.deepEqual(kinds(next(d)), ['select', 'jar'], 'once')
+  const select = d.queue[0]!
+  const [sent, seq] = device.send(d, select)
+  assert.equal(seq, 2)
+  // Only the answer was lost: the host has the choice.
+  const taken = state({ state_seq: 3, last_seq: 2, site: { selected: true } })
+  assert.deepEqual(kinds(next(sent, taken)), ['jar'])
+  assert.ok(next(sent, taken).sites['shop.test']!.selected)
+  // Taken out of sync, or sync turned off, since: the person has to choose again.
+  assert.deepEqual(kinds(next(sent, state({ state_seq: 3, site: { epoch: 1 } }))), [])
+  assert.deepEqual(kinds(next(sent, state({ state_seq: 3, sync: 'off' }))), [])
 })
 test('off, a new key and an old state', () => {
   const waiting = device.exported(syncing(), jar())

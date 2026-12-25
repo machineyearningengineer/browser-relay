@@ -144,8 +144,9 @@ impl Harness {
                 };
                 // The lines the driver sends unasked, beside an action's answer.
                 let answers = !v["frame"].is_string()
+                    && !v["request"].is_string()
                     && v["changed"] != true
-                    && ["dispatch", "policy", "request", "requests", "read"]
+                    && ["dispatch", "policy", "requests", "read"]
                         .iter()
                         .all(|k| v.get(k).is_none());
                 if answers && self.session.pending.is_none() {
