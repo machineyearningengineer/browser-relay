@@ -1,6 +1,6 @@
 # Live checks
 
-CI covers a fresh Linux VM with a software device and a synthetic site. These checks need real hardware, accounts or publishing, so a person runs them. Each script stops at the first failure and prints why. None prints a pairing link or key except `browser-relay pair`, which shows its QR in your own terminal.
+CI covers a fresh Linux VM with software devices and a synthetic site, including approving the first risky step and an idle upgrade. These checks need real hardware, accounts or publishing, so a person runs them. Each script stops at the first failure and prints why. None prints a pairing link or key except `browser-relay pair`, which shows its QR in your own terminal.
 
 | Check | Where | Run |
 |---|---|---|
@@ -8,6 +8,8 @@ CI covers a fresh Linux VM with a software device and a synthetic site. These ch
 | darwin-x64 install | Apple silicon Mac under Rosetta | `arch -x86_64 sh scripts/live/up-mac.sh browser-relay-darwin-x64.tar.gz SHA256SUMS.txt` |
 | Real phone over Tailscale Serve: pair, revoke, pair again | Host with Tailscale and HTTPS certificates enabled; your phone on the tailnet | `sh scripts/live/phone.sh` |
 | Real sign-in that survives a restart | Host; viewer or paired phone | `sh scripts/live/sign-in.sh https://site/account "text shown only when signed in"` |
+| First risky step refused, then allowed, from a real phone | Browser host with Node, in a checkout, after pairing the phone | `sh scripts/live/approve.sh` |
+| A running service takes a newer install by itself, on a Mac with a visible window too (#76) | Right after an install, with the service still running. Leave the session alone for ten minutes | `sh scripts/live/idle-switch.sh` (or add a session name, such as `mac-chrome`) |
 | Desk agents use the desk's own browser (`jobs`) | Agent host | `sh scripts/live/desk.sh` |
 | Opt-in: `mac-chrome` published from the Mac | Mac | `sh scripts/live/mac-chrome.sh user@agent-host`, and leave it running |
 | Opt-in: a `mac-chrome` pin fails closed | Agent host, while `mac-chrome.sh` runs | `sh scripts/live/pin.sh`, then stop `mac-chrome.sh` when asked |

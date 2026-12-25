@@ -126,6 +126,8 @@ test(
     // The host revokes B from another process: B's next command is refused and
     // never reaches the browser; without one, B is dropped at its next ping.
     store.revoke(bId)
+    // It had a question on screen: its yes must not count either.
+    b.ws.send(JSON.stringify({ op: 'answer', epoch: 'b', step: 's', approve: true }))
     b.ws.send(JSON.stringify({ op: 'take', epoch: 'b' }))
     assert.equal(await b.closed, 4003)
     await new Promise((r) => setTimeout(r, 100))
