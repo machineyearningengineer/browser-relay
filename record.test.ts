@@ -291,12 +291,25 @@ test('with no action-policy.json no request is paused and no socket rule is set'
       base = join(home, '.browser-relay'),
       dir = join(base, 'off'),
       log = join(home, 'commands'),
+      pid = join(home, 'pid'),
       tap = join(home, 'chrome')
     mkdirSync(dir, { recursive: true })
     const setting = join(dir, 'action-policy.json')
     if (enforced) writeFileSync(setting, '{"enforced":true,"level":"default"}')
-    // The browser itself, with a copy kept of what arrives on its pipe.
-    writeFileSync(tap, `#!/bin/bash\nexec 3< <(exec tee '${log}' <&3)\nexec '${chrome}' "$@"\n`, { mode: 0o755 })
+    // The browser itself, with a copy kept of what arrives on its pipe. `exec`
+    // keeps the driver's signals going to the browser. `tee` holds the pipes
+    // open, so it is stopped once the browser is gone.
+    writeFileSync(
+      tap,
+      `#!/bin/bash
+echo $$ >'${pid}'
+exec 3< <(exec tee '${log}' <&3)
+tee=$!
+(while kill -0 $$; do sleep 0.1; done; kill $tee) 2>/dev/null 3<&- 4>&- &
+exec '${chrome}' "$@"
+`,
+      { mode: 0o755 },
+    )
     grantTestAgent(base)
     let stop: (() => Promise<unknown>) | undefined
     let a: Awaited<ReturnType<typeof connect>> | undefined
@@ -313,7 +326,17 @@ test('with no action-policy.json no request is paused and no socket rule is set'
         await a.act(await a.inspect(), 'scroll', { dy: 10 })
         assert.ok(!existsSync(setting))
       }
-      return readFileSync(log, 'utf8').split('\0').filter(Boolean).map((line) => JSON.parse(line).method as string)
+      const methods = readFileSync(log, 'utf8').split('\0').filter(Boolean).map((line) => JSON.parse(line).method as string)
+      a.close()
+      a = undefined
+      const stopping = Date.now()
+      await stop()
+      stop = undefined
+      // The service gives a driver that hangs 18 seconds.
+      assert.ok(Date.now() - stopping < 10000, `stopping took ${Date.now() - stopping} ms`)
+      const browser = Number(readFileSync(pid, 'utf8'))
+      assert.throws(() => process.kill(browser, 0), { code: 'ESRCH' }, 'the browser is gone')
+      return methods
     } finally {
       a?.close()
       await stop?.()
