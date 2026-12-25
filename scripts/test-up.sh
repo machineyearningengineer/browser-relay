@@ -25,10 +25,10 @@ id "$user" >/dev/null 2>&1 && { echo "User $user already exists" >&2; exit 1; }
 
 # Everything the new user reads, outside the runner's private home.
 work=$(mktemp -d /opt/relay-up.XXXXXX)
-site= site2= held=
+site= site2= held= agent=
 cleanup() {
   # Background helpers are sudo processes; sudo passes the signal on to node.
-  for pid in $site $site2 $held; do kill "$pid" 2>/dev/null || true; done
+  for pid in $site $site2 $held $agent; do kill "$pid" 2>/dev/null || true; done
   loginctl disable-linger "$user" 2>/dev/null || true
   loginctl terminate-user "$user" 2>/dev/null || true
   userdel -r "$user" 2>/dev/null || true
@@ -299,22 +299,30 @@ sed -i 's/"version": "[^"]*"/"version": "99.0.0"/' "$work/next/browser-relay/pac
 tar -czf "$work/next-release/browser-relay-$platform.tar.gz" -C "$work/next" browser-relay
 (cd "$work/next-release" && sha256sum "browser-relay-$platform.tar.gz" > SHA256SUMS.txt)
 chmod -R a+rX "$work/next-release"
-as systemctl --user set-environment BROWSER_RELAY_IDLE_SECONDS=10
+# The service looks for a newer install every $idle seconds and takes it after
+# $idle seconds without use, so a wrong switch shows within twice that.
+idle=5
+unmoved=$((2 * idle + 2))
+as systemctl --user set-environment BROWSER_RELAY_IDLE_SECONDS=$idle
 as systemctl --user restart browser-relay-default.service
 answering
 before=$(main_pid)
 count=$(restarts)
-bg "$dev/busy" busy 35
+bg "$dev/busy" busy "$dev/finish"
 held=$!
 for _ in $(seq 40); do grep -q '^working$' "$dev/busy" && break; sleep 0.25; done
 as env BROWSER_RELAY_TARBALL="$work/next-release/browser-relay-$platform.tar.gz" \
   BROWSER_RELAY_SUMS="$work/next-release/SHA256SUMS.txt" sh "$work/install.sh"
 [ "$(as browser-relay --version)" = "browser-relay 99.0.0" ] || fail "The newer install is not in use"
-wait "$held" || { cat "$dev/busy"; fail "The agent was cut off"; }
+sleep "$unmoved"
+# The person arrives before the agent leaves, so the session is never unused.
+agent=$held
 bg "$dev/hold-c" hold "$dev/key-c"
 held=$!
 opened "$dev/hold-c"
-sleep 25
+as touch "$dev/finish"
+wait "$agent" || { cat "$dev/busy"; fail "The agent was cut off"; }
+sleep "$unmoved"
 case $(as browser-relay status 2>&1) in *'a newer Browser Relay is installed'*) ;; *) fail "status did not say that a newer install waits" ;; esac
 case $(as browser-relay doctor 2>&1 || true) in *'Session default: a newer Browser Relay is installed'*) ;; *) fail "doctor did not say that a newer install waits" ;; esac
 [ "$(main_pid)" = "$before" ] || fail "The upgrade did not wait for the agent and the person"
