@@ -17,7 +17,7 @@ Five things differ on purpose:
 - `liveSignIn` first tells the host the old login is gone, as a person's takeover does. A person who signs in by hand in the browser's own window is not modelled ([SECURITY](../../SECURITY.md)).
 - An extension sends a sign-out again until the host answers it. In the model that is the wire's `replay`.
 - A sign-out deletes what an earlier key of the device sent whatever its count, as an extension installed anew counts from 0. In the model a device's count never falls, so the two agree there.
-- The model's browser keeps a change the moment it is made. Chrome writes it to disk later, so a real one that is killed can come back with an older login. The host marks the site until the change is written and clears it at the next start (`Logins::reopen`). `src/sync/tests.rs` and `sync.test.ts` test that; the replay restarts only a browser that had the time.
+- The model's browser keeps a change the moment it is made. Chrome writes it to disk later, so a real one that is killed can come back with an older login. The host marks the site until the change is written and clears it at the next start (`Logins::reopen`). The same goes for the one process of it that dies alone (`written.ts`). `src/sync/tests.rs` and `sync-kill.test.ts` test that; the replay restarts only a browser that had the time.
 
 To write `traces.json` again after a change to the model:
 

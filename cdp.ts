@@ -28,6 +28,7 @@ import { COVERS, requests } from './requests.js'
 import { extension as passkeyExtension, googleChrome, proxy } from './passkeys.js'
 import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
 import { logins } from './logins.js'
+import { writes } from './written.js'
 import { lines } from './lines.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
@@ -35,9 +36,22 @@ function requireThat(ok: unknown, message: string): asserts ok {
 }
 // The core takes the first line as the greeting, so what happens before it waits.
 let early: object[] | undefined = []
+const say = (msg: object) => process.stdout.write(JSON.stringify(msg) + '\n')
+// While a changed login may not be on disk, nothing is said before the browser
+// is known to hold it still: an agent sees nothing of an old one come back, and
+// asks the core for leave to act (`dispatch`) only while there is none.
+let saying = 0
+let spoken = Promise.resolve()
 const emit = (msg: object) => {
   if (early) early.push(msg)
-  else process.stdout.write(JSON.stringify(msg) + '\n')
+  else if (!saying && !written.watching()) say(msg)
+  else {
+    saying++
+    spoken = spoken.then(written.still).then(() => {
+      saying--
+      say(msg)
+    })
+  }
 }
 const [dir, uploads, executablePath] = process.argv.slice(2)
 // A browser Relay does not start, if a person chose one for this Identity.
@@ -152,6 +166,7 @@ if (engine === 'shell' || engine === 'full') {
 }
 
 const { events } = browser
+const written = writes(browser)
 // Where the core moves a synced login in and out, in a tab of its own.
 const hidden = logins(browser)
 // Relay is closing the browser. Its tabs go one by one, so losing them is no
@@ -364,7 +379,10 @@ events.on('Target.targetDestroyed', ({ targetId }) => {
     if (pages.size) void fallback(new Set())
     else {
       closed = true
-      void browser.close().finally(() => process.exit())
+      void finish().then(
+        (code) => process.exit(code),
+        () => process.exit(1),
+      )
     }
   } else emit({ changed: true })
 })
@@ -394,6 +412,13 @@ async function fallback(tried: Set<string>) {
   }
   tried.add(next)
   await activate(next).catch(() => (away ? undefined : fallback(tried)))
+}
+// The core goes by the exit code: a browser that was killed, or that lost a
+// changed login, has not saved everything.
+async function finish() {
+  await written.still()
+  written.stop()
+  return (await browser.close()) === false ? 1 : 0
 }
 // A borrowed browser goes on without this process, and a provider's is billed
 // until it is stopped, so either is let go of first.
@@ -2672,7 +2697,8 @@ function received(line: string) {
   // person's input need not wait for it.
   if (msg.login !== undefined) {
     signing = signing.then(async () => {
-      emit({ login: await hidden.run(msg.login) })
+      const run = () => hidden.run(msg.login)
+      emit({ login: await (msg.login.op === 'load' ? written.during(run) : run()) })
     })
     signing.catch(fail)
     return
@@ -2797,5 +2823,5 @@ for (const answer of answers.values()) answer({})
 reading?.({ read: null })
 await queue
 await signing
-// The core goes by it: a browser that was killed may not have saved everything.
-if ((await browser.close()) === false) process.exitCode = 1
+await spoken
+process.exitCode = await finish()

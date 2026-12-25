@@ -88,5 +88,7 @@ dist/storage.js
 dist/storage.d.ts
 dist/sync.js
 dist/sync.d.ts
+dist/written.js
+dist/written.d.ts
 recipes/README.md
 docs/LOGIN-SYNC.md

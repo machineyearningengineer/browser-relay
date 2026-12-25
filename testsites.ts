@@ -55,6 +55,11 @@ open().then(async (db) => {
 fetch('/me', { cache: 'no-store' }).then(async (r) => { document.title = who.textContent = r.ok && !r.redirected ? await r.text() : 'Signed out' })
 </script>`
 
+// The same, asking who is signed in all the time and loading itself again.
+const busy = page.replace('</script>', `setInterval(() => fetch('/me', { cache: 'no-store' }).then(async (r) => { who.textContent = r.ok && !r.redirected ? await r.text() : 'Signed out' }), 20)
+setTimeout(() => location.reload(), 400)
+</script>`)
+
 export async function startSites(dir: string) {
   mkdirSync(dir, { recursive: true })
   const keyFile = join(dir, 'key.pem'),
@@ -102,7 +107,7 @@ export async function startSites(dir: string) {
           .writeHead(302, { 'Set-Cookie': `__Host-sid=${value}; Path=/; Secure; HttpOnly; Max-Age=86400`, Location: '/' })
           .end()
       }
-      res.writeHead(200, { 'Content-Type': 'text/html' }).end(page)
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end(url.pathname === '/busy' ? busy : page)
     },
   ).listen(0, '127.0.0.1')
   await once(server, 'listening')
