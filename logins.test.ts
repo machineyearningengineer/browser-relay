@@ -124,7 +124,10 @@ test('a login moves in and out by every kind of storage', { timeout: 60000 }, as
     }
   })
   await t.test('its tab is gone and was never a page of an agent’s', async () => {
-    const { targetInfos } = await browser.root('Target.getTargets')
-    assert.deepEqual(targetInfos.filter((x) => x.type === 'page').map((x) => x.url), ['about:blank'])
+    const pages = async () =>
+      (await browser.root('Target.getTargets')).targetInfos.filter((x) => x.type === 'page').map((x) => x.url)
+    // Chrome answers a close before the tab is off its list.
+    for (let i = 0; i < 100 && (await pages()).length > 1; i++) await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(await pages(), ['about:blank'])
   })
 })
