@@ -1,1 +1,40 @@
-{}
+{
+  "latch has no type-passwords switch": [
+    "input-strict-password-switch-off",
+    "input-default-password-switch-off",
+    "input-trusted-password-switch-off"
+  ],
+  "an Identity is trusted only while a person's relaxation names it": [
+    "submit-trusted-not-named",
+    "submit-trusted-not-named, started by the page"
+  ],
+  "needs seam.money": [
+    "pay-adapter-strict",
+    "pay-adapter-default",
+    "pay-adapter-default-standing-grant",
+    "pay-adapter-trusted",
+    "pay-adapter-trusted-not-named",
+    "send-adapter-strict",
+    "send-adapter-default",
+    "send-adapter-default-standing-grant",
+    "send-adapter-trusted",
+    "send-adapter-trusted-not-named",
+    "delete-adapter-strict",
+    "delete-adapter-default",
+    "delete-adapter-default-standing-grant",
+    "delete-adapter-trusted",
+    "delete-adapter-trusted-not-named",
+    "pay-adapter-default-over-cap",
+    "pay-adapter-trusted-over-cap",
+    "pay-adapter-trusted-over-cap-lifted",
+    "pay-adapter-default-other-currency",
+    "spend (seam.money)"
+  ],
+  "a latch lease belongs to no paired device": [
+    "drops the gate a page opened when its device is revoked",
+    "pushes a revoke of a device and denies exactly what it covers"
+  ],
+  "a latch lease comes from a grant, never from another lease": [
+    "pushes a revoke of a lease another was delegated from and denies exactly what it covers"
+  ]
+}
