@@ -44,6 +44,21 @@ fn world(p: &mut Provider, w: &V) -> Result<()> {
         };
         p.issued(&text(&l, "lease_id")?, lease);
     }
+    // A parent the world does not list is a grant: it covers its leases and is
+    // revoked by name, but nothing is decided under it.
+    for l in list("leases") {
+        let Some(parent) = l["parent_lease_id"].as_str() else {
+            continue;
+        };
+        if !list("leases").iter().any(|l| l["lease_id"] == parent) {
+            let grant = Lease {
+                agent: text(&l, "agent")?,
+                expires_at_ms: u64::MAX,
+                ..Lease::default()
+            };
+            p.issued(parent, grant);
+        }
+    }
     let relaxed = names(&w["relaxed"]);
     let mut identities = relaxed.clone();
     for k in ["levels", "typePasswords"] {

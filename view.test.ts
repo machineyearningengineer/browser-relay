@@ -94,6 +94,10 @@ test(
     assert.equal(store.list().length, 0)
     assert.equal(local.readyState, WebSocket.OPEN)
 
+    // One with no token, as a link to a step opens on a phone not paired yet:
+    // the page tells it to pair.
+    assert.equal(await (await device('')).closed, 4003)
+
     const invite = store.invite(CLI_INVITE)
     const a = await device(invite)
     const aToken = (await a.next('paired')).paired as string

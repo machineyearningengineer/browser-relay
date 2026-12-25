@@ -379,6 +379,16 @@ log of every session of the account. It calls one missing, which latch takes as
 never to be dispatched, only if it could read them all, and otherwise does not
 answer.
 
+**A link to one step.** latch's inbox can open the viewer at the step it is
+about: the viewer's address with the fragment `#step=ID`, where `ID` is the
+`request_id` of latch's gate. The viewer signs the person in as always, with
+the token a paired device keeps, then sends
+`{"op":"step","step":"ID"}` and shows the session, agent and site of what
+waits. `{"step":null}` means nothing does any more, and the viewer just opens.
+The ID allows nothing, and an agent cannot use the operation. A step only a
+person can do waits until its gate ends, its agent is revoked or a person hands
+back.
+
 Relay does not offer `seam.money`: it has no site adapters, and without the
 evidence they read there is no amount to reserve. So it sends no dispatch intent,
 and refuses a `dispatch_ack`.

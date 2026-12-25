@@ -18,7 +18,7 @@ export class BuiltinProvider implements ProviderUnderTest {
   private publicKey: Buffer = Buffer.alloc(0)
   private process?: ChildProcessWithoutNullStreams
   private streams = new Map<number, Duplex>()
-  private pending = new Map<number, { resolve: () => void; reject: (e: Error) => void }>()
+  private pending = new Map<number, { resolve: (uncovered?: string) => void; reject: (e: Error) => void }>()
   private count = 0
   private failed?: Error
 
@@ -48,18 +48,18 @@ export class BuiltinProvider implements ProviderUnderTest {
         else if (m.frame) this.streams.get(m.channel)?.write(JSON.stringify(m.frame) + '\n')
         else if (m.close) this.streams.get(m.channel)?.end()
         else {
-          this.pending.get(m.done)?.resolve()
+          this.pending.get(m.done)?.resolve(m.uncovered)
           this.pending.delete(m.done)
         }
       })
     })
     this.publicKey = await key
-    await this.run({ type: 'start', world, host: b64(hostKey) })
+    return this.run({ type: 'start', world, host: b64(hostKey) })
   }
 
   /** Sends one command; resolves once every frame it caused was delivered. */
   private run(command: Record<string, unknown>) {
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<string | void>((resolve, reject) => {
       if (this.failed) return reject(this.failed)
       const n = ++this.count
       this.pending.set(n, { resolve, reject })
@@ -79,16 +79,16 @@ export class BuiltinProvider implements ProviderUnderTest {
     return host
   }
 
-  answer(requestId: string, yes: boolean) {
-    return this.run({ type: 'answer', request: requestId, yes })
+  async answer(requestId: string, yes: boolean) {
+    await this.run({ type: 'answer', request: requestId, yes })
   }
 
-  revoke(target: RevokeTarget) {
-    return this.run({ type: 'revoke', target })
+  async revoke(target: RevokeTarget) {
+    await this.run({ type: 'revoke', target })
   }
 
-  heartbeat() {
-    return this.run({ type: 'heartbeat' })
+  async heartbeat() {
+    await this.run({ type: 'heartbeat' })
   }
 
   async stop() {

@@ -2,10 +2,11 @@
 // provider must pass over the provider channel, whichever provider it is.
 // Policy cases come from the vendored seam/v1/suite/policy-matrix.json;
 // cases that need a capability the provider lacks are skipped, not failed.
-// The matrix's `requires` names that capability.
+// The matrix's `requires` names that capability. A case whose world the
+// provider cannot hold is skipped with the reason its `start` gives.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { describe, it, type TestContext } from 'node:test'
+import { describe, it as test, type TestContext } from 'node:test'
 import { HostChannel, ProviderError, type Frame, type Position } from './host.ts'
 import { newKeys, seam } from './wire.ts'
 import { emptyWorld, type Level, type ProviderUnderTest, type World } from './world.ts'
@@ -71,6 +72,26 @@ const world = (over: Partial<World> = {}): World => ({
   ...over,
 })
 
+/** Why the provider under test cannot hold a case's world. */
+class Uncovered extends Error {}
+
+async function start(provider: ProviderUnderTest, w: World, hostKey: Buffer) {
+  const why = await provider.start(w, hostKey)
+  if (why) throw new Uncovered(why)
+}
+
+/** One case, skipped if the provider cannot hold its world. */
+function it(name: string, run: (t: TestContext) => Promise<void>, skip: string | false = false) {
+  test(name, { skip }, async (t) => {
+    try {
+      await run(t)
+    } catch (e) {
+      if (!(e instanceof Uncovered)) throw e
+      t.skip(e.message)
+    }
+  })
+}
+
 /**
  * Starts a provider with `w` and opens the relay host's channel to it. The
  * provider is stopped when the test ends, whether it passes or not.
@@ -79,7 +100,7 @@ async function connect(t: TestContext, make: () => ProviderUnderTest, w: World, 
   const provider = make()
   t.after(() => provider.stop())
   const host = newKeys()
-  await provider.start(w, host.public)
+  await start(provider, w, host.public)
   const channel = await HostChannel.open(await provider.connect(), host, provider.key, log)
   return { provider, host, channel }
 }
@@ -202,7 +223,7 @@ export function sharedSuite(make: () => ProviderUnderTest) {
       it('refuses and closes for a relay host whose key it did not pin', async (t) => {
         const provider = make()
         t.after(() => provider.stop())
-        await provider.start(world(), newKeys().public)
+        await start(provider, world(), newKeys().public)
         await assert.rejects(HostChannel.open(await provider.connect(), newKeys(), provider.key), (e) => {
           assert.ok(e instanceof ProviderError, String(e))
           assert.equal(e.tag, 'auth.unknown_key')
@@ -214,7 +235,7 @@ export function sharedSuite(make: () => ProviderUnderTest) {
         const provider = make()
         t.after(() => provider.stop())
         const host = newKeys()
-        await provider.start(world(), host.public)
+        await start(provider, world(), host.public)
         await assert.rejects(HostChannel.open(await provider.connect(), host, provider.key, undefined, { badProof: true }), (e) => {
           assert.ok(e instanceof ProviderError, String(e))
           assert.equal(e.tag, 'auth.bad_signature')
@@ -240,7 +261,7 @@ export function sharedSuite(make: () => ProviderUnderTest) {
     describe('policy matrix (SEAM C3)', () => {
       for (const c of matrix.cases) {
         const skip = c.requires && !offers(c.requires) ? `needs ${c.requires}` : false
-        it(c.name, { skip }, async (t) => {
+        it(c.name, async (t) => {
           const { w, descriptor } = fromCase(c)
           const { provider, channel } = await connect(t, make, w)
           if (c.given.approved_before) {
@@ -276,7 +297,7 @@ export function sharedSuite(make: () => ProviderUnderTest) {
             const other = fromCase(partner).descriptor('op-6')
             sameVerdict((await decide(channel, other)).verdict, partner.expect, `other class ${partner.class}`)
           }
-        })
+        }, skip)
       }
     })
 
@@ -316,10 +337,10 @@ export function sharedSuite(make: () => ProviderUnderTest) {
         })
       }
 
-      const granted = () =>
+      const granted = (lease: Partial<World['leases'][number]> = {}) =>
         world({
           leases: [
-            { lease_id: LEASE, agent: AGENT, identities: [IDENTITY], device: DEVICE_A },
+            { lease_id: LEASE, agent: AGENT, identities: [IDENTITY], ...lease },
             { lease_id: OTHER_LEASE, agent: OTHER_AGENT, identities: [IDENTITY] },
           ],
           levels: { [IDENTITY]: 'default' },
@@ -349,7 +370,8 @@ export function sharedSuite(make: () => ProviderUnderTest) {
         { type: 'device', kid: DEVICE_A },
       ]) {
         it(`drops the gate a page opened when its ${target.type} is revoked`, async (t) => {
-          const { provider, channel } = await connect(t, make, granted())
+          // Only the device case needs a provider that ties leases to devices.
+          const { provider, channel } = await connect(t, make, granted(target.type === 'device' ? { device: DEVICE_A } : {}))
           const d = await decide(channel, page('op-1', 'submit'))
           sameVerdict(d.verdict, { type: 'gate', kind: 'ask' })
           await provider.revoke(target as never)
@@ -508,26 +530,43 @@ export function sharedSuite(make: () => ProviderUnderTest) {
     })
 
     describe('revocation (SEAM C5)', () => {
+      // Each agent's leases come from its own grant, named as their parent.
       const twoAgents = () =>
         world({
           leases: [
-            { lease_id: LEASE, agent: AGENT, identities: [IDENTITY, OTHER_IDENTITY], device: DEVICE_A },
-            { lease_id: 'lease-1a', agent: AGENT, identities: [IDENTITY], parent_lease_id: LEASE },
-            { lease_id: OTHER_LEASE, agent: OTHER_AGENT, identities: [IDENTITY, OTHER_IDENTITY], device: DEVICE_B },
+            { lease_id: LEASE, agent: AGENT, identities: [IDENTITY, OTHER_IDENTITY], parent_lease_id: 'grant-a' },
+            { lease_id: 'lease-1a', agent: AGENT, identities: [IDENTITY], parent_lease_id: 'grant-a' },
+            { lease_id: OTHER_LEASE, agent: OTHER_AGENT, identities: [IDENTITY, OTHER_IDENTITY], parent_lease_id: 'grant-b' },
+            { lease_id: 'lease-3', agent: 'gemini', identities: [OTHER_IDENTITY], parent_lease_id: 'grant-c' },
           ],
           levels: { [IDENTITY]: 'default', [OTHER_IDENTITY]: 'default' },
         })
+      // Apart from the rest, so a provider without these still runs those.
+      const devices = () => {
+        const w = twoAgents()
+        w.leases[0]!.device = DEVICE_A
+        w.leases[2]!.device = DEVICE_B
+        return w
+      }
+      const delegated = () => {
+        const w = twoAgents()
+        w.leases[1]!.parent_lease_id = LEASE
+        return w
+      }
 
-      // The revoke, then [lease, Identity, still allowed] for each probe.
-      const cases: [string, Record<string, string>, [string, string, boolean][]][] = [
-        ['a lease', { type: 'lease', lease_id: LEASE }, [[LEASE, IDENTITY, false], ['lease-1a', IDENTITY, false], [OTHER_LEASE, IDENTITY, true]]],
-        ['an agent', { type: 'agent', agent: AGENT }, [[LEASE, IDENTITY, false], ['lease-1a', IDENTITY, false], [OTHER_LEASE, IDENTITY, true]]],
-        ['an Identity', { type: 'identity', identity: IDENTITY }, [[LEASE, IDENTITY, false], [OTHER_LEASE, IDENTITY, false], [OTHER_LEASE, OTHER_IDENTITY, true]]],
-        ['a device', { type: 'device', kid: DEVICE_B }, [[OTHER_LEASE, IDENTITY, false], [LEASE, IDENTITY, true]]],
+      // The world, the revoke, then [lease, Identity, still allowed] for each probe.
+      const cases: [string, () => World, Record<string, string>, [string, string, boolean][]][] = [
+        ['a lease', twoAgents, { type: 'lease', lease_id: LEASE }, [[LEASE, IDENTITY, false], ['lease-1a', IDENTITY, true], [OTHER_LEASE, IDENTITY, true]]],
+        ['a lease another was delegated from', delegated, { type: 'lease', lease_id: LEASE }, [[LEASE, IDENTITY, false], ['lease-1a', IDENTITY, false], [OTHER_LEASE, IDENTITY, true]]],
+        ['a grant', twoAgents, { type: 'lease', lease_id: 'grant-a' }, [[LEASE, IDENTITY, false], ['lease-1a', IDENTITY, false], [OTHER_LEASE, IDENTITY, true]]],
+        ['an agent', twoAgents, { type: 'agent', agent: AGENT }, [[LEASE, IDENTITY, false], ['lease-1a', IDENTITY, false], [OTHER_LEASE, IDENTITY, true]]],
+        // A lease that covers the Identity ends on its other Identities too.
+        ['an Identity', twoAgents, { type: 'identity', identity: IDENTITY }, [[LEASE, IDENTITY, false], [OTHER_LEASE, IDENTITY, false], [OTHER_LEASE, OTHER_IDENTITY, false], ['lease-3', OTHER_IDENTITY, true]]],
+        ['a device', devices, { type: 'device', kid: DEVICE_B }, [[OTHER_LEASE, IDENTITY, false], [LEASE, IDENTITY, true]]],
       ]
-      for (const [what, target, probes] of cases) {
+      for (const [what, w, target, probes] of cases) {
         it(`pushes a revoke of ${what} and denies exactly what it covers`, async (t) => {
-          const { provider, channel } = await connect(t, make, twoAgents())
+          const { provider, channel } = await connect(t, make, w())
           await provider.revoke(target as never)
           const revoke = channel.open((await channel.expect('revoke')).revoke, 'revoke', 'Revoke')
           seam.checkRevoke(revoke as never, channel.log.applied)
@@ -543,7 +582,7 @@ export function sharedSuite(make: () => ProviderUnderTest) {
 
       it('refuses intents and drops gates the revoke covers', async (t) => {
         const w = twoAgents()
-        w.spendCaps.push({ identity: IDENTITY, currency: 'USD', remaining: '100000' })
+        if (money) w.spendCaps.push({ identity: IDENTITY, currency: 'USD', remaining: '100000' })
         w.siteGrants.push({ agent: AGENT, identity: IDENTITY, origin: ORIGIN }, { agent: OTHER_AGENT, identity: IDENTITY, origin: ORIGIN })
         const { provider, channel } = await connect(t, make, w)
         const submit = action('op-1', 'submit')
@@ -579,7 +618,7 @@ export function sharedSuite(make: () => ProviderUnderTest) {
         const provider = make()
         t.after(() => provider.stop())
         const host = newKeys()
-        await provider.start(world(), host.public)
+        await start(provider, world(), host.public)
         const agents = Array.from({ length: 257 }, (_, i) => `agent-${i + 1}`)
         for (const agent of agents) await provider.revoke({ type: 'agent', agent })
         const channel = await HostChannel.open(await provider.connect(), host, provider.key, { applied: 0, head: 0 })

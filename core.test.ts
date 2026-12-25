@@ -10,7 +10,6 @@ import { executable } from './relay.js'
 // to hang with dead sockets until its parent closed stdin.
 test('the core exits when its driver dies, with stdin still open', async (t) => {
   const dir = mkdtempSync('/tmp/br-core-')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const driver = join(dir, 'driver.mjs')
   writeFileSync(
     driver,
@@ -23,10 +22,14 @@ setTimeout(() => process.exit(0), 300)
   const core = spawn(executable('browser-relay-core'), [dir, driver, '', ''], {
     stdio: ['pipe', 'ignore', 'pipe'],
   })
-  t.after(() => core.kill('SIGKILL'))
   let stderr = ''
   core.stderr.on('data', (d) => (stderr += d))
   const exited = once(core, 'exit')
+  t.after(async () => {
+    core.kill('SIGKILL')
+    await exited
+    rmSync(dir, { recursive: true, force: true })
+  })
   const timer = setTimeout(() => core.kill('SIGKILL'), 5000)
   const [code, signal] = await exited
   clearTimeout(timer)

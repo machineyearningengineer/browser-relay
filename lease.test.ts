@@ -64,7 +64,6 @@ process.stdin.on('end', () => process.exit(0)).resume()
 `
 async function core(t: import('node:test').TestContext, source = hello) {
   const root = mkdtempSync('/tmp/br-lease-')
-  t.after(() => rmSync(root, { recursive: true, force: true }))
   const base = join(root, '.browser-relay')
   mkdirSync(base, { mode: 0o700 })
   const dir = join(base, 'work')
@@ -75,11 +74,20 @@ async function core(t: import('node:test').TestContext, source = hello) {
   const child = spawn(executable('browser-relay-core'), [dir, driver, '', ''], {
     stdio: ['pipe', 'ignore', 'inherit'],
   })
-  t.after(() => child.kill('SIGKILL'))
+  // Gone before its files are: a core still writing there makes the removal
+  // fail, and one left running keeps this file from ever finishing.
+  const gone = once(child, 'close')
+  t.after(async () => {
+    child.kill('SIGKILL')
+    await gone
+    rmSync(root, { recursive: true, force: true })
+  })
   const sock = join(dir, 'lease.sock')
-  for (let i = 0; i < 200 && !existsSync(sock); i++) await sleep(25)
-  assert.ok(existsSync(sock), 'no lease socket')
-  assert.equal(statSync(sock).mode & 0o777, 0o600)
+  // The core makes the socket, then sets its mode.
+  const mode = () =>
+    existsSync(sock) ? statSync(sock).mode & 0o777 : undefined
+  for (let i = 0; i < 200 && mode() !== 0o600; i++) await sleep(25)
+  assert.equal(mode(), 0o600, 'no lease socket only its owner can use')
   return { base, dir, sock }
 }
 

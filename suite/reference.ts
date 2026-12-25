@@ -196,9 +196,9 @@ export class ReferenceProvider implements ProviderUnderTest {
     this.log.push(entry)
     this.revoked.push(target)
     for (const [request, gate] of this.gates) {
-      if (this.dead(gate.descriptor.lease_id, gate.descriptor.identity)) this.gates.delete(request)
+      if (this.dead(gate.descriptor.lease_id)) this.gates.delete(request)
     }
-    for (const [operation, c] of this.cleared) if (this.dead(c.lease_id, c.identity)) this.cleared.delete(operation)
+    for (const [operation, c] of this.cleared) if (this.dead(c.lease_id)) this.cleared.delete(operation)
     this.broadcast({ type: 'revoke', revoke: entry })
   }
 
@@ -225,21 +225,21 @@ export class ReferenceProvider implements ProviderUnderTest {
   }
 
   /**
-   * Whether a revoke covers this lease and Identity: the lease itself, a
-   * parent lease, its agent, its device, or the Identity.
+   * Whether a revoke covers this lease: the lease itself, its parent, its
+   * agent, its device, or any Identity it covers. A parent the world does
+   * not list is a grant, revoked only by name.
    */
-  private dead(leaseId: string, identity: string): boolean {
-    const covers = (lease: World['leases'][number] | undefined): boolean => {
-      if (!lease) return true
-      for (const t of this.revoked) {
-        if (t.type === 'lease' && t.lease_id === lease.lease_id) return true
-        if (t.type === 'agent' && t.agent === lease.agent) return true
-        if (t.type === 'device' && lease.device !== undefined && t.kid === lease.device) return true
-      }
-      return lease.parent_lease_id !== undefined && covers(this.world.leases.find((l) => l.lease_id === lease.parent_lease_id))
+  private dead(leaseId: string): boolean {
+    const lease = this.world.leases.find((l) => l.lease_id === leaseId)
+    if (!lease) return true
+    const parent = lease.parent_lease_id
+    for (const t of this.revoked) {
+      if (t.type === 'lease' && (t.lease_id === leaseId || t.lease_id === parent)) return true
+      if (t.type === 'agent' && t.agent === lease.agent) return true
+      if (t.type === 'device' && lease.device !== undefined && t.kid === lease.device) return true
+      if (t.type === 'identity' && lease.identities.includes(t.identity)) return true
     }
-    if (this.revoked.some((t) => t.type === 'identity' && t.identity === identity)) return true
-    return covers(this.world.leases.find((l) => l.lease_id === leaseId))
+    return parent !== undefined && this.world.leases.some((l) => l.lease_id === parent) && this.dead(parent)
   }
 
   private broadcast(message: object) {
@@ -352,7 +352,7 @@ export class ReferenceProvider implements ProviderUnderTest {
     let verdict: Verdict
     let gate: Omit<Gate, 'decision_id'> | undefined
     let capped = true
-    if (!lease || this.dead(d.lease_id, d.identity)) {
+    if (!lease || this.dead(d.lease_id)) {
       verdict = { type: 'deny', reason: 'revoked' }
     } else if (!lease.identities.includes(d.identity)) {
       verdict = { type: 'deny', reason: 'not_granted' }
@@ -426,7 +426,7 @@ export class ReferenceProvider implements ProviderUnderTest {
     const hold = this.holds.get(operation)
     let outcome: { type: 'reserved'; hold_id: string } | { type: 'refused'; reason: RefusalReason }
     if (!c) outcome = { type: 'refused', reason: 'denied' }
-    else if (this.dead(c.lease_id, c.identity)) outcome = { type: 'refused', reason: 'revoked' }
+    else if (this.dead(c.lease_id)) outcome = { type: 'refused', reason: 'revoked' }
     else if (this.receipts.has(operation)) outcome = { type: 'refused', reason: 'denied' }
     else if (hold) {
       outcome = this.intents.get(operation) === key ? { type: 'reserved', hold_id: hold.hold_id } : { type: 'refused', reason: 'denied' }

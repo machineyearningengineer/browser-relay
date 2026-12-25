@@ -9,16 +9,24 @@ type ElementFor<S extends string> = S extends keyof HTMLElementTagNameMap
         ? HTMLAnchorElement
         : S extends 'dialog img'
           ? HTMLImageElement
-          : S extends '#control' | '#site' | '#allow' | '#refuse'
+          : S extends '#control' | '#site' | '#allow' | '#refuse' | '#close'
             ? HTMLButtonElement
             : HTMLElement
 const $ = <S extends string>(s: S) =>
     document.querySelector(s) as ElementFor<S>,
   canvas = $('canvas'),
   ctx = canvas.getContext('2d')!
+// A link from latch's inbox names the step it is about. It is a handle to look
+// the step up by: it signs nobody in and allows nothing.
+let step = linked()
+function linked() {
+  return /^#step=([\w.:-]{1,128})$/.exec(location.hash)?.[1]
+}
 // A paired device keeps its token in localStorage, so it stays paired across visits.
 let secret =
-  location.hash.slice(1) || sessionStorage.relay || localStorage.relay
+  (/^#step=/.test(location.hash) ? '' : location.hash.slice(1)) ||
+  sessionStorage.relay ||
+  localStorage.relay
 if (secret) sessionStorage.relay = secret
 let local = false
 history.replaceState(null, '', '/')
@@ -154,6 +162,42 @@ const DOES: Record<string, string> = {
   submit: 'submit a form on',
   login: 'sign in on',
   read: 'read',
+}
+// What only a person does.
+const NEEDS: Record<string, string> = {
+  login: 'sign in on',
+  pay: 'pay on',
+  send: 'send something on',
+  delete: 'delete something on',
+}
+// The same page can be given another link while it is open.
+window.addEventListener('hashchange', () => {
+  step = linked()
+  history.replaceState(null, '', '/')
+  lookUp()
+})
+function lookUp() {
+  if (!step || ws?.readyState !== 1) return
+  ws.send(JSON.stringify({ op: 'step', id: 'step', step }))
+  step = undefined
+}
+$('#close').onclick = () => {
+  $('#step').hidden = true
+}
+// What the link was about. Without one still waiting, the viewer just opens.
+function tell(about: (Asks & { identity: string; person?: boolean }) | null) {
+  $('#step').hidden = !about
+  if (!about) return
+  const does = about.person
+    ? (NEEDS[about.class] ?? 'do the next step on')
+    : (DOES[about.class] ?? about.class + ' on')
+  $('#about').textContent =
+    `${about.identity}: ${about.agent ?? 'the agent'} ${about.person ? 'needs you to' : 'wants to'} ${does} ${about.site}`
+  $('#how').textContent = about.person
+    ? 'Take over to do it, then return control.'
+    : about.latch
+      ? 'Answer it in latch, or take over.'
+      : 'Answer it here, or take over.'
 }
 let shown = ''
 function ask(asks?: Asks | null) {
@@ -301,6 +345,7 @@ function connect() {
     if (msg.pairing || msg.device) $('#pair').hidden = false
     if (msg.paired)
       sessionStorage.relay = localStorage.relay = secret = msg.paired
+    if (msg.id === 'step') return tell(msg.result?.step ?? null)
     if (msg.error) $('#feedback').textContent = msg.error
     if (msg.devices) {
       $('#devices').replaceChildren(
@@ -406,7 +451,10 @@ function connect() {
       touched = true
       $('#feedback').textContent = msg.error
     }
-    if (msg.mode) render(msg)
+    if (msg.mode) {
+      render(msg)
+      lookUp()
+    }
     if (msg.tabs && msg.epoch === session.epoch) {
       const key = JSON.stringify(msg.tabs)
       if (previous === key) return
