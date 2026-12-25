@@ -147,6 +147,8 @@ export async function syncBench(t: TestContext) {
     page(`chrome.runtime.sendMessage({ op: '${op}' }).then((r) => { if (r.error) throw Error(r.error); return r.ok })`)
   const press = (label: string) =>
     page(`(() => { const b = [...document.querySelectorAll('button')].find((b) => b.textContent === ${JSON.stringify(label)} && !b.disabled); b?.click(); return !!b })()`)
+  /** Sends this login over the host's. The button's name depends on whether the host said it kept its own. */
+  const sendInstead = async () => (await press('Send this one instead')) || press('Replace it')
   const signIn = async (as: string) => {
     await shop(`location.href = '/enter?as=${as}'`)
     await until('signed in here', () => shop(`document.title === ${JSON.stringify(as)}`).catch(() => false))
@@ -166,7 +168,7 @@ export async function syncBench(t: TestContext) {
     return said
   }
   return {
-    home, dir, port, site, recipe, mine, host, page, shop, status, press, signIn, stored, pair, restart,
+    home, dir, port, site, recipe, mine, host, page, shop, status, press, sendInstead, signIn, stored, pair, restart,
     get agent() { return agent },
     /** Ends with the host, if it is in its own process. */
     get ended() { return hostEnded },
