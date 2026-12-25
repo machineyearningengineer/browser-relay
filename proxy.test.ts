@@ -16,7 +16,7 @@ import { guard, reset } from './fetch.js'
 import { serve } from './relay.js'
 import { connect } from './sdk.js'
 import { grantTestAgent } from './testing.js'
-import { checkProxy, clearProxy, launchOptions, proxyLogin, proxyServer, readProxy, saveProxy } from './proxy.js'
+import { checkProxy, clearProxy, launchOptions, proxyLogin, proxies, proxyServer, readProxy, saveProxy, setProxy } from './proxy.js'
 
 const LOGIN = { username: 'proxy-user', password: 'pröxy secret:1' }
 const basic = ({ username, password }: typeof LOGIN) =>
@@ -115,6 +115,34 @@ test('the setting holds no login, and one that is damaged stops the start', asyn
   kept.locked = true
   await assert.rejects(saveProxy(dir, { server: 'http://a.test' }, LOGIN, kept.ask), /locked/)
   assert.ok(!existsSync(join(dir, 'proxy.json')))
+})
+
+test('only a person sets a proxy, and is told what goes where', async (t) => {
+  const base = folder(t)
+  const dir = join(base, 'shop')
+  mkdirSync(dir)
+  const kept = store()
+  const said: string[] = []
+  const say = (line: string) => void said.push(line)
+  const asked: [string, boolean | undefined][] = []
+  const answers = [LOGIN.username, LOGIN.password]
+  const ask = async (q: string, secret?: boolean) => (asked.push([q, secret]), answers.shift() ?? '')
+  const set = (address: string, person: object = { ask, say }, more = {}) =>
+    setProxy(dir, 'shop', address, more, person as any, kept.ask)
+  await assert.rejects(set('http://a.test:1', { say }), /Only a person/)
+  await assert.rejects(set('nonsense'), /Name the proxy as/)
+  assert.equal(asked.length, 0)
+  await set('http://a.test:1', undefined, { timezone: 'Europe/Berlin' })
+  assert.deepEqual(asked.map(([, secret]) => !!secret), [false, true])
+  assert.deepEqual(proxies(base), [{ ok: true, text: 'Session shop: goes out through http://a.test:1, with a login, Europe/Berlin' }])
+  // Chrome has no login for these, so none is asked for.
+  await set('socks5://a.test:1')
+  assert.equal(asked.length, 2)
+  writeFileSync(join(dir, 'proxy.json'), '{')
+  assert.equal(proxies(base)[0].ok, false)
+  await set('off')
+  assert.deepEqual(proxies(base), [])
+  assert.doesNotMatch(said.join(), /proxy-user|secret/)
 })
 
 test('the login goes to the proxy it was saved for, and to nobody else', async (t) => {

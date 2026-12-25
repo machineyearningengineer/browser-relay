@@ -25,6 +25,7 @@ import { watch as overhear } from './watch.js'
 import { PAGE_REQUESTS_OFF } from './policy.js'
 import './fetch-handlers.js'
 import { COVERS, requests } from './requests.js'
+import { HANDOFF, challengeOf, tries } from './challenge.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -798,14 +799,82 @@ async function tabNames() {
   const tabs = open()
   return nameable(tabs, await readable(tabs.map(nameOf)))
 }
+// The checks for a person that the last inspection showed (challenge.ts), by
+// frame, and where a puzzle is in the view.
+type Check = {
+  provider: string
+  kind: 'checkbox' | 'puzzle'
+  site: string
+  box?: { x: number; y: number; width: number; height: number }
+}
+const checks = new Map<string, Check>()
+const tried = tries()
+// The page they are for, whatever frame they are in.
+const asking = () => siteOf(pages.get(page.targetId) ?? '') ?? ''
+async function challenges(
+  seen: { frame: Frame; box?: string; passed?: boolean }[],
+) {
+  const notes: string[] = []
+  const site = asking()
+  for (const { frame, box: key, passed } of seen) {
+    const { provider, puzzle } = challengeOf(frame.url)!
+    if (passed) tried.passed(site)
+    const kind = passed ? undefined : key ? 'checkbox' : puzzle ? 'puzzle' : undefined
+    if (!kind) continue
+    const shown: Check = { provider, kind, site }
+    checks.set(frame.id, shown)
+    // Only a frame of the page itself is placed in the view.
+    const { frame: holder, node } = frame.owner!
+    if (kind === 'puzzle' && !holder.owner)
+      shown.box = await holder
+        .send('DOM.getBoxModel', { backendNodeId: node })
+        .then(
+          ({ model: { content: [x, y], width, height } }) => ({ x: Math.round(x), y: Math.round(y), width, height }),
+          () => undefined,
+        )
+    const left = tried.left(site, kind)
+    if (!left) {
+      notes.push(`Note: ${provider} still asks for a person. ${HANDOFF}.`)
+      continue
+    }
+    if (kind === 'checkbox') {
+      notes.push(
+        `Note: ${provider} asks for a person here. Click ${key}, wait a few seconds and inspect again. Clicks left: ${left}.`,
+      )
+      continue
+    }
+    const { box } = shown
+    notes.push(
+      `Note: ${provider} shows a puzzle${box ? ` at ${box.x},${box.y}, ${box.width} by ${box.height} pixels` : ''}. Take a screenshot, answer it with clicks and inspect again. Clicks left in it: ${left}. If you cannot tell the answer, hand off.`,
+    )
+  }
+  return notes
+}
+// Counts an agent's click in such a check, and refuses one too many.
+async function trying<T>(shown: Check | undefined, click: () => Promise<T>) {
+  if (!shown) return click()
+  if (!tried.left(shown.site, shown.kind)) throw new Refused(HANDOFF)
+  try {
+    return await click()
+  } finally {
+    // One refused before it reached the page is not a try.
+    if (committed) tried.count(shown.site, shown.kind)
+  }
+}
 async function inspect(send: Send, offset = 0) {
   refs.clear()
+  checks.clear()
+  const asked: { frame: Frame; box?: string; passed?: boolean }[] = []
   let tree = ''
   let line = 0
   const missed = { any: false }
   const checked = judged ? await allowed(send, missed) : undefined
   for await (const { frame, nodes } of checked?.shown ?? trees(send, missed)) {
     const names = new Map<string, string>()
+    // One with nothing in it shows nothing yet.
+    const check: (typeof asked)[number] | undefined =
+      frame.owner && nodes.length > 1 && challengeOf(frame.url) ? { frame } : undefined
+    if (check) asked.push(check)
     for (const n of nodes) {
       const outer = names.get(n.parentId ?? '')
       if (n.ignored) {
@@ -862,6 +931,10 @@ async function inspect(send: Send, offset = 0) {
           doc: nodes[0].backendDOMNodeId,
         })
       }
+      if (check && role === 'checkbox') {
+        if (flags.includes('checked=true')) check.passed = true
+        else check.box = key
+      }
       tree +=
         [
           // First, as a long value is cut at its end.
@@ -878,6 +951,8 @@ async function inspect(send: Send, offset = 0) {
     }
     if (tree.length >= 30000) break
   }
+  for (const note of await challenges(asked))
+    if (tree.length < 30000 && line++ >= offset) tree += note + '\n'
   // A line like any other, so paging past the end still ends.
   if (missed.any && tree.length < 30000 && line++ >= offset)
     tree += 'Note: an iframe did not answer in time and is left out. Inspect again to retry.\n'
@@ -2243,7 +2318,15 @@ async function operate(a: DriverAction, human: boolean) {
     await send('Input.insertText', { text: a.text })
     return
   }
-  if (a.op === 'point') return point(send, a.x, a.y)
+  if (a.op === 'point') {
+    const { x, y } = a
+    const within = ({ box }: Check) =>
+      box && x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height
+    return trying(
+      human ? undefined : [...checks.values()].find(within),
+      () => point(send, x, y),
+    )
+  }
   if (a.op === 'scroll') {
     await commit()
     await send('Input.dispatchMouseEvent', {
@@ -2312,7 +2395,9 @@ async function operate(a: DriverAction, human: boolean) {
   }
   const changed = await watch(own, backendNodeId, frame)
   try {
-    await click(own, backendNodeId, send, frame)
+    await trying(human || !frame ? undefined : checks.get(frame.id), () =>
+      click(own, backendNodeId, send, frame),
+    )
   } catch (e) {
     await changed?.(0)
     throw e

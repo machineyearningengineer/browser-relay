@@ -30,6 +30,7 @@ import {
   passwordManagers,
   validName,
 } from './layout.js'
+import { proxies } from './proxy.js'
 import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
 import { latchDecides } from './latch.js'
 import { pairOrigin } from './devices.js'
@@ -112,8 +113,8 @@ const MADE = 'Made by browser-relay up; browser-relay down removes it.'
 // (#33, src/secret.rs). The service manager hands it to the service as this
 // credential, so the sealed file and its key never share a directory. An
 // encrypted credential (systemd 256 and later) is used when it can be made.
-const PASSWORD_KEY = 'browser-relay-passwords'
-function passwordKey(host: Host, session: string) {
+export const PASSWORD_KEY = 'browser-relay-passwords'
+export function passwordKey(host: Pick<Host, 'env' | 'home'>, session: string) {
   const config = host.env.XDG_CONFIG_HOME || join(host.home, '.config')
   const base = join(config, 'browser-relay', session + '-passwords')
   return { encrypted: base + '.cred', plain: base + '.key' }
@@ -996,6 +997,8 @@ export function doctor(host: Host, live: Set<string>) {
     'ok',
     'Password managers installed: ' + (managers.sort().join(', ') || 'none'),
   )
+
+  for (const { ok, text } of proxies(base)) add(ok ? 'ok' : 'fail', text)
 
   const held = sessions.flatMap(({ name }) => {
     const level = enforced(join(base, name))

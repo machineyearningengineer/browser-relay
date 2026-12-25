@@ -8,7 +8,7 @@
 //
 // A setting that cannot be read stops the start: going out directly would show
 // the address the person wanted hidden.
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Challenge, Login } from './fetch.js'
 import type { StoreReply } from './passwords.js'
@@ -76,7 +76,7 @@ export function readProxy(dir: string): Proxy | undefined {
   try {
     text = readFileSync(join(dir, FILE), 'utf8')
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
+    if (/^(ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '')) return
     throw Error('The proxy setting cannot be read, so the browser was not started')
   }
   try {
@@ -158,4 +158,54 @@ export async function clearProxy(dir: string, ask = store) {
   rmSync(join(dir, FILE), { force: true })
   const { error } = await ask(dir, { op: 'delete', backend: SECRET })
   if (error) throw Error('The proxy is off, but its login is still saved: ' + error)
+}
+
+/** What the person at the browser host is asked and told. */
+export type Person = {
+  /** Asks a question, unseen as it is typed if secret; missing without a person at a terminal. */
+  ask?: (question: string, secret?: boolean) => Promise<string>
+  say: (line: string) => void
+}
+
+/** `browser-relay proxy ADDRESS|off`: only for a person, like the policy switch. */
+export async function setProxy(
+  dir: string,
+  name: string,
+  address: string,
+  more: { timezone?: string; languages?: string },
+  { ask, say }: Person,
+  store?: Ask,
+) {
+  if (!ask) throw Error('Only a person can change the proxy. Run this in a terminal on the browser host')
+  if (existsSync(join(dir, 'duplex')))
+    throw Error(`The browser of ${name} is on another host. Set its proxy there`)
+  if (!existsSync(dir)) throw Error(`No session ${name} on this host`)
+  const after = 'Restart the session for this to take effect.'
+  if (address === 'off') {
+    await clearProxy(dir, store)
+    return say(`${name} goes out directly. ${after}`)
+  }
+  const checked = checkProxy({ server: address, ...more })
+  const username = checked.server.startsWith('socks5:')
+    ? ''
+    : (await ask('Proxy user name (empty for none): ')).trim()
+  const login = username ? { username, password: await ask('Proxy password: ', true) } : undefined
+  const { server } = await saveProxy(dir, checked, login, store)
+  say(`${name} goes out through ${server}. ${after}`)
+}
+
+/** One line for each session under `base` with a proxy, for `proxy` and doctor. */
+export function proxies(base: string) {
+  if (!existsSync(base)) return []
+  return readdirSync(base).sort().flatMap((name) => {
+    try {
+      const proxy = readProxy(join(base, name))
+      if (!proxy) return []
+      const { server, login, timezone, languages } = proxy
+      const more = [login && 'with a login', timezone, languages].filter(Boolean)
+      return [{ ok: true, text: `Session ${name}: goes out through ${[server, ...more].join(', ')}` }]
+    } catch (e) {
+      return [{ ok: false, text: `Session ${name}: ${(e as Error).message}` }]
+    }
+  })
 }
