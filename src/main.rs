@@ -141,6 +141,8 @@ mod record;
 // Built-in grants and the lease channel (SEAM C0, C1). Not part of the fuzzed actor.
 #[cfg(not(fuzzing))]
 mod grants;
+#[cfg(not(fuzzing))]
+mod sites;
 // SEAM's agent handshake on agent.sock. The fuzz build drives the actor
 // alone, so there every agent connection is bound as before grants.
 #[cfg(not(fuzzing))]

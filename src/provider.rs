@@ -187,6 +187,21 @@ impl Provider {
         self.standing.push(grant);
     }
 
+    /// Replaces the sites a person granted this agent there: those are the
+    /// standing grants with no class.
+    pub fn sites(&mut self, agent: &str, identity: &str, origins: impl Iterator<Item = String>) {
+        self.standing
+            .retain(|s| s.class.is_some() || s.agent != agent || s.identity != identity);
+        self.standing.extend(origins.map(|origin| Standing {
+            agent: agent.into(),
+            identity: identity.into(),
+            origin,
+            class: None,
+            // It ends with the agent's grant, which the host checks.
+            expires_at_ms: u64::MAX,
+        }));
+    }
+
     /// What stands now, for whoever keeps it across restarts.
     pub fn standing(&self) -> &[Standing] {
         &self.standing
@@ -303,6 +318,9 @@ impl Provider {
         }
         Ok(match text(m, "type") {
             "describe" => match text(&m["descriptor"], "type") {
+                // A socket no decision could stop. The relay host counts it
+                // (src/record.rs).
+                "page" if m["descriptor"]["reported_only"] == true => None,
                 "action" | "page" => Some(self.decide(&m["descriptor"], now)?),
                 // An `observe` or `human` descriptor gets no decision.
                 _ => None,
@@ -718,6 +736,18 @@ mod tests {
             .unwrap();
         let v = verdict(&mut p, &page("op-5", "read"), NOW);
         assert_eq!(v, json!({"type": "deny", "reason": "revoked"}));
+    }
+
+    #[test]
+    fn a_socket_that_was_only_reported_gets_no_decision() {
+        let mut p = provider();
+        let mut d = page("op-1", "read");
+        d["op"] = "websocket".into();
+        d["method"] = "GET".into();
+        assert_eq!(verdict(&mut p, &d, NOW).to_string(), ALLOW);
+        d["reported_only"] = true.into();
+        let describe = json!({"type": "describe", "descriptor": d}).to_string();
+        assert_eq!(p.line(1, describe.as_bytes(), NOW), vec![]);
     }
 
     #[test]

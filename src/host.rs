@@ -13,6 +13,7 @@ use crate::{
     handshake::Bound,
     policy::Level,
     provider::{Lease, Out, Provider, Settings, Standing},
+    sites::{self, Site},
 };
 use anyhow::{Context, Result, anyhow};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -246,6 +247,8 @@ pub struct Judge {
     /// The same for what pages asked for by themselves, as `request`.
     /// Approving one that leaves a standing grant is not kept here.
     reads: Vec<Read>,
+    /// `sites.json` as last read, and what it says.
+    sites: (Vec<u8>, Vec<Site>),
     /// What the provider allowed pages, oldest first, and at which level.
     allowed: (Option<Level>, VecDeque<PageAllow>),
     /// Until when the last decision counts.
@@ -331,6 +334,7 @@ impl Judge {
             grants: BTreeMap::new(),
             used: VecDeque::new(),
             reads: vec![],
+            sites: Default::default(),
             allowed: Default::default(),
             until: 0,
         }
@@ -385,6 +389,8 @@ impl Judge {
         let standing: Vec<V> = self
             .standing()
             .iter()
+            // A site a person allowed is kept in a file of its own.
+            .filter(|s| s.class.is_some())
             .filter_map(|s| {
                 Some(json!({
                     "agent": s.agent, "grant_id": self.grants.get(&s.agent)?,
@@ -396,9 +402,28 @@ impl Judge {
         grants::durable_write(&self.dir, STANDING, &bytes)
     }
 
+    /// Reads the sites a person allowed, if that changed. What pages were let
+    /// do before then no longer counts. With latch, sites are allowed there.
+    fn sites(&mut self) -> Result<()> {
+        if matches!(self.source, Source::Latch(_)) {
+            return Ok(());
+        }
+        let bytes = sites::read(&self.dir)?;
+        if bytes != self.sites.0 {
+            self.sites = (vec![], vec![]);
+            self.allowed.1.clear();
+            // A question may have its answer in what changed.
+            self.reads.retain(|r| r.approved);
+            let sites = sites::parse(&bytes)?;
+            self.sites = (bytes, sites);
+        }
+        Ok(())
+    }
+
     /// Tells the provider about the lease the agent acts under. An agent
     /// granted again since starts with nothing standing.
     fn knows(&mut self, bound: &Bound, now: u64) -> Result<()> {
+        self.sites()?;
         let Source::BuiltIn(provider) = &mut self.source else {
             return Ok(());
         };
@@ -411,6 +436,9 @@ impl Judge {
                 .map_err(|e| anyhow!("{e:?}"))?;
         }
         self.grants.insert(bound.agent.clone(), grant.into());
+        let mine = self.sites.1.iter();
+        let mine = mine.filter(|s| s.agent == bound.agent && s.grant_id == grant);
+        provider.sites(&bound.agent, &self.identity, mine.map(|s| s.origin.clone()));
         provider.issued(
             bound.lease_id(),
             Lease {
@@ -428,7 +456,7 @@ impl Judge {
     /// lease, control and epoch.
     pub fn ask(&mut self, o: &Operation<'_>, bound: &Bound, level: Level, now: u64) -> Ruling {
         self.decide(o, bound, level, now).unwrap_or_else(|e| {
-            eprintln!("Browser Relay: could not decide an action: {e}");
+            eprintln!("Browser Relay: could not decide an action: {e:#}");
             Ruling::Refuse(UNKNOWN)
         })
     }
@@ -728,6 +756,10 @@ impl Judge {
         else {
             return Err(PAGE_PERSON);
         };
+        if let Err(e) = self.sites() {
+            eprintln!("Browser Relay: {e:#}");
+            return Err(UNKNOWN);
+        }
         if self.allowed.0 != Some(level) {
             self.allowed = (Some(level), VecDeque::new());
         }
@@ -882,6 +914,10 @@ impl Judge {
         now: u64,
     ) -> Result<Vec<bool>, &'static str> {
         self.reads.retain(|r| now < r.question.until_ms);
+        if let Err(e) = self.sites() {
+            eprintln!("Browser Relay: {e:#}");
+            return Err(UNKNOWN);
+        }
         let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
         let mut spent = vec![];
         let mut refused = None;
@@ -1014,7 +1050,7 @@ impl Judge {
                 s.agent == r.agent
                     && s.identity == self.identity
                     && s.origin == r.said["site"]
-                    && s.class.as_ref().is_none_or(|c| r.said["class"] == **c)
+                    && s.class.as_deref() == r.said["class"].as_str()
                     && now < s.expires_at_ms
             });
         if approved && !stands {
@@ -1482,6 +1518,114 @@ mod tests {
         ] {
             assert_eq!(page(&mut j, &read(from), None), Ok(false));
             assert_eq!(j.allowed.1.len(), kept);
+        }
+    }
+
+    #[test]
+    fn at_strict_an_agent_uses_only_the_sites_a_person_allowed() {
+        let (b, bound) = Bench::new();
+        let mut j = Judge::open(&b.dir).unwrap();
+        let (account, now) = (b.dir.parent().unwrap(), grants::now_ms());
+        let store = |op: &str, agent: &str, site: &str| {
+            let session = b.dir.file_name().unwrap().to_str().unwrap();
+            let request = json!({"op":op,"agent":agent,"session":session,"site":site});
+            grants::handle(account, &request, now).map(|v| v["changed"].clone())
+        };
+        let mut n = 0;
+        let mut ask = |j: &mut Judge, class: &str| {
+            let said = json!({"class":class,"site":SITE});
+            n += 1;
+            word(&j.ask(
+                &Bench::op(&format!("s-{n}"), &said),
+                &bound,
+                Level::Strict,
+                now,
+            ))
+            .to_owned()
+        };
+        let captured = [Captured {
+            site: Some(SITE),
+            needed: true,
+        }];
+        let read = |j: &mut Judge| {
+            let who = (&bound, Level::Strict);
+            j.read("inspect", "t-1", 3, &captured, who, now)
+        };
+        let page = |j: &mut Judge| {
+            let said = json!({"class":"read","site":SITE,"method":"GET","navigation":false});
+            j.page(
+                &said,
+                ("t-1", 3),
+                (&bound, Level::Strict),
+                (false, None),
+                now,
+            )
+        };
+        assert_eq!(ask(&mut j, "navigate"), "ask");
+        assert_eq!(read(&mut j), Err(ASKED));
+        assert_eq!(page(&mut j), Err(PAGE_ASKED));
+
+        assert_eq!(store("allow_site", &bound.agent, SITE).unwrap(), true);
+        assert_eq!(store("allow_site", &bound.agent, SITE).unwrap(), false);
+        // At once, though questions about it were open.
+        for class in ["navigate", "input"] {
+            assert_eq!(ask(&mut j, class), "allow", "{class}");
+        }
+        assert_eq!(read(&mut j), Ok(vec![true]));
+        assert_eq!(page(&mut j), Ok(false));
+        assert_eq!(j.waiting(), 0);
+        // Submitting still asks every time, and what is unclear is a person's.
+        assert_eq!(ask(&mut j, "submit"), "ask");
+        assert_eq!(ask(&mut j, "unknown"), PERSON);
+        // Saving an approval keeps no site in the file it writes.
+        j.save().unwrap();
+        let mut again = Judge::open(&b.dir).unwrap();
+        assert_eq!(ask(&mut again, "navigate"), "allow");
+
+        // Taken back, at once too, for what pages were already let do.
+        assert_eq!(store("disallow_site", &bound.agent, SITE).unwrap(), true);
+        assert_eq!(page(&mut j), Err(PAGE_ASKED));
+        assert_eq!(ask(&mut j, "navigate"), "ask");
+        assert_eq!(read(&mut j), Err(ASKED));
+
+        // Only for an agent with a grant here, and only for a site.
+        assert!(store("allow_site", "stranger", SITE).is_err());
+        for bad in ["shop.example", "https://a.example/path", "file:///etc", ""] {
+            assert!(store("allow_site", &bound.agent, bad).is_err(), "{bad}");
+        }
+        // Damaged, nothing is decided from it, or written over.
+        fs::write(b.dir.join(sites::FILE), "{").unwrap();
+        assert_eq!(ask(&mut j, "navigate"), UNKNOWN);
+        assert_eq!(read(&mut j), Err(UNKNOWN));
+        assert_eq!(page(&mut j), Err(UNKNOWN));
+        assert!(store("allow_site", &bound.agent, SITE).is_err());
+        // One allowed under an earlier grant does not count.
+        let old = json!([{"agent":bound.agent,"grant_id":"grant-old","origin":SITE}]);
+        fs::write(b.dir.join(sites::FILE), old.to_string()).unwrap();
+        assert_eq!(ask(&mut j, "navigate"), "ask");
+    }
+
+    #[test]
+    fn sites_allowed_here_change_nothing_where_latch_decides() {
+        let (b, bound) = Bench::new();
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let ours = json!([{"agent":bound.agent,"grant_id":bound.grant_id(),"origin":SITE}]);
+        for file in [ours.to_string(), "{".into()] {
+            fs::write(b.dir.join(sites::FILE), file).unwrap();
+            let mut j = Judge::latch(&b.dir, key).unwrap();
+            let (who, now) = ((&bound, Level::Strict), grants::now_ms());
+            let said = json!({"class":"navigate","site":SITE});
+            let ruling = j.ask(&Bench::op("s-1", &said), &bound, Level::Strict, now);
+            assert_eq!(word(&ruling), "later");
+            let captured = [Captured {
+                site: Some(SITE),
+                needed: true,
+            }];
+            assert_eq!(j.read("inspect", "t-1", 3, &captured, who, now), Err(LATER));
+            let said = json!({"class":"read","site":SITE,"method":"GET","navigation":false});
+            let page = j.page(&said, ("t-1", 3), who, (false, None), now);
+            assert_eq!(page, Err(LATER));
+            assert_eq!(j.outgoing().len(), 3);
         }
     }
 

@@ -24,6 +24,7 @@
 //!   asked, and lasts at most an hour and never past its grant. Every refusal
 //!   about authority is `not_granted`, so a caller learns nothing about which
 //!   agents exist or were revoked.
+use crate::sites;
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::SigningKey;
 use latch_seam::{
@@ -121,6 +122,14 @@ impl Grants {
     /// The agent's latest grant, live or not.
     pub fn of(&self, agent: &str) -> Option<&Grant> {
         self.grants.iter().rev().find(|g| g.agent == agent)
+    }
+    /// How many revokes there have been, which a lease says it came after
+    /// (SEAM C5). Grants are never removed, so it only grows.
+    fn revokes(&self) -> usize {
+        self.grants
+            .iter()
+            .filter(|g| g.revoked_at_ms.is_some())
+            .count()
     }
 }
 
@@ -630,6 +639,26 @@ pub fn handle(dir: &Path, request: &V, now: u64) -> Result<V> {
             let session = request["session"].as_str().context("Name the session")?;
             Ok(json!({"last_seen_ms": forget_unnamed(dir, session, now)?}))
         }
+        Some(op @ ("allow_site" | "disallow_site")) => {
+            let text = |k: &str| request[k].as_str().with_context(|| format!("Name the {k}"));
+            let what = (&*agent()?, text("site")?);
+            let changed = sites::set(
+                dir,
+                text("session")?,
+                &grants,
+                what,
+                op == "allow_site",
+                now,
+            )?;
+            Ok(json!({"changed": changed}))
+        }
+        Some("sites") => {
+            let session = request["session"].as_str().context("Name the session")?;
+            let sites = sites::list(dir, session, &grants, now)?;
+            Ok(
+                json!({"sites": sites.iter().map(|s| json!({"agent": s.agent, "site": s.origin})).collect::<Vec<_>>()}),
+            )
+        }
         Some("list") => {
             let mut latest: Vec<&Grant> = Vec::new();
             for g in &grants.grants {
@@ -781,6 +810,7 @@ fn answer(dir: &Path, line: &[u8], clock: impl FnOnce() -> u64) -> V {
         "issued_at_ms": now,
         "expires_at_ms": expires_at_ms,
         "parent_expires_at_ms": grant.expires_at_ms,
+        "revocation_seq": grants.revokes(),
     });
     let Ok(payload) = serde_json::to_vec(&payload) else {
         return refused("unavailable");
@@ -926,6 +956,38 @@ mod tests {
             panic!()
         };
         assert_eq!(*expires_at_ms, grant.expires_at_ms);
+    }
+
+    #[test]
+    fn a_lease_says_which_revokes_it_came_after() {
+        let (_base, dir) = session();
+        let now = 1_800_000_000_000;
+        let key = provider_key(&dir).unwrap().verifying_key();
+        let run = |op: &str| {
+            handle(acct(&dir), &json!({"op":op,"agent":"a"}), now).unwrap();
+        };
+        let leased = || {
+            let v = lease(&dir, &ask(Some("a"), &["act"], None), now);
+            let LeaseReply::Lease { lease, .. } = reply(&v) else {
+                panic!("no lease: {v}")
+            };
+            let payload = open_envelope(&lease, &[key], PayloadType::SessionLease).unwrap();
+            let lease: SessionLease = decode_bytes(Target::SessionLease, &payload).unwrap();
+            lease
+        };
+        run("grant");
+        let first = leased();
+        assert_eq!(first.revocation_seq.map(|n| *n), Some(0));
+        run("revoke");
+        run("grant");
+        let second = leased();
+        assert_eq!(second.revocation_seq.map(|n| *n), Some(1));
+        // Read later, the revoke ends the first lease and not the second.
+        let revoke = serde_json::from_value(json!({"type":"revoke","seq":1,
+            "target":{"type":"agent","agent":"a"},"issued_at_ms":now}))
+        .unwrap();
+        assert!(latch_seam::revoke::revoke_cuts(&revoke, &first));
+        assert!(!latch_seam::revoke::revoke_cuts(&revoke, &second));
     }
 
     #[test]
