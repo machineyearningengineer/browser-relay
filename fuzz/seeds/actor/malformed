@@ -1,0 +1,12 @@
+v1
+r1{"id":1,"op":"take","epoch":"$E"}
+r1{"id":2,"op":"point","epoch":"$E"}
+r1{"ida0
+r0{"id":1,"op":"inspect","epoch":"$E"}
+d0{"policy":{}}
+d0{"request":3,"op":"point","epoch":"$E"}
+d0{"frame":"AA==","epocpolicyh"
+a0E","tabs":[]}
+d0{"result":{}}
+g1
+x0s"
