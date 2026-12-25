@@ -118,6 +118,15 @@ fn person_at(s: &mut Session, id: Id, from: Option<&str>) -> Result<mpsc::Receiv
     s.event(Event::Join(id, peer))?;
     Ok(rx)
 }
+/// What a person who answered was told.
+fn heard(replies: &mut mpsc::Receiver<Message>) -> Option<V> {
+    std::iter::from_fn(|| replies.try_recv().ok())
+        .filter_map(|m| match m {
+            Message::Text(t) => serde_json::from_str::<V>(&t).ok(),
+            _ => None,
+        })
+        .rfind(|v| v["id"] == 1)
+}
 fn answer_as(s: &mut Session, id: Id, step: &V, yes: bool) -> Result<()> {
     let epoch = s.epoch.clone();
     s.event(Event::Request(
@@ -388,13 +397,15 @@ fn a_late_yes_signs_nothing() -> Result<()> {
 fn a_revoke_just_before_the_yes_wins() -> Result<()> {
     let (account, mut s, mut driver, _replies) = admitted()?;
     give(&mut s, &[("site.example", "agent")])?;
-    let _viewer = person(&mut s, 2)?;
+    let mut viewer = person(&mut s, 2)?;
     s.driver_event(get(5, json!({})))?;
     // Before any look of the session's own.
     fs::remove_file(account.join("grants.json"))?;
     let step = s.question()["step"].clone();
     answer_as(&mut s, 2, &step, true)?;
     assert_eq!(told(&mut driver), [refused(5)]);
+    let reply = heard(&mut viewer).context("a reply")?;
+    assert!(reply["error"].is_string(), "not told that it worked");
     assert!(read(&s.dir)?.used.is_empty());
     fs::remove_dir_all(account)?;
     Ok(())
@@ -446,11 +457,13 @@ fn a_page_that_never_took_its_answer_leaves_the_outcome_unknown() -> Result<()> 
     for heard in [true, false] {
         let (account, mut s, mut driver, _replies) = admitted()?;
         give(&mut s, &[("site.example", "agent")])?;
-        let _viewer = person(&mut s, 2)?;
+        let mut viewer = person(&mut s, 2)?;
         s.driver_event(get(5, json!({})))?;
         let step = s.question()["step"].clone();
         answer_as(&mut s, 2, &step, true)?;
         assert_eq!(told(&mut driver).len(), 1);
+        let reply = heard(&mut viewer).context("a reply")?;
+        assert_eq!(reply["approved"], true);
         // A change of control then takes nothing back.
         s.change(Control::Human(2), "take")?;
         assert_eq!(told(&mut driver), Vec::<V>::new());

@@ -378,17 +378,25 @@ test('only a browser that takes the extension can have agent passkeys', () => {
   ]) assert.equal(googleChrome(path), true, path)
   const others = [
     '/x/bin/chromium',
-    '/x/chrome-linux64/chrome',
+    '/x/google-chrome-for-testing/chrome-linux64/chrome',
     '/x/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
   ]
   for (const path of others) assert.equal(googleChrome(path), false, path)
   const dir = mkdtempSync('/tmp/br-passkey-')
   try {
-    assert.equal(unfit(dir, 'work', others[0], 'darwin'), undefined)
+    const google = '/opt/google/chrome/chrome'
+    assert.equal(unfit(dir, 'work', 'darwin', others[0]), undefined)
+    assert.match(unfit(dir, 'work', 'linux', google)!, /Chrome for Testing/)
+    // What the session runs counts, not what this terminal would start.
+    writeFileSync(join(dir, 'browser'), others[0] + '\n')
+    assert.equal(unfit(dir, 'work', 'linux', google), undefined)
+    writeFileSync(join(dir, 'browser'), google + '\n')
+    assert.match(unfit(dir, 'work', 'linux', others[0])!, /Chrome for Testing/)
     writeFileSync(join(dir, 'engine'), 'shell\n')
-    assert.equal(unfit(dir, 'work', others[0], 'linux'), undefined)
-    assert.match(unfit(dir, 'work', others[0], 'darwin')!, /headless shell/)
-    assert.match(unfit(dir, 'work', '/opt/google/chrome/chrome')!, /Chrome for Testing/)
+    assert.equal(unfit(dir, 'work', 'linux', others[0]), undefined)
+    assert.match(unfit(dir, 'work', 'darwin', others[0])!, /headless shell/)
+    writeFileSync(join(dir, 'engine'), 'chrome\n')
+    assert.match(unfit(dir, 'work', 'linux', others[0])!, /without --passkeys/)
   } finally {
     rmSync(dir, { recursive: true })
   }

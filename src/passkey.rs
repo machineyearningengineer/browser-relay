@@ -474,6 +474,11 @@ impl Desk {
     pub fn busy(&self) -> bool {
         self.open.is_some()
     }
+    /// The page's answer was signed and is on its way.
+    fn signed(&self) -> bool {
+        let kind = self.open.as_ref().map(|o| &o.kind);
+        matches!(kind, Some(Kind::Get(g)) if g.signed.is_some())
+    }
     /// The question a person has yet to answer, as a viewer shows it.
     pub fn question(&self) -> Option<V> {
         let o = self.open.as_ref().filter(|o| o.undecided())?;
@@ -880,7 +885,8 @@ impl Session {
                     "issued_at_ms":now,"expires_at_ms":open.until,
                 });
                 Some(match serde_json::from_value(approval) {
-                    Ok(a) => self.approve_passkey(&a).map(|tag| yes && tag.is_none()),
+                    // Signed, or ended for one of many reasons: only that counts as a yes.
+                    Ok(a) => self.approve_passkey(&a).map(|_| self.passkeys.signed()),
                     Err(e) => Err(e.into()),
                 })
             }

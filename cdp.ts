@@ -120,6 +120,8 @@ const browser = await launch(
   undefined,
   passkeys ? passkeyExtension(dir) : undefined,
 )
+// For `passkey on`, whose own environment may name another browser.
+writeFileSync(join(dir, 'browser'), realpathSync(binary) + '\n', { mode: 0o600 })
 if (engine === 'shell' || engine === 'full') {
   writeFileSync(marker + '.tmp', engine + '\n', { mode: 0o600 })
   renameSync(marker + '.tmp', marker)

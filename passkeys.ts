@@ -61,7 +61,7 @@ export function googleChrome(binary: string) {
   try {
     path = realpathSync(binary)
   } catch {}
-  return /\/google-chrome|\/google\/chrome|\/Google Chrome( Beta| Dev| Canary)?\.app\//.test(
+  return /\/google-chrome(-\w+)?$|\/opt\/google\/chrome(-\w+)?\/|\/Google Chrome( Beta| Dev| Canary)?\.app\//.test(
     path,
   )
 }
@@ -70,15 +70,19 @@ export function googleChrome(binary: string) {
 export function unfit(
   dir: string,
   name: string,
-  binary = browsers().full,
   platform: string = process.platform,
+  found = browsers().full,
 ) {
-  if (binary && googleChrome(binary))
-    return 'Google Chrome does not take the extension that agent passkeys need. Install Chromium or Chrome for Testing, set BROWSER_RELAY_FULL to it, and use a new session'
-  let engine
-  try {
-    engine = readFileSync(join(dir, 'engine'), 'utf8').trim()
-  } catch {}
+  const saved = (file: string) => {
+    try {
+      return readFileSync(join(dir, file), 'utf8').trim()
+    } catch {}
+  }
+  const engine = saved('engine')
+  // The headless shell gives way to the full browser when this is turned on.
+  const binary = engine === 'shell' ? found : (saved('browser') ?? found)
+  if (engine === 'chrome' || (binary && googleChrome(binary)))
+    return `${name} runs Google Chrome, which does not take the extension that agent passkeys need. Install Chromium or Chrome for Testing, and start a new session with BROWSER_RELAY_FULL set to it and without --passkeys`
   // Changing it there would lose the session's sign-ins (cdp.ts).
   if (platform === 'darwin' && engine === 'shell')
     return `${name} uses the headless shell, which has no agent passkeys, and on macOS a session keeps its browser. Start a new session with browser-relay serve --engine full --session NAME`
