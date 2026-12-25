@@ -25,10 +25,10 @@ id "$user" >/dev/null 2>&1 && { echo "User $user already exists" >&2; exit 1; }
 
 # Everything the new user reads, outside the runner's private home.
 work=$(mktemp -d /opt/relay-up.XXXXXX)
-site= site2= held=
+site= site2= held= agent=
 cleanup() {
   # Background helpers are sudo processes; sudo passes the signal on to node.
-  for pid in $site $site2 $held; do kill "$pid" 2>/dev/null || true; done
+  for pid in $site $site2 $held $agent; do kill "$pid" 2>/dev/null || true; done
   loginctl disable-linger "$user" 2>/dev/null || true
   loginctl terminate-user "$user" 2>/dev/null || true
   userdel -r "$user" 2>/dev/null || true
