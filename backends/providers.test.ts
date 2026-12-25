@@ -1,17 +1,20 @@
 // Each provider's adapter against a mock of its API, written from its public
-// docs. No account, key or live service is involved, and no browser.
+// docs, alone and with a disposable Chrome behind it. No account, key or live
+// service is involved.
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { inspect } from 'node:util'
 import type { AddressInfo } from 'node:net'
+import { until } from '../probes.js'
 import { attachBrowser } from './attach.js'
+import { borrowed, memory, proxy } from './testing.js'
 import { provide, PROVIDERS, ProviderError, type Ledger, type ProviderName } from './providers.js'
 
 const KEY = 'key-super-secret'
 const TAG = 'tag-0123'
-type Session = { id: string; tag?: string; running: boolean; erased?: boolean; asked: number }
+type Session = { id: string; tag?: string; running: boolean; erased?: boolean; asked: number; hidden?: boolean }
 type Asked = { method: string; path: string; query: URLSearchParams; body: any }
 
 async function mock(t: TestContext, name: ProviderName) {
@@ -27,6 +30,10 @@ async function mock(t: TestContext, name: ProviderName) {
     fault: (_: Asked): number | 'drop' | 'done, then drop' | 'redirect' | undefined => undefined,
     // A filter the provider does not apply.
     unfiltered: false,
+    // How many more answers come before the browser is up, and before the
+    // records of an ended session can go.
+    starting: 0,
+    ending: 0,
     url: (s: Session) => `wss://cdp.example/${s.id}?token=url-secret-${s.asked}`,
     pageSize: 100,
     add: (tag?: string, running = true) => {
@@ -37,7 +44,7 @@ async function mock(t: TestContext, name: ProviderName) {
     running: () => sessions.filter((s) => s.running).map((s) => s.id),
   }
   const shape = (s: Session, url = true) => {
-    const at = url ? state.url(s) : undefined
+    const at = url && !(state.starting > 0 && state.starting--) ? state.url(s) : undefined
     if (name === 'kernel')
       return { session_id: s.id, tags: { browser_relay: s.tag }, cdp_ws_url: at }
     if (name === 'browserbase')
@@ -61,7 +68,7 @@ async function mock(t: TestContext, name: ProviderName) {
       }[name]
       assert.equal(a.query.get(filters[0]), filters[1])
       assert.equal(a.query.get(filters[2]), filters[3])
-      let found = sessions.filter((s) => state.unfiltered || (s.running && s.tag === TAG))
+      let found = sessions.filter((s) => !s.hidden && (state.unfiltered || (s.running && s.tag === TAG)))
       if (name === 'browserbase' && a.query.get('status') !== 'RUNNING') found = []
       const page = Number(a.query.get('page_token') ?? a.query.get('pageNumber') ?? 1)
       const size = name === 'browserbase' ? Infinity : state.pageSize
@@ -73,7 +80,7 @@ async function mock(t: TestContext, name: ProviderName) {
     // Kernel no longer knows a deleted browser; the others keep a record.
     if (!s || (name === 'kernel' && !s.running)) return [404, {}]
     if (rest === 'artifacts') {
-      if (s.running) return [409]
+      if (s.running || (state.ending > 0 && state.ending--)) return [409]
       s.erased = true
       return [204]
     }
@@ -207,9 +214,118 @@ for (const name of PROVIDERS) {
   each('stops a session whose creation was never answered', async (t) => {
     const api = await mock(t, name)
     api.fault = (a) => (isCreate(a) ? 'done, then drop' : undefined)
-    await assert.rejects(provide(name, KEY, ledger(), { base: api.base }), /did not answer \(create\)/)
+    await assert.rejects(provide(name, KEY, ledger(), { base: api.base, settle: 10 }), /did not answer \(create\)/)
     assert.equal(api.sessions.length, 1)
     assert.deepEqual(api.running(), [])
+
+    // Listed only after the first look.
+    let looks = 0
+    api.fault = (a) => {
+      if (isCreate(a)) return 'done, then drop'
+      const last = api.sessions.at(-1)!
+      if (api.sessions.length === 2 && a.method === 'GET') last.hidden = looks++ < (name === 'browserbase' ? 2 : 1)
+    }
+    const lines: string[] = []
+    const options = { base: api.base, settle: 300, log: (l: string) => void lines.push(l) }
+    await assert.rejects(provide(name, KEY, ledger(), options), /did not answer \(create\)/)
+    assert.equal(api.sessions.length, 2)
+    assert.deepEqual(api.running(), [])
+    assert.deepEqual(lines, [])
+
+    // When it cannot be looked for, somebody is told.
+    api.fault = (a) => (isCreate(a) ? 'done, then drop' : api.sessions.length === 3 ? 500 : undefined)
+    await assert.rejects(provide(name, KEY, ledger(), options), /did not answer \(create\)/)
+    assert.deepEqual(api.running(), ['s3'])
+    assert.equal(lines.length, 1)
+    assert.match(lines[0], /may still be running/)
+  })
+
+  each('stops the sessions it knows of when it cannot list the rest', async (t) => {
+    const api = await mock(t, name)
+    const known = api.add(TAG)
+    const kept = ledger(known.id)
+    api.fault = (a) => (a.method === 'GET' && /\/(browsers|sessions)$/.test(a.path) ? 500 : undefined)
+    await assert.rejects(provide(name, KEY, kept, { base: api.base }), /refused \(list\): HTTP 500/)
+    assert.deepEqual(api.running(), [])
+    assert.deepEqual(kept.ids, [])
+    assert.equal(api.sessions.length, 1)
+  })
+
+  each('waits for a browser that is still starting, and reports one that ended', async (t) => {
+    const api = await mock(t, name)
+    api.starting = 2
+    const source = await provide(name, KEY, ledger(), { base: api.base })
+    assert.match(await source.url(), /^wss:/)
+    api.starting = 0
+    // At the provider's own time limit, say.
+    api.sessions[0].running = false
+    await assert.rejects(source.url(), /is no longer running/)
+    api.ending = 1
+    await source.release()
+    if (name === 'browserbase') assert.equal(api.sessions[0].erased, true)
+  })
+
+  test(`${name}: a browser it made is used, reconnected to and stopped`, { timeout: 40000 }, async (t) => {
+    const { url, owner } = await borrowed(t)
+    const wire = await proxy(t, url)
+    const api = await mock(t, name)
+    api.url = (s) => `${wire.url}&ask=${s.asked}`
+    const kept = ledger()
+    const lines: string[] = []
+    const log = (l: string) => void lines.push(l)
+    const start = async (patience?: number) => {
+      const from = await provide(name, KEY, kept, { base: api.base })
+      return attachBrowser(from, memory(), { patience, log })
+    }
+    type Browser = Awaited<ReturnType<typeof start>>
+    const page = async (b: Browser) =>
+      (await b.root('Target.getTargets')).targetInfos.find((t) => t.type === 'page')?.targetId
+    const cut = async (b: Browser, down: boolean) => {
+      let back: Promise<number> | undefined
+      b.onLost((promise) => (back = promise))
+      wire.down = down
+      wire.cut()
+      await until(async () => !!back, 'loss', 5000)
+      return { back: back! }
+    }
+
+    // The way back is asked for again, not remembered, and nothing new is made.
+    let b = await start()
+    const mine = await page(b)
+    assert.ok(mine)
+    await (await cut(b, false)).back
+    assert.equal(await page(b), mine)
+    assert.deepEqual(wire.urls.map((u) => new URL(u, 'http://x').searchParams.get('ask')), ['0', '1'])
+    assert.equal(api.asked.filter(isCreate).length, 1)
+    assert.deepEqual(kept.ids, ['s1'])
+    await Promise.all([b.close(), b.close()])
+    assert.equal(api.asked.filter(isStop).length, 1)
+    assert.deepEqual(api.running(), [])
+
+    // Closed while Relay is trying to get back, whatever it was at.
+    b = await start()
+    let lost = await cut(b, true)
+    await Promise.all([assert.rejects(lost.back), b.close()])
+    assert.deepEqual(api.running(), [])
+    wire.down = false
+
+    // Stopped too when Relay gives up, with nobody closing it.
+    b = await start(300)
+    lost = await cut(b, true)
+    await assert.rejects(lost.back, /did not come back/)
+    await until(async () => !api.running().length && !kept.ids.length, 'stop', 5000)
+    await b.close()
+    assert.equal(api.asked.filter(isStop).length, 3)
+
+    // One that can be neither used nor stopped is written down, and said.
+    assert.ok(!lines.some((l) => /could not stop/.test(l)))
+    api.fault = (a) => (isStop(a) ? 500 : undefined)
+    await assert.rejects(start(), /unreachable|closed|disconnected/i)
+    assert.ok(lines.some((l) => /could not stop/.test(l)))
+    assert.deepEqual(kept.ids, ['s4'])
+    assert.doesNotMatch(lines.join(''), /secret/)
+    // The browser itself was never Relay's to close.
+    assert.ok((await owner('Browser.getVersion')).product)
   })
 
   each('stops a session it cannot write down', async (t) => {

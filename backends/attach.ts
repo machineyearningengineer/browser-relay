@@ -102,6 +102,8 @@ export async function attachBrowser(
   const sessions = new Set<string>()
 
   function report(l: Link, method: string, params: any, source?: string) {
+    // A connection given up as lost can still deliver what was on its way.
+    if (l.live && l !== link) return
     if (source) {
       if (!sessions.has(source)) return
       if (method === 'Target.attachedToTarget') sessions.add(params.sessionId)
@@ -334,7 +336,8 @@ export async function attachBrowser(
     }
     log('backend: connection lost\n')
     const back = restore()
-    back.catch(() => {})
+    // Nothing is left to close, but a provider's session is still billed.
+    back.catch(() => finish(undefined, false).catch(unreleased))
     onLost(back)
   }
   // Resolves with how long requests went unchecked, in milliseconds.
@@ -399,6 +402,7 @@ export async function attachBrowser(
     beat.unref()
   }
 
+  const unreleased = () => log('backend: could not stop the browser session\n')
   let finished: Promise<void> | undefined
   const finish = (l: Link | undefined, dispose: boolean) =>
     (finished ??= end(l, dispose))
@@ -434,7 +438,7 @@ export async function attachBrowser(
     use(first)
   } catch (error) {
     // Tabs from an earlier run stay, for a start that does succeed.
-    await finish(first, made).catch(() => {})
+    await finish(first, made).catch(unreleased)
     throw error
   }
 
@@ -521,7 +525,8 @@ export async function attachBrowser(
       link?.cdp.timeout(limit)
     },
     // Called when the connection is lost, with a promise for its return that
-    // gives how long requests went unchecked, in milliseconds. By
+    // gives how long requests went unchecked, in milliseconds. If it fails, the
+    // source is released and this browser is of no more use. By
     // then every session is gone and what was in flight has failed.
     onLost(handler: typeof onLost) {
       onLost = handler
