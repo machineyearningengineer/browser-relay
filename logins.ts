@@ -108,6 +108,13 @@ const canon = (h: Held) =>
     h.opfs.map((i) => [i.path, i.content]).sort(),
   ])
 
+/** What a page that runs answers at once. */
+const soon = <T>(answer: Promise<T>): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout>
+  const late = new Promise<never>((_, no) => (timer = setTimeout(() => no(new Failed('failed')), 3000)))
+  return Promise.race([answer, late]).finally(() => clearTimeout(timer))
+}
+
 export function logins(browser: Browser) {
   // Our tabs, and those reported while one is being made, which could be it.
   const own = new Set<string>()
@@ -133,6 +140,7 @@ export function logins(browser: Browser) {
     let pass: 'none' | 'check' | 'site' = 'none'
     let left = false
     const origins = new Set<string>()
+    let signIn: string | undefined
     const paused = (e: Protocol.Fetch.RequestPausedEvent, source: string) => {
       if (source !== session) return
       const url = URL.parse(e.request.url)
@@ -149,8 +157,10 @@ export function logins(browser: Browser) {
       const may =
         pass === 'site' || (pass === 'check' && !!url && origins.has(url.origin))
       // The check was sent on to a site that is not the recipe's, as to a
-      // sign-in page elsewhere.
-      if (!may && pass === 'check' && e.redirectedRequestId) left = true
+      // sign-in page elsewhere. Of its own, the page's script cannot always
+      // read which it was.
+      if (pass === 'check' && e.redirectedRequestId && (!may || url?.pathname === signIn))
+        left = true
       void send(
         may ? 'Fetch.continueRequest' : 'Fetch.failRequest',
         may
@@ -229,6 +239,7 @@ export function logins(browser: Browser) {
         await visit(new URL(check.url).origin)
         for (const o of recipe.origins) origins.add(o)
         left = false
+        signIn = check.signed_out_path
         pass = 'check'
         const state = (await run(checkLogin, check)) as State
         pass = 'none'
@@ -240,9 +251,10 @@ export function logins(browser: Browser) {
   /**
    * Takes every open tab that shows the site, in any frame, off it and stops
    * its workers, so nothing of the site runs that still holds the login before
-   * or writes it back. Returns what opens those tabs again.
+   * or writes it back. Returns what opens those tabs again: at the `front` of
+   * the site where a login came in, as an address may end one.
    */
-  async function leave(recipe: SiteRecipe): Promise<() => Promise<void>> {
+  async function leave(recipe: SiteRecipe, front: boolean): Promise<() => Promise<void>> {
     // A page at any host of the site may set its cookies.
     const ours = (url?: string) => {
       const host = URL.parse(url ?? '')?.hostname
@@ -257,7 +269,7 @@ export function logins(browser: Browser) {
         holder.set(t.targetId, t.parentFrameId)
         if (ours(t.url)) within.add(t.targetId)
       }
-    const tabs: { targetId: string; url: string; session: string; frames: Set<string>; ours: boolean }[] = []
+    const tabs: { targetId: string; url: string; session: string; frames: Set<string>; ours: boolean; stuck: boolean }[] = []
     const close = (targetId: string) =>
       browser.root('Target.closeTarget', { targetId }).then(
         () => {},
@@ -268,7 +280,8 @@ export function logins(browser: Browser) {
       const session = await browser.attach(t.targetId).catch(() => undefined)
       if (!session) continue
       const frames = new Set([t.targetId])
-      let found = ours(t.url)
+      let found = ours(t.url),
+        stuck = false
       try {
         const walk = (n: Protocol.Page.FrameTree) => {
           frames.add(n.frame.id)
@@ -276,11 +289,15 @@ export function logins(browser: Browser) {
           if (ours(n.frame.url) || ours(n.frame.securityOrigin)) found = true
           n.childFrames?.forEach(walk)
         }
-        walk((await browser.session(session)('Page.getFrameTree')).frameTree)
+        const send = browser.session(session)
+        // One on its way to the site has not got there yet.
+        await soon(send('Page.stopLoading'))
+        walk((await soon(send('Page.getFrameTree'))).frameTree)
       } catch {
-        // It does not answer. Its address says enough.
+        // It loops or shows a dialog. Its address says enough.
+        stuck = true
       }
-      tabs.push({ targetId: t.targetId, url: t.url, session, frames, ours: found })
+      tabs.push({ targetId: t.targetId, url: t.url, session, frames, ours: found, stuck })
     }
     for (const frame of within) {
       const passed = new Set<string>()
@@ -292,6 +309,7 @@ export function logins(browser: Browser) {
       if (!tabs.some((t) => [...passed].some((f) => t.frames.has(f)))) await close(frame)
     }
     const left: typeof tabs = []
+    const open = new Set(tabs.map((t) => t.targetId))
     for (const t of tabs) {
       const send = browser.session(t.session)
       const detach = () =>
@@ -307,8 +325,9 @@ export function logins(browser: Browser) {
       }
       browser.events.on('Page.javascriptDialogOpening', yes)
       try {
-        await send('Page.enable')
-        const { errorText, loaderId } = await send('Page.navigate', { url: 'about:blank' })
+        if (t.stuck) throw new Failed('failed')
+        await soon(send('Page.enable'))
+        const { errorText, loaderId } = await soon(send('Page.navigate', { url: 'about:blank' }))
         if (errorText) throw new Failed('failed')
         for (let i = 0; ; i++) {
           const { frame } = (await send('Page.getFrameTree')).frameTree
@@ -320,10 +339,19 @@ export function logins(browser: Browser) {
         await send('Page.resetNavigationHistory')
         left.push(t)
       } catch {
-        // One that does not go is closed, unless it is the last: with no tab
-        // the browser ends.
-        if (tabs.length < 2) throw new Failed('busy_tab')
+        // One that does not go is closed. With no tab the browser ends.
+        if (open.size === 1) {
+          const { targetId } = await browser.root('Target.createTarget', { url: 'about:blank' })
+          open.add(targetId)
+        }
         await close(t.targetId)
+        open.delete(t.targetId)
+        for (let i = 0; ; i++) {
+          const { targetInfos } = await browser.root('Target.getTargets')
+          if (!targetInfos.some((x) => x.targetId === t.targetId)) break
+          if (i > 100) throw new Failed('failed')
+          await new Promise((r) => setTimeout(r, 50))
+        }
       } finally {
         browser.events.off('Page.javascriptDialogOpening', yes)
       }
@@ -333,7 +361,9 @@ export function logins(browser: Browser) {
     return async () => {
       for (const t of left) {
         if (/^https?:/.test(t.url))
-          await browser.session(t.session)('Page.navigate', { url: t.url }).catch(() => {})
+          await browser.session(t.session)('Page.navigate', {
+            url: front ? new URL('/', t.url).href : t.url,
+          }).catch(() => {})
         await browser.root('Target.detachFromTarget', { sessionId: t.session }).catch(() => {})
       }
     }
@@ -420,7 +450,7 @@ export function logins(browser: Browser) {
         if (op === 'check') return { id, state: await tab.check(recipe) }
         if (op === 'read') return { id, items: await read(tab, recipe) }
         if (op === 'load' && ask.items) {
-          const back = await leave(recipe)
+          const back = await leave(recipe, Object.values(ask.items).some((held) => held.length))
           try {
             await load(tab, recipe, ask.items)
           } finally {

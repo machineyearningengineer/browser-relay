@@ -99,11 +99,29 @@ test('a login moves in and out by every kind of storage', { timeout: 60000 }, as
     assert.ok('loaded' in (await ask('load', recipe, bob)))
     assert.deepEqual(await ask('read', recipe), { id, items: bob })
     await shows('Bob')
-    assert.equal(await run('location.pathname + typeof mine'), '/appundefined')
+    // At its front, as the address it was at may be one that signs out.
+    assert.equal(await run('location.pathname + typeof mine'), '/undefined')
     // The page before this one is empty, so going back shows nothing of Ann's.
     const { entries } = await send('Page.getNavigationHistory')
-    assert.deepEqual(entries.map((e) => new URL(e.url).pathname), ['blank', '/app'])
+    assert.deepEqual(entries.map((e) => new URL(e.url).pathname), ['blank', '/'])
     await browser.root('Target.closeTarget', { targetId })
+  })
+  await t.test('a page that does not let go does not keep the login', async () => {
+    for (const stuck of ['alert(1)', 'for (;;);']) {
+      assert.ok('loaded' in (await ask('load', recipe, ann)))
+      const { targetId } = await browser.root('Target.createTarget', { url: site.origin })
+      const send = browser.session(await browser.attach(targetId))
+      const title = async () =>
+        (await send('Runtime.evaluate', { expression: 'document.title', returnByValue: true }).catch(() => undefined))?.result.value
+      while ((await title()) !== 'Ann') await new Promise((r) => setTimeout(r, 50))
+      // It is the only tab.
+      for (const t of (await browser.root('Target.getTargets')).targetInfos)
+        if (t.type === 'page' && t.targetId !== targetId) await browser.root('Target.closeTarget', { targetId: t.targetId })
+      await send('Runtime.evaluate', { expression: `setTimeout(() => { ${stuck} })` })
+      await new Promise((r) => setTimeout(r, 200))
+      assert.deepEqual(await ask('load', recipe, none), { id, loaded: true })
+      assert.deepEqual(await ask('read', recipe), { id, items: none })
+    }
   })
   await t.test('its tab is gone and was never a page of an agent’s', async () => {
     const { targetInfos } = await browser.root('Target.getTargets')

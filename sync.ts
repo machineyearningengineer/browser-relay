@@ -143,7 +143,7 @@ export async function removeSynced(
     )
   if (removed.length && pending)
     say(
-      'They are still in the browser. It deletes them when this session next runs, before any agent can act.',
+      'They are still in the browser. It deletes them when this session next runs with it, before any agent can act.',
     )
   return removed.length
 }
@@ -234,7 +234,7 @@ export async function sync(
     const { pending } = await core(dir, { op: 'delete', site })
     return say(
       pending
-        ? `Deleted. The browser signs out of ${site} when this session next runs.`
+        ? `Deleted. The browser signs out of ${site} when this session next runs with its own browser.`
         : `Deleted. A device has to choose ${site} again before it syncs.`,
     )
   }

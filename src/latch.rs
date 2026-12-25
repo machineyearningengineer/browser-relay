@@ -94,7 +94,11 @@ fn offered(theirs: &[Capability]) -> Vec<Capability> {
     let extra = [CALLER_META, SYNC];
     OFFERED
         .iter()
-        .chain(extra.iter().filter(|e| theirs.iter().any(|c| c.as_str() == **e)))
+        .chain(
+            extra
+                .iter()
+                .filter(|e| theirs.iter().any(|c| c.as_str() == **e)),
+        )
         .filter_map(|c| serde_json::from_value(json!(c)).ok())
         .collect()
 }

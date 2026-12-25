@@ -98,8 +98,8 @@ async function tabAt(origin: string, open: boolean) {
 
 /**
  * As the host asks (logins.ts), but Chrome hides where a redirect to another
- * site went and fails instead. One that fails twice while the site itself does
- * answer with a redirect was sent away to sign in.
+ * site went and fails instead. One that fails so while the site itself does
+ * answer with a redirect was sent away to sign in. A slow or broken page is not.
  */
 async function signedIn(recipe: SiteRecipe) {
   const ask = () => checkLogin(recipe.logged_in)
@@ -115,7 +115,15 @@ async function signedIn(recipe: SiteRecipe) {
     () => false,
   )
   const again = sent ? await ask() : state
-  return again === 'unknown' && sent ? 'out' : again
+  if (again !== 'unknown' || !sent) return again
+  return fetch(recipe.logged_in.url, {
+    credentials: 'include',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(6000),
+  }).then(
+    () => 'unknown' as const,
+    (e) => (e instanceof TypeError ? 'out' : 'unknown'),
+  )
 }
 
 export async function readLogin(recipe: SiteRecipe, open: boolean): Promise<Found> {
@@ -128,7 +136,8 @@ export async function readLogin(recipe: SiteRecipe, open: boolean): Promise<Foun
     indexed_db: [],
     opfs: [],
   }
-  let needsTab = false
+  let needsTab = false,
+    bad: 'unsupported' | 'unknown' | undefined
   for (const origin of recipe.origins) {
     const at = <T extends { origin: string }>(items: T[]) =>
       items.filter((i) => i.origin === origin)
@@ -154,22 +163,25 @@ export async function readLogin(recipe: SiteRecipe, open: boolean): Promise<Foun
         new Promise<[]>((r) => setTimeout(() => r([]), 10000)),
       ])
       const held = ran?.result as Held | { code: string } | undefined
-      if (!held) return { state: 'unknown' }
-      if ('code' in held)
-        return { state: held.code === 'unsupported' ? 'unsupported' : 'unknown' }
+      if (!held || 'code' in held) {
+        bad = held?.code === 'unsupported' ? 'unsupported' : 'unknown'
+        continue
+      }
       jar.local_storage.push(...held.local_storage)
       jar.indexed_db.push(...held.indexed_db)
       jar.opfs.push(...held.opfs)
     } catch {
       // The tab left or closed.
-      return { state: 'unknown' }
+      bad = 'unknown'
     } finally {
       await tab.close()
     }
   }
   // Last, so what was read is a login that still worked after.
   const state = await signedIn(recipe)
+  // A sign-out counts whatever could not be read.
   if (state === 'out') return { state }
+  if (bad) return { state: bad }
   const empty = ![jar.cookies, jar.local_storage, jar.indexed_db, jar.opfs].some(
     (items) => items.length,
   )

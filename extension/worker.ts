@@ -40,7 +40,8 @@ function note(site: string, text?: string) {
 }
 
 // What was last queued or taken of each site, so an unchanged login is not sent
-// again: `queued0`, `sent1` or `had`, with how often, and a hash. A hash of a login, so in memory only: chrome.storage.session.
+// again: `queued0`, `sent1` or `had`, with how often, and a hash. A hash of a
+// login, so in memory only: chrome.storage.session.
 const TOLD = 'told'
 // How often one login is sent before the host's silence counts as its answer.
 const TRIES = 3
@@ -69,7 +70,8 @@ async function look(site: string, { person = false, replace = false } = {}) {
   if (!device.exports(before, site) && !live[site]) return
   if (!(await chrome.permissions.contains({ origins: reach(recipe) })))
     return note(site, 'no_permission')
-  const found = await readLogin(recipe, person)
+  quiet[site] = Infinity
+  const found = await readLogin(recipe, person).finally(() => (quiet[site] = Date.now() + 1000))
   if (!('jar' in found)) {
     if (found.state === 'out') {
       if (kept.live[site]) {
@@ -114,8 +116,15 @@ async function look(site: string, { person = false, replace = false } = {}) {
   // answers that it has a login.
   const was = (await told())[site]
   const sent = was?.endsWith(' ' + mark) && was.startsWith('sent') ? Number(was[4]) : 0
-  const waits = kept.device.queue.some((q) => q.kind === 'jar' && q.site === site)
-  if (!replace && (was === 'had ' + mark || sent >= TRIES || (waits && was === `queued${sent} ${mark}`))) return
+  const instead = !!kept.replace[site]
+  if (
+    was === `queued${sent} ${mark}` &&
+    kept.device.queue.some((q) => q.kind === 'jar' && q.site === site && q.replace === instead)
+  )
+    return
+  if (!instead && was === 'had ' + mark) return
+  if (!instead && sent >= TRIES)
+    return kept.notes[site] === 'import' ? note(site, 'not_taken') : undefined
   const plain = utf8(JSON.stringify(jar))
   if (plain.length > JAR_BYTES) return note(site, 'too_large')
   const me = await identity()
@@ -134,7 +143,7 @@ async function look(site: string, { person = false, replace = false } = {}) {
     recipe_version: recipe.version,
     sealing_key: sealingKey,
     exported_at_ms,
-    replace: !!kept.replace[site],
+    replace: instead,
     sealed,
   }
   // Nothing is queued if the state moved on while this read and encrypted.
@@ -282,8 +291,9 @@ async function forget() {
 
 // One look or contact at a time. Another asked for meanwhile runs after it.
 let running: Promise<void> | undefined,
-  again = false,
-  quiet = 0
+  again = false
+// Until when what a site's cookies do is our own reading of it.
+const quiet: Record<string, number> = {}
 function run(): Promise<void> {
   if (running) {
     again = true
@@ -300,7 +310,6 @@ function run(): Promise<void> {
     }
   })().finally(() => {
     running = undefined
-    quiet = Date.now() + 1000
   })
   return running
 }
@@ -380,9 +389,18 @@ async function answer(m: Request): Promise<Status> {
     await forget()
   } else if (m.op === 'sync') await run()
   else if (m.op === 'select') {
-    if (!kept.device.sites[m.site]?.selected) await note(m.site)
-    await change((d) => device.select(d, m.site))
+    // It starts afresh: what was said about it before no longer holds.
+    if (!kept.device.sites[m.site]?.selected) delete kept.notes[m.site]
+    delete kept.replace[m.site]
+    delete kept.deletes[m.site]
+    await change((d) =>
+      device.select(
+        { ...d, queue: d.queue.filter((q) => q.kind !== 'delete' || q.site !== m.site) },
+        m.site,
+      ),
+    )
     await running
+    await tell(m.site)
     await look(m.site, { person: true })
     await run()
   } else if (m.op === 'remove') {
@@ -426,11 +444,12 @@ let settling: ReturnType<typeof setTimeout> | undefined,
   hurried = 0
 async function changed(is: (recipe: SiteRecipe) => boolean, by: 'cookie' | 'gone' | 'page') {
   await ready
-  if (!watched().some((s) => recipes.has(s) && is(recipes.get(s)!))) return
+  const sites = watched().filter((s) => recipes.has(s) && is(recipes.get(s)!))
+  if (!sites.length) return
   // Asking a site whether it is signed in may renew its cookies. That is not
   // news, or this would never stop. One deleted meanwhile may be: looked at
   // soon once a minute, else by the alarm. A page that loads always is.
-  if (by !== 'page' && (running || Date.now() < quiet)) {
+  if (by !== 'page' && sites.every((s) => Date.now() < (quiet[s] ?? 0))) {
     if (by === 'cookie') return
     if (Date.now() - hurried < 60000)
       return void chrome.alarms.create(SOON, { delayInMinutes: 1 })

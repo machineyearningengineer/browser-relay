@@ -15,10 +15,17 @@ site=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).site' "$
 node scripts/extension.mjs "$work/extension" --recipes "$work/recipes"
 export BROWSER_RELAY_RECIPES="$work/recipes"
 relay() { node dist/cli.js "$@"; }
-relay serve --session sync-check --pair-origin "$address" --port 9371 &
+# `up` writes this for a service. It says where the way in for devices is.
+dir=$HOME/.browser-relay/sync-check
+mkdir -p "$dir"
+chmod 700 "$HOME/.browser-relay" "$dir"
+rm -f "$dir/syncctl.sock"
+printf '{"origin":"%s","port":9371}\n' "${address%/}" > "$dir/view.json"
+relay serve --session sync-check &
 service=$!
 trap 'kill "$service" 2>/dev/null; wait "$service" 2>/dev/null; rm -rf "$work"' EXIT
-for _ in $(seq 60); do relay sync --session sync-check >/dev/null 2>&1 && break; sleep 0.5; done
+for _ in $(seq 120); do [ -S "$dir/syncctl.sock" ] && break; sleep 0.5; done
+[ -S "$dir/syncctl.sock" ] || { echo 'Failed: the session did not start'; exit 1; }
 has() { relay sync --session sync-check | grep -q "^$site  $1"; }
 wait_for() {
   for _ in $(seq 120); do if has "$1"; then return 0; fi; sleep 1; done

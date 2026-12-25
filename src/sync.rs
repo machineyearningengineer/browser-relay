@@ -57,6 +57,8 @@ const RECIPES: &str = "BROWSER_RELAY_RECIPES";
 const CODE_MS: u64 = 5 * 60 * 1000;
 /// How long an agent's action may finish before a login is moved.
 pub const PATIENCE: Duration = Duration::from_secs(10);
+/// How the driver's own refusal starts, and nothing else does.
+const COULD_NOT: &str = "The browser could not: ";
 /// The driver's longest answer: it may load a site's page to make a database.
 const DRIVER: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(5);
@@ -496,9 +498,16 @@ impl Sync {
             .await
             .context("The browser did not answer")??;
         if let Some(code) = answer["error"].as_str() {
-            bail!("The browser could not: {code}")
+            bail!("{COULD_NOT}{code}")
         }
         Ok(answer)
+    }
+
+    /// Whether the browser has yet to do something about this site.
+    fn owes(&self, site: &str) -> bool {
+        let inner = self.inner();
+        let site = inner.disk.logins.sites.get(site);
+        site.is_some_and(|s| s.todo.is_some())
     }
 
     async fn check(&self, recipe: &SiteRecipe) -> Signed {
@@ -507,6 +516,15 @@ impl Sync {
             Ok(v) if v["state"] == "out" => Signed::Out,
             _ => Signed::Unknown,
         }
+    }
+
+    /// Signed out, asked twice: a site may refuse once and mean nothing by it.
+    async fn is_out(&self, recipe: &SiteRecipe) -> bool {
+        if self.check(recipe).await != Signed::Out {
+            return false;
+        }
+        sleep(Duration::from_millis(500)).await;
+        self.check(recipe).await == Signed::Out
     }
 
     fn recipe(&self, site: &str, version: u64) -> Option<SiteRecipe> {
@@ -582,6 +600,10 @@ impl Sync {
             match kept() {
                 Ok((recipe, items)) => {
                     if let Err(e) = self.ask("load", &recipe, Some(&items)).await {
+                        // One that has not answered may have changed nothing.
+                        if !e.to_string().starts_with(COULD_NOT) {
+                            return Err(e);
+                        }
                         let mut inner = self.inner();
                         let failed = inner.failed.entry(site.into()).or_default();
                         *failed += 1;
@@ -589,7 +611,7 @@ impl Sync {
                             return Err(e);
                         }
                         eprintln!("Browser Relay: could not put back the login for {site}: {e}");
-                    } else if self.check(&recipe).await != Signed::Out {
+                    } else if !self.is_out(&recipe).await {
                         self.inner().failed.remove(site);
                         return self.change(|d| d.logins.done(site, todo));
                     }
@@ -692,14 +714,16 @@ impl Sync {
     }
 
     /// A person takes the browser, and may sign in by hand. Where the login a
-    /// device sent has ended, the next one is not that device's. Asked twice,
-    /// as a site may refuse once and mean nothing by it.
+    /// device sent has ended, the next one is not that device's.
     pub async fn person_in(self: &Arc<Self>) {
         let theirs: Vec<String> = {
             let inner = self.inner();
             let sites = inner.disk.logins.sites.iter();
             sites
-                .filter(|(_, s)| s.browser.is_some() && s.checking.is_none())
+                .filter(|(_, s)| {
+                    let owed = matches!(s.todo, Some(Todo::Restore(_)));
+                    s.checking.is_none() && (s.browser.is_some() || owed)
+                })
                 .map(|(name, _)| name.clone())
                 .collect()
         };
@@ -708,11 +732,7 @@ impl Sync {
             let Some(recipe) = self.all_recipes(&site).pop() else {
                 continue;
             };
-            if self.check(&recipe).await != Signed::Out {
-                continue;
-            }
-            sleep(Duration::from_millis(500)).await;
-            if self.check(&recipe).await == Signed::Out
+            if self.is_out(&recipe).await
                 && let Err(e) = self.change(|d| d.logins.lost(&site))
             {
                 eprintln!("Browser Relay: could not save the state of login sync: {e}");
@@ -732,7 +752,7 @@ impl Sync {
         let Some(held) = self.hold(false).await else {
             return Ok(());
         };
-        if self.check(&recipe).await != Signed::Out {
+        if self.check(&recipe).await != Signed::Out || self.owes(site) {
             return Ok(());
         }
         let vault = self
@@ -1030,8 +1050,12 @@ impl Sync {
             file,
             version,
         };
-        // A removal, logout or deletion may have come while this looked. From
-        // here to `begin` nothing waits, so none can come between.
+        // A removal, logout or deletion may have come while this looked, of the
+        // login that is there too. From here to `begin` nothing waits, so none
+        // can come between.
+        if self.owes(site) {
+            return busy(self);
+        }
         if self.judge(kid, frame, valid) != Some(SyncOutcome::Import) {
             return self.take(kid, frame, valid);
         }
@@ -1215,7 +1239,9 @@ impl Sync {
                         sleep(Duration::from_millis(50)).await;
                     }
                 });
-                if done.await.is_err() {
+                let done = done.await.is_ok();
+                // A browser elsewhere is not the one that has them.
+                if !done || !self.inner().disk.logins.todo().is_empty() {
                     v["pending"] = json!(true);
                 }
                 v

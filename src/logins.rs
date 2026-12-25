@@ -344,6 +344,10 @@ impl Logins {
             && site.checking.is_none()
         {
             site.browser = None;
+            // Nor does it get back what was there before, over that sign-in.
+            if matches!(site.todo, Some(Todo::Restore(_))) {
+                site.todo = None;
+            }
         }
     }
 

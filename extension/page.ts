@@ -14,6 +14,8 @@ async function ask(m: Request): Promise<Status> {
 const NOTES: Record<string, string> = {
   import: 'Sent. The browser host tries it now.',
   synced: 'The browser host is signed in.',
+  not_taken:
+    'The site may not have accepted this login on the browser host. Sign in there instead.',
   kept: 'The browser host is already signed in, and kept that login.',
   signed_out: 'Not signed in here. Sign in and it syncs.',
   needs_tab: 'Open the site in a tab so its login can be read.',
@@ -79,7 +81,7 @@ function show(s: Status) {
         }
         if (site.selected) {
           // The host cannot tell another account from a login that was renewed.
-          if (site.note === 'kept' || site.note === 'synced')
+          if (/^(kept|synced|not_taken)$/.test(site.note ?? ''))
             button(site.note === 'kept' ? 'Replace it' : 'Send this one instead', () => allowed({ op: 'replace', site: site.site }))
           if (site.note === 'no_permission' || site.note === 'needs_tab')
             button('Read it now', () => allowed({ op: 'export', site: site.site }))

@@ -15,6 +15,8 @@ struct Browser {
     /// The site does not answer, or the browser fails to load.
     silent: bool,
     broken: bool,
+    /// It takes its time to read out what it holds.
+    slow: bool,
     asked: Vec<String>,
 }
 impl Browser {
@@ -64,6 +66,9 @@ async fn act(
             Order::Ask { ask, told } => {
                 let op = ask["op"].as_str().unwrap().to_owned();
                 while op == "load" && gate.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(2)).await;
+                }
+                while op == "read" && browser.lock().unwrap().slow {
                     sleep(Duration::from_millis(2)).await;
                 }
                 let site = ask["recipe"]["site"].as_str().unwrap().to_owned();
@@ -586,6 +591,63 @@ async fn a_browser_elsewhere_is_no_place_for_a_login() {
     assert_eq!(b.sync.blocked(), Some(PURGING));
     b.settled().await;
     assert_eq!(b.who(), "");
+}
+
+/// The login of a device removed while another's is being looked at is neither
+/// kept for a rollback nor taken for one a person made.
+#[tokio::test]
+async fn a_removal_while_another_devices_login_is_looked_at_comes_first() {
+    for good in [true, false] {
+        let b = Bench::new();
+        let mut one = Device::paired(&b, 1, None);
+        let mut two = Device::paired(&b, 2, None);
+        one.select(&b).await;
+        valid(&b, if good { &["ann", "bob"] } else { &["ann"] });
+        one.sync(&b, "ann", false).await;
+        b.browser.lock().unwrap().slow = true;
+        let f = two.jar(&b, "bob", true);
+        let (outcome, ()) = tokio::join!(two.send(&b, f), async {
+            while b.browser.lock().unwrap().asked.last().unwrap() != "check" {
+                sleep(Duration::from_millis(2)).await;
+            }
+            sleep(Duration::from_millis(20)).await;
+            b.sync.removed(&BTreeSet::from([one.kid()])).unwrap();
+            b.browser.lock().unwrap().slow = false;
+        });
+        assert_eq!(outcome, "busy");
+        b.settled().await;
+        assert_eq!((b.who().as_str(), b.files()), ("", 0));
+        assert_eq!(two.sync(&b, "bob", true).await, "import");
+        assert_eq!(b.who(), if good { "bob" } else { "" });
+    }
+}
+
+/// Who takes over while a rollback is owed and nobody is signed in may sign in.
+/// The rollback does not come after that.
+#[tokio::test]
+async fn a_rollback_that_waits_gives_way_to_a_person() {
+    let mut b = Bench::new();
+    let mut d = Device::paired(&b, 1, None);
+    d.select(&b).await;
+    valid(&b, &["ann", "bob"]);
+    d.sync(&b, "ann", false).await;
+    b.gate.store(true, Ordering::SeqCst);
+    let f = d.jar(&b, "bob", true);
+    assert_eq!(d.send(&b, f).await, "import");
+    b.browser
+        .lock()
+        .unwrap()
+        .items
+        .insert("shop.test".into(), items("half"));
+    b.restart();
+    let vault = b.sync.inner().vault.take();
+    b.sync.person_in().await;
+    b.signs_in("live");
+    b.sync.inner().vault = vault;
+    b.settled().await;
+    b.sync.removed(&BTreeSet::from([d.kid()])).unwrap();
+    b.settled().await;
+    assert_eq!((b.who().as_str(), b.files()), ("live", 0));
 }
 
 /// Owen, 2026-12-22 (latch #95): a host that was off when the device was

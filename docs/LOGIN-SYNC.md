@@ -19,7 +19,7 @@ Where [latch decides](PROTOCOL.md#leases-from-latch), the device also waits unti
 - **A login the site does not accept** is undone at once: the host gets back what it had. Sign in on the host instead.
 - **Host away?** The extension keeps the login, encrypted to the host, for at most 24 hours.
 - **Signing out** in your Chrome deletes that login from the host. It leaves a login someone made on the host by hand, and logins from other devices.
-- Agents wait while a login is moved in or deleted. Pages of that site that are open on the host reload.
+- Agents wait while a login is moved in or deleted. Pages of that site that are open on the host go to its front page.
 - A session that uses a [browser elsewhere](INSTALL.md#another-browser-for-one-identity) takes no logins.
 
 ## Take it back

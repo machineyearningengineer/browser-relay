@@ -40,6 +40,8 @@ export async function launch(
       '--disable-background-networking',
       '--disable-sync',
       '--disable-blink-features=AutomationControlled',
+      // A page kept for Back would hold a login that has since been deleted.
+      '--disable-back-forward-cache',
       ...mockKeychain(),
       ...args,
       '--user-data-dir=' + profile,
