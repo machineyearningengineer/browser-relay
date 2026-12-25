@@ -269,7 +269,8 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   third-party browser. Relay runs one session per browser; fleets of
   thousands are the provider's job.
   Built (`browser-relay backend`), with these limits: a reconnect goes to the
-  same tabs, which ran on unchecked meanwhile except at `strict`; every start at
+  same tabs, which ran on unchecked meanwhile, and with the action policy on
+  there is none: the tabs go with the connection; every start at
   a provider is a new session, as no jar is loaded; the live view, passwords,
   uploads, passkeys and the proxy are off as listed in `supports`. Tested
   against mock APIs and a disposable Chrome, never a real provider.

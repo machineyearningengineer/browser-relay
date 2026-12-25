@@ -525,6 +525,10 @@ It is refused where it could not be kept to, and a person's `status` says why in
   judged as the agent's. Such a session does not start while the policy is on.
 - `driver`: a custom driver that does not ask first (below).
 
+For a session on [another browser](INSTALL.md#another-browser-for-one-identity)
+it has to be on before the session starts, as only then do its tabs go when the
+connection to them does.
+
 The setting is `action-policy.json` in the session directory,
 `{"enforced":true,"level":"default"}`. While one is there that cannot be read, or
 says anything else, agents are allowed nothing and are told why. `status` shows a

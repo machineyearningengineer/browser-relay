@@ -6,12 +6,15 @@
 //   that context, and refuse the commands that would reach beyond it. The
 //   browser itself is never closed here.
 // - A lost connection is not the end: Relay connects again to the same context.
-//   Sessions do not survive that, and nothing sent before is sent again.
+//   Sessions do not survive that, and nothing sent before is sent again. Under
+//   the action policy it is the end, as below.
 // - What the browser cannot do is reported in `supports`. One that cannot
 //   intercept requests, or whose tabs another client controls, is refused.
 //
-// While the connection is down nothing holds the page's requests. The tabs stay
-// and run on, except at `strict`, and the caller hears how long the gap was.
+// While the connection is down nothing holds the page's requests, and what was
+// held goes out. A page can bring that about, with a message too large to carry.
+// So under the action policy the browser drops Relay's tabs with the connection.
+// Without it they run on, and the caller hears how long the gap was.
 //
 // The connection URL is a bearer secret. It never appears in an error or a log.
 import { EventEmitter } from 'node:events'
@@ -77,9 +80,9 @@ export async function attachBrowser(
     patience = 60000,
     // How often to check that a quiet connection still answers.
     heartbeat = 15000,
-    // The policy level `strict`: the browser drops Relay's tabs, with their
+    // The action policy is on: the browser drops Relay's tabs, with their
     // logins, as soon as the connection goes, so none runs unchecked.
-    strict = false,
+    policed = false,
     // Told what the browser says it is before anything is done in it; throws to refuse it.
     accept = (_userAgent: string) => {},
     log = (_: string) => {},
@@ -181,19 +184,19 @@ export async function attachBrowser(
     if (saved) {
       const { browserContextIds } = await root('Target.getBrowserContexts')
       const found = browserContextIds.includes(saved)
-      if (found && !strict) context = saved
-      // Made at another level, it would outlive the connection.
+      if (found && !policed) context = saved
+      // Made without the policy, it would outlive the connection.
       else if (found)
         await root('Target.disposeBrowserContext', { browserContextId: saved })
       memory.write(context || undefined)
     }
     if (!context) {
       const { browserContextId } = await root('Target.createBrowserContext', {
-        disposeOnDetach: strict,
+        disposeOnDetach: policed,
       })
       context = browserContextId
       made = true
-      if (!strict) memory.write(context)
+      if (!policed) memory.write(context)
     }
     await deny(cdp)
     const { targetInfos } = await root('Target.getTargets')
@@ -354,7 +357,11 @@ export async function attachBrowser(
         next = await dial()
         const root = next.cdp.session()
         const { browserContextIds } = await root('Target.getBrowserContexts')
-        if (!browserContextIds.includes(context)) {
+        const kept = browserContextIds.includes(context)
+        // The browser may not have noticed the loss yet.
+        if (kept && policed)
+          await root('Target.disposeBrowserContext', { browserContextId: context })
+        if (!kept || policed) {
           memory.write(undefined)
           throw new Refusal('The browser no longer has the tabs Relay used.')
         }
