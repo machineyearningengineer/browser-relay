@@ -1,5 +1,5 @@
 // The real core with a provider on the other end of a Unix socket, as latch
-// will be: sessions set to latch take leases and revokes from it alone, and
+// is: sessions set to latch take leases and revokes from it alone, and
 // a session without that setting is as it was. The browser driver is a
 // stand-in, so nothing here opens a browser.
 import assert from 'node:assert/strict'

@@ -1,7 +1,8 @@
 // Runs the shared suite against latch, and fails unless it skips exactly the
-// cases latch.skips.json lists, for the reasons there. So a case cannot stop
-// running unseen, and one latch comes to cover must leave the list. The list is
-// for the pinned latch: with --any-skips, for any other, only failures count.
+// cases latch.skips.json lists, for the reasons there. So latch cannot stop
+// covering a case unseen, and one it comes to cover must leave the list. The
+// list is for the pinned latch: with --may-cover-more, for any other, a listed
+// case may run, but an unlisted one still may not be skipped.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { run } from 'node:test'
@@ -19,10 +20,9 @@ events.on('test:pass', ({ name, skip, details }) => {
   else if (details.type !== 'suite') passed++
 })
 events.on('end', () => {
-  const wrong = process.argv.includes('--any-skips') ? [] : [
-    ...skipped.filter((s) => !expected.includes(s)).map((s) => `skipped, but not in latch.skips.json: ${s}`),
-    ...expected.filter((s) => !skipped.includes(s)).map((s) => `in latch.skips.json, but not skipped: ${s}`),
-  ]
+  const wrong = skipped.filter((s) => !expected.includes(s)).map((s) => `skipped, but not in latch.skips.json: ${s}`)
+  if (!process.argv.includes('--may-cover-more'))
+    wrong.push(...expected.filter((s) => !skipped.includes(s)).map((s) => `in latch.skips.json, but not skipped: ${s}`))
   for (const line of wrong) console.error(line)
   console.log(`latch: ${passed} passed, ${failed} failed, ${skipped.length} skipped`)
   if (failed || !passed || wrong.length) process.exitCode = 1

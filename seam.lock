@@ -1,6 +1,7 @@
 # The seam contract Browser Relay vendors in seam/ (latch docs/SEAM.md, "Relay's pin").
 # .github/workflows/seam.yml rebuilds the export at this commit and fails on any changed byte.
 # Bump with: cargo xtask seam export --out <dir> in latch at the new commit, then replace seam/ and both lines below.
+# If latch covers more or fewer suite cases there, update suite/latch.skips.json too.
 repository machineyearningengineer/latch
 commit 9e9f9fbc6af1f5910d1a7edf6aeaae538a399429
 digest cc8bc73776236b0fc4879166c96ede4ca8872fbeee2d276ade03e9fe58ff9ace

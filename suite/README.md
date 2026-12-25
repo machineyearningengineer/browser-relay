@@ -49,7 +49,9 @@ it needs in `requires` (adapter evidence travels only under `seam.money`).
 every PR. With `LATCH_PROVIDER` set, `client.test.ts` also connects Relay's
 core to it. Every night `.github/workflows/compat.yml` runs both against latch
 `main` and its last release, and latch runs its `main` against Relay's `main`
-and last release. A failure opens an issue for lane S.
+and last release. There latch may cover more than `latch.skips.json` says, never
+less. A release from before the suite reached latch has nothing to run. A failed
+night opens an issue for lane S; a run started by hand does not.
 
 **C3 defaults.** Where the C3 table is silent, the matrix uses the stricter
 reading Owen decided on 2026-12-22, recorded in latch `docs/SEAM.md` C3.

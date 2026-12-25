@@ -102,9 +102,17 @@ export class BuiltinProvider implements ProviderUnderTest {
 
   async stop() {
     const child = this.process
-    if (!child || child.exitCode !== null) return
-    const exited = new Promise((resolve) => child.on('close', resolve))
+    // A process a signal ended has no exit code, and has closed already.
+    if (!child || child.exitCode !== null || child.signalCode !== null) return
+    const closed = new Promise((resolve) => child.on('close', resolve))
+    let stuck = false
+    const kill = setTimeout(() => {
+      stuck = true
+      child.kill('SIGKILL')
+    }, 10_000)
     child.stdin.end()
-    await exited
+    await closed
+    clearTimeout(kill)
+    if (stuck) throw new Error(`the ${this.name} provider did not exit when its input closed`)
   }
 }

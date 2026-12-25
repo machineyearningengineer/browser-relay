@@ -55,7 +55,7 @@ jobs:
         run: cargo build --locked -p latch-cli --example provider
       - name: Shared suite against latch
         if: steps.latch.outputs.run
-        run: node suite/latch.check.ts --any-skips
+        run: node suite/latch.check.ts --may-cover-more
         env:
           LATCH_PROVIDER: ${{ github.workspace }}/latch/target/debug/examples/provider
       - name: Relay's core keeps a connection to latch
@@ -66,7 +66,8 @@ jobs:
 
   report:
     needs: latch
-    if: failure() && github.event_name == 'schedule'
+    # A job that reaches its time limit counts as cancelled, not failed.
+    if: always() && needs.latch.result != 'success' && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     permissions:
       issues: write
