@@ -10,6 +10,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readBackend } from './backends/host.js'
 import { browsers } from './layout.js'
 import type { launch } from './pipe.js'
 import type { Person } from './policy.js'
@@ -78,6 +79,8 @@ export function unfit(
       return readFileSync(join(dir, file), 'utf8').trim()
     } catch {}
   }
+  if (readBackend(dir))
+    return `${name} uses a browser elsewhere, and Relay keeps passkeys only for one it starts itself. Go back first: browser-relay backend local --session ${name}`
   const engine = saved('engine')
   // The headless shell gives way to the full browser when this is turned on.
   const binary = engine === 'shell' ? found : (saved('browser') ?? found)

@@ -52,6 +52,8 @@ pub const FILE: &str = "provider.json";
 /// This host's key, one for the account: latch pins it once for every session.
 const HOST_KEY: &str = "host.key";
 const OFFERED: [&str; 3] = ["seam.core", "seam.provider", "seam.passkey"];
+/// Taken up only with a latch that offers it, so an older one sees no change.
+const CALLER_META: &str = "seam.caller_meta";
 /// Silence after which nothing is admitted (SEAM C5).
 const SILENCE_MS: u64 = 15_000;
 /// How long each side has to finish the handshake.
@@ -86,9 +88,11 @@ pub fn setting(dir: &Path) -> Option<Result<Setting, &'static str>> {
     Some(read().ok_or(DAMAGED))
 }
 
-fn offered() -> Vec<Capability> {
+fn offered(theirs: &[Capability]) -> Vec<Capability> {
+    let caller = theirs.iter().any(|c| c.as_str() == CALLER_META);
     OFFERED
         .iter()
+        .chain(caller.then_some(&CALLER_META))
         .filter_map(|c| serde_json::from_value(json!(c)).ok())
         .collect()
 }
@@ -146,6 +150,8 @@ struct Asked {
     host_nonce: [u8; 32],
     hello: Vec<Capability>,
     ours: Vec<Capability>,
+    /// Both offered `seam.caller_meta`.
+    caller: bool,
 }
 
 enum Phase {
@@ -156,6 +162,7 @@ enum Phase {
     Open {
         id: String,
         heartbeats: u64,
+        caller: bool,
     },
 }
 
@@ -333,6 +340,11 @@ impl Latch {
         self.state().also = capability.into_iter().flatten().collect();
     }
 
+    /// Whether latch agreed to be told the caller's tag (SEAM C6).
+    pub fn takes_caller(&self) -> bool {
+        matches!(self.state().phase, Phase::Open { caller: true, .. })
+    }
+
     /// Whether latch took too long over the handshake.
     pub fn stalled(&self, uptime: u64) -> bool {
         let s = self.state();
@@ -347,8 +359,8 @@ impl Latch {
             Phase::Down => return Out::default(),
             Phase::Greeting => self.greeted(&mut s, bytes),
             Phase::Proving(asked) => self.welcomed(&mut s, &asked, bytes),
-            Phase::Open { id, heartbeats } => {
-                s.phase = Phase::Open { id, heartbeats };
+            open @ Phase::Open { .. } => {
+                s.phase = open;
                 // A message refused after the handshake leaves the channel open.
                 return self
                     .message(&mut s, bytes, now, uptime)
@@ -370,9 +382,9 @@ impl Latch {
         let hello = handshake(bytes, "hello")?;
         let theirs: Vec<Capability> =
             serde_json::from_value(hello["capabilities"].clone()).map_err(|_| BROKEN)?;
-        let ours = offered();
+        let ours = offered(&theirs);
         let generation = hello["generation"].as_str().unwrap_or_default();
-        negotiate_for("seam.provider", GENERATION, &ours, generation, &theirs)
+        let agreed = negotiate_for("seam.provider", GENERATION, &ours, generation, &theirs)
             .map_err(|tag| (Some(tag), mismatch(tag)))?;
         // Relay reaches latch over a Unix socket only, which the OS vouches for.
         if hello["binding"] != "unix" {
@@ -388,14 +400,16 @@ impl Latch {
             host_nonce,
             hello: theirs,
             ours,
+            caller: agreed.iter().any(|c| c.as_str() == CALLER_META),
         };
         let kid = key_id(&self.host.verifying_key());
         let proof = sign_provider_transcript(&self.host, &asked.transcript(&kid), Role::Host, None);
+        let capabilities = json!(asked.ours);
         s.phase = Phase::Proving(asked);
         Ok(Out::send(json!({
             "type": "auth", "generation": GENERATION,
             "tool": {"name": "browser-relay", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": OFFERED, "host_kid": kid,
+            "capabilities": capabilities, "host_kid": kid,
             "nonce": b64url_encode(&host_nonce), "proof": proof,
         })))
     }
@@ -414,6 +428,7 @@ impl Latch {
         s.phase = Phase::Open {
             id: id.into(),
             heartbeats: 0,
+            caller: asked.caller,
         };
         s.problem = None;
         s.agreed = asked.ours.clone();
@@ -430,7 +445,7 @@ impl Latch {
             "heartbeat" => {
                 let hb: Heartbeat =
                     self.signed(&m["heartbeat"], PayloadType::Heartbeat, Target::Heartbeat)?;
-                let Phase::Open { id, heartbeats } = &mut s.phase else {
+                let Phase::Open { id, heartbeats, .. } = &mut s.phase else {
                     return Ok(Out::default());
                 };
                 let channel = Channel {

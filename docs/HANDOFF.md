@@ -130,6 +130,7 @@ Experimental, and off until you switch it on. The agent gets a passkey of its ow
 
 **Limits**
 
+- It works only with a browser Relay starts itself, not with [one elsewhere](INSTALL.md#another-browser-for-one-identity).
 - Use an account that is the agent's own. Whoever controls that account can add and remove passkeys.
 - While it is on, sites in that browser cannot use a security key or a passkey from your phone or computer. Do not switch it on for a session where you sign in with your own.
 - Relay's viewer knows your device, not you. A site that demands user verification, such as many banks, is refused there. latch can verify you, so it can approve those. A site that demands it when you add the passkey is refused either way, so it cannot have one here.

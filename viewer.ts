@@ -301,6 +301,9 @@ function render(s: Status & { mine: boolean; asks?: Asks | null }) {
         : s.mode === 'paused'
           ? 'Take control to resume'
           : 'Waiting for a frame…'
+  if (s.no_view)
+    $('#shade').textContent =
+      'This browser cannot show its pages here. Taking control still keeps the agent out'
   if (!s.mine && s.mode === 'human') clear()
 }
 function connect() {

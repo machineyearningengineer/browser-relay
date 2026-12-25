@@ -221,6 +221,15 @@ enum Event {
 }
 /// The grants lock, held shared while a revoke must wait; none without grants.
 type Hold = Option<fs::File>;
+/// Whether `tag` is what SEAM calls a `CallerTag`. The fuzzed actor builds
+/// without the contract's own check, which a test holds this to.
+fn is_caller_tag(tag: &str) -> bool {
+    tag.len() <= 128
+        && tag.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
 /// What an agent hears when its grant or lease ended on an open connection.
 const NOT_GRANTED: &str = "Not granted now: this agent's grant or lease ended. Connect again; if that is refused, run browser-relay grants on the browser host.";
 /// The agent a client says it speaks for, from `BROWSER_RELAY_AGENT`: a
@@ -264,6 +273,9 @@ async fn connection(
             if latch.is_some() {
                 let latch = "latch".parse().expect("header");
                 response.headers_mut().insert(handshake::PROVIDER, latch);
+                if let Some(identity) = grants::identity(&dir).ok().and_then(|i| i.parse().ok()) {
+                    response.headers_mut().insert(handshake::IDENTITY, identity);
+                }
             }
         }
         Ok(response)
@@ -447,6 +459,8 @@ struct Session {
     guards: bool,
     // A person can use the browser's own window.
     visible: bool,
+    /// The driver cannot show a person the page.
+    blind: bool,
     // What it was last told: whether to, and whether an agent drove last.
     #[cfg(not(fuzzing))]
     guarded: Option<(bool, bool)>,
@@ -462,7 +476,10 @@ struct Session {
     supported_keys: Option<Vec<String>>,
     slot: Option<usize>,
     purpose: Option<String>,
-    acp_session: Option<Uuid>,
+    // The tag events carry from a handoff through its handback.
+    acp_session: Option<String>,
+    // The tag of the agent's newest call, as SEAM's `CallerMeta`.
+    caller: Option<V>,
     history: VecDeque<V>,
     // Viewers keep the picture through an agent's handoff, never after a human's.
     preview: bool,
@@ -571,6 +588,7 @@ impl Session {
             dispatch: false,
             guards: false,
             visible: false,
+            blind: false,
             #[cfg(not(fuzzing))]
             guarded: None,
             #[cfg(not(fuzzing))]
@@ -583,6 +601,7 @@ impl Session {
             slot: None,
             purpose: None,
             acp_session: None,
+            caller: None,
             history: VecDeque::from([json!({"eventId":fresh()})]),
             preview: false,
             epochs: Arc::default(),
@@ -648,6 +667,9 @@ impl Session {
         #[cfg(not(fuzzing))]
         if let Some(told) = self.passkeys.told() {
             status["passkey"] = told;
+        }
+        if self.blind {
+            status["no_view"] = json!(true);
         }
         status
     }
@@ -1148,6 +1170,10 @@ impl Session {
                 .inspect_err(|e| eprintln!("Browser Relay: the action policy cannot start: {e:#}"))
                 .ok();
         }
+        #[cfg(not(fuzzing))]
+        if let Some(judge) = &mut self.judge {
+            judge.caller = self.caller.clone();
+        }
         self.judge.as_mut()
     }
     /// A ticket that authorizes nothing: the one last issued or now running.
@@ -1238,8 +1264,8 @@ impl Session {
         if let Some(purpose) = &self.purpose {
             event["data"]["purpose"] = json!(purpose);
         }
-        if let Some(tag) = self.acp_session {
-            event["data"]["acpSession"] = json!(tag.to_string());
+        if let Some(tag) = &self.acp_session {
+            event["data"]["acpSession"] = json!(tag);
             if control == Control::Agent {
                 self.acp_session = None;
             }
@@ -1301,7 +1327,10 @@ impl Session {
             "completed" => &["done"],
             other => &[other],
         };
-        let add = self.receipt(new, states[states.len() - 1]);
+        let mut add = self.receipt(new, states[states.len() - 1]);
+        if new && let Some(caller) = &self.caller {
+            add.push(("caller", caller.clone()));
+        }
         self.log.record(&operation, &ticket, states, &add)?;
         self.last = json!({"ticket":ticket,"state":state,"operation_id":operation});
         Ok(())
@@ -1335,7 +1364,14 @@ impl Session {
                 .is_some_and(|b| (waits || !b.act) && b.grant_live(&self.dir))
         })
     }
-    fn request(&mut self, id: Id, a: V) -> Result<()> {
+    fn request(&mut self, id: Id, mut a: V) -> Result<()> {
+        // Correlation only. Never use the tag for control or send it to the
+        // driver or a page. One SEAM does not allow is dropped.
+        let tag = a.as_object_mut().and_then(|a| a.remove("acpSession"));
+        let tag = tag
+            .as_ref()
+            .and_then(V::as_str)
+            .filter(|t| is_caller_tag(t));
         let Some(p) = self.peers.get_mut(&id) else {
             return Ok(());
         };
@@ -1507,10 +1543,7 @@ impl Session {
                     }
                     self.parked = Some((id, key.clone()));
                 }
-                // Correlation only. Never use the tag for control or send it to a page.
-                self.acp_session = a["acpSession"]
-                    .as_str()
-                    .and_then(|s| Uuid::parse_str(s).ok());
+                self.acp_session = tag.map(String::from);
                 self.purpose = purpose;
                 self.change(Control::Paused, "handoff")?;
                 if self.parked.is_none() {
@@ -1536,6 +1569,7 @@ impl Session {
                 );
                 return Ok(());
             }
+            self.caller = tag.map(|t| json!({"org.job-harness/acp-session":t}));
             self.drive(id);
             #[cfg(not(fuzzing))]
             self.guard()?;
@@ -1841,9 +1875,22 @@ impl Session {
         }
         self.receipts();
     }
-    /// One latch does not take is a channel to end: it stopped reading.
+    /// One latch does not take is a channel to end: it stopped reading. The
+    /// caller's tag goes only to a latch that agreed to it on this channel.
     #[cfg(not(fuzzing))]
-    fn wire_out(&mut self, frame: V) {
+    fn wire_out(&mut self, mut frame: V) {
+        if !self.latch.as_ref().is_some_and(|l| l.takes_caller()) {
+            for key in ["descriptor", "receipt", "receipts"] {
+                let parts = match frame.get_mut(key) {
+                    Some(V::Array(parts)) => parts.as_mut_slice(),
+                    Some(part) => std::slice::from_mut(part),
+                    None => continue,
+                };
+                for part in parts.iter_mut().filter_map(V::as_object_mut) {
+                    part.remove("caller");
+                }
+            }
+        }
         if self
             .wire
             .as_ref()
@@ -2230,6 +2277,19 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[0] == "--password-store" {
         return secret::main(Path::new(&args[1]));
     }
+    // `browser-relay backend`: 0 if this session's service holds its lock, 3 if not.
+    if args.len() == 2 && args[0] == "--running" {
+        let held = match fs::File::open(Path::new(&args[1]).join("service.lock")) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => false,
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(e) => return Err(e.into()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        std::process::exit(if held { 0 } else { 3 });
+    }
     // `browser-relay grant` (src/grants.rs).
     #[cfg(not(fuzzing))]
     if args.len() == 2 && args[0] == "--grants" {
@@ -2294,9 +2354,24 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let ready = timeout(Duration::from_secs(90), lines.next_line())
-        .await??
-        .context("Browser exited")?;
+    // Watch stdin on a plain thread. Tokio's stdin reader blocks runtime shutdown
+    // until the parent closes stdin, so a service whose driver died would hang
+    // with dead sockets instead of exiting for its supervisor to restart.
+    let (closed, mut end) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
+        let _ = closed.send(());
+    });
+    let ready = tokio::select! {
+        line = timeout(Duration::from_secs(90), lines.next_line()) => line??.context("Browser exited")?,
+        // Stopped while it starts. The driver may be making a browser elsewhere,
+        // which only it can stop, so it is waited for.
+        _ = &mut end => {
+            drop(input);
+            timeout(Duration::from_secs(80), child.wait()).await??;
+            return Ok(());
+        }
+    };
     let hello = serde_json::from_str::<V>(&ready)?;
     let ops: Vec<String> = serde_json::from_value(hello["operations"].clone())?;
     if hello["protocol"] != 1 || !ops.iter().any(|x| x == "inspect") {
@@ -2323,6 +2398,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     state.supported_keys = serde_json::from_value(hello["keys"].clone())?;
     state.dispatch = hello["dispatch"] == true;
     state.visible = hello["visible"] == true;
+    state.blind = hello["viewer"] == false;
     state.engine = hello["engine"].as_str().unwrap_or("custom").into();
     state.slot = lease.as_ref().map(|(slot, _)| *slot);
     #[cfg(not(fuzzing))]
@@ -2357,14 +2433,6 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
     }
     let mut next = 0;
-    // Watch stdin on a plain thread. Tokio's stdin reader blocks runtime shutdown
-    // until the parent closes stdin, so a service whose driver died would hang
-    // with dead sockets instead of exiting for its supervisor to restart.
-    let (closed, mut end) = tokio::sync::oneshot::channel::<()>();
-    std::thread::spawn(move || {
-        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
-        let _ = closed.send(());
-    });
     // Under a supervisor, an idle service starts a newer install in its place.
     state.install = std::env::var_os("BROWSER_RELAY_SWITCH")
         .and_then(|_| std::env::current_exe().ok()?.canonicalize().ok())
@@ -3421,6 +3489,160 @@ mod tests {
         let ack = json!({"type":"receipt_ack","operation_id":"x","seq":1});
         s.wired(latch::Wire::Line(ack.to_string().into_bytes()))?;
         assert_eq!(far.rx.try_recv()?["tag"], "meaning.unknown_operation");
+        fs::remove_dir_all(account)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn a_caller_tag_is_what_the_contract_says() {
+        let long = "a".repeat(128);
+        let longer = "a".repeat(129);
+        for (tag, ok) in [
+            ("acp:session-41", true),
+            ("97520772-0cc8-48c0-bb00-80326321bc45", true),
+            ("7._:-", true),
+            (long.as_str(), true),
+            (longer.as_str(), false),
+            ("", false),
+            ("-a", false),
+            ("a b", false),
+            ("a\n", false),
+            ("é", false),
+            ("https://x.example/", false),
+        ] {
+            let frame = json!({"type":"receipt","receipt":{"operation_id":"o","epoch":1,
+                "seq":1,"outcome":{"type":"done"},"at_ms":1,
+                "caller":{"org.job-harness/acp-session":tag}}});
+            let said = latch_seam::decode::decode_value(
+                latch_seam::validate::Target::HostToProvider,
+                frame.to_string().as_bytes(),
+            );
+            assert_eq!((is_caller_tag(tag), said.is_ok()), (ok, ok), "{tag:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(fuzzing))]
+    fn latch_is_told_the_callers_tag_only_once_it_agreed_to_it() -> Result<()> {
+        let (account, mut s, mut driver, mut far) = latched()?;
+        let meta = json!({"org.job-harness/acp-session":"acp:session-41"});
+        let refused = json!({"error":true,"refused":"x"});
+        let mut tagged = |s: &mut Session, far: &mut Far, tag: V| -> Result<(V, V)> {
+            let mut call = |s: &mut Session, mut a: V| -> Result<()> {
+                a["epoch"] = json!(s.epoch);
+                a["acpSession"] = tag.clone();
+                s.request(1, a)?;
+                let sent = last(&mut driver, "action");
+                assert!(sent["action"]["op"].is_string());
+                assert_eq!(sent["action"].get("acpSession"), None, "{sent}");
+                Ok(())
+            };
+            // A read is described too.
+            call(s, json!({"op":"inspect","id":"i"}))?;
+            s.driver_event(json!({"read":[{"site":"https://shop.example","needed":true}]}))?;
+            far.settle(s)?;
+            s.driver_event(json!({"result":{}}))?;
+            let ticket = s.last["next"].clone();
+            call(s, json!({"op":"click","ticket":ticket,"id":"c"}))?;
+            s.driver_event(json!({"dispatch":s.last["operation_id"],"tab":"t",
+                "policy":{"class":"read","site":"https://shop.example"}}))?;
+            far.settle(s)?;
+            // What the page then asks for by itself is not the caller's call.
+            s.driver_event(json!({"request":"1","class":"submit",
+                "site":"https://shop.example","method":"POST","navigation":false}))?;
+            far.settle(s)?;
+            s.driver_event(refused.clone())?;
+            far.settle(s)?;
+            Ok((
+                s.last["operation_id"].clone(),
+                s.log.last().context("logged")?["caller"].clone(),
+            ))
+        };
+        // The callers of the frames of one kind sent since.
+        let callers = |far: &mut Far, kind: &str, part: &str| -> Vec<Option<V>> {
+            let of = far.heard.iter().filter(|v| v["type"] == kind);
+            of.map(|v| v[part].get("caller").cloned()).collect()
+        };
+
+        // Not agreed: only this host's own log has it.
+        let (first, logged) = tagged(&mut s, &mut far, json!("acp:session-41"))?;
+        assert_eq!(logged, meta);
+        assert_eq!(
+            callers(&mut far, "describe", "descriptor"),
+            [None, None, None]
+        );
+        assert_eq!(callers(&mut far, "receipt", "receipt"), [None]);
+        let auth = far.heard.iter().find(|v| v["type"] == "auth");
+        assert_eq!(
+            auth.context("auth")?["capabilities"],
+            json!(provider::OFFERED)
+        );
+
+        // Agreed: on what the caller asked for and its receipt.
+        far.provider.offers.push("seam.caller_meta");
+        far.heard.clear();
+        far.connect(&mut s)?;
+        let (_, logged) = tagged(&mut s, &mut far, json!("acp:session-41"))?;
+        assert_eq!(logged, meta);
+        let mut said = callers(&mut far, "describe", "descriptor");
+        let page = far.heard.iter().filter(|v| v["type"] == "describe");
+        let page = page.map(|v| v["descriptor"]["type"] == "page");
+        said.retain(|c| c.is_some());
+        assert_eq!(page.filter(|p| *p).count(), 1, "described and valid");
+        assert_eq!(said, [Some(meta.clone()), Some(meta.clone())]);
+        assert_eq!(
+            callers(&mut far, "receipt", "receipt"),
+            [Some(meta.clone())]
+        );
+
+        // Malformed or none: the call goes on without it.
+        for tag in [
+            json!("a b"),
+            json!(""),
+            json!(7),
+            json!("a".repeat(129)),
+            V::Null,
+        ] {
+            far.heard.clear();
+            let (_, logged) = tagged(&mut s, &mut far, tag)?;
+            assert_eq!(logged, V::Null);
+            assert!(
+                callers(&mut far, "describe", "descriptor")
+                    .iter()
+                    .all(Option::is_none)
+            );
+            assert_eq!(callers(&mut far, "receipt", "receipt"), [None]);
+        }
+
+        // What is said later goes by the channel it is said on.
+        far.deaf = true;
+        let (owed, _) = tagged(&mut s, &mut far, json!("acp:session-41"))?;
+        far.deaf = false;
+        for agreed in [true, false] {
+            far.heard.clear();
+            if !agreed {
+                far.provider.offers.pop();
+            }
+            far.connect(&mut s)?;
+            let ask = json!({"type":"receipt_query","query_id":"q",
+                "operation_ids":[first, owed]});
+            s.wired(latch::Wire::Line(ask.to_string().into_bytes()))?;
+            let _ = far.settle(&mut s);
+            let answer = far.heard.iter().find(|v| v["type"] == "receipt_answer");
+            let receipts = answer.context("answered")?["receipts"].clone();
+            let receipts = receipts.as_array().context("receipts")?;
+            assert_eq!(receipts.len(), 2);
+            for r in receipts {
+                assert_eq!(r.get("caller"), agreed.then_some(&meta));
+            }
+            if agreed {
+                assert_eq!(
+                    callers(&mut far, "receipt", "receipt"),
+                    [Some(meta.clone())]
+                );
+            }
+        }
         fs::remove_dir_all(account)?;
         Ok(())
     }

@@ -395,6 +395,9 @@ test('only a browser that takes the extension can have agent passkeys', () => {
     writeFileSync(join(dir, 'engine'), 'shell\n')
     assert.equal(unfit(dir, 'work', 'linux', others[0]), undefined)
     assert.match(unfit(dir, 'work', 'darwin', others[0])!, /headless shell/)
+    writeFileSync(join(dir, 'backend.json'), JSON.stringify({ backend: 'cdp' }))
+    assert.match(unfit(dir, 'work', 'linux', others[0])!, /a browser elsewhere/)
+    rmSync(join(dir, 'backend.json'))
     writeFileSync(join(dir, 'engine'), 'chrome\n')
     assert.match(unfit(dir, 'work', 'linux', others[0])!, /without --passkeys/)
   } finally {

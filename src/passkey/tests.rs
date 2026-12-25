@@ -125,7 +125,8 @@ fn heard(replies: &mut mpsc::Receiver<Message>) -> Option<V> {
             Message::Text(t) => serde_json::from_str::<V>(&t).ok(),
             _ => None,
         })
-        .rfind(|v| v["id"] == 1)
+        .filter(|v| v["id"] == 1)
+        .last()
 }
 fn answer_as(s: &mut Session, id: Id, step: &V, yes: bool) -> Result<()> {
     let epoch = s.epoch.clone();
@@ -454,7 +455,7 @@ fn a_crash_never_gives_a_second_signature() -> Result<()> {
 
 #[test]
 fn a_page_that_never_took_its_answer_leaves_the_outcome_unknown() -> Result<()> {
-    for heard in [true, false] {
+    for hears in [true, false] {
         let (account, mut s, mut driver, _replies) = admitted()?;
         give(&mut s, &[("site.example", "agent")])?;
         let mut viewer = person(&mut s, 2)?;
@@ -468,7 +469,7 @@ fn a_page_that_never_took_its_answer_leaves_the_outcome_unknown() -> Result<()> 
         s.change(Control::Human(2), "take")?;
         assert_eq!(told(&mut driver), Vec::<V>::new());
         assert_eq!(states(&s)?.last().context("line")?.0, "dispatching");
-        if heard {
+        if hears {
             s.driver_event(json!({"passkey":{"request":5,"returned":false}}))?;
         } else {
             s.passkeys.open.as_mut().context("open")?.until = now_ms();

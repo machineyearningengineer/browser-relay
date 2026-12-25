@@ -80,6 +80,8 @@ export async function attachBrowser(
     // The policy level `strict`: the browser drops Relay's tabs, with their
     // logins, as soon as the connection goes, so none runs unchecked.
     strict = false,
+    // Told what the browser says it is before anything is done in it; throws to refuse it.
+    accept = (_userAgent: string) => {},
     log = (_: string) => {},
   } = {},
 ) {
@@ -329,6 +331,8 @@ export async function attachBrowser(
     if (closing || !l.live || l !== link) return
     link = undefined
     l.close()
+    // A dead network does not say so itself for a while.
+    l.cdp.drop()
     // The driver and interception drop what they knew about each session.
     for (const sessionId of [...sessions]) {
       sessions.delete(sessionId)
@@ -378,6 +382,15 @@ export async function attachBrowser(
     throw Error('Closing')
   }
   let beat: NodeJS.Timeout | undefined
+  // Asks whether the connection still answers; if not, it is lost.
+  async function check(l = link) {
+    try {
+      await l?.cdp.session()('Browser.getVersion')
+    } catch (error) {
+      // A full queue is still a connection.
+      if ((error as Error).message !== 'Unavailable') lost(l!)
+    }
+  }
   function use(l: Link) {
     l.live = true
     link = l
@@ -388,20 +401,20 @@ export async function attachBrowser(
     beat = setInterval(() => {
       if (asked) return
       asked = true
-      l.cdp
-        .session()('Browser.getVersion')
-        .then(
-          () => (asked = false),
-          (error) => {
-            // A full queue is still a connection.
-            if (error.message === 'Unavailable') asked = false
-            else lost(l)
-          },
-        )
+      void check(l).then(() => (asked = false))
     }, heartbeat)
     beat.unref()
   }
 
+  // Chrome with a window ends once its last one closes. If that would be
+  // Relay's, it leaves an empty one of the browser's own.
+  async function occupy(root: Root) {
+    const { userAgent } = await root('Browser.getVersion')
+    if (/Headless/.test(userAgent)) return
+    const { targetInfos } = await root('Target.getTargets')
+    if (!targetInfos.some((t) => t.type === 'page' && t.browserContextId !== context))
+      await root('Target.createTarget', { url: 'about:blank' })
+  }
   const unreleased = () => log('backend: could not stop the browser session\n')
   let finished: Promise<void> | undefined
   const finish = (l: Link | undefined, dispose: boolean) =>
@@ -411,6 +424,7 @@ export async function attachBrowser(
     clearInterval(beat)
     try {
       if (l && context && dispose) {
+        await within(3000, occupy(l.cdp.session())).catch(() => {})
         await within(
           3000,
           l.cdp.session()('Target.disposeBrowserContext', {
@@ -433,6 +447,7 @@ export async function attachBrowser(
   let supports: Supports
   try {
     first = await dial()
+    accept((await first.cdp.session()('Browser.getVersion')).userAgent)
     await enter(first)
     supports = await probe(first)
     use(first)
@@ -531,6 +546,8 @@ export async function attachBrowser(
     onLost(handler: typeof onLost) {
       onLost = handler
     },
+    // Settles once it is known whether the connection still answers.
+    check: () => check(),
     // Closes Relay's own tabs and leaves the browser running.
     close: () => finish(link, true),
   }

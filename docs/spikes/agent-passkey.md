@@ -53,7 +53,7 @@ Chrome never holds the key, so a page has nothing to race. Every failure
 tested left zero signatures or one, never two.
 
 SEAM's P5 model asks for a permit bound to the approved challenge and used up
-by the assertion itself. Step 3 is both. [spec/p5](../../spec/p5/README.md)
+by the assertion itself. Step 3 is both. [spec/p5](../../spec/p5/passkey.md)
 replays the model against the signer that lane I2 built.
 
 ## Adversarial tests

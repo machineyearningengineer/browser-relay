@@ -69,7 +69,7 @@ const OFF: &str = "agent passkeys are off for this browser";
 const STORE: &str = "the store of this browser's secrets did not answer";
 const LEFT: &str = "the page stopped waiting for the passkey";
 const MOVED: &str = "control or the page changed while a person was asked";
-const UNSUPPORTED: &str = "agent passkeys are on, but this browser cannot use them. They need Chromium or Chrome for Testing. Google Chrome and the headless shell do not take the extension";
+const UNSUPPORTED: &str = "agent passkeys are on, but this browser cannot use them. They need Chromium or Chrome for Testing, started by Relay. Google Chrome, the headless shell and a browser elsewhere do not take the extension";
 const UNUSABLE: &str = "a person's approval could not be used";
 
 /// What a person set for the session, and its passkeys. Never a private key.

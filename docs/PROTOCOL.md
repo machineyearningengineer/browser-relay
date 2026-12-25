@@ -61,7 +61,7 @@ A native agent can speak WebSocket over the private Unix socket ~/.browser-relay
 {"id":3,"op":"click","selector":"@e2","epoch":"FROM_INSPECT","ticket":"FROM_LAST_NEXT"}
 ```
 
-Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, and in a session [latch decides for](#leases-from-latch) what its receipt needs, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations, and older ones latch has yet to ack a receipt for. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
+Each action consumes last.next. The last.ticket field names the last dispatched agent mutation and last.operation_id its entry in the operation log. Its state is pending, completed, refused or unknown. Completed means the driver returned successfully. A stale ticket is rejected. The host keeps a durable operation log, `operations.jsonl` in the session directory: one line per state of each agent mutation (`admitted`, `dispatching`, then `done`, `refused` or `unknown`, the states of latch docs/SEAM.md's Action lifecycle), synced before the change takes effect. `admitted` is written when the action is accepted; `dispatching` when the driver asks, right before its first input reaches the page, and only if the agent still holds control under the action's epoch. An operation that never reached `dispatching` ends `refused`. Status reports `dispatching` as pending and `done` as completed. A line holds the operation ID, ticket, state and time, the caller's tag if it sent one (`caller`, see [ACP hosts](#acp-tag)), and in a session [latch decides for](#leases-from-latch) what its receipt needs, never page contents. After a restart an operation left in `dispatching` is `unknown` and the session stays paused until a person hands back; nothing is dispatched twice. The log keeps the latest 512 operations, and older ones latch has yet to ack a receipt for. On connection loss, compare status and inspect actual site state. Do not replay a side effect. A browser restart preserves a profile but may lose open forms, tabs and temporary site state.
 
 | Operation | Fields |
 |---|---|
@@ -99,7 +99,7 @@ The driver saves through `browser-relay-core --password-store SESSION_DIR`, one 
 
 On Linux the first saved password records its store in the session directory's `password-store` file (a keyring before its first item, the sealed file once written), and later requests use only that store: if it becomes unreachable they refuse rather than switch, and a sealed file that has gone missing refuses rather than start empty. The file store is chosen only when there is no session bus at all or the bus says no Secret Service runs or can be started; a bus that does not answer refuses. Relay never answers a keyring's prompts, so a save that would need one is refused. Saves never overwrite: the Keychain and Secret Service add an item only if none exists, and the file store takes a lock, writes a new file and renames it into place.
 
-The same store can hold secrets of the Identity's browser backend, a connection URL or a provider key, for a browser Relay does not launch (not wired in yet). They sit apart from passwords: Keychain service `Browser Relay backend (IDENTITY)`, keyring attributes `application=browser-relay-backend`, `identity`, `name`, and their own keys in `passwords.enc`. A request names either `origin` and `account` or a `backend` secret, and one naming both is refused, so filling a password can never read one, whatever origin a page has. They can be replaced (`put`) and deleted (`delete`); a saved password cannot.
+The same store can hold secrets of the Identity's browser backend, a connection URL or a provider key, for a browser Relay does not launch ([setup](INSTALL.md#another-browser-for-one-identity)). They sit apart from passwords: Keychain service `Browser Relay backend (IDENTITY)`, keyring attributes `application=browser-relay-backend`, `identity`, `name`, and their own keys in `passwords.enc`. A request names either `origin` and `account` or a `backend` secret, and one naming both is refused, so filling a password can never read one, whatever origin a page has. They can be replaced (`put`) and deleted (`delete`); a saved password cannot.
 
 The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so tests never reach an OS store. A person can still read a saved password in Keychain Access or the keyring. Relay has no operation that returns one.
 
@@ -123,7 +123,7 @@ Each sign-in is an operation in the log with no ticket: `admitted`, `awaiting`, 
 
 Adding one (`create`) works only while a person controls the browser from a viewer, which asks them (class `passkey_new`). If the page does not get the answer, the new passkey is dropped again.
 
-[spec/p5](../spec/p5/README.md) replays latch's model of this against the signer.
+[spec/p5](../spec/p5/passkey.md) replays latch's model of this against the signer.
 
 ### Grants and leases (built-in)
 
@@ -289,7 +289,7 @@ Use `events/poll` with the same parameters for periodic checks. Save the cursor 
 
 Each payload contains `mode` (agent, human or paused) and `reason` (handoff, takeover, approval, handback or disconnect). The optional `purpose` on `hand_off` accepts `authentication`, `verification` or `question`. It appears on the handoff event and paused status, then clears on takeover. Never include page text or personal information. An event grants no control and proves no sign-in or submission. There are no webhook callbacks.
 
-ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass the UUID in `params._meta["org.job-harness/acp-session"]` on `hand_off`. The environment takes precedence. Events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval.
+<a id="acp-tag"></a>ACP hosts can set `ACP_SESSION_TAG` on the stdio process or pass a tag in `params._meta["org.job-harness/acp-session"]` on any tool call. The environment takes precedence. A tag is 1 to 128 letters, digits, `.`, `_`, `:` or `-`, starting with a letter or digit (SEAM's `CallerTag`); any other is dropped and the call goes on without it. The adapter sends it as `acpSession` with every message of the call. The host records it with the operation in its log and, where latch agreed to it, in what [latch](#leases-from-latch) is told. After a `hand_off`, events carry `data.acpSession` through handback, then clear it. Treat this as an untrusted label. It never replaces a ticket, epoch or approval, and the page never sees it. A host from before tags were recorded passes the field on to its driver, which ignores it.
 
 ## Luau
 
@@ -359,7 +359,10 @@ and nothing else, and a person in the viewer is not affected.
 
 The host (`src/latch.rs`) connects to that socket, which must belong to the same
 OS user, and both sides prove their keys (SEAM C1, `seam.provider`). It refuses a
-latch that speaks another generation or lacks `seam.core` or `seam.provider`. It
+latch that speaks another generation or lacks `seam.core` or `seam.provider`. With
+a latch that offers `seam.caller_meta` it takes that up too, and the descriptors
+and receipts it sends then name the [caller's tag](#acp-tag) as `caller`, except
+for requests a page makes by itself. Any other latch is never sent it. It
 then follows latch's revocation log from the start and admits agents only while
 it has all of it and a heartbeat less than 15 seconds old (C5). A revoke ends the
 connections it covers at once. Revoking an Identity ends every lease that covers
@@ -367,13 +370,15 @@ it, also on the browsers of other Identities the lease covers. A lease latch iss
 good, also when the log is read again from the start. It reconnects by itself,
 after at most 5 seconds.
 
-The upgrade response then also carries `x-browser-relay-provider: latch`, and
+The upgrade response then also carries `x-browser-relay-provider: latch` and the
+session's Identity as `x-browser-relay-identity`, and
 `lease.sock` in the session directory answers `unavailable`. `status` carries
 `"provider":"latch"`, and for a person `blocked`, saying why agents are allowed
 nothing now.
 
 Relay's client, seeing that header, asks latch on its own machine for a lease, at
-`lease.sock` beside `provider.sock`, naming `BROWSER_RELAY_AGENT`. When latch
+`lease.sock` beside `provider.sock`, naming `BROWSER_RELAY_AGENT` and that
+Identity, so a grant there may cover Identities by prefix. When latch
 itself starts the adapter it passes `mcp --lease-fd 3`: every lease then comes
 from that descriptor, which must be a Unix stream socket, and names no agent.
 Once latch closes it, the adapter opens no new connection and exits when its last

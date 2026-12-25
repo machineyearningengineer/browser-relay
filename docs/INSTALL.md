@@ -166,4 +166,23 @@ It asks for the proxy's user name and password and keeps them in the same store 
 
 On Linux without a keyring, a login can be saved only for a session `browser-relay up` made, and not if its password key is encrypted (`systemd-creds`).
 
+### Another browser for one identity
+
+By default Relay starts Chrome on this machine. An identity can use a browser elsewhere instead. Stop its session, then in a terminal on the browser host:
+
+```sh
+browser-relay backend cdp --session shop          # one you run: asks for its CDP address
+browser-relay backend kernel --session shop       # or browserbase, browser-use: asks for your API key
+browser-relay backend                             # which sessions use another browser
+browser-relay backend local --session shop        # back to the browser on this machine
+```
+
+The address and the key are secrets, kept where a proxy login is. An address must be `wss://`, or `ws://` on this machine, such as the end of an SSH tunnel.
+
+- **Who can see it.** Whoever runs that browser can see and do all that Relay does in it, logins included.
+- **Your own browser (`cdp`).** Relay works in a separate set of tabs with its own cookies, closes only those, and never stops the browser. If Relay has the last open window, it leaves an empty one, as Chrome would otherwise quit. Give it one that no other program drives. If it has a visible window, the [action policy](PROTOCOL.md#browser-action-policy) cannot be switched on.
+- **A provider.** Relay creates a browser when the session starts, on your account, and stops it when the session stops. One left by a crash is stopped at the next start, or when you choose another backend. Each start is a new browser with no logins. Their CAPTCHA solving and recording stay off. If it fails to start three times in a row, Relay waits between tries, up to five minutes. The three providers were tested against stand-ins for their APIs only, never the real services.
+- **What is left out.** Filling saved passwords, uploads, agent passkeys and the proxy work only with the browser on this machine.
+- **A lost connection.** Relay reconnects for up to a minute, then ends the session. The agent has to inspect again, and nothing it sent is repeated. The pages run on meanwhile and their requests are not checked; the service log says for how long. With the action policy at `strict` when the session started, the browser drops Relay's tabs instead, and the session ends.
+
 [Pair another device and handle passkeys](HANDOFF.md) · [Design and prior art](DESIGN.md) · [Contribute](../CONTRIBUTING.md)
