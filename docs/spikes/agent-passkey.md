@@ -21,8 +21,10 @@ Relay returns one finished assertion.
 | The same, with presence simulation off until approval | **No.** A waiting ceremony stays stuck when presence is turned on, and later ones are signed freely |
 | Signer in Relay, reached through `webAuthenticationProxy` | **Yes**, in every adversarial test below |
 
-The agent passkey stays off until I2 builds and tests it. Nothing here ships:
-the prototype lives only in [passkey-gate.test.ts](../../passkey-gate.test.ts).
+Lane I2 has since built it ([how it works](../PROTOCOL.md#an-agents-own-passkeys)),
+off by default. The prototype and its tests were in `passkey-gate.test.ts`, last
+in commit `58c44b4`. The real signer's are in `src/passkey/tests.rs` and
+[passkey.test.ts](../../passkey.test.ts).
 
 ## Why the virtual authenticator fails
 
@@ -51,12 +53,12 @@ Chrome never holds the key, so a page has nothing to race. Every failure
 tested left zero signatures or one, never two.
 
 SEAM's P5 model asks for a permit bound to the approved challenge and used up
-by the assertion itself. Step 3 is both. The model has not been replayed
-against this prototype; that is I2's work.
+by the assertion itself. Step 3 is both. [spec/p5](../../spec/p5/README.md)
+replays the model against the signer that lane I2 built.
 
 ## Adversarial tests
 
-They run in CI with `npm test`, against a synthetic site on `localhost` with
+They ran in CI with `npm test`, against a synthetic site on `localhost` with
 throwaway keys and profiles. `@simplewebauthn/server` plays the site's
 verifier.
 
@@ -101,7 +103,8 @@ Google Chrome first refused to start on the runner, whose copy of
 
 - **Full Chrome only.** The headless shell was not tried; the mechanism needs
   extension support.
-- **One launch flag.** The test loads the extension with
+- **One launch flag.** I2 does without it: `--load-extension` works with
+  Chromium and Chrome for Testing, and opens nothing. The test loads the extension with
   `Extensions.loadUnpacked` over the debugging pipe, which needs
   `--enable-unsafe-extension-debugging`. That is a change to `pipe.ts`
   (lane G). It also lets whoever holds the pipe read extension storage,
@@ -124,6 +127,7 @@ being stopped mid-request; and two extensions competing for the proxy.
 ## Run it
 
 ```sh
+git checkout 58c44b4
 npm ci && npm run browsers && npm run build && npx tsc -p tsconfig.test.json
 cd dist && GATE_ROUNDS=100 BROWSER_RELAY_MOCK_KEYCHAIN=1 node --test passkey-gate.test.js
 ```

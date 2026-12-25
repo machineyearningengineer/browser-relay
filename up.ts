@@ -32,6 +32,7 @@ import {
 } from './layout.js'
 import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
 import { latchDecides } from './latch.js'
+import { passkeyState } from './passkeys.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -1005,6 +1006,9 @@ export function doctor(host: Host, live: Set<string>) {
     const latch = latchDecides(join(base, name))
     if (latch)
       add(latch.damaged ? 'fail' : 'ok', `Session ${name}: ${latch.text}`)
+    const passkeys = passkeyState(join(base, name))
+    if (passkeys)
+      add(passkeys.ok ? 'ok' : 'fail', `Session ${name}: ${passkeys.text}`)
   }
   for (const { name, level } of held)
     if (level === 'damaged') add('fail', `Session ${name}: ${DAMAGED}`)

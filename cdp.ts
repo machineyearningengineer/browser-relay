@@ -25,6 +25,7 @@ import { watch as overhear } from './watch.js'
 import { PAGE_REQUESTS_OFF } from './policy.js'
 import './fetch-handlers.js'
 import { COVERS, requests } from './requests.js'
+import { extension as passkeyExtension, proxy } from './passkeys.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -58,6 +59,8 @@ const { full, shell } = browsers()
 const marker = join(dir, 'engine')
 // One profile per Identity; refuses a browser that does not own it.
 const profileDir = profile(dir, native)
+// A person turned agent passkeys on (passkeys.ts). Relay's own browser only.
+let passkeys = process.env.BROWSER_RELAY_AGENT_PASSKEYS === '1' && !native
 let engine = process.env.BROWSER_RELAY_ENGINE || 'auto'
 if (native) engine = 'chrome'
 else if (executablePath) engine = 'custom'
@@ -70,7 +73,9 @@ else {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
   if (engine === 'auto')
-    engine = headed
+    // The headless shell has no extensions.
+    engine =
+      headed || (passkeys && !(process.platform === 'darwin' && previous))
       ? 'full'
       : (previous ??
         (!shell || root || /^jobs(?:-|$)/.test(basename(dir))
@@ -100,10 +105,12 @@ requireThat(
     ? 'Set BROWSER_RELAY_SHELL to the headless shell'
     : 'Install Chrome or Chromium, or set BROWSER_RELAY_FULL',
 )
+if (engine === 'shell') passkeys = false
 const browser = await launch(
   realpathSync(binary),
   profileDir,
   native || headed,
+  passkeys ? passkeyExtension(dir) : undefined,
 )
 if (engine === 'shell' || engine === 'full') {
   writeFileSync(marker + '.tmp', engine + '\n', { mode: 0o600 })
@@ -386,9 +393,14 @@ async function cover(site?: string) {
   if (site) lapse = setTimeout(sync, COVERS + 50)
   await sync()
 }
+const webauthn = passkeys ? proxy(browser, emit) : undefined
 await browser.root('Target.setDiscoverTargets', {
   discover: true,
-  filter: [{ type: 'page' }, { type: 'iframe' }],
+  filter: [
+    { type: 'page' },
+    { type: 'iframe' },
+    ...(passkeys ? [{ type: 'service_worker' }] : []),
+  ],
 })
 const initial = [...pages.keys()][0]
 requireThat(initial, 'No browser page')
@@ -2319,8 +2331,16 @@ async function operate(a: DriverAction, human: boolean) {
   }
   if (changed && !(await changed())) return { effect: 'none' }
 }
+// Without the extension, as in a browser that takes none, sites find no
+// passkey and the rest works.
+if (webauthn)
+  passkeys = await Promise.race([
+    webauthn.ready.then(() => true),
+    new Promise<boolean>((done) => setTimeout(done, 10000, false)),
+  ])
 emit({
   protocol: 1,
+  passkeys,
   dispatch: true,
   guard: true,
   keys: [
@@ -2368,6 +2388,10 @@ input.on('line', (line) => {
   if (msg.guard !== undefined) {
     requests.set(msg.guard)
     void sync()
+    return
+  }
+  if (msg.passkey !== undefined) {
+    void webauthn?.answer(msg.passkey)
     return
   }
   if (msg.dispatch !== undefined) {

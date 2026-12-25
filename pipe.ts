@@ -19,6 +19,8 @@ export async function launch(
   executable: string,
   profile: string,
   headed: boolean,
+  // A directory to load as an extension (passkeys.ts).
+  extension?: string,
 ) {
   const child = spawn(
     executable,
@@ -31,6 +33,7 @@ export async function launch(
       '--disable-sync',
       '--disable-blink-features=AutomationControlled',
       ...mockKeychain(),
+      ...(extension ? ['--load-extension=' + extension] : []),
       '--user-data-dir=' + profile,
       'about:blank',
     ],

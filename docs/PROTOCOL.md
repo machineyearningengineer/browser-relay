@@ -99,6 +99,28 @@ The same store can hold secrets of the Identity's browser backend, a connection 
 
 The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so tests never reach an OS store. A person can still read a saved password in Keychain Access or the keyring. Relay has no operation that returns one.
 
+### An agent's own passkeys
+
+[How a person uses them](HANDOFF.md#an-agents-own-passkey). `browser-relay passkey on` writes `passkeys.json` in the session directory (mode 0600): the switch, each passkey's opaque name, credential ID, RP ID, account, public key and signature counter, and the last 1024 used approvals. A file that cannot be read refuses every use and is never replaced. Private keys are in the same store as [passwords](#passwords-the-agent-never-sees), as backend secrets the driver cannot name.
+
+With the switch on, the core starts the driver with `BROWSER_RELAY_AGENT_PASSKEYS=1`. The driver loads a small extension (written to `passkey-extension` in the session directory, with `--load-extension`; no flag opens the browser to more) and its greeting says `"passkeys":true` once the extension listens. Chrome's `webAuthenticationProxy` then gives the extension every WebAuthn request, and the driver passes each on:
+
+| Line | Meaning |
+|---|---|
+| `{"passkey":{"request":N,"kind":"get","details":{...}}}` to the core | A page asks. `kind` is `get` or `create`. `details` is Chrome's own JSON, with the origin Chrome fills in |
+| `{"passkey":{"request":N,"response":{...}}}` to the driver | The finished answer for that request |
+| `{"passkey":{"request":N,"error":"NotAllowedError"}}` to the driver | Refused |
+| `{"passkey":{"request":N,"returned":true}}` to the core | The page got the answer, or with `false` it did not |
+| `{"passkey":{"request":N,"canceled":true}}` to the core | The page gave up |
+
+The core holds one request at a time and refuses others meanwhile. A sign-in must come from the top page of a site while an agent with `act` drives on a live lease, and name one passkey kept here. A person is then asked: in the viewer, as `asks` with class `passkey` and an `account`, or by latch, which gets SEAM's `passkey_request` if it offered `seam.passkey` and answers with a signed `passkey_approval`. Either answer passes the contract's check against what the browser holds open at that moment, is marked used in one durable write with the next counter value, and signs once. Relay sets the "user verified" flag only if latch says it verified the person. Anything that rotates the epoch ends the wait.
+
+Each sign-in is an operation in the log with no ticket: `admitted`, `awaiting`, `dispatching` before the signature exists, then `done`, `refused`, or `unknown` if nothing says that the page got its answer. `status` tells the agent `"passkey":{"waiting":"https://shop.example"}` while a person is asked and `"passkey":{"refused":"..."}` after a refusal.
+
+Adding one (`create`) works only while a person controls the browser from a viewer, which asks them (class `passkey_new`). If the page does not get the answer, the new passkey is dropped again.
+
+[spec/p5](../spec/p5/README.md) replays latch's model of this against the signer.
+
 ### Grants and leases (built-in)
 
 Relay alone is its own provider (latch `docs/SEAM.md` C0 and C1). A person

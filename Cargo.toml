@@ -24,6 +24,8 @@ latch-seam = { path = "seam/v1/rust" }
 # A clock that runs on through sleep (src/handshake.rs), and which user this
 # process is (src/latch.rs).
 rustix = { version = "1", features = ["process", "time"] }
+# An agent's own passkeys (src/passkey.rs).
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "zeroize"] }
 serde = { version = "1", features = ["derive"] }
 # Test-only, behind the p4 feature: model replay and property tests (src/p4.rs).
