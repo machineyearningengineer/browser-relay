@@ -35,12 +35,14 @@ import {
 import {
   PASSWORD_KEY,
   admit,
+  checkUpLatch,
   doctor,
   down,
   localHost,
   notListening,
   passwordKey,
   up,
+  upLatch,
 } from './up.js'
 import {
   DAMAGED,
@@ -57,7 +59,13 @@ import { latchDecides, latchSocket, setLatch } from './latch.js'
 import { removeSynced, sync, syncReport } from './sync.js'
 
 process.umask(0o077)
+const argv = process.argv.slice(2)
+// A key can start with -, which parseArgs does not take as the next word.
+const given = argv.indexOf('--latch')
+if (/^-[\w-]{42}$/.test(argv[given + 1] ?? '') && given >= 0)
+  argv.splice(given, 2, '--latch=' + argv[given + 1])
 const { positionals, values: v } = parseArgs({
+  args: argv,
   allowPositionals: true,
   options: {
     session: { type: 'string', default: 'default' },
@@ -78,6 +86,8 @@ const { positionals, values: v } = parseArgs({
     timezone: { type: 'string' },
     languages: { type: 'string' },
     key: { type: 'string' },
+    latch: { type: 'string' },
+    check: { type: 'boolean' },
     socket: { type: 'string' },
     all: { type: 'boolean' },
     label: { type: 'string' },
@@ -192,6 +202,29 @@ async function readSource(signal: AbortSignal) {
     throw Error('Workflow source is not valid UTF-8')
   }
 }
+// Whether an agent runs this, even at a terminal it opened. latch has the same
+// list (crates/latch/src/cli/relay.rs). An agent that sets none is not known.
+const agentRuns = () =>
+  !!agentName() ||
+  [
+    'LATCH_LEASE',
+    'CLAUDECODE',
+    'CODEX_SANDBOX',
+    'CODEX_THREAD_ID',
+    'CURSOR_AGENT',
+    'GEMINI_CLI',
+    'OPENCODE',
+    'AI_AGENT',
+  ].some((name) => process.env[name])
+// The running session's status as a person sees it, or none.
+async function statusOf(dir: string) {
+  const c = await client(join(dir, 'approval.sock')).catch(() => undefined)
+  try {
+    return await c?.call({ op: 'status' })
+  } finally {
+    c?.close()
+  }
+}
 async function main() {
   if (v.version && !cmd && process.argv.length === 3) {
     const pkg = new URL('../package.json', import.meta.url)
@@ -201,7 +234,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|latch|passkey|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|latch|passkey|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--latch LATCH_KEY [--check]] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -283,6 +316,8 @@ async function main() {
     !(cmd === 'latch' && positionals[1] === 'on')
   )
     throw Error('Use --key and --socket with latch on')
+  if (v.latch !== undefined && cmd !== 'up') throw Error('Use --latch with up')
+  if (v.check && v.latch === undefined) throw Error('Use --check with up --latch')
   if (v['lease-fd'] !== undefined) {
     // latch started this adapter and issues its leases on that descriptor.
     if (cmd !== 'mcp' || v['lease-fd'] !== '3')
@@ -414,15 +449,7 @@ async function main() {
     const at: Person = {
       ask: person ? prompt : undefined,
       say: console.log,
-      status: async () => {
-        const path = join(dir, 'approval.sock')
-        const c = await client(path).catch(() => undefined)
-        try {
-          return await c?.call({ op: 'status' })
-        } finally {
-          c?.close()
-        }
-      },
+      status: () => statusOf(dir),
     }
     if (cmd === 'passkey') {
       const { setPasskeys } = await import('./passkeys.js')
@@ -470,9 +497,30 @@ async function main() {
     return console.log(policyReport(base, grantStore(base).sites).join('\n'))
   }
   if (cmd === 'up' || cmd === 'down' || cmd === 'doctor') {
-    if (Object.keys(v).some((k) => k !== 'session'))
-      throw Error(cmd + ' takes only --session')
+    if (Object.keys(v).some((k) => !['session', 'latch', 'check'].includes(k)))
+      throw Error(
+        cmd +
+          ' takes only --session' +
+          (v.latch === undefined ? '' : ' and --latch'),
+      )
     const host = localHost()
+    if (v.latch !== undefined) {
+      // latch reads stdout, so people are told everything on stderr.
+      const status = () =>
+        statusOf(join(homedir(), '.browser-relay', v.session))
+      if (v.check)
+        return console.log(
+          JSON.stringify(await checkUpLatch(host, v.session, v.latch, status)),
+        )
+      const said = await upLatch(
+        { ...host, log: console.error },
+        v.session,
+        v.latch,
+        !!(process.stdin.isTTY && process.stderr.isTTY && !agentRuns()),
+        status,
+      )
+      return console.log(JSON.stringify(said))
+    }
     if (cmd === 'down') return down(host, v.session)
     if (cmd === 'up') {
       const { origin, added } = up(host, v.session)

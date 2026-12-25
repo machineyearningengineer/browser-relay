@@ -22,7 +22,7 @@ import {
 } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import {
   browsers,
   checkNewSession,
@@ -34,11 +34,26 @@ import {
 } from './layout.js'
 import { proxies } from './proxy.js'
 import { backends } from './backends/host.js'
-import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
-import { latchDecides } from './latch.js'
+import {
+  DAMAGED,
+  RECORDING,
+  checkEnforceable,
+  enforceDefault,
+  enforced,
+  enforcesOnlyFromStart,
+  enforcing,
+  type Person,
+} from './policy.js'
+import {
+  checkLatch,
+  latchDecides,
+  latchSet,
+  latchSocket,
+  letLatch,
+} from './latch.js'
 import { syncReport } from './sync.js'
 import { passkeyState } from './passkeys.js'
-import { pairOrigin } from './devices.js'
+import { CLI_INVITE, deviceStore, pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
 export type Host = {
@@ -415,12 +430,18 @@ export function notListening(why: string) {
   return `Phone viewer is not listening: ${why}. To start it, run browser-relay down, then up (closes open tabs)`
 }
 
-export function up(host: Host, session: string) {
+// What a message tells the person to run again. After `up --latch` it is never
+// plain `up`, which sets up agents and asks to grant them.
+const UP = 'up'
+const SAME = 'this same command'
+
+/** Everything `up` refuses before it publishes or starts anything. */
+function prepare(host: Host, session: string, again: string) {
   if (!validName(session)) throw Error('Invalid session name')
   checkNewSession(join(host.home, '.browser-relay', session), session)
   if (/\/versions\/[^/]+\/(bin|dist)\/|\/Cellar\//.test(host.command))
     throw Error(
-      'Run up through the installed browser-relay command, so the service follows upgrades',
+      `Run ${again} through the installed browser-relay command, so the service follows upgrades`,
     )
   duplexed(host, session)
   const systemctl = systemd(host)
@@ -433,15 +454,38 @@ export function up(host: Host, session: string) {
       )
     for (const problem of foreignDirs(host, shown.stdout))
       host.log('Warning: ' + problem)
-    service(host, session) // refuses unsafe paths before the key is made
+    const { path } = service(host, session) // refuses unsafe paths before the key is made
+    if (again !== UP) ours(path)
     ensurePasswordKey(host, session)
   }
   const unit = service(host, session)
-  const old = ours(unit.path)
+  return { systemctl, unit, old: ours(unit.path) }
+}
+
+export function up(host: Host, session: string) {
+  const { origin, listens } = bringUp(
+    host,
+    session,
+    prepare(host, session, UP),
+    UP,
+  )
+  return {
+    origin: listens ? origin : undefined,
+    added: agents(host, session),
+  }
+}
+
+function bringUp(
+  host: Host,
+  session: string,
+  { systemctl, unit, old }: ReturnType<typeof prepare>,
+  again: string,
+) {
   const changed = old !== unit.text
-  const viewer = phone(host, session)
+  const viewer = phone(host, session, again)
+  let waits
   try {
-    start(host, unit, old, changed, systemctl)
+    waits = start(host, unit, old, changed, systemctl, again)
   } catch (e) {
     // Leave nothing published for a service that did not start.
     unpublish(host, session)
@@ -451,36 +495,197 @@ export function up(host: Host, session: string) {
     'Check that the browser answers with: browser-relay status' +
       (session === 'default' ? '' : ' --session ' + session),
   )
-  if (viewer.changed && viewer.running)
+  const stale = !!(viewer.changed && viewer.running)
+  if (stale && again === UP)
     host.log(
       'The phone viewer starts after browser-relay down, then up (closes open tabs)',
     )
-  else if (viewer.down) host.log(notListening(viewer.down))
-  else if (viewer.origin)
+  else if (viewer.down)
+    host.log(
+      again === UP
+        ? notListening(viewer.down)
+        : `Phone viewer is not listening: ${viewer.down}`,
+    )
+  else if (viewer.origin && !stale)
     host.log(
       `Phone viewer: ${viewer.origin}. Pair a device with: browser-relay pair` +
         (session === 'default' ? '' : ' --session ' + session),
     )
   return {
-    origin:
-      viewer.down || (viewer.changed && viewer.running)
-        ? undefined
-        : viewer.origin,
-    added: agents(host, session),
+    origin: viewer.origin,
+    // Whether the viewer answers there now, so a device can pair.
+    listens: !!viewer.origin && !stale && !viewer.down,
+    // Whether the service's new definition or the phone viewer waits for a restart.
+    stale: stale || !!viewer.down || waits,
   }
 }
 
+// What `up --latch` finds. Everything it can refuse is refused here, before a
+// setting is written: a running session takes one at once.
+async function standing(
+  host: Host,
+  session: string,
+  key: string,
+  status: Person['status'],
+) {
+  const base = join(host.home, '.browser-relay')
+  const dir = join(base, session)
+  const flag = session === 'default' ? '' : ' --session ' + session
+  checkNewSession(dir, session)
+  duplexed(host, session)
+  const host_key = checkLatch(dir, key)
+  const set = latchSet(dir)
+  if (set && set.key !== key)
+    throw Error(
+      `Another latch key is set for ${session}. Run browser-relay latch off${flag} first`,
+    )
+  const level = enforced(dir)
+  if (level === 'damaged') throw Error(`Session ${session}: ${DAMAGED}`)
+  const before = await status()
+  if (!level) checkEnforceable(session, before)
+  if (host.env.BROWSER_RELAY_PAIR_ORIGIN)
+    pairOrigin(dir, host.env.BROWSER_RELAY_PAIR_ORIGIN)
+  const socket = resolve(latchSocket(host.env))
+  // What is not on yet, and how to undo each part.
+  const does: string[] = []
+  const undo: string[] = []
+  // The socket of another latch home, with the same key.
+  const moved = set && set.socket !== socket
+  if (!set) {
+    does.push(
+      'put latch in charge of what agents can do in this browser. Only agents you allowed in latch get in',
+    )
+    undo.push(`browser-relay latch off${flag}`)
+  } else if (moved) {
+    does.push(`have latch decide at ${socket}, not ${set.socket}`)
+    undo.push(
+      `browser-relay latch on --key ${key} --socket '${set.socket}'${flag}`,
+    )
+  }
+  if (!level) {
+    does.push(
+      'turn on the action policy, so a risky step in this browser waits for your yes',
+    )
+    undo.push(`browser-relay policy off${flag}`)
+  }
+  const serves = existsSync(service(host, session).path) && active(host, session)
+  if (!serves) does.push('start the browser as a service')
+  const on = !!level && !!set && !moved && serves
+  if (publishes(host, session)) {
+    does.push('open its viewer to your own devices through Tailscale')
+    // down takes the viewer back too.
+    if (serves) undo.push('tailscale serve --https=443 off')
+  }
+  if (!serves) undo.push(`browser-relay down${flag}`)
+  return { dir, flag, host_key, level, before, socket, on, does, undo }
+}
+
+/** `up --latch KEY --check`: what is on already, and what a run would do. It changes nothing, so anyone may ask. */
+export async function checkUpLatch(
+  host: Host,
+  session: string,
+  key: string,
+  status: Person['status'],
+) {
+  const now = await standing(host, session, key, status)
+  return {
+    host_key: now.host_key,
+    origin: readView(host, session).origin ?? null,
+    on: now.on,
+    does: now.does,
+    undo: now.undo,
+  }
+}
+
+/**
+ * `up --latch KEY`, which `latch up --setup` runs: before the service starts,
+ * latch decides for the session and the action policy is on. Running the
+ * command is the person's yes, so nothing asks, and they are told first what it
+ * turns on; `person` is whether one is at a terminal. The agents reach the
+ * browser through latch, so none is set up or granted anything here. Returns
+ * what latch reads from stdout.
+ */
+export async function upLatch(
+  host: Host,
+  session: string,
+  key: string,
+  person: boolean,
+  status: Person['status'],
+) {
+  if (!person)
+    throw Error(
+      'Only a person can have latch decide. Run this in a terminal on the browser host',
+    )
+  const { dir, flag, level, before, socket, does, undo, ...found } =
+    await standing(host, session, key, status)
+  const ready = prepare(host, session, SAME)
+  if (does.length)
+    host.log(
+      [
+        '',
+        `Browser Relay, session ${session}. This is about to:`,
+        ...does.map((line) => '  ' + line),
+        'To undo it, run:',
+        ...undo.map((line) => '  ' + line),
+        '',
+      ].join('\n'),
+    )
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (level) host.log(`The action policy is already on (${level}) for ${session}.`)
+  else enforceDefault(dir, session, host.log)
+  const host_key = letLatch(dir, session, { key, socket }, host.log)
+  // A running session keeps the setting and host key it started with, and says
+  // so in `blocked` (CHANGED in src/latch.rs).
+  const now = await status()
+  const blocked = /restart the session/.test(now?.blocked ?? '')
+  const old =
+    !!now &&
+    (!found.host_key ||
+      now.provider !== 'latch' ||
+      blocked ||
+      now.policy !== 'enforced' ||
+      (!!before && enforcesOnlyFromStart(before)))
+  const waits = () =>
+    host.log(
+      `${session} is still running as it was${blocked ? ' and allows agents nothing until you restart it' : ''}. When its open tabs may close, run browser-relay down${flag}, then ${SAME} again`,
+    )
+  let origin, listens, stale
+  try {
+    ;({ origin, listens, stale } = bringUp(host, session, ready, SAME))
+  } catch (e) {
+    if (old) waits()
+    host.log(
+      `These settings are saved, but the service was not set up. Run ${SAME} again once that is fixed${undo.length ? ', or undo them: ' + undo.join(', then ') : ''}`,
+    )
+    throw e
+  }
+  const restart = old || stale
+  if (restart) waits()
+  const devices = deviceStore(dir)
+  const pair =
+    listens && !devices.list().length
+      ? origin + '/#' + devices.invite(CLI_INVITE)
+      : null
+  return { host_key, origin: origin ?? null, pair, restart }
+}
+
+// Returns whether a running service has yet to take its new definition.
 function start(
   host: Host,
   unit: ReturnType<typeof service>,
   old: string | undefined,
   changed: boolean,
   systemctl: ReturnType<typeof systemd>,
+  again: string,
 ) {
+  // `up --latch` says once, at its end, how to restart.
+  const later = (how: string) =>
+    `Updated ${unit.path}.` +
+    (again === UP ? ` ${how} browser-relay down, then up (closes open tabs)` : '')
   if (unit.kind === 'systemd') {
     if (changed) {
       if (!writeAtomic(unit.path, unit.text, 0o644, old))
-        throw Error(`${unit.path} changed while up ran; run up again`)
+        throw Error(`${unit.path} changed while up ran; run ${again} again`)
       if (systemctl('daemon-reload').status !== 0)
         throw Error('systemctl --user daemon-reload failed')
     }
@@ -491,23 +696,22 @@ function start(
       !changed
         ? `Service ${unit.name} unchanged${active ? ', running' : ', started'}`
         : active
-          ? `Updated ${unit.path}. It applies when the service next restarts: browser-relay down, then up (closes open tabs)`
+          ? later('It applies when the service next restarts:')
           : `Started ${unit.name}`,
     )
+    return changed && active
   } else {
     const domain = 'gui/' + host.uid
     const loaded =
       host.run('launchctl', ['print', domain + '/' + unit.name]).status === 0
     if (changed && !writeAtomic(unit.path, unit.text, 0o644, old))
-      throw Error(`${unit.path} changed while up ran; run up again`)
+      throw Error(`${unit.path} changed while up ran; run ${again} again`)
     if (!loaded) {
       if (host.run('launchctl', ['bootstrap', domain, unit.path]).status !== 0)
         throw Error('Could not start ' + unit.name)
       host.log('Started ' + unit.name)
     } else if (changed)
-      host.log(
-        `Updated ${unit.path}. It applies after browser-relay down, then up (closes open tabs)`,
-      )
+      host.log(later('It applies after'))
     else {
       // Loaded is not running: kickstart without -k starts it only if stopped.
       if (
@@ -517,6 +721,7 @@ function start(
         throw Error('Could not start ' + unit.name)
       host.log(`Service ${unit.name} unchanged, running`)
     }
+    return changed && loaded
   }
 }
 
@@ -534,8 +739,8 @@ function tailnet(host: Host) {
   return { installed: true }
 }
 
-const LOOPBACK =
-  'Phone viewer: loopback only. For a phone, install Tailscale, enable HTTPS certificates in its admin console, then run up again'
+const loopback = (again: string) =>
+  `Phone viewer: loopback only. For a phone, install Tailscale, enable HTTPS certificates in its admin console, then run ${again} again`
 
 // What Tailscale Serve publishes at https://DNS/, by path.
 function served(host: Host, dns: string) {
@@ -596,6 +801,25 @@ function viewPort(host: Host, session: string, kept: View, running: boolean) {
 
 const SERVE_TIMEOUT = 20_000
 
+// Whether the session's service runs. launchd says only that it is loaded.
+function active(host: Host, session: string) {
+  const unit = service(host, session)
+  return unit.kind === 'systemd'
+    ? systemd(host)('is-active', '--quiet', unit.name).status === 0
+    : host.run('launchctl', ['print', 'gui/' + host.uid + '/' + unit.name])
+        .status === 0
+}
+
+// Whether `phone` would have Tailscale Serve publish the viewer.
+function publishes(host: Host, session: string) {
+  const kept = readView(host, session)
+  if (host.env.BROWSER_RELAY_PAIR_ORIGIN || (!kept.served && kept.origin))
+    return false
+  const { dns } = tailnet(host)
+  const handlers = dns && served(host, dns)
+  return !!handlers && !Object.keys(handlers).length
+}
+
 // The phone viewer: serve runs it on a loopback port when view.json names an
 // HTTPS origin. Tailscale Serve gives one on the tailnet; BROWSER_RELAY_PAIR_ORIGIN
 // names another, such as a proxy of your own or a test origin. On every path
@@ -603,17 +827,13 @@ const SERVE_TIMEOUT = 20_000
 function phone(
   host: Host,
   session: string,
+  again: string,
 ): { origin?: string; changed?: boolean; running?: boolean; down?: string } {
   const dir = join(host.home, '.browser-relay', session)
   const file = viewFile(host, session)
   let before = read(file)
   const kept = readView(host, session)
-  const unit = service(host, session)
-  const running =
-    unit.kind === 'systemd'
-      ? systemd(host)('is-active', '--quiet', unit.name).status === 0
-      : host.run('launchctl', ['print', 'gui/' + host.uid + '/' + unit.name])
-          .status === 0
+  const running = active(host, session)
   const none = (line: string) => {
     host.log(line)
     if (before !== undefined) rmSync(file, { force: true })
@@ -640,13 +860,13 @@ function phone(
     if (!net.dns)
       return none(
         net.installed
-          ? 'Phone viewer: Tailscale is not connected. Run tailscale up, then up again'
-          : LOOPBACK,
+          ? `Phone viewer: Tailscale is not connected. Run tailscale up, then ${again} again`
+          : loopback(again),
       )
     const handlers = served(host, net.dns)
     if (!handlers)
       return none(
-        'Phone viewer: could not read tailscale serve status. Enable HTTPS certificates for the tailnet, then run up again',
+        `Phone viewer: could not read tailscale serve status. Enable HTTPS certificates for the tailnet, then run ${again} again`,
       )
     // Our own route stays ours; otherwise never replace what someone else published.
     const ownPort =
@@ -677,7 +897,7 @@ function phone(
           (result.status === null
             ? 'Phone viewer: tailscale serve did not finish.'
             : 'Phone viewer: tailscale serve failed.') +
-            ' Enable HTTPS certificates in the Tailscale admin console, then run up again' +
+            ` Enable HTTPS certificates in the Tailscale admin console, then run ${again} again` +
             (said ? '. It said: ' + said : ''),
         )
       }
@@ -702,7 +922,7 @@ function phone(
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       if (!writeAtomic(file, text, 0o600, before))
-        throw Error(`${file} changed while up ran; run up again`)
+        throw Error(`${file} changed while up ran; run ${again} again`)
       // The running service read its settings when it started.
       if (running)
         writeFileSync(join(dir, VIEWER_DOWN), 'its settings changed', {
@@ -1119,7 +1339,7 @@ export function doctor(host: Host, live: Set<string>) {
           ? `Phone viewer: Tailscale Serve can publish https://${net.dns}. Run: browser-relay up`
           : net.installed
             ? 'Phone viewer: Tailscale is installed but not connected. Run: tailscale up'
-            : LOOPBACK,
+            : loopback(UP),
     )
   return checks
 }

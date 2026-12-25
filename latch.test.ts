@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { latchDecides, latchSocket, setLatch } from './latch.js'
+import { latchDecides, latchKey, latchSocket, letLatch, setLatch } from './latch.js'
 import { policyReport, setSite } from './policy.js'
 
 const KEY = 'c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI'
@@ -38,6 +38,18 @@ test('only a person at a terminal changes who decides', async (t) => {
   assert.match(said, /until you restart it/)
   assert.equal(latchDecides(dir)?.damaged, false)
   assert.ok(policyReport(base)[0].startsWith("Session work: latch issues and revokes agents' leases"))
+  // Set again to the same, it says so, gives the same host key and writes nothing.
+  assert.equal(latchKey(dir), KEY)
+  const { ino, mtimeMs } = statSync(file)
+  said = ''
+  assert.equal(letLatch(dir, 'work', to, person.say), host[1])
+  assert.equal(said, 'latch already decides for work.\n')
+  assert.deepEqual([statSync(file).ino, statSync(file).mtimeMs], [ino, mtimeMs])
+  // At another socket, it says that changed.
+  said = ''
+  letLatch(dir, 'work', { ...to, socket: '/other.sock' }, person.say)
+  assert.match(said, /socket there is now \/other\.sock, not \//)
+  letLatch(dir, 'work', to, person.say)
   // Sites are allowed in latch there, and ones allowed here say nothing.
   for (const allow of [true, false])
     await assert.rejects(
@@ -52,6 +64,7 @@ test('only a person at a terminal changes who decides', async (t) => {
   // Damaged is never read as off, and either switch mends it.
   writeFileSync(file, '{')
   assert.equal(latchDecides(dir)?.damaged, true)
+  assert.throws(() => latchKey(dir), /cannot be read/)
   assert.match(policyReport(base)[0], /that setting cannot be read, so agents are allowed nothing/)
   assert.equal(await setLatch(dir, 'work', undefined, person), true)
   assert.ok(!existsSync(file) && !latchDecides(dir))

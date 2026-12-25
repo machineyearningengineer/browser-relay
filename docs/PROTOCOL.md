@@ -352,6 +352,33 @@ this host's own key, one for the account (`~/.browser-relay/host.key`, mode
 for a new one. A running session must be restarted after either switch, and
 allows agents nothing until it is.
 
+`browser-relay up --latch LATCH_KEY [--session NAME]` does this and starts the
+service. `latch up --setup` runs it. Running it is the person's yes, so it asks
+nothing. Before it writes a setting it says on stderr what it is about to turn on
+and how to undo it; a run that turns nothing on does not. It refuses unless stdin
+and stderr are a terminal, and where `BROWSER_RELAY_AGENT` or a coding agent's own
+variable, such as `CLAUDECODE`, is set. With `--check` it changes nothing, needs
+no terminal and prints one JSON line: `on`, whether the policy, latch (with this key,
+at the default socket) and a running service are all in place; `does` and `undo`, the
+lines a run would print; and `host_key` and `origin`, null until there is one. Before the service starts, latch decides for the
+session at its default socket and the [action policy](#switching-it-on) is on at
+`default`; a `strict` one stays. It adds no MCP server to any agent and grants
+nothing, as agents reach the browser through latch. Where another key is set, it
+changes nothing and says to run `latch off` first. What it can refuse, it refuses
+before it saves a setting; if the service then fails to start, it says so and how
+to undo what it saved. Run again with the same key it
+changes nothing but, while no device is paired, makes a new invite. It never
+restarts a running session.
+
+People read stderr. stdout gets one JSON line, once everything worked:
+
+| Field | Value |
+|---|---|
+| `host_key` | This host's public key, for `latch browser trust` |
+| `origin` | The phone viewer's HTTPS origin, or null |
+| `pair` | A one-use pairing link, good for 15 minutes, or null when there is no origin or a device is paired. Keep it private |
+| `restart` | Whether what is running must be restarted to take what this run changed. stderr says how |
+
 The setting is `provider.json` in the session directory. One that cannot be read
 stops the session from starting. Nothing ever falls back to the built-in
 provider: with this setting, an agent whose latch cannot be reached gets `status`
@@ -507,7 +534,8 @@ Some requests are not counted, and the report says so:
 ### Switching it on
 
 `browser-relay policy on --session NAME`, in a terminal on the browser host, says
-what will and won't be stopped and asks. `policy off` switches back to counting.
+what will and won't be stopped and asks. [`up --latch`](#leases-from-latch) also
+switches it on. `policy off` switches back to counting.
 It is off for every session, new ones
 too, until someone does this. No socket, tool or API offers it, so an agent
 cannot do it through Relay, and the command refuses without a terminal or where

@@ -55,6 +55,45 @@ export type Person = {
   status: () => Promise<Status | undefined>
 }
 
+/** Refuses a running session where being on would not hold, or stop the wrong things. */
+export function checkEnforceable(name: string, now: Status | undefined) {
+  if (now?.cannot_enforce)
+    throw Error(
+      now.cannot_enforce === 'window'
+        ? `${name} has a visible browser window. A person can use it directly, and Relay cannot tell that from an agent, so it would stop or allow the wrong requests. ${now.engine === 'cdp' ? 'Run that browser headless, or choose another with browser-relay backend' : 'Start the session without --headed or --passkeys'}, then switch the policy on`
+        : `The browser driver of ${name} does not ask before it acts, so the policy cannot be enforced there`,
+    )
+}
+
+/**
+ * Whether a running session has to start again to keep to the policy. With a
+ * browser elsewhere, whether its tabs go when the connection does is settled
+ * as it starts.
+ */
+export const enforcesOnlyFromStart = (now: Status) =>
+  !now.policy || (now.policy === 'recording' && isBackend(now.engine))
+
+const DEFAULT_MEANS = (name: string) =>
+  `In ${name}, agents will need your yes in the viewer to open or type on a new site, or to submit a form there. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same.`
+
+function save(dir: string, level: Level) {
+  const path = join(dir, FILE)
+  const tmp = path + '.tmp'
+  writeFileSync(tmp, JSON.stringify({ enforced: true, level }) + '\n', {
+    mode: 0o600,
+  })
+  renameSync(tmp, path)
+}
+
+/**
+ * For `up --latch`, where the command was the person's yes: switches it on at
+ * `default`, whatever a running session has to do to take it.
+ */
+export function enforceDefault(dir: string, name: string, say: Person['say']) {
+  save(dir, 'default')
+  say(`${DEFAULT_MEANS(name)} ${SOCKETS} Switch it off with: browser-relay policy off --session ${name}`)
+}
+
 /**
  * Switches enforcement on or off for one session. No socket offers this: it
  * takes someone at a terminal on the browser host. What was approved before
@@ -73,22 +112,16 @@ export async function setPolicy(
   elsewhere(dir, name)
   if (!existsSync(dir)) throw Error(`No session ${name} on this host`)
   const before = await status()
-  if (level && before?.cannot_enforce)
-    throw Error(
-      before.cannot_enforce === 'window'
-        ? `${name} has a visible browser window. A person can use it directly, and Relay cannot tell that from an agent, so it would stop or allow the wrong requests. ${before.engine === 'cdp' ? 'Run that browser headless, or choose another with browser-relay backend' : 'Start the session without --headed or --passkeys'}, then switch the policy on`
-        : `The browser driver of ${name} does not ask before it acts, so the policy cannot be enforced there`,
-    )
+  if (level) checkEnforceable(name, before)
   if (level && before && !before.policy)
     throw Error(`${name} runs an older Browser Relay. Restart it first`)
-  // Whether its tabs go when the connection does is settled as it starts.
-  if (level && before?.policy === 'recording' && isBackend(before.engine))
+  if (level && before && enforcesOnlyFromStart(before))
     throw Error(`${name} uses a browser elsewhere, where the policy has to be on from the start. Stop ${name} first, then switch it on`)
   say(
     level === 'strict'
       ? `In ${name}, agents will open, read and type only on the sites you allowed them (browser-relay policy allow). Anywhere else, and to submit any form, they will need your yes each time. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same, so a page that uses other sites asks about those too.`
       : level
-        ? `In ${name}, agents will need your yes in the viewer to open or type on a new site, or to submit a form there. What pays, sends, deletes or is unclear will be yours to do. What a page does by itself is held to the same.`
+        ? DEFAULT_MEANS(name)
         : `In ${name}, the policy will only count what agents do and stop none of it. Grants and the password rules still hold.`,
   )
   if (level) say(SOCKETS)
@@ -99,14 +132,8 @@ export async function setPolicy(
     say('Nothing changed.')
     return false
   }
-  const path = join(dir, FILE)
-  if (level) {
-    const tmp = path + '.tmp'
-    writeFileSync(tmp, JSON.stringify({ enforced: true, level }) + '\n', {
-      mode: 0o600,
-    })
-    renameSync(tmp, path)
-  } else rmSync(path, { force: true })
+  if (level) save(dir, level)
+  else rmSync(join(dir, FILE), { force: true })
   const after = await status()
   if (after && after.policy !== (level ? 'enforced' : 'recording'))
     throw Error(
