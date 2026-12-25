@@ -178,7 +178,7 @@ export type LeaseChannel = {
    * started this process for one and knows which. */
   ask: (
     key: SessionKey,
-    want: { scopes: Scope[] },
+    want: { scopes: Scope[]; identities?: string[] },
     version: string,
   ) => Promise<Lease>
   /** Settles when the channel has closed. */

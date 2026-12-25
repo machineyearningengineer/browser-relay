@@ -27,6 +27,8 @@ use std::{fs, path::Path, sync::Arc};
 pub const HEADER: &str = "x-browser-relay-seam";
 /// Set beside it where latch issues the leases, so a client asks latch.
 pub const PROVIDER: &str = "x-browser-relay-provider";
+/// Set with that to the session's Identity, for the client to name to latch.
+pub const IDENTITY: &str = "x-browser-relay-identity";
 const OFFERED: [&str; 1] = ["seam.core"];
 /// What a client from before the handshake hears in reply to its first
 /// request.

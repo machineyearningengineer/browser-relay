@@ -43,7 +43,7 @@ import {
   routeProcesses,
   type Route,
 } from './layout.js'
-import { PROVIDER_HEADER, SEAM_HEADER } from './handshake.js'
+import { IDENTITY_HEADER, PROVIDER_HEADER, SEAM_HEADER } from './handshake.js'
 import { direct, identity as createIdentity, share } from './direct.js'
 import {
   LeaseRefused,
@@ -696,6 +696,7 @@ async function seamHost(
     refuse = '',
     garbage = false,
     provider = '',
+    identity = '',
   } = {},
 ) {
   const http = createServer().listen(path)
@@ -703,6 +704,7 @@ async function seamHost(
   wss.on('headers', (headers) => {
     headers.push(SEAM_HEADER + ': ' + generation)
     if (provider) headers.push(PROVIDER_HEADER + ': ' + provider)
+    if (identity) headers.push(IDENTITY_HEADER + ': ' + identity)
   })
   const seen: any[] = []
   wss.on('connection', (ws) => {
@@ -1426,7 +1428,7 @@ function fakeLatch(own?: string) {
           type: 'session_lease',
           lease_id,
           agent: own ?? request.agent,
-          identities: ['work'],
+          identities: request.identities ?? ['work'],
           scopes: request.scopes,
           session_key: request.session_key,
           issued_at_ms: now - 1000,
@@ -1494,6 +1496,26 @@ test('where latch decides, a client asks latch and nobody else', async (t) => {
     latch.asked.map((r) => r.agent),
     ['claude-code'],
   )
+  // This host named no Identity, so neither does the request.
+  assert.ok(!('identities' in latch.asked[0]))
+
+  // One that does gets a lease for it, and each Identity its own.
+  latch.asked.length = 0
+  for (const [name, identity] of [
+    ['one', 'jobs-one'],
+    ['two', 'jobs-two'],
+    ['bad', 'Jobs__two'],
+  ]) {
+    const to = join(dir, name + '.sock')
+    await seamHost(t, to, latch.key, { provider: 'latch', identity })
+    for (let i = 0; i < 2; i++) (await client(to)).close()
+  }
+  // The last is no Identity SEAM allows: the first lease, naming none, serves.
+  assert.deepEqual(
+    latch.asked.map((r) => r.identities),
+    [['jobs-one'], ['jobs-two']],
+  )
+  latch.asked.length = 1
 
   // A host without the header still gets a built-in one.
   const plain = join(dir, 'builtin.sock')
@@ -1555,6 +1577,17 @@ test('an adapter latch started takes every lease from its descriptor', async (t)
   assert.ok(latch.asked.length > 0)
   assert.ok(latch.asked.every((r) => !('agent' in r)))
   assert.equal(seen.length, 2)
+  // Each request names the Identity of the session it is for.
+  assert.ok(latch.asked.every((r) => !('identities' in r)))
+  for (const identity of ['jobs-one', 'jobs-two']) {
+    const to = join(dir, identity + '.sock')
+    await seamHost(t, to, latch.key, { provider: 'latch', identity })
+    const from = latch.asked.length
+    assert.deepEqual(await connect(to), { agent: 'fronted-agent' })
+    const asked = latch.asked.slice(from)
+    assert.ok(asked.length > 0)
+    assert.ok(asked.every((r) => r.identities.join() === identity))
+  }
   // A host of the built-in provider gets the same lease, and refuses it.
   assert.match((await connect(builtin)).error, /auth\.unknown_key/)
   // Closed: no new connection, and it ends once its last lease has.
