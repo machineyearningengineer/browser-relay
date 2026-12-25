@@ -8,6 +8,12 @@ scripts/package/files
 dist/viewer.html
 dist/auth/approval.js
 dist/auth/client.js
+dist/backends/attach.js
+dist/backends/attach.d.ts
+dist/backends/host.js
+dist/backends/host.d.ts
+dist/backends/providers.js
+dist/backends/providers.d.ts
 dist/cdp.js
 dist/cdp.d.ts
 dist/challenge.js
@@ -42,6 +48,8 @@ dist/lease.js
 dist/lease.d.ts
 dist/media.js
 dist/media.d.ts
+dist/passkeys.js
+dist/passkeys.d.ts
 dist/passwords.js
 dist/passwords.d.ts
 dist/pipe.js

@@ -31,8 +31,10 @@ import {
   validName,
 } from './layout.js'
 import { proxies } from './proxy.js'
+import { backends } from './backends/host.js'
 import { DAMAGED, RECORDING, enforced, enforcing } from './policy.js'
 import { latchDecides } from './latch.js'
+import { passkeyState } from './passkeys.js'
 import { pairOrigin } from './devices.js'
 import type { grantStore } from './grants.js'
 
@@ -253,6 +255,8 @@ ${Object.entries(env)
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ExitTimeOut</key>
+  <integer>90</integer>
   <key>StandardErrorPath</key>
   <string>${xml(join(host.home, 'Library', 'Logs', 'browser-relay-' + session + '.log'))}</string>
 </dict>
@@ -998,7 +1002,7 @@ export function doctor(host: Host, live: Set<string>) {
     'Password managers installed: ' + (managers.sort().join(', ') || 'none'),
   )
 
-  for (const { ok, text } of proxies(base)) add(ok ? 'ok' : 'fail', text)
+  for (const { ok, text } of [...proxies(base), ...backends(base)]) add(ok ? 'ok' : 'fail', text)
 
   const held = sessions.flatMap(({ name }) => {
     const level = enforced(join(base, name))
@@ -1008,6 +1012,9 @@ export function doctor(host: Host, live: Set<string>) {
     const latch = latchDecides(join(base, name))
     if (latch)
       add(latch.damaged ? 'fail' : 'ok', `Session ${name}: ${latch.text}`)
+    const passkeys = passkeyState(join(base, name))
+    if (passkeys)
+      add(passkeys.ok ? 'ok' : 'fail', `Session ${name}: ${passkeys.text}`)
   }
   for (const { name, level } of held)
     if (level === 'damaged') add('fail', `Session ${name}: ${DAMAGED}`)

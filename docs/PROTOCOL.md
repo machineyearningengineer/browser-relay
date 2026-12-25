@@ -99,9 +99,31 @@ The driver saves through `browser-relay-core --password-store SESSION_DIR`, one 
 
 On Linux the first saved password records its store in the session directory's `password-store` file (a keyring before its first item, the sealed file once written), and later requests use only that store: if it becomes unreachable they refuse rather than switch, and a sealed file that has gone missing refuses rather than start empty. The file store is chosen only when there is no session bus at all or the bus says no Secret Service runs or can be started; a bus that does not answer refuses. Relay never answers a keyring's prompts, so a save that would need one is refused. Saves never overwrite: the Keychain and Secret Service add an item only if none exists, and the file store takes a lock, writes a new file and renames it into place.
 
-The same store can hold secrets of the Identity's browser backend, a connection URL or a provider key, for a browser Relay does not launch (not wired in yet). They sit apart from passwords: Keychain service `Browser Relay backend (IDENTITY)`, keyring attributes `application=browser-relay-backend`, `identity`, `name`, and their own keys in `passwords.enc`. A request names either `origin` and `account` or a `backend` secret, and one naming both is refused, so filling a password can never read one, whatever origin a page has. They can be replaced (`put`) and deleted (`delete`); a saved password cannot.
+The same store can hold secrets of the Identity's browser backend, a connection URL or a provider key, for a browser Relay does not launch ([setup](INSTALL.md#another-browser-for-one-identity)). They sit apart from passwords: Keychain service `Browser Relay backend (IDENTITY)`, keyring attributes `application=browser-relay-backend`, `identity`, `name`, and their own keys in `passwords.enc`. A request names either `origin` and `account` or a `backend` secret, and one naming both is refused, so filling a password can never read one, whatever origin a page has. They can be replaced (`put`) and deleted (`delete`); a saved password cannot.
 
 The test-only `BROWSER_RELAY_MOCK_KEYCHAIN=1` uses only the encrypted file, so tests never reach an OS store. A person can still read a saved password in Keychain Access or the keyring. Relay has no operation that returns one.
+
+### An agent's own passkeys
+
+[How a person uses them](HANDOFF.md#an-agents-own-passkey). `browser-relay passkey on` writes `passkeys.json` in the session directory (mode 0600): the switch, each passkey's opaque name, credential ID, RP ID, account, public key and signature counter, and the last 1024 used approvals. A file that cannot be read refuses every use and is never replaced. Private keys are in the same store as [passwords](#passwords-the-agent-never-sees), as backend secrets the driver cannot name.
+
+With the switch on, the core starts the driver with `BROWSER_RELAY_AGENT_PASSKEYS=1`. The driver loads a small extension (written to `passkey-extension` in the session directory, with `--load-extension`; no flag opens the browser to more. Google Chrome ignores that flag, and the headless shell has no extensions, so neither can use this) and its greeting says `"passkeys":true` once the extension listens. Chrome's `webAuthenticationProxy` then gives the extension every WebAuthn request, and the driver passes each on:
+
+| Line | Meaning |
+|---|---|
+| `{"passkey":{"request":N,"kind":"get","details":{...}}}` to the core | A page asks. `kind` is `get` or `create`. `details` is Chrome's own JSON, with the origin Chrome fills in |
+| `{"passkey":{"request":N,"response":{...}}}` to the driver | The finished answer for that request |
+| `{"passkey":{"request":N,"error":"NotAllowedError"}}` to the driver | Refused |
+| `{"passkey":{"request":N,"returned":true}}` to the core | The page got the answer, or with `false` it did not |
+| `{"passkey":{"request":N,"canceled":true}}` to the core | The page gave up |
+
+The core holds one request at a time and refuses others meanwhile. A sign-in must come from the top page of a site while an agent with `act` drives on a live lease, and name one passkey kept here. A person is then asked: in the viewer, as `asks` with class `passkey` and an `account`, or by latch, which gets SEAM's `passkey_request` if it offered `seam.passkey` and answers with a signed `passkey_approval`. Either answer passes the contract's check against what the browser holds open at that moment, is marked used in one durable write with the next counter value, and signs once. Relay sets the "user verified" flag only if latch says it verified the person. Anything that rotates the epoch ends the wait.
+
+Each sign-in is an operation in the log with no ticket: `admitted`, `awaiting`, `dispatching` before the signature exists, then `done`, `refused`, or `unknown` if nothing says that the page got its answer. `status` tells the agent `"passkey":{"waiting":"https://shop.example"}` while a person is asked and `"passkey":{"refused":"..."}` after a refusal.
+
+Adding one (`create`) works only while a person controls the browser from a viewer, which asks them (class `passkey_new`). If the page does not get the answer, the new passkey is dropped again.
+
+[spec/p5](../spec/p5/passkey.md) replays latch's model of this against the signer.
 
 ### Grants and leases (built-in)
 
@@ -502,6 +524,10 @@ It is refused where it could not be kept to, and a person's `status` says why in
   person can use it directly and Relay cannot see that, so what they do would be
   judged as the agent's. Such a session does not start while the policy is on.
 - `driver`: a custom driver that does not ask first (below).
+
+For a session on [another browser](INSTALL.md#another-browser-for-one-identity)
+it has to be on before the session starts, as only then do its tabs go when the
+connection to them does.
 
 The setting is `action-policy.json` in the session directory,
 `{"enforced":true,"level":"default"}`. While one is there that cannot be read, or

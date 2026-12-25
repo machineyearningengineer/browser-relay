@@ -6,7 +6,7 @@ import { once } from 'node:events'
 import { inspect } from 'node:util'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
-import { until } from '../probes.js'
+import { chrome, until } from '../probes.js'
 import { guard, register, reset } from '../fetch.js'
 import { attachBrowser, Refusal, type Source } from './attach.js'
 import { borrowed, memory, proxy, TOKEN, type Packet } from './testing.js'
@@ -193,16 +193,16 @@ test("someone else's tab held when Relay dies runs on by itself", { timeout: 300
   )
 })
 
-test('at strict the browser drops the tabs with the connection', { timeout: 30000 }, async (t) => {
+test('under the policy the browser drops the tabs with the connection', { timeout: 45000 }, async (t) => {
   const { url, owner } = await borrowed(t)
   const wire = await proxy(t, url)
-  // Tabs kept by an earlier start at another level go too.
+  // Tabs kept by an earlier start without it go too.
   const saved = memory()
   const loose = await attachBrowser(source(wire.url), saved, { patience: 0 })
   loose.onLost(() => {})
   const kept = saved.saved!
   wire.cut()
-  const b = await attachBrowser(source(wire.url), saved, { strict: true })
+  const b = await attachBrowser(source(wire.url), saved, { policed: true })
   const contexts = async () => (await owner('Target.getBrowserContexts')).browserContextIds
   const now = await contexts()
   assert.equal(now.length, 1)
@@ -214,6 +214,19 @@ test('at strict the browser drops the tabs with the connection', { timeout: 3000
   await until(async () => !(await contexts()).length, 'tabs to go', 5000)
   await until(async () => !!back, 'loss', 5000)
   await assert.rejects(back!, Refusal)
+
+  // Even if the browser has not noticed the loss.
+  const c = await attachBrowser(source(wire.url), saved, { policed: true, heartbeat: 100 })
+  c.ready()
+  back = undefined
+  c.onLost((promise) => (back = promise))
+  const asked = wire.count('Browser.getVersion')
+  wire.answer = (p) => (p.method === 'Browser.getVersion' ? 'hold' : undefined)
+  await until(async () => wire.count('Browser.getVersion') > asked, 'heartbeat', 5000)
+  wire.stall()
+  await until(async () => !!back, 'silent loss', 12000)
+  await assert.rejects(back!, Refusal)
+  assert.deepEqual(await contexts(), [])
 })
 
 test('a silent connection counts as lost, and a lost context ends the session', { timeout: 40000 }, async (t) => {
@@ -455,4 +468,24 @@ test('the connection URL stays out of errors and logs', { timeout: 30000 }, asyn
     assert.ok(!inspect(e, { showHidden: true, depth: 9 }).includes(TOKEN))
   }
   assert.ok(lines.length && !lines.join('').includes(TOKEN))
+})
+
+test('a browser with a window keeps one when Relay leaves', { skip: !chrome, timeout: 20000 }, async (t) => {
+  const { url, owner } = await borrowed(t)
+  const far = await proxy(t, url)
+  // Headless Chrome stays without a window, so only the name says it has one.
+  far.answer = ({ method }) =>
+    method === 'Browser.getVersion' ? { result: { userAgent: 'Chrome/1' } } : undefined
+  const tabs = async () => (await owner('Target.getTargets')).targetInfos.filter((x) => x.type === 'page')
+  for (const alone of [false, true]) {
+    const browser = await attachBrowser({ url: async () => far.url, release: async () => {} }, memory())
+    if (alone)
+      for (const { targetId, browserContextId } of await tabs())
+        if (!(await browser.root('Target.getTargets')).targetInfos.some((x) => x.browserContextId === browserContextId))
+          await owner('Target.closeTarget', { targetId })
+    // The answer can come before the tab is gone.
+    if (alone) await until(async () => (await tabs()).length === 1, 'the owner’s tab gone', 5000)
+    await browser.close()
+    assert.deepEqual((await tabs()).map((x) => x.url), ['about:blank'])
+  }
 })

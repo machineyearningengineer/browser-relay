@@ -10,6 +10,7 @@
 // the address the person wanted hidden.
 import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readBackend } from './backends/host.js'
 import type { Challenge, Login } from './fetch.js'
 import type { StoreReply } from './passwords.js'
 
@@ -203,6 +204,8 @@ export async function setProxy(
     await clearProxy(dir, store)
     return say(`${name} goes out directly. ${after}`)
   }
+  if (readBackend(dir))
+    throw Error(`${name} uses a browser elsewhere, which a proxy here does not reach. Go back first: browser-relay backend local --session ${name}`)
   const checked = checkProxy({ server: address, ...more })
   const username = checked.server.startsWith('socks5:')
     ? ''

@@ -26,8 +26,8 @@ use latch_seam::{
         verify_provider_welcome,
     },
     types::{
-        Approval, Capability, ChannelBinding, Decision, Envelope, ErrorTag, Heartbeat, PayloadType,
-        Revoke, RevokeTarget,
+        Approval, Capability, ChannelBinding, Decision, Envelope, ErrorTag, Heartbeat,
+        PasskeyApproval, PayloadType, Revoke, RevokeTarget,
     },
     validate::Target,
 };
@@ -51,7 +51,7 @@ use tokio::{
 pub const FILE: &str = "provider.json";
 /// This host's key, one for the account: latch pins it once for every session.
 const HOST_KEY: &str = "host.key";
-const OFFERED: [&str; 2] = ["seam.core", "seam.provider"];
+const OFFERED: [&str; 3] = ["seam.core", "seam.provider", "seam.passkey"];
 /// Taken up only with a latch that offers it, so an older one sees no change.
 const CALLER_META: &str = "seam.caller_meta";
 /// Silence after which nothing is admitted (SEAM C5).
@@ -123,6 +123,7 @@ pub enum Said {
     /// It refused to decide the operation with this ID.
     Failed(String),
     Approval(Box<Approval>),
+    Passkey(Box<PasskeyApproval>),
     /// It has the receipt with this operation ID and sequence number.
     Acked(V, V),
     /// It asks, under this query ID, what became of these operations.
@@ -184,6 +185,11 @@ struct State {
     identities: BTreeMap<String, u64>,
     /// This host itself was. That is permanent for its key.
     host: bool,
+    /// What both ends of this channel can do.
+    agreed: Vec<Capability>,
+    /// What a test says both ends can do, on every channel.
+    #[cfg(test)]
+    also: Vec<Capability>,
     /// Why there is no channel, for the person.
     problem: Option<&'static str>,
 }
@@ -239,6 +245,9 @@ impl Latch {
                 agents: BTreeMap::new(),
                 identities: BTreeMap::new(),
                 host: false,
+                agreed: vec![],
+                #[cfg(test)]
+                also: vec![],
                 problem: None,
             }),
         })))
@@ -312,6 +321,23 @@ impl Latch {
     /// Whether the handshake is done, so receipts can be sent.
     pub fn proven(&self) -> bool {
         matches!(self.state().phase, Phase::Open { .. })
+    }
+
+    /// Whether latch can do this too, as this channel or the last one agreed.
+    pub fn offers(&self, capability: &str) -> bool {
+        let s = self.state();
+        #[cfg(test)]
+        if s.also.iter().any(|c| json!(c) == capability) {
+            return true;
+        }
+        s.agreed.iter().any(|c| json!(c) == capability)
+    }
+
+    /// As if both ends agreed on this too, or no longer on any such thing.
+    #[cfg(test)]
+    pub fn agree(&self, capability: Option<&str>) {
+        let capability = capability.map(|c| serde_json::from_value(json!(c)));
+        self.state().also = capability.into_iter().flatten().collect();
     }
 
     /// Whether latch agreed to be told the caller's tag (SEAM C6).
@@ -405,6 +431,8 @@ impl Latch {
             caller: asked.caller,
         };
         s.problem = None;
+        s.agreed = asked.ours.clone();
+        s.agreed.retain(|c| asked.hello.contains(c));
         Ok(Out {
             send: sync(s).into_iter().collect(),
             ..Out::default()
@@ -506,6 +534,11 @@ impl Latch {
                 let kind = PayloadType::Approval;
                 let a = self.signed(&m["approval"], kind, Target::Approval)?;
                 Ok(Out::said(Some(Said::Approval(Box::new(a)))))
+            }
+            "passkey_approval" => {
+                let kind = PayloadType::PasskeyApproval;
+                let a = self.signed(&m["approval"], kind, Target::PasskeyApproval)?;
+                Ok(Out::said(Some(Said::Passkey(Box::new(a)))))
             }
             "receipt_ack" => {
                 let acked = Said::Acked(m["operation_id"].clone(), m["seq"].clone());

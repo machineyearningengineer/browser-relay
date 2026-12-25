@@ -162,6 +162,7 @@ const DOES: Record<string, string> = {
   submit: 'submit a form on',
   login: 'sign in on',
   read: 'read',
+  passkey: 'sign in with its passkey on',
 }
 // What only a person does.
 const NEEDS: Record<string, string> = {
@@ -205,12 +206,16 @@ function ask(asks?: Asks | null) {
   if (shown === (asks?.step ?? '')) return
   shown = asks?.step ?? ''
   if (!asks) return
-  $('#question').textContent =
-    `${asks.agent ?? 'The agent'} wants to ${DOES[asks.class] ?? asks.class + ' on'} ${asks.site}`
+  const adding = asks.class === 'passkey_new'
+  $('#question').textContent = adding
+    ? `Let agents sign in as “${asks.account}” on ${asks.site} with a passkey of their own?`
+    : `${asks.agent ?? 'The agent'} wants to ${DOES[asks.class] ?? asks.class + ' on'} ${asks.site}${asks.account ? ` as “${asks.account}”` : ''}`
   $('#allow').hidden = $('#refuse').hidden = !!asks.latch
   $('#stands').textContent = asks.latch
     ? 'Answer it in latch, or take over.'
-    : asks.stands
+    : adding
+      ? 'Relay keeps the passkey on this host. You are asked at each sign-in.'
+      : asks.stands
       ? 'Allowing this also allows it to do the same kind of thing on this site for 90 days.'
       : 'This allows it once.'
   // A click meant for something else must not answer a question just shown.
@@ -296,6 +301,9 @@ function render(s: Status & { mine: boolean; asks?: Asks | null }) {
         : s.mode === 'paused'
           ? 'Take control to resume'
           : 'Waiting for a frame…'
+  if (s.no_view)
+    $('#shade').textContent =
+      'This browser cannot show its pages here. Taking control still keeps the agent out'
   if (!s.mine && s.mode === 'human') clear()
 }
 function connect() {

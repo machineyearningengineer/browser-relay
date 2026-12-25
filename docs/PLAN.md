@@ -268,6 +268,12 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   separate grant (SEAM C2, D1), off by default. Agent passkeys never go to a
   third-party browser. Relay runs one session per browser; fleets of
   thousands are the provider's job.
+  Built (`browser-relay backend`), with these limits: a reconnect goes to the
+  same tabs, which ran on unchecked meanwhile, and with the action policy on
+  there is none: the tabs go with the connection; every start at
+  a provider is a new session, as no jar is loaded; the live view, passwords,
+  uploads, passkeys and the proxy are off as listed in `supports`. Tested
+  against mock APIs and a disposable Chrome, never a real provider.
 - **Standby.** After an idle period (default 10 minutes) Relay stops that
   Identity's Chrome, keeps the profile and records open tabs. The next agent
   call or viewer connection starts it again and restores the tabs, except
@@ -374,7 +380,8 @@ The person picks where each passkey lives (SEAM "Passkeys and WebAuthn").
   vault. The vault answers WebAuthn itself, so no key is exported. Docs
   cover unlock and user verification, and `doctor` shows which Identities
   have one.
-- **Agent passkey (experimental, opt-in; off until I2).** Lane I1's gate
+- **Agent passkey (experimental, opt-in; built by I2,
+  [how to use it](HANDOFF.md#an-agents-own-passkey)).** Lane I1's gate
   passed for one mechanism ([result](spikes/agent-passkey.md)): Relay holds a
   separate passkey per Identity and site and signs outside Chrome, and a
   Relay extension passes requests to it through `webAuthenticationProxy`.

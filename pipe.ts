@@ -24,6 +24,8 @@ export async function launch(
   headed: boolean,
   // For tests: a password store of their own.
   store?: Parameters<typeof proxyLogin>[2],
+  // A directory to load as an extension (passkeys.ts).
+  extension?: string,
 ) {
   // Only an Identity's own profile sits in a session directory (layout.ts).
   const dir = basename(profile) === 'profile' ? dirname(profile) : undefined
@@ -41,6 +43,7 @@ export async function launch(
       '--disable-sync',
       '--disable-blink-features=AutomationControlled',
       ...mockKeychain(),
+      ...(extension ? ['--load-extension=' + extension] : []),
       ...args,
       '--user-data-dir=' + profile,
       'about:blank',
