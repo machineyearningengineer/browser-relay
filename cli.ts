@@ -499,7 +499,9 @@ async function main() {
   if (cmd === 'up' || cmd === 'down' || cmd === 'doctor') {
     if (Object.keys(v).some((k) => !['session', 'latch', 'check'].includes(k)))
       throw Error(
-        cmd + ' takes only --session' + (cmd === 'up' ? ' and --latch' : ''),
+        cmd +
+          ' takes only --session' +
+          (v.latch === undefined ? '' : ' and --latch'),
       )
     const host = localHost()
     if (v.latch !== undefined) {

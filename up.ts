@@ -454,8 +454,8 @@ function prepare(host: Host, session: string, again: string) {
       )
     for (const problem of foreignDirs(host, shown.stdout))
       host.log('Warning: ' + problem)
-    // Refuses unsafe paths and a unit up did not make before the key is made.
-    ours(service(host, session).path)
+    const { path } = service(host, session) // refuses unsafe paths before the key is made
+    if (again !== UP) ours(path)
     ensurePasswordKey(host, session)
   }
   const unit = service(host, session)

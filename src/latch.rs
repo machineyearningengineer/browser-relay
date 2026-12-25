@@ -838,12 +838,12 @@ fn handle(dir: &Path, request: &V) -> Result<V> {
             }
             let account = dir.parent().context("No account directory")?;
             let host = grants::key_file(account, HOST_KEY)?;
-            // What is set already is left as it is.
+            // With "keep", what is set already is left as it is.
             let same = Setting {
                 socket: socket.into(),
                 key: to,
             };
-            if setting(dir) != Some(Ok(same)) {
+            if request["keep"] != true || setting(dir) != Some(Ok(same)) {
                 let set = json!({"provider": "latch", "socket": socket, "key": key});
                 grants::durable_write(dir, FILE, &serde_json::to_vec(&set)?)?;
             }
@@ -1337,10 +1337,12 @@ mod tests {
         let first = set(&b.dir(), &b.key);
         assert_eq!(check(&other, &key).unwrap(), first);
         assert_eq!(first, set(&other, &b.key));
-        // Set again to the same, the file is not written again.
+        // Kept, what is set already is not written again.
         let inode = |dir: &Path| fs::metadata(dir.join(FILE)).unwrap().ino();
         let before = inode(&other);
-        assert_eq!(first, set(&other, &b.key));
+        let socket = setting(&other).unwrap().unwrap().socket;
+        let keep = json!({"op": "on", "key": key, "socket": socket, "keep": true});
+        assert_eq!(first, handle(&other, &keep).unwrap());
         assert_eq!(before, inode(&other));
         let secret = fs::read_to_string(b.account.join(HOST_KEY)).unwrap();
         for said in [

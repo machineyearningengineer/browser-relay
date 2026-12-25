@@ -91,7 +91,7 @@ export function letLatch(
   say: Person['say'],
 ): string {
   const before: Setting = ask(dir, { op: 'show' })
-  const { host_key } = ask(dir, { op: 'on', ...to })
+  const { host_key } = ask(dir, { op: 'on', ...to, keep: true })
   say(
     before.provider !== 'latch'
       ? means(name)
