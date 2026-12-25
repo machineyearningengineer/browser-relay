@@ -256,27 +256,36 @@ test('a login follows its person to the host and back out', { timeout: 120000 },
     await until('erin there', async () => /erin/.test(await host()))
   })
 
-  // Chrome writes cookies to disk up to 30 seconds late, so one that is killed
-  // comes back with the login from before.
-  await t.test('a login that was replaced stays so when the browser is killed at once', async () => {
-    // Closing writes erin's to disk.
-    await restart()
-    assert.match(await host(), /erin/)
-    await signIn('fay')
+  // Chrome writes to disk late, local storage above all, so one that is killed
+  // comes back with some of the login from before.
+  const replace = async (who: string) => {
+    site.sessions.set(who, who)
+    const { cookies, local_storage, indexed_db, opfs } = testLogin(recipe, who)
+    assert.ok('loaded' in (await logins(mine).run({ id: 1, op: 'load', recipe, items: { cookies, local_storage, indexed_db, opfs } })))
     await status('sync')
     await page('location.reload()')
     await until('the question', () => press('Send this one instead').catch(() => false))
-    await until('fay there', async () => /fay/.test(await host()))
+    await until(who + ' there', async () => (await host()).includes(who + '-local'))
+  }
+  await t.test('a login that was replaced stays so when the browser is killed at once', async () => {
+    await replace('gwen')
+    // Closing writes gwen's to disk.
+    await restart()
+    assert.match(await host(), /gwen-local/)
+    await replace('fay')
     await killHost()
     const from = site.requests.length
     await restart()
-    await until('fay again', async () => /fay/.test(await host()))
-    assert.ok(site.requests.slice(from).every((r) => !r.cookie.includes('erin')))
+    assert.doesNotMatch(await until('fay again', async () => {
+      const tree = await host()
+      return /fay-local/.test(tree) && tree
+    }), /gwen/)
+    assert.ok(site.requests.slice(from).every((r) => !r.cookie.includes('gwen')))
   })
 
   await t.test('removing the device signs the host out, and it is told', async () => {
     await restart()
-    assert.match(await host(), /fay/)
+    assert.match(await host(), /fay-local/)
     const said: string[] = []
     assert.equal(await removeSynced(dir, 'all', (line) => said.push(line)), 1)
     assert.match(said[0]!, /Removed Laptop/)
@@ -291,7 +300,9 @@ test('a login follows its person to the host and back out', { timeout: 120000 },
     await killHost()
     const from = site.requests.length
     await restart()
-    assert.match(await host(), /Signed out/)
+    const tree = await host()
+    assert.match(tree, /Signed out/)
+    assert.doesNotMatch(tree, /fay/)
     assert.ok(site.requests.slice(from).every((r) => !r.cookie.includes('fay')))
   })
 })
