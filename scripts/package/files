@@ -45,6 +45,8 @@ dist/pipe.d.ts
 dist/policy.js
 dist/policy.d.ts
 dist/protocol.js
+dist/proxy.js
+dist/proxy.d.ts
 dist/protocol.d.ts
 dist/relay.js
 dist/relay.d.ts
