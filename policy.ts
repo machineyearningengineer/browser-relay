@@ -75,7 +75,7 @@ export async function setPolicy(
   if (level && before?.cannot_enforce)
     throw Error(
       before.cannot_enforce === 'window'
-        ? `${name} has a visible browser window. A person can use it directly, and Relay cannot tell that from an agent, so it would stop or allow the wrong requests. Start the session without --headed or --passkeys, then switch the policy on`
+        ? `${name} has a visible browser window. A person can use it directly, and Relay cannot tell that from an agent, so it would stop or allow the wrong requests. ${before.engine === 'cdp' ? 'Run that browser headless, or choose another with browser-relay backend' : 'Start the session without --headed or --passkeys'}, then switch the policy on`
         : `The browser driver of ${name} does not ask before it acts, so the policy cannot be enforced there`,
     )
   if (level && before && !before.policy)

@@ -15,6 +15,7 @@ import { randomInt } from 'node:crypto'
 import type { Protocol } from 'devtools-protocol'
 import type { DriverAction } from './protocol.js'
 import { launch, navigate } from './pipe.js'
+import { borrow, checkBackend } from './backends/host.js'
 import { approvalURL } from './auth/approval.js'
 import { media } from './media.js'
 import { browsers, profile } from './layout.js'
@@ -32,7 +33,13 @@ function requireThat(ok: unknown, message: string): asserts ok {
 }
 const emit = (msg: object) => process.stdout.write(JSON.stringify(msg) + '\n')
 const [dir, uploads, executablePath] = process.argv.slice(2)
-const root = uploads && realpathSync(uploads)
+// A browser Relay does not start, if a person chose one for this Identity.
+const backend = checkBackend(
+  dir,
+  process.env.BROWSER_RELAY_NATIVE === '1' || process.env.BROWSER_RELAY_HEADED === '1',
+)
+// Another machine's browser cannot read files here.
+const root = !backend && uploads ? realpathSync(uploads) : ''
 // Host opt-in for one known public, read-only document. Never infer trust from the page.
 const autoURL = process.env.BROWSER_RELAY_AUTO_URL
 if (autoURL) {
@@ -58,9 +65,10 @@ const headed = process.env.BROWSER_RELAY_HEADED === '1'
 const { full, shell } = browsers()
 const marker = join(dir, 'engine')
 // One profile per Identity; refuses a browser that does not own it.
-const profileDir = profile(dir, native)
+const profileDir = backend ? '' : profile(dir, native)
 let engine = process.env.BROWSER_RELAY_ENGINE || 'auto'
-if (native) engine = 'chrome'
+if (backend) engine = backend
+else if (native) engine = 'chrome'
 else if (executablePath) engine = 'custom'
 else {
   let previous
@@ -96,16 +104,23 @@ const binary = native
     ].find(existsSync)
   : executablePath || (engine === 'shell' ? shell : full)
 requireThat(
-  binary,
+  backend || binary,
   engine === 'shell'
     ? 'Set BROWSER_RELAY_SHELL to the headless shell'
     : 'Install Chrome or Chromium, or set BROWSER_RELAY_FULL',
 )
-const browser = await launch(
-  realpathSync(binary),
-  profileDir,
-  native || headed,
-)
+// Ctrl-C in a terminal reaches this process too. A borrowed browser is let go
+// of first, which happens as the core goes and stdin closes.
+if (backend) for (const signal of ['SIGINT', 'SIGHUP'] as const) process.on(signal, () => {})
+// Stopped while it starts. The core sends nothing before the hello below.
+const halt = new AbortController()
+const ended = () => halt.abort()
+if (backend) process.stdin.once('end', ended).resume()
+const borrowed =
+  backend &&
+  (await borrow(dir, backend, (line) => process.stderr.write(line), { halt: halt.signal }))
+if (backend) process.stdin.pause().off('end', ended)
+const browser = borrowed || (await launch(realpathSync(binary!), profileDir, native || headed))
 if (engine === 'shell' || engine === 'full') {
   writeFileSync(marker + '.tmp', engine + '\n', { mode: 0o600 })
   renameSync(marker + '.tmp', marker)
@@ -312,6 +327,8 @@ events.on('Target.targetDestroyed', ({ targetId }) => {
   foreign.delete(targetId)
   if (!pages.delete(targetId) || !page || closed) return
   if (targetId === closing) closing = undefined
+  // Which tab to go on with is settled once the browser is back.
+  else if (away) return
   else if (targetId === page.targetId) {
     if (pages.size) void fallback(new Set())
     else {
@@ -338,12 +355,77 @@ async function fallback(tried: Set<string>) {
   if (closed) return
   const next = [...pages.keys()].findLast((k) => !tried.has(k))
   if (!next) {
+    // The connection may be what failed.
+    await borrowed?.check()
+    if (away || closed) return
     process.stderr.write('No remaining tab could be attached\n')
-    process.exit(1)
+    return quit()
   }
   tried.add(next)
-  await activate(next).catch(() => fallback(tried))
+  await activate(next).catch(() => (away ? undefined : fallback(tried)))
 }
+// A borrowed browser goes on without this process, and a provider's is billed
+// until it is stopped, so either is let go of first.
+function quit(): Promise<never> {
+  if (!borrowed) process.exit(1)
+  closed = true
+  setTimeout(() => process.exit(1), 15000)
+  return borrowed.close().catch(() => {}).then(() => process.exit(1))
+}
+// So does a start that fails, or a core that is gone and reads no more.
+if (borrowed)
+  process.on('uncaughtException', (error) => {
+    if (!closed) console.error('Driver failed:', error.message)
+    quit()
+  })
+if (halt.signal.aborted) await quit()
+// The connection to a borrowed browser is lost, until this settles. The tabs
+// ran on, so all is looked up again: what holds their requests, the tab in use
+// and its frames. Nothing the agent sent before is sent again.
+let away: Promise<void> | undefined
+borrowed?.onLost((back) => {
+  const turn = back.then(async () => {
+    // In turn with sync(), or two would hold the same requests.
+    intercepting = intercepting
+      .catch(() => {})
+      .then(async () => {
+        const old = interception
+        interception = undefined
+        await old?.()
+        await intercept()
+      })
+    await intercepting
+    // A tab can close meanwhile; then the next one will do.
+    const tried = new Set<string>()
+    for (;;) {
+      const left = [...pages.keys()].filter((k) => !tried.has(k))
+      const next = left.includes(page.targetId) ? page.targetId : left.at(-1)
+      if (!next) throw Error('No tab is left')
+      tried.add(next)
+      try {
+        return await activate(next, false)
+      } catch (error) {
+        if (away !== turn) throw error
+      }
+    }
+  })
+  away = turn
+  turn.then(
+    () => {
+      if (away !== turn) return
+      away = undefined
+      // What the agent saw may no longer be so.
+      emit({ changed: true })
+    },
+    async () => {
+      // Lost again meanwhile, perhaps in silence: the later turn decides.
+      if (away === turn && !closed) await borrowed.check()
+      if (away !== turn || closed) return
+      process.stderr.write('The browser is gone\n')
+      quit()
+    },
+  )
+})
 // Every target's requests pause for the Fetch handlers (fetch.ts) while one
 // has something to decide: from before any page runs, if so at the start.
 requests.begin(process.env.BROWSER_RELAY_GUARD === '1', emit)
@@ -384,7 +466,8 @@ async function cover(site?: string) {
   requests.cover(page.targetId, site)
   if (!requests.on()) return
   clearTimeout(lapse)
-  if (site) lapse = setTimeout(sync, COVERS + 50)
+  // Nothing to wait for once the session ends.
+  if (site) lapse = setTimeout(sync, COVERS + 50).unref()
   await sync()
 }
 await browser.root('Target.setDiscoverTargets', {
@@ -2217,7 +2300,7 @@ const macCommands: Record<string, string> = {
   KeyX: 'cut',
   KeyZ: 'undo',
 }
-const darwin = process.platform === 'darwin'
+const darwin = borrowed ? borrowed.mac : process.platform === 'darwin'
 const agentKeys =
   /^(Enter|Tab|Escape|Backspace|Delete|Insert|Arrow(Up|Down|Left|Right)|Home|End|Page(Up|Down)|F([1-9]|1[0-2]))$/
 // Modifiers use the CDP bits: Alt 1, Ctrl 2, Meta 4, Shift 8.
@@ -2491,12 +2574,15 @@ emit({
   ],
   engine,
   // A person can use the window itself, which Relay does not see.
-  visible: native || headed,
+  visible: borrowed ? borrowed.visible : native || headed,
+  // Whether a person can be shown the page.
+  viewer: !borrowed || borrowed.supports.viewer,
   operations: [
     'tab',
     'close',
     'select',
-    'password',
+    // Not into a browser someone else runs.
+    ...(borrowed ? [] : ['password']),
     'device_approval',
     ...(autoURL ? ['check_resume'] : []),
     ...(root ? ['upload'] : []),
@@ -2513,6 +2599,8 @@ emit({
   ],
 })
 browser.ready()
+// A start that fails soon after this is still a failed one.
+if (borrowed) setTimeout(borrowed.steady, 10000).unref()
 // Lines are read while an action runs, so the core's answer to `dispatch`
 // reaches commit(); actions still run one at a time, in order.
 let queue = Promise.resolve()
@@ -2540,7 +2628,7 @@ input.on('line', (line) => {
   // streams a tab the action is about to leave (and `page` is read then).
   if (msg.stream !== undefined) {
     const change = () => {
-      if (changes.delete(change)) void stream(msg.stream ? page : null, msg.epoch)
+      if (changes.delete(change) && (!borrowed || borrowed.supports.viewer)) void stream(msg.stream ? page : null, msg.epoch)
     }
     changes.add(change)
     if (waiting) change()
@@ -2553,8 +2641,11 @@ input.on('line', (line) => {
 // unrun; exit instead, as the old loop did, so the core sees the driver die.
 function fail(error: unknown) {
   console.error('Driver failed:', error instanceof Error ? error.name : 'error')
-  if (closed) return
-  process.exit(1)
+  // Its cause can be a lost connection, which is seen to elsewhere. One that
+  // went silent is not known to be lost until it is asked.
+  void Promise.resolve(!closed && !away && borrowed && borrowed.check()).then(() => {
+    if (!closed && !away) quit()
+  })
 }
 // Page text in an action's answer needs what a read of the page needs.
 async function quoted() {
@@ -2576,6 +2667,10 @@ async function act(msg: {
   // An agent's next action ends what its last one covered.
   if (operation) requests.cover(page.targetId)
   try {
+    if (away)
+      await within(5000, away).catch(() => {
+        throw new Refused('The connection to the browser was lost. Try again in a moment')
+      })
     await intercepting
     if (agents) await touch(page.targetId)
     // A person had it, and what they left open is still there.

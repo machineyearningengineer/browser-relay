@@ -268,6 +268,11 @@ device from any other paired device. The hosted route stays unbuilt (D4).
   separate grant (SEAM C2, D1), off by default. Agent passkeys never go to a
   third-party browser. Relay runs one session per browser; fleets of
   thousands are the provider's job.
+  Built (`browser-relay backend`), with these limits: a reconnect goes to the
+  same tabs, which ran on unchecked meanwhile except at `strict`; every start at
+  a provider is a new session, as no jar is loaded; the live view, passwords,
+  uploads, passkeys and the proxy are off as listed in `supports`. Tested
+  against mock APIs and a disposable Chrome, never a real provider.
 - **Standby.** After an idle period (default 10 minutes) Relay stops that
   Identity's Chrome, keeps the profile and records open tabs. The next agent
   call or viewer connection starts it again and restores the tabs, except

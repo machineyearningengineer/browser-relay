@@ -417,30 +417,42 @@ export async function guard(
   browser.events.on('Fetch.authRequired', challenged)
   browser.events.on('Target.attachedToTarget', attached)
   browser.events.on('Target.detachedFromTarget', detached)
-  await browser.root('Target.setAutoAttach', {
-    autoAttach: true,
-    waitForDebuggerOnStart: true,
-    flatten: true,
-  })
-  // Targets already running get a session of their own.
-  const { targetInfos } = await browser.root('Target.getTargets')
-  const running = targetInfos as { targetId: string; type: string }[]
-  // Tabs first, as what is in one is then found through it.
-  const pages = running.filter((t) => t.type === 'page')
-  const others = running.filter((t) => t.type !== 'page')
-  for (const t of [...pages, undefined, ...others]) {
-    if (!t) {
-      while (adopting.size) await Promise.all(adopting)
-      continue
-    }
-    if (!INTERCEPTED.includes(t.type) || targets.has(t.targetId)) continue
-    const { sessionId } = await browser.root('Target.attachToTarget', {
-      targetId: t.targetId,
+  const ignore = () => {
+    browser.events.off('Fetch.requestPaused', paused)
+    browser.events.off('Fetch.authRequired', challenged)
+    browser.events.off('Target.attachedToTarget', attached)
+    browser.events.off('Target.detachedFromTarget', detached)
+  }
+  try {
+    await browser.root('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
       flatten: true,
     })
-    await adopt(sessionId, t, false)
+    // Targets already running get a session of their own.
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const running = targetInfos as { targetId: string; type: string }[]
+    // Tabs first, as what is in one is then found through it.
+    const pages = running.filter((t) => t.type === 'page')
+    const others = running.filter((t) => t.type !== 'page')
+    for (const t of [...pages, undefined, ...others]) {
+      if (!t) {
+        while (adopting.size) await Promise.all(adopting)
+        continue
+      }
+      if (!INTERCEPTED.includes(t.type) || targets.has(t.targetId)) continue
+      const { sessionId } = await browser.root('Target.attachToTarget', {
+        targetId: t.targetId,
+        flatten: true,
+      })
+      await adopt(sessionId, t, false)
+    }
+    while (adopting.size) await Promise.all(adopting)
+  } catch (error) {
+    // The caller may try again, and two would each answer for a request.
+    ignore()
+    throw error
   }
-  while (adopting.size) await Promise.all(adopting)
   const stop = async () => {
     browser.events.off('Target.attachedToTarget', attached)
     // What is paused then goes on, and so does a target paused at its start.
@@ -461,9 +473,7 @@ export async function guard(
         flatten: true,
       })
       .catch(() => {})
-    browser.events.off('Fetch.requestPaused', paused)
-    browser.events.off('Fetch.authRequired', challenged)
-    browser.events.off('Target.detachedFromTarget', detached)
+    ignore()
   }
   return Object.assign(stop, {
     async refresh() {
