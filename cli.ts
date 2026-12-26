@@ -31,6 +31,7 @@ import {
   runningRoutes,
   validAgent,
   viewerDown,
+  viewerListens,
 } from './layout.js'
 import {
   PASSWORD_KEY,
@@ -39,10 +40,10 @@ import {
   doctor,
   down,
   localHost,
-  notListening,
   passwordKey,
   up,
   upLatch,
+  viewerAddress,
 } from './up.js'
 import {
   DAMAGED,
@@ -136,8 +137,10 @@ const unasked = (name: string) =>
 const WAITING =
   'a newer Browser Relay is installed. The service starts it once no agent or person has used the session for ten minutes; restarting the service starts it now and closes open tabs'
 async function showPair(dir: string, given?: string) {
-  const { deviceStore, CLI_INVITE, pairOrigin } = await import('./devices.js')
+  const { checkListens, deviceStore, CLI_INVITE, pairOrigin } =
+    await import('./devices.js')
   const origin = pairOrigin(dir, given)
+  await checkListens(dir, origin)
   const url = origin + '/#' + deviceStore(dir).invite(CLI_INVITE)
   const { default: qr } = await import('qrcode')
   console.log(await qr.toString(url, { type: 'terminal', small: true }))
@@ -523,7 +526,12 @@ async function main() {
     }
     if (cmd === 'down') return down(host, v.session)
     if (cmd === 'up') {
-      const { origin, added } = up(host, v.session)
+      const { oldService } = await import('./devices.js')
+      const { origin, added } = up(
+        host,
+        v.session,
+        await oldService(join(homedir(), '.browser-relay', v.session)),
+      )
       const { grantStore } = await import('./grants.js')
       const base = join(homedir(), '.browser-relay')
       mkdirSync(base, { recursive: true, mode: 0o700 })
@@ -721,13 +729,6 @@ async function main() {
         browsers,
         say: console.log,
       })
-    }
-    const why = viewerDown(dir)
-    if (why) {
-      // Left behind by a service that is no longer running, it says nothing.
-      const { sessions } = await import('./sdk.js')
-      if ((await sessions()).some((s) => s.name === v.session))
-        throw Error(notListening(why))
     }
     return showPair(dir, v['pair-origin'])
   }
@@ -1116,6 +1117,16 @@ async function main() {
     }
   }
   if (cmd === 'serve') {
+    const address = viewerAddress(localHost(), v.session)
+    // up records the phone viewer's origin and loopback port in view.json.
+    const recorded = () => {
+      try {
+        return JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+      } catch {}
+    }
+    // Start with the address down, unless a running service holds it.
+    if (!(await viewerListens(dir, recorded() ?? {}))) address.withdraw()
+    let close: (() => void) | undefined
     clean.push(
       await serve(dir, {
         native: v.passkeys,
@@ -1123,16 +1134,18 @@ async function main() {
         uploads: v.uploads,
         executablePath: process.env.BROWSER_RELAY_CHROMIUM,
         onStart: (stop) => clean.push(stop),
+        onEnd: () => close?.(),
       }),
     )
-    // up records the phone viewer's origin and loopback port in view.json.
-    let view
-    try {
-      view = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
-    } catch {}
+    const view = recorded()
     // Left behind if the last service was killed.
     rmSync(join(dir, VIEWER_DOWN), { force: true })
-    if (view?.origin) clean.push(await phoneViewer(dir, view))
+    if (view?.origin) {
+      close = await phoneViewer(dir, view, undefined, address)
+      clean.push(close)
+      // Told to stop meanwhile.
+      if (stopping) close()
+    }
     console.error('Browser ready for session ' + v.session)
   } else if (cmd === 'terminal') {
     const { terminal } = await import('./terminal.js')

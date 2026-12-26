@@ -11,8 +11,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { Approval } from './grants.js'
+import { viewerDown, viewerListens } from './layout.js'
 
 export type Device = { id: string; label: string; paired: number }
 type Store = {
@@ -145,6 +146,10 @@ export function deviceStore(
       const value = secret()
       change((s) => s.invites.push({ hash: hash(value), expires: now() + ttl }))
       return value
+    },
+    // Drops every invite not used yet. Paired devices stay.
+    dropInvites() {
+      if (read().invites.length) change((s) => (s.invites = []))
     },
     // Spends a live invite on a new device. Returns its id and token, or undefined.
     redeem(value: string, label = 'Device') {
@@ -287,6 +292,8 @@ export function removeDevice(
     )
 }
 
+const EXACT = 'Use an exact HTTPS origin, such as https://host.example.ts.net'
+
 // The phone origin for pair: the one given, or the one browser-relay up set for this session.
 export function pairOrigin(dir: string, given?: string) {
   let origin = given
@@ -299,8 +306,66 @@ export function pairOrigin(dir: string, given?: string) {
       'This session has no phone address. Run browser-relay up on a host with Tailscale, or pass --pair-origin HTTPS_ORIGIN',
     )
   if (!origin.startsWith('https://') || new URL(origin).origin !== origin)
-    throw Error(
-      'Use an exact HTTPS origin, such as https://host.example.ts.net',
-    )
+    throw Error(EXACT)
   return origin
+}
+
+// What up and pair say instead of offering to pair.
+export function notListening(why?: string) {
+  return why
+    ? `Phone viewer is not listening: ${why}. To start it, run browser-relay down, then up (closes open tabs)`
+    : 'Phone viewer is not listening yet. Run browser-relay up again in a moment. If it stays so, run browser-relay down, then up (closes open tabs)'
+}
+
+// What they say once up gave the viewer of a person's own address a new port.
+export const newPort = (origin: string, port: number, again: string) =>
+  `The phone viewer has a new port. Forward ${origin} to http://127.0.0.1:${port}, then run ${again} again to pair a device`
+
+// Why a service from before an upgrade does not say that its viewer listens.
+export const OLD_SERVICE =
+  'the service still runs the version from before an upgrade. It starts the new one by itself once no agent or person has used the session for ten minutes'
+
+/** Whether the session's running service is from before an upgrade. */
+export async function oldService(dir: string) {
+  const { client } = await import('./client.js')
+  const signal = AbortSignal.timeout(1200)
+  const c = await client(join(dir, 'approval.sock'), undefined, signal).catch(
+    () => undefined,
+  )
+  try {
+    return !!(await c?.call({ op: 'status' }))?.new_build
+  } catch {
+    return false
+  } finally {
+    c?.close()
+  }
+}
+
+/**
+ * Throws unless the viewer browser-relay up set up for `origin` listens. An
+ * address up did not record is the person's own, and nothing here can check it.
+ */
+export async function checkListens(dir: string, origin: string) {
+  if (!URL.canParse(origin)) throw Error(EXACT)
+  let view
+  try {
+    view = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+  } catch {}
+  if (!view?.origin || new URL(origin).origin !== view.origin) return
+  const name = basename(dir)
+  if (view.moved)
+    throw Error(
+      newPort(
+        view.origin,
+        view.port,
+        'browser-relay up' + (name === 'default' ? '' : ' --session ' + name),
+      ),
+    )
+  // A service that has just started opens its viewer after its browser.
+  if (!(await viewerListens(dir, view, 5000)))
+    throw Error(
+      notListening(
+        viewerDown(dir) ?? ((await oldService(dir)) ? OLD_SERVICE : undefined),
+      ),
+    )
 }

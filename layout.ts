@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { connect } from 'node:net'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -148,6 +149,44 @@ export function viewerDown(dir: string) {
   try {
     return readFileSync(join(dir, VIEWER_DOWN), 'utf8')
   } catch {}
+}
+
+// In the session directory while the address up set up with Tailscale waits for
+// the viewer. The service then puts it up (up.ts).
+export const ADDRESS_WAITS = 'viewer.address'
+
+// Where a viewer with a phone address says which one, while it listens on that
+// loopback port (view.ts).
+export const viewerSocket = (dir: string, port: number) =>
+  join(dir, `v${port}.sock`)
+
+/**
+ * Whether this session's viewer listens on `port` for `origin` and an address
+ * up `served` is up, or both within `wait` ms.
+ */
+export async function viewerListens(
+  dir: string,
+  {
+    origin,
+    port,
+    served,
+  }: { origin?: string; port?: number; served?: boolean },
+  wait = 0,
+) {
+  if (!origin || !port) return false
+  const until = Date.now() + wait
+  for (;;) {
+    let said = ''
+    try {
+      const answer = connect(viewerSocket(dir, port)).setEncoding('utf8')
+      answer.setTimeout(2000, () => answer.destroy())
+      for await (const part of answer) said += part
+    } catch {}
+    if (said === origin && !(served && existsSync(join(dir, ADDRESS_WAITS))))
+      return true
+    if (Date.now() >= until || viewerDown(dir)) return false
+    await new Promise((r) => setTimeout(r, 200))
+  }
 }
 
 // Password managers by Chrome Web Store ID.

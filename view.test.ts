@@ -236,3 +236,31 @@ test('a viewer that cannot finish starting frees its port', { timeout: 20000 }, 
   await assert.rejects(phoneViewer(dir, { origin: 'https://viewer.invalid', port }), /ENOENT/)
   await assert.rejects(fetch(`http://127.0.0.1:${port}/`))
 })
+
+test('a viewer with a phone address drops links made before it and keeps devices', async () => {
+  const dir = mkdtempSync('/tmp/br-view-')
+  const probe = createServer().listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const { port } = probe.address() as import('node:net').AddressInfo
+  await new Promise((r) => probe.close(r))
+  const store = deviceStore(dir)
+  const start = () => phoneViewer(dir, { origin: 'https://viewer.invalid', port })
+  try {
+    const device = store.redeem(store.invite(CLI_INVITE))!
+    const before = store.invite(CLI_INVITE)
+    let close = await start()
+    try {
+      assert.equal(store.redeem(before), undefined)
+      assert.equal(store.check(device.token), device.id)
+      assert.ok(store.redeem(store.invite(CLI_INVITE)))
+    } finally {
+      close()
+    }
+    // A damaged file lets no one in, and does not keep the viewer from starting.
+    writeFileSync(join(dir, 'devices.json'), '{"devices": 1}')
+    close = await start()
+    close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

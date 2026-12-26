@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,17 +14,19 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
-import { execFile, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { deviceStore } from './devices.js'
 import type { Status } from './protocol.js'
-import { admit, agents, checkUpLatch, doctor, down, service, up, upLatch, type Host } from './up.js'
+import { sync } from './sync.js'
+import { phoneViewer } from './view.js'
+import { admit, agents, checkUpLatch, doctor, down, localHost, service, up, upLatch, viewerAddress, type Host } from './up.js'
 
 // Units run from enable to disable. Returns the status of a systemctl call.
 function units() {
@@ -60,6 +63,7 @@ function fake(
       const stdout = args[1] === 'get' && status === 1 ? `No MCP server named "${args[2]}"` : ''
       return { status, stdout }
     },
+    listens: () => true,
     which: (command) => (tools.includes(command) ? '/usr/bin/' + command : undefined),
     log: (line) => lines.push(line),
   }
@@ -639,7 +643,14 @@ function tailscaleHost(
   const unit = units()
   const host: Host = {
     ...made.host,
-    run: (command, args, options) => {
+    // As the service does once its viewer listens.
+    listens: (dir) => {
+      const why = viewerAddress(host, basename(dir)).restore()
+      if (why) writeFileSync(join(dir, 'viewer.down'), why)
+      return !why
+    },
+    run: (path, args, options) => {
+      const command = basename(path)
       made.calls.push([command, ...args].join(' '))
       if (
         command === 'tailscale' &&
@@ -818,7 +829,8 @@ test('a conflict or a failed serve leaves no view.json, and no QR origin', () =>
   try {
     const file = stale(hung.host)
     assert.equal(up(hung.host, 'default').origin, undefined)
-    assert.ok(!existsSync(file))
+    // The service tries again, at this host's own address.
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).origin, 'https://' + hung.dns)
     assert.ok(
       hung.timeouts.every((t) => typeof t === 'number' && t > 0),
       'tailscale serve has a time limit',
@@ -837,8 +849,7 @@ test('a service that fails to start leaves nothing published', () => {
   const { host, calls, cleanup } = tailscaleHost({}, undefined, 1)
   try {
     assert.throws(() => up(host, 'default'), /Could not start/)
-    assert.ok(calls.some((c) => c.includes('--bg')))
-    assert.ok(calls.includes('tailscale serve --https=443 off'))
+    assert.ok(!calls.some((c) => c.includes('--bg')))
     assert.ok(
       !existsSync(join(host.home, '.browser-relay', 'default', 'view.json')),
     )
@@ -983,8 +994,6 @@ test("up does not offer pairing when the running service has yet to start its vi
     // What the message says to do works.
     down(host, 'default')
     assert.ok(up(host, 'default').origin)
-    rmSync(join(host.home, '.browser-relay', 'default', 'viewer.down')) // as serve does when it starts
-    assert.ok(up(host, 'default').origin)
     refused({ ...host.env, BROWSER_RELAY_PAIR_ORIGIN: 'https://relay.test' })
     assert.ok(lines.includes(later))
   } finally {
@@ -992,8 +1001,48 @@ test("up does not offer pairing when the running service has yet to start its vi
   }
 })
 
+test('up offers pairing only once the viewer listens', () => {
+  for (const platform of ['linux', 'darwin'] as const) {
+    const { host, lines, cleanup } = fake(platform)
+    host.env.BROWSER_RELAY_PAIR_ORIGIN = 'https://relay.test'
+    const dir = join(host.home, '.browser-relay', 'default')
+    const refused = (line: RegExp) => {
+      lines.length = 0
+      assert.equal(up(host, 'default').origin, undefined)
+      assert.ok(lines.some((l) => line.test(l)), lines.join('\n'))
+      assert.ok(!lines.some((l) => l.includes('Pair a device')))
+    }
+    try {
+      const asked: unknown[] = []
+      host.listens = (...args) => {
+        asked.push(args)
+        return false
+      }
+      up(host, 'default')
+      rmSync(join(dir, 'viewer.down'), { force: true }) // as serve does when it starts
+      asked.length = 0
+      // The service manager has the service; its viewer is not there, however often up asks.
+      refused(/^Phone viewer is not listening yet\. /)
+      refused(/^Phone viewer is not listening yet\. /)
+      const { origin, port } = JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+      assert.deepEqual(asked, [[dir, { origin, port }], [dir, { origin, port }]])
+      // The service said why meanwhile.
+      host.listens = () => {
+        writeFileSync(join(dir, 'viewer.down'), 'some reason')
+        return false
+      }
+      refused(/^Phone viewer is not listening: some reason\. /)
+      rmSync(join(dir, 'viewer.down'))
+      host.listens = () => true
+      assert.equal(up(host, 'default').origin, 'https://relay.test')
+    } finally {
+      cleanup()
+    }
+  }
+})
+
 // A session whose service answers, and `pair` run on it.
-async function answering() {
+async function answering(also: Partial<Status> = {}) {
   const home = mkdtempSync('/tmp/br-pair-')
   const dir = join(home, '.browser-relay', 'default')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -1009,7 +1058,7 @@ async function answering() {
   const wss = new WebSocketServer({ server: http })
   wss.on('connection', (ws) =>
     ws.on('message', (raw) =>
-      ws.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { mode: 'idle', busy: false, engine: 'full' } })),
+      ws.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { mode: 'idle', busy: false, engine: 'full', ...also } })),
     ),
   )
   http.listen(join(dir, 'approval.sock'))
@@ -1040,11 +1089,489 @@ test('pair does not offer pairing while the viewer of a running service is down'
     assert.equal(refused.stdout, '')
     assert.match(refused.stderr, /Phone viewer is not listening: some reason\. To start it/)
     assert.ok(!existsSync(join(dir, 'devices.json')))
+    // Nor once that service is gone.
     await stop()
-    // Left behind by a service that is no longer running, it says nothing.
-    const offered = await pair()
-    assert.match(offered.stdout, /https:\/\/viewer\.invalid\/#/)
+    rmSync(join(dir, 'viewer.down'))
+    assert.match((await pair()).stderr, /Phone viewer is not listening yet\. /)
+    assert.ok(!existsSync(join(dir, 'devices.json')))
+    // A person's own viewer at another address is theirs to check.
+    const own = await pair('--pair-origin', 'https://own.invalid')
+    assert.match(own.stdout, /https:\/\/own\.invalid\/#/)
   } finally {
+    await cleanup()
+  }
+})
+
+test('pair and sync pair go on only while the viewer itself listens', { timeout: 60000 }, async () => {
+  const { dir, pair, stop, cleanup } = await answering()
+  await stop()
+  const other = createServer((_, res) => res.end())
+  other.listen(0, '127.0.0.1')
+  await once(other, 'listening')
+  const { port } = other.address() as import('node:net').AddressInfo
+  await new Promise((r) => other.close(r))
+  const view = { origin: 'https://viewer.invalid', port }
+  writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
+  // As in the service, in a process of its own.
+  const child = spawn(
+    process.execPath,
+    ['--input-type=module', '-e', `import { phoneViewer } from ${JSON.stringify(new URL('./view.js', import.meta.url).href)}
+await phoneViewer(${JSON.stringify(dir)}, ${JSON.stringify(view)})
+console.log('listening')`],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  )
+  const said: string[] = []
+  const syncPair = (origin?: string) =>
+    sync(dir, 'default', 'pair', { origin }, { ask: async () => '', say: (line) => said.push(line) })
+  const waits = /Phone viewer is not listening yet\. /
+  try {
+    await once(child.stdout, 'data')
+    assert.equal(localHost().listens(dir, view), true)
+    assert.match((await pair()).stdout, /https:\/\/viewer\.invalid\/#/)
+    // No session runs here to give a code, but the viewer is no reason to stop.
+    await assert.rejects(syncPair(), (e: Error) => !/not listening/.test(e.message))
+    // One that serves another address than the one recorded since.
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ ...view, origin: 'https://moved.invalid' }))
+    assert.match((await pair()).stderr, waits)
+    writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
+    child.kill('SIGKILL')
+    await once(child, 'exit')
+    rmSync(join(dir, 'devices.json'))
+    // A viewer that has gone does not answer.
+    other.listen(port, '127.0.0.1')
+    await once(other, 'listening')
+    const refused = await pair()
+    assert.ok(refused.failed)
+    assert.equal(refused.stdout, '')
+    assert.match(refused.stderr, waits)
+    for (const origin of [undefined, view.origin, view.origin + '/']) await assert.rejects(syncPair(origin), waits)
+    assert.ok(!existsSync(join(dir, 'devices.json')))
+    writeFileSync(join(dir, 'viewer.down'), 'some reason')
+    assert.equal(localHost().listens(dir, view), false)
+    await assert.rejects(syncPair(), /Phone viewer is not listening: some reason\. /)
+    assert.deepEqual(said, [])
+  } finally {
+    child.kill('SIGKILL')
+    other.close()
+    await cleanup()
+  }
+})
+
+// A loopback port nothing listens on.
+async function freePort() {
+  const probe = createServer().listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const { port } = probe.address() as import('node:net').AddressInfo
+  await new Promise((r) => probe.close(r))
+  return port
+}
+
+// A copy of the build in `home` that runs `core` as its browser-relay-core.
+function copyBuild(home: string, core: string) {
+  cpSync(fileURLToPath(new URL('.', import.meta.url)), join(home, 'dist'), { recursive: true })
+  cpSync(fileURLToPath(new URL('../package.json', import.meta.url)), join(home, 'package.json'))
+  for (const name of ['node_modules', 'seam'])
+    symlinkSync(fileURLToPath(new URL('../' + name, import.meta.url)), join(home, name))
+  mkdirSync(join(home, 'bin'))
+  writeFileSync(join(home, 'bin', 'browser-relay-core'), core, { mode: 0o755 })
+}
+
+test('sync pair asks for a code only while the viewer listens', { timeout: 60000 }, async () => {
+  const home = mkdtempSync('/tmp/br-sync-')
+  const dir = join(home, '.browser-relay', 'default')
+  // Its core gives a code and notes that it was asked.
+  const asked = join(home, 'asked')
+  copyBuild(home, `#!/bin/sh\ntouch '${asked}'\necho '{"code":"some-code","until":0}'\necho '{"paired":"some-id","member":true}'\n`)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const view = { origin: 'https://viewer.invalid', port: await freePort() }
+  writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
+  let close: (() => void) | undefined
+  try {
+    const copy: { sync: typeof sync } = await import(new URL('file://' + join(home, 'dist', 'sync.js')).href)
+    const said: string[] = []
+    const pair = (origin?: string) =>
+      copy.sync(dir, 'default', 'pair', { origin }, { ask: async () => '', say: (line) => said.push(line) })
+    await assert.rejects(pair(), /Phone viewer is not listening yet\. /)
+    await assert.rejects(pair('viewer.invalid'), /exact HTTPS origin/)
+    assert.deepEqual(said, [])
+    assert.ok(!existsSync(asked))
+    close = await phoneViewer(dir, view)
+    await pair()
+    assert.ok(existsSync(asked))
+    assert.match(said[0], /Address: https:\/\/viewer\.invalid\n  Code:    some-code/)
+  } finally {
+    close?.()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('the service takes down and puts up only the address up made', () => {
+  const { host, calls, cleanup, dns, set } = tailscaleHost({})
+  const address = viewerAddress(host, 'default')
+  const routes = () => JSON.parse(host.run('tailscale', ['serve', 'status', '--json']).stdout).Web[dns + ':443'].Handlers
+  const changes = () => calls.filter((c) => c.includes('--https=443')).length
+  const dir = join(host.home, '.browser-relay', 'default')
+  try {
+    assert.ok(up(host, 'default').origin)
+    const ours = routes()
+    assert.ok(ours['/'].Proxy)
+    assert.equal(address.withdraw(), true)
+    assert.deepEqual(routes(), {})
+    assert.equal(doctor(host, new Set()).find((c) => c.text.startsWith('Phone viewer'))?.level, 'warn')
+    // Another session does not take the address meanwhile.
+    assert.equal(up(host, 'other').origin, undefined)
+    assert.ok(!existsSync(join(host.home, '.browser-relay', 'other', 'view.json')))
+    // Nor does this one take it from someone who has it now.
+    const theirs = { '/': { Proxy: 'http://127.0.0.1:3000' } }
+    set(theirs)
+    let before = changes()
+    assert.match(address.restore()!, /publishes something else/)
+    assert.equal(address.withdraw(), true)
+    assert.deepEqual(routes(), theirs)
+    assert.equal(changes(), before)
+    set({})
+    assert.equal(address.restore(), undefined)
+    assert.deepEqual(routes(), ours)
+    // With a route of someone else's beside it, all of it stays.
+    set({ ...ours, '/app': { Proxy: 'http://127.0.0.1:3000' } })
+    before = changes()
+    assert.equal(address.withdraw(), false)
+    assert.equal(changes(), before)
+    // A person turned it off: it stays off until up runs again.
+    set({})
+    assert.equal(address.withdraw(), true)
+    assert.equal(address.restore(), undefined)
+    assert.deepEqual(routes(), {})
+    assert.ok(up(host, 'default').origin)
+    assert.deepEqual(routes(), ours)
+    // Tailscale fails, is logged out or is gone.
+    const { run, which } = host
+    host.run = (command, args, options) => (args.at(-1) === 'off' ? { status: null, stdout: '' } : run(command, args, options))
+    assert.equal(address.withdraw(), false)
+    host.run = (command, args, options) =>
+      args[0] === 'status' ? { status: 0, stdout: '{"BackendState":"NeedsLogin"}' } : run(command, args, options)
+    assert.equal(address.withdraw(), false)
+    host.run = run
+    assert.equal(address.withdraw(), true)
+    host.which = () => undefined
+    assert.match(address.restore()!, /command was not found/)
+    host.which = which
+    assert.equal(address.restore(), undefined)
+    assert.deepEqual(routes(), ours)
+    down(host, 'default')
+    assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith('view')), [])
+  } finally {
+    cleanup()
+  }
+})
+
+test('the service uses the tailscale command up found', () => {
+  const { host, cleanup, dns } = tailscaleHost({})
+  const { run, which } = host
+  try {
+    // Somewhere only the person's PATH looks.
+    const path = join(host.home, 'own', 'tailscale')
+    mkdirSync(dirname(path))
+    writeFileSync(path, '', { mode: 0o755 })
+    host.which = (c) => (c === 'tailscale' ? path : which(c))
+    const service = { ...host, which: (c: string) => (c === 'tailscale' ? undefined : which(c)) }
+    const used = new Set<string>()
+    service.run = (command, args, options) => {
+      if (basename(command) === 'tailscale') used.add(command)
+      return command === 'tailscale' ? { status: null, stdout: '' } : run(command, args, options)
+    }
+    const address = viewerAddress(service, 'default')
+    host.listens = () => !address.restore()
+    assert.equal(up(host, 'default').origin, 'https://' + dns)
+    assert.equal(address.withdraw(), true)
+    assert.equal(address.restore(), undefined)
+    assert.deepEqual([...used], [path])
+    // One recorded before, without the command: up adds it, and nothing has to restart.
+    const file = join(host.home, '.browser-relay', 'default', 'view.json')
+    const { tailscale, ...before } = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(tailscale, path)
+    writeFileSync(file, JSON.stringify(before) + '\n')
+    assert.equal(up(host, 'default').origin, 'https://' + dns)
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).tailscale, path)
+  } finally {
+    cleanup()
+  }
+})
+
+test('nothing goes up where Tailscale has something else on the port', () => {
+  const { host, calls, cleanup, dns } = tailscaleHost({})
+  const { run } = host
+  const address = viewerAddress(host, 'default')
+  let config = {}
+  try {
+    assert.ok(up(host, 'default').origin)
+    assert.equal(address.withdraw(), true)
+    host.run = (command, args, options) =>
+      args.join(' ') === 'serve status --json' ? { status: 0, stdout: JSON.stringify(config) } : run(command, args, options)
+    const before = calls.filter((c) => c.includes('--bg')).length
+    for (config of [
+      { TCP: { 443: { TCPForward: '127.0.0.1:3000' } } },
+      { Foreground: { some: { TCP: { 443: { HTTPS: true } }, Web: { [dns + ':443']: { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } } } } },
+    ])
+      assert.match(address.restore()!, /publishes something else/)
+    assert.equal(calls.filter((c) => c.includes('--bg')).length, before)
+    // The web server on the port alone is no reason.
+    config = { TCP: { 443: { HTTPS: true } } }
+    assert.equal(address.restore(), undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the address is up only while the viewer of the service listens', { timeout: 120000 }, async () => {
+  const home = mkdtempSync('/tmp/br-address-')
+  const dir = join(home, '.browser-relay', 'default')
+  const tools = join(home, 'tools')
+  const port = await freePort()
+  // Its core stops as the real one does, and with 75 for a newer install.
+  copyBuild(
+    home,
+    `#!${process.execPath}
+import { existsSync } from 'node:fs'
+if (existsSync('${home}/held')) process.exit(1)
+process.stdin.resume().on('end', () => process.exit(0))
+setInterval(() => existsSync('${home}/switch') && process.exit(75), 50)
+console.log('ready')
+`,
+  )
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  mkdirSync(tools)
+  // Notes each change, and whether something listens on the port then.
+  writeFileSync(
+    join(tools, 'tailscale'),
+    `#!/bin/bash
+cd '${home}'
+if [ -e hang ]; then trap '' TERM; while :; do sleep 1; done; fi
+note() { (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo "$1 open" >>changes || echo "$1 closed" >>changes; }
+case "$*" in
+'status --json') echo '{"BackendState":"Running","Self":{"DNSName":"box.test."}}' ;;
+'serve status --json') [ -e route ] && echo '{"Web":{"box.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:${port}"}}}}}' || echo '{}' ;;
+'serve --https=443 off') note off; rm route ;;
+'serve --bg --https=443 http://127.0.0.1:${port}') touch route; note on; [ -e slow ] && sleep 1; true ;;
+*) echo "$*" >>unknown; exit 1 ;;
+esac
+`,
+    { mode: 0o755 },
+  )
+  writeFileSync(join(dir, 'view.json'), JSON.stringify({ origin: 'https://box.test', port, served: true, tailscale: join(tools, 'tailscale') }))
+  const route = () => existsSync(join(home, 'route'))
+  const changes = () => {
+    const file = join(home, 'changes')
+    const said = existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : []
+    rmSync(file, { force: true })
+    return said
+  }
+  let child: ReturnType<typeof spawn> | undefined
+  let said = ''
+  const start = async () => {
+    said = ''
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PATH: '/usr/bin:/bin' }
+    delete env.BROWSER_RELAY_AGENT
+    child = spawn(process.execPath, [join(home, 'dist', 'cli.js'), 'serve'], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+    child.stderr!.on('data', (d) => (said += d))
+    while (!said.includes('Browser ready')) {
+      assert.equal(child.exitCode, null, said)
+      await new Promise((r) => setTimeout(r, 20))
+    }
+  }
+  const stop = async (signal: NodeJS.Signals = 'SIGTERM') => {
+    // Once all it said has been read, too.
+    const ended = once(child!, 'close')
+    child!.kill(signal)
+    await ended
+  }
+  const other = createServer()
+  try {
+    // up leaves the first time to the service.
+    writeFileSync(join(dir, 'viewer.address'), '')
+    await start()
+    assert.ok(route(), said)
+    await stop()
+    assert.ok(!route(), said)
+    assert.deepEqual(changes(), ['on open', 'off open'])
+    // A newer install.
+    await start()
+    const ended = once(child!, 'exit')
+    writeFileSync(join(home, 'switch'), '')
+    assert.deepEqual(await ended, [75, null])
+    rmSync(join(home, 'switch'))
+    assert.ok(!route(), said)
+    // Each start begins with the address down.
+    await start()
+    // One more start beside a running service leaves its address up.
+    changes()
+    writeFileSync(join(home, 'held'), '')
+    const second = spawnSync(process.execPath, [join(home, 'dist', 'cli.js'), 'serve'], {
+      env: { ...process.env, HOME: home, PATH: '/usr/bin:/bin' },
+      timeout: 30000,
+    })
+    assert.equal(second.status, 1)
+    rmSync(join(home, 'held'))
+    assert.deepEqual(changes(), [])
+    await stop('SIGKILL')
+    assert.ok(route())
+    changes()
+    await start()
+    assert.deepEqual(changes(), ['off closed', 'on open'])
+    await stop()
+    // The port is in use, then free.
+    other.listen(port, '127.0.0.1')
+    await once(other, 'listening')
+    writeFileSync(join(home, 'route'), '')
+    await start()
+    assert.ok(!route(), said)
+    await new Promise((r) => other.close(r))
+    for (let i = 0; i < 200 && !route(); i++) await new Promise((r) => setTimeout(r, 100))
+    assert.ok(route(), said)
+    // Told to stop while it starts.
+    await stop()
+    changes()
+    writeFileSync(join(home, 'slow'), '')
+    const starting = start()
+    while (!route()) await new Promise((r) => setTimeout(r, 20))
+    const stopping = stop()
+    await Promise.all([stopping, starting.catch(() => {})])
+    rmSync(join(home, 'slow'))
+    assert.ok(!route(), said)
+    assert.deepEqual(changes(), ['on open', 'off open'])
+    // Tailscale hangs: it still stops, soon, and says what it could not do.
+    await start()
+    assert.ok(route(), said)
+    writeFileSync(join(home, 'hang'), '')
+    const from = Date.now()
+    await stop()
+    assert.ok(Date.now() - from < 10000)
+    assert.match(said, /could not take https:\/\/box\.test down, so it may still be up.* To keep it off, run: browser-relay down/)
+    assert.ok(!existsSync(join(home, 'unknown')))
+  } finally {
+    child?.kill('SIGKILL')
+    other.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an address of your own pairs again once up has run after its port changed', async () => {
+  const origin = 'https://relay.test'
+  const now = { policy: 'enforced', provider: 'latch' } as Status
+  for (const latch of [false, true]) {
+    const { host, lines, cleanup } = fake('linux')
+    host.env.BROWSER_RELAY_PAIR_ORIGIN = origin
+    const dir = join(host.home, '.browser-relay', 'default')
+    const view = () => JSON.parse(readFileSync(join(dir, 'view.json'), 'utf8'))
+    const run = async () => {
+      lines.length = 0
+      if (!latch) return !!up(host, 'default').origin
+      const { pair, restart } = await upLatch(host, 'default', KEY, true, async () => now)
+      assert.equal(restart, false)
+      return !!pair
+    }
+    try {
+      // The first run changes settings, which wait for a restart anyway.
+      if (latch) await upLatch(host, 'default', KEY, true, async () => now)
+      assert.equal(await run(), true)
+      const { port } = view()
+      rmSync(join(dir, 'devices.json'), { force: true })
+      down(host, 'default')
+      host.free = (p) => p !== port
+      assert.equal(await run(), false)
+      assert.notEqual(view().port, port)
+      assert.ok(lines.some((l) => l.startsWith(`The phone viewer has a new port. Forward ${origin} to http://127.0.0.1:${view().port}, `)), lines.join('\n'))
+      assert.ok(!lines.some((l) => l.includes('Pair a device')))
+      assert.ok(!existsSync(join(dir, 'devices.json')))
+      // The person changed the proxy and runs it again. Nothing has to restart.
+      assert.equal(await run(), true)
+      assert.ok(!existsSync(join(dir, 'viewer.down')))
+      assert.equal(await run(), true)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+// The address given when the port changes, then the next one.
+for (const [what, second, third] of [
+  ['changes with its port', 'https://two.test', 'https://two.test'],
+  ['changes after its port', 'https://one.test', 'https://two.test'],
+])
+  test(`an address of your own that ${what} pairs once up has run again`, () => {
+    const { host, lines, cleanup } = fake('linux')
+    const run = (origin: string) => {
+      lines.length = 0
+      down(host, 'default')
+      return up({ ...host, env: { ...host.env, BROWSER_RELAY_PAIR_ORIGIN: origin } }, 'default').origin
+    }
+    const port = () =>
+      JSON.parse(readFileSync(join(host.home, '.browser-relay', 'default', 'view.json'), 'utf8')).port
+    const refused = (origin: string) => {
+      assert.equal(run(origin), undefined, origin)
+      assert.ok(lines.some((l) => l.startsWith(`The phone viewer has a new port. Forward ${origin} to http://127.0.0.1:${port()}, `)), lines.join('\n'))
+    }
+    try {
+      assert.ok(run('https://one.test'))
+      const first = port()
+      host.free = (p) => p !== first
+      refused(second)
+      assert.notEqual(port(), first)
+      if (third !== second) refused(third)
+      assert.equal(run(third), third)
+      // With the port the same, a new address needs no second run.
+      assert.equal(run('https://four.test'), 'https://four.test')
+    } finally {
+      cleanup()
+    }
+  })
+
+test('pair and sync pair wait for up to run again after the port changed', async () => {
+  const { dir, pair, cleanup } = await answering()
+  const view = { origin: 'https://viewer.invalid', port: await freePort() }
+  const close = await phoneViewer(dir, view)
+  try {
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ ...view, moved: true }))
+    const changed = /The phone viewer has a new port\. .* then run browser-relay up again/
+    const refused = await pair()
+    assert.equal(refused.stdout, '')
+    assert.match(refused.stderr, changed)
+    await assert.rejects(sync(dir, 'default', 'pair', {}, { ask: async () => '', say: () => {} }), changed)
+    assert.ok(!existsSync(join(dir, 'devices.json')))
+    writeFileSync(join(dir, 'view.json'), JSON.stringify(view))
+    assert.match((await pair()).stdout, /https:\/\/viewer\.invalid\/#/)
+  } finally {
+    close()
+    await cleanup()
+  }
+})
+
+test('after an upgrade, what cannot pair yet says to restart the service', { timeout: 60000 }, async () => {
+  const says = /the service still runs the version from before an upgrade\. .* To start it, run browser-relay down, then up/
+  const { dir, pair, cleanup } = await answering({ new_build: true })
+  const { host, lines, cleanup: clean } = fake('linux')
+  host.env.BROWSER_RELAY_PAIR_ORIGIN = 'https://relay.test'
+  try {
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ origin: 'https://viewer.invalid', port: await freePort() }))
+    const refused = await pair()
+    assert.equal(refused.stdout, '')
+    assert.match(refused.stderr, says)
+    await assert.rejects(sync(dir, 'default', 'pair', {}, { ask: async () => '', say: () => {} }), says)
+    host.listens = () => false
+    assert.equal(up(host, 'default', true).origin, undefined)
+    assert.ok(lines.some((l) => says.test(l)), lines.join('\n'))
+    const now = { policy: 'enforced', provider: 'latch', new_build: true } as Status
+    const run = () => upLatch(host, 'default', KEY, true, async () => now)
+    await run() // the first run changes settings, which wait for a restart anyway
+    lines.length = 0
+    const { pair: link, restart } = await run()
+    assert.deepEqual({ link, restart }, { link: null, restart: true })
+    assert.match(lines.at(-1)!, /run browser-relay down, then this same command again$/)
+    // One that says its viewer listens needs no restart to pair.
+    host.listens = () => true
+    assert.ok((await run()).pair)
+  } finally {
+    clean()
     await cleanup()
   }
 })
@@ -1084,8 +1611,8 @@ test('a custom origin is remembered by a later up and kept by down', () => {
   }
 })
 
-test('a route up cannot record is taken back; a failed off or a renamed host keeps it safe', () => {
-  // up publishes, then cannot write view.json: the route goes too.
+test('a route up cannot record is not published; a failed off or a renamed host keeps it safe', () => {
+  // up cannot write view.json: nothing is published.
   const unwritable = tailscaleHost({})
   const dir = join(unwritable.host.home, '.browser-relay', 'default')
   try {
@@ -1093,8 +1620,7 @@ test('a route up cannot record is taken back; a failed off or a renamed host kee
       mkdirSync(dirname(dir), { recursive: true })
       mkdirSync(dir, { mode: 0o500 })
       assert.throws(() => up(unwritable.host, 'default'))
-      assert.ok(unwritable.calls.some((c) => c.includes('--bg')))
-      assert.ok(unwritable.calls.some((c) => c.endsWith(' off')))
+      assert.ok(!unwritable.calls.some((c) => c.includes('--bg')))
     }
   } finally {
     if (existsSync(dir)) chmodSync(dir, 0o700)
@@ -1350,6 +1876,11 @@ test('up --latch offers no pairing link while the running service has no viewer'
     assert.ok(!lines.some((l) => /then up\b|Pair a device/.test(l)), lines.join('\n'))
     rmSync(join(dir, 'viewer.down')) // as serve does when it starts
     assert.ok((await run()).pair)
+    // Nothing to restart for: it may still be starting.
+    host.listens = () => false
+    lines.length = 0
+    assert.deepEqual(await run(), { ...first, pair: null, restart: false })
+    assert.match(lines.find((l) => l.startsWith('Phone viewer is not'))!, /^Phone viewer is not listening yet\. Run this same command again/)
   } finally {
     cleanup()
   }
@@ -1482,12 +2013,26 @@ test('up --latch at a terminal asks nothing and prints one JSON line on stdout',
 }, () => {
   const home = mkdtempSync(join(tmpdir(), 'relay-up-'))
   try {
-    // The only command it can find: a systemctl that knows whether the unit was enabled.
+    // The only command it can find: a systemctl that knows whether the unit was
+    // enabled, and then runs the viewer the service would.
     const bin = join(home, 'bin')
     mkdirSync(bin)
+    const dir = join(home, '.browser-relay', 'default')
+    writeFileSync(
+      join(home, 'viewer.mjs'),
+      `import { readFileSync } from 'node:fs'
+import { phoneViewer } from ${JSON.stringify(new URL('./view.js', import.meta.url).href)}
+await phoneViewer(${JSON.stringify(dir)}, JSON.parse(readFileSync(${JSON.stringify(join(dir, 'view.json'))}, 'utf8')))`,
+    )
     writeFileSync(
       join(bin, 'systemctl'),
-      '#!/bin/sh\non="${0%/*}/on"\ncase "$*" in *enable*) : > "$on" ;; *is-active*) [ -f "$on" ] ;; esac\n',
+      `#!/bin/sh
+on="\${0%/*}/on"
+case "$*" in
+  *enable*) '${process.execPath}' '${join(home, 'viewer.mjs')}' < /dev/null > /dev/null 2>&1 & echo $! > "$on" ;;
+  *is-active*) [ -f "$on" ] ;;
+esac
+`,
       { mode: 0o755 },
     )
     const out = join(home, 'out')
@@ -1539,6 +2084,9 @@ test('up --latch at a terminal asks nothing and prints one JSON line on stdout',
     assert.match(pair, /^https:\/\/relay\.test\/#[0-9a-f]{64}$/)
     assert.deepEqual(rest, { origin: 'https://relay.test', restart: false })
   } finally {
+    try {
+      process.kill(Number(readFileSync(join(home, 'bin', 'on'), 'utf8')))
+    } catch {}
     rmSync(home, { recursive: true, force: true })
   }
 })

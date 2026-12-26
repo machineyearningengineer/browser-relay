@@ -12,6 +12,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { checkListens } from './devices.js'
 import type { Person } from './policy.js'
 import { executable } from './relay.js'
 
@@ -244,6 +245,7 @@ export async function sync(
   }
   if (what !== 'pair') throw Error('Unknown command')
   const address = origin ?? servedAt(dir)
+  await checkListens(dir, address)
   const done = await core(
     dir,
     { op: 'pair', label: label ?? 'Browser', ...(replaces && { after: replaces }) },
