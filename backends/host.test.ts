@@ -11,7 +11,7 @@ import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
 import { chrome } from '../probes.js'
 import { executable, serve } from '../relay.js'
-import { setPolicy } from '../policy.js'
+import { enforcing, setPolicy } from '../policy.js'
 import { setProxy } from '../proxy.js'
 import { connect } from '../sdk.js'
 import { passwordStore } from '../passwords.js'
@@ -505,6 +505,11 @@ test('the policy has to be on before a borrowed browser is used', { skip: !chrom
   const person = { ask: async () => 'y', say() {}, status: async () => status }
   await assert.rejects(setPolicy(dir, 'far', 'default', person), /Stop far first/)
   assert.ok(!existsSync(join(dir, 'action-policy.json')))
+  // With it stopped, the person is told what cannot be held there.
+  let said = ''
+  await setPolicy(dir, 'far', 'default', { ...person, say: (line) => void (said += line), status: async () => undefined })
+  for (const told of [said, enforcing('default', { dir }), enforcing(undefined, status)])
+    assert.match(told, /a browser that Relay did not start, so it cannot hold everything there/)
   // Nor does it go on if that is got around.
   writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
   await a.inspect().catch(() => {})

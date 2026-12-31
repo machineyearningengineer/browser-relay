@@ -468,11 +468,14 @@ export async function guard(
         continue
       }
       if (!INTERCEPTED.includes(t.type) || targets.has(t.targetId)) continue
-      const { sessionId } = await browser.root('Target.attachToTarget', {
-        targetId: t.targetId,
-        flatten: true,
-      })
-      await adopt(sessionId, t, false)
+      const attached = await browser
+        .root('Target.attachToTarget', { targetId: t.targetId, flatten: true })
+        .catch(async (error) => {
+          // One that ended since it was listed has nothing left to hold.
+          const { targetInfos } = await browser.root('Target.getTargets')
+          if (targetInfos.some((left: typeof t) => left.targetId === t.targetId)) throw error
+        })
+      if (attached) await adopt(attached.sessionId, t, false)
     }
     while (adopting.size) await Promise.all(adopting)
   } catch (error) {

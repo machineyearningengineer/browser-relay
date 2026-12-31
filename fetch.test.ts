@@ -276,6 +276,25 @@ test('startup waits for every adoption it began', async (t) => {
   assert.equal(ready, true)
 })
 
+test('a worker that ends before it is attached to does not stop the start, one still there does', async (t) => {
+  t.after(reset)
+  reset()
+  register({ name: 'pass', decide: () => undefined })
+  for (const ends of [true, false]) {
+    let asked = 0
+    const worker = { targetId: 'w1', type: 'shared_worker' }
+    const session = () => async (method: string, params?: any) => {
+      if (method === 'Target.getTargets')
+        return { targetInfos: asked++ && ends ? [] : [worker] }
+      if (params?.targetId === 'w1') throw Error('CDP command failed')
+      return {}
+    }
+    const started = guard({ root: session(), session, events: new EventEmitter() })
+    if (ends) t.after(await started)
+    else await assert.rejects(started, /CDP command failed/)
+  }
+})
+
 test('a target that cannot be intercepted is closed, then let go', async (t) => {
   t.after(reset)
   reset()
@@ -396,7 +415,16 @@ test(
       reset()
     })
     register({ name: 'test', decide: () => ({ continue: true }) })
-    await guard(browser, undefined, undefined, () => ({ except: [] }))
+    // The rule is slow to arrive, so a tab that does not wait for it is too early.
+    const slow = (id: string) => {
+      const send = browser.session(id) as (method: string, params?: object) => Promise<any>
+      return async (method: string, params?: object) => {
+        if (method === 'Network.emulateNetworkConditionsByRule')
+          await new Promise((r) => setTimeout(r, 300))
+        return send(method, params)
+      }
+    }
+    await guard({ ...browser, session: slow }, undefined, undefined, () => ({ except: [] }))
     const { targetInfos } = await browser.root('Target.getTargets')
     const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
     const send = browser.session(session)
