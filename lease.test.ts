@@ -1701,6 +1701,16 @@ test('an adapter latch started takes every lease from its descriptor', async (t)
   }
   // A host of the built-in provider gets the same lease, and refuses it.
   assert.match((await connect(builtin)).error, /auth\.unknown_key/)
+  // On another computer too, and only one that takes latch's leases is said to.
+  for (const [name, provider] of [['own', undefined], ['latches', 'latch']] as const) {
+    const there = join(dir, name)
+    mkdirSync(there)
+    writeFileSync(join(there, 'duplex'), 'token')
+    await seamHost(t, join(there, 'agent.sock'), fakeLatch().key, provider && { provider })
+    const { error } = await connect(join(there, 'agent.sock'))
+    if (provider) assert.match(error, /on another computer.*If this computer can reach that one over SSH/)
+    else assert.match(error, /auth\.unknown_key/)
+  }
   // Closed: no new connection, and it ends once its last lease has.
   const exited = once(child, 'exit')
   const at = Date.now()
