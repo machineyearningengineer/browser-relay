@@ -1184,7 +1184,7 @@ async function main() {
       )
     if (status.policy === 'enforced')
       console.error(
-        status.policy_damaged ? `This session: ${DAMAGED}` : enforcing(),
+        status.policy_damaged ? `This session: ${DAMAGED}` : enforcing(undefined, status),
       )
     const why = !network && !v.ssh && !duplex && viewerDown(dir)
     if (why) console.error('Phone viewer is not listening: ' + why)

@@ -566,6 +566,8 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   assert.match(said, /One already open is not stopped\. WebRTC and WebTransport are stopped only in full Chromium/)
   reply = 'y'
   assert.equal(await setPolicy(dir, 'judge', 'default', person), true)
+  assert.match(said, /already running, restart it/)
+  assert.doesNotMatch(said, /Relay did not start/)
   assert.equal((await a.status()).policy, 'enforced')
   assert.ok(!('cannot_enforce' in (await a.status())))
   assert.ok(policyReport(join(dir, '..'))[0].startsWith('Session judge: ' + enforcing('default')))

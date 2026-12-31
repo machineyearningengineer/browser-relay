@@ -583,7 +583,8 @@ It is refused where it could not be kept to, and a person's `status` says why in
 
 For a session on [another browser](INSTALL.md#another-browser-for-one-identity)
 it has to be on before the session starts, as only then do its tabs go when the
-connection to them does.
+connection to them does. Do not switch it on there yet: it still has to be tried with a
+real provider.
 
 The setting is `action-policy.json` in the session directory,
 `{"enforced":true,"level":"default"}`. While one is there that cannot be read, or

@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { isBackend } from './backends/host.js'
+import { isBackend, readBackend } from './backends/host.js'
 import { latchDecides } from './latch.js'
 import type { Status } from './protocol.js'
 
@@ -43,8 +43,23 @@ const SOCKETS =
 export const DAMAGED =
   'its action policy setting cannot be read, so agents are allowed nothing. Run browser-relay policy on, or policy off, for it'
 
-export const enforcing = (level?: Level) =>
-  `browser action policy: enforced${level ? ` (${level})` : ''}. ${SOCKETS}`
+// One of Chrome's settings that the policy needs is only read as the browser starts.
+const RESTART = (name: string) =>
+  `If ${name} is already running, restart it: until then, what a sandboxed frame sends first can go without being asked about.`
+// What is not Relay's own in such a browser is not Relay's to hold.
+const ELSEWHERE =
+  'This session uses a browser that Relay did not start, so it cannot hold everything there: it does not check the tabs and workers that are not its own. It has not been tried with a real provider yet. For strict work, use a browser that Relay starts.'
+function borrows(dir: string) {
+  try {
+    return !!readBackend(dir)
+  } catch {
+    return false
+  }
+}
+
+/** `at`: the session's directory, or what it says it runs on. */
+export const enforcing = (level?: Level, at?: { dir: string } | { engine?: string }) =>
+  `browser action policy: enforced${level ? ` (${level})` : ''}. ${SOCKETS}${at && ('dir' in at ? borrows(at.dir) : isBackend(at.engine)) ? ' ' + ELSEWHERE : ''}`
 
 /** The person at the browser host's side of the switch. */
 export type Person = {
@@ -91,7 +106,7 @@ function save(dir: string, level: Level) {
  */
 export function enforceDefault(dir: string, name: string, say: Person['say']) {
   save(dir, 'default')
-  say(`${DEFAULT_MEANS(name)} ${SOCKETS} Switch it off with: browser-relay policy off --session ${name}`)
+  say(`${DEFAULT_MEANS(name)} ${SOCKETS} ${RESTART(name)} Switch it off with: browser-relay policy off --session ${name}`)
 }
 
 /**
@@ -125,6 +140,7 @@ export async function setPolicy(
         : `In ${name}, the policy will only count what agents do and stop none of it. Grants and the password rules still hold.`,
   )
   if (level) say(SOCKETS)
+  if (level && borrows(dir)) say(ELSEWHERE)
   const answer = await ask(
     `Switch it ${level ? 'on' : 'off'} for ${name}? [y/N] `,
   )
@@ -144,6 +160,7 @@ export async function setPolicy(
       ? `On (${level})${after ? '' : ', from when the session starts'}. Switch it off with: browser-relay policy off --session ${name}`
       : 'Off.',
   )
+  if (level && before?.policy === 'recording') say(RESTART(name))
   return true
 }
 
@@ -259,7 +276,7 @@ export function policyReport(
       ...(latch ? [`Session ${name}: ${latch.text}.`] : []),
       ...(level === 'damaged' ? [`Session ${name}: ${DAMAGED}.`] : []),
       ...(level && level !== 'damaged'
-        ? [`Session ${name}: ${enforcing(level)}`]
+        ? [`Session ${name}: ${enforcing(level, { dir: join(base, name) })}`]
         : []),
     ]
   })
