@@ -46,7 +46,9 @@ async function site(t: Test) {
     const run =
       {
         '/frame': `const f=document.createElement('iframe');document.body.append(f);f.contentWindow.eval(${inside})`,
-        '/popup': `open('about:blank').eval(${inside})`,
+        '/embed': `document.body.insertAdjacentHTML('beforeend','<embed src="/leaf">')`,
+        '/object': `document.body.insertAdjacentHTML('beforeend','<object data="/leaf"></object>')`,
+        '/popup': `globalThis.go=()=>open('about:blank').eval(${inside})`,
         '/workers': `new Worker('/worker.js');new SharedWorker('/worker.js')`,
       }[pathname] ?? peer + transport()
     res
@@ -64,7 +66,7 @@ async function site(t: Test) {
   return { got, fresh, url: `http://localhost:${port(web)}` }
 }
 
-test('no peer connection or WebTransport leaves a held browser', { skip: !chrome, timeout: 60000 }, async (t) => {
+test('no peer connection or WebTransport leaves a held browser', { skip: !chrome, timeout: 120000 }, async (t) => {
   const { got, fresh, url } = await site(t)
   const home = mkdtempSync('/tmp/br-hold-')
   const browser = await launch(chrome, join(home, 'held'), false, undefined, extension(home))
@@ -84,15 +86,23 @@ test('no peer connection or WebTransport leaves a held browser', { skip: !chrome
     const send = browser.session(await browser.attach(targetId))
     await fresh()
     await send('Page.navigate', { url: url + path })
-    await wait(1200)
+    await wait(300)
+    // As from a person's click, or the browser would stop a popup.
+    await send('Runtime.evaluate', { expression: 'globalThis.go?.()', userGesture: true })
+    await wait(1000)
     const { result } = await send('Runtime.evaluate', { expression: 'p.textContent' })
-    await browser.root('Target.closeTarget', { targetId })
+    // Its popup too, which would go on.
+    const { targetInfos } = await browser.root('Target.getTargets')
+    for (const t of targetInfos)
+      if (t.targetId === targetId || t.openerId === targetId) await browser.root('Target.closeTarget', { targetId: t.targetId })
     return [got.tcp > 0, got.udp > 0, got.transport > 0, result.value]
   }
   const nothing = [false, false, false]
+  // Pages that a page makes or holds.
+  const within = ['/frame', '/popup', '/embed', '/object']
   for (const path of [
     '/',
-    '/frame',
+    ...within,
     '/workers',
     // A site cannot ask for it back.
     '/?' + encodeURIComponent('("*://*:*/*");redirects=allow;webrtc=allow'),
@@ -104,7 +114,8 @@ test('no peer connection or WebTransport leaves a held browser', { skip: !chrome
 
   // A person drives: all of it goes out, which also shows that these tries would.
   await held.set(false)
-  assert.deepEqual(await sent('/'), [true, true, true, 'plain'])
+  for (const path of ['/', ...within])
+    assert.deepEqual(await sent(path), [true, true, true, 'plain'], path)
   assert.deepEqual((await sent('/workers'))[2], true)
   await held.set(true)
   assert.deepEqual(await sent('/'), [...nothing, 'plain'])

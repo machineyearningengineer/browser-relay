@@ -20,7 +20,8 @@ const WORKER = 'chrome-extension://ldgbmjdkmnccpgbiaedcglcbkbnlkidj/background.j
 const HEADER = 'connection-allowlist'
 // Without the option it stops redirects as well.
 const ALL = '("*://*:*/*");redirects=allow'
-const PAGES = ['main_frame', 'sub_frame']
+// Chrome calls a page in an <object> or <embed> an `object`.
+const PAGES = ['main_frame', 'sub_frame', 'object']
 
 const FILES = {
   'manifest.json': JSON.stringify({
