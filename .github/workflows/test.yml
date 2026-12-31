@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -84,7 +84,7 @@ jobs:
       - run: npm run browsers
       - run: scripts/allow-chromium-userns.sh
       - run: npm run build
-      - run: npm run test:suite -- --test-shard=${{ matrix.shard }}/2 --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
+      - run: npm run test:suite -- --test-shard=${{ matrix.shard }}/3 --test-concurrency=2 --test-timeout=60000 --test-reporter=spec
         timeout-minutes: 5
 
   # A fresh VM: install the archive a release would ship, with no Node, Rust
