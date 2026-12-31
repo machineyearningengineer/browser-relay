@@ -710,6 +710,10 @@ What this does not stop:
   session for the second. To hold them, such a frame shares a process with the page around it
   while Chrome would give it its own, so a page that breaks out of Chrome's script
   engine there could reach that page too.
+- A dedicated worker in a frame on the page's own site is held by code Relay runs in it
+  first, in a browser Relay started. A change of what is allowed reaches it once it has
+  finished what it is doing. One that ran before the policy was switched on, or in a
+  borrowed browser, is not held.
 - Tabs on one site share storage and workers, so a tab the agent never used can
   still be affected by it.
 - WebRTC, WebTransport and lookups such as DNS prefetching are not seen.

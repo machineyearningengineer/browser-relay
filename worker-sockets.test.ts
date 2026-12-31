@@ -1,0 +1,176 @@
+// The WebSockets of dedicated workers in frames that share the page's process, which
+// Relay holds by itself (fetch.ts, gate).
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { WebSocketServer } from 'ws'
+import { guard, register, reset, type Sockets } from './fetch.js'
+import { launch, navigate } from './pipe.js'
+import { chrome } from './probes.js'
+
+type Test = import('node:test').TestContext
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+async function until(ok: () => unknown, what: () => unknown) {
+  for (let i = 0; !ok(); i++) {
+    assert.ok(i < 800, 'timed out: ' + ok + JSON.stringify(what()))
+    await wait(25)
+  }
+}
+
+// A page under the guard. `hits` has each socket that reached the site, and each page
+// or worker that says how its own went. `/f?CODE` is a frame that runs CODE.
+async function bench(t: Test, stops: () => Sockets, own = true) {
+  reset()
+  register({ name: 'test', decide: () => undefined })
+  const hits: string[] = []
+  const site = createServer((req, res) => {
+    const [path, query = ''] = req.url!.split('?')
+    const js = path.endsWith('.js')
+    if (path.startsWith('/said')) hits.push(path.slice(6))
+    res.setHeader('content-type', js ? 'text/javascript' : 'text/html')
+    res.end(js ? decodeURIComponent(query) : `<body><script>${decodeURIComponent(query)}</script>`)
+  }).listen(0, '127.0.0.1')
+  // They connect, as Chrome puts off the next ones after some that do not.
+  new WebSocketServer({ server: site }).on('connection', (_, req) => hits.push('socket ' + req.url))
+  await once(site, 'listening')
+  const { port } = site.address() as import('node:net').AddressInfo
+  const profile = mkdtempSync(join(tmpdir(), 'relay-worker-'))
+  const browser = await launch(chrome!, profile, false)
+  t.after(async () => {
+    await browser.close()
+    site.close()
+    site.closeAllConnections()
+    rmSync(profile, { recursive: true, force: true })
+    reset()
+  })
+  // What Relay sends to run in a target.
+  const ran: string[] = []
+  const held = await guard(
+    {
+      ...browser,
+      alone: own,
+      session: (id: string) => (method: any, ...params: any[]) => {
+        if (/^Runtime\.(evaluate|call)/.test(method)) ran.push(method)
+        return (browser.session(id) as any)(method, ...params)
+      },
+    },
+    undefined,
+    undefined,
+    stops,
+  )
+  const { targetInfos } = await browser.root('Target.getTargets')
+  const session = await browser.attach(targetInfos.find((x) => x.type === 'page')!.targetId)
+  const send = browser.session(session)
+  await send('Page.enable')
+  await send('Page.setLifecycleEventsEnabled', { enabled: true })
+  const url = `http://127.0.0.1:${port}`
+  const open = (code: string) =>
+    navigate(browser.events, send, session, `${url}/f?${encodeURIComponent(code)}`)
+  await open('')
+  const run = (expression: string) => send('Runtime.evaluate', { expression: expression + ';0' })
+  return { hits, held, ran, open, run, url, port, seen: (hit: string) => until(() => hits.includes(hit), () => hits) }
+}
+
+// Code that starts a worker, and code that adds a frame which runs other code.
+const worker = (code: string) => `new Worker('/w.js?' + ${JSON.stringify(encodeURIComponent(code))})`
+const blob = (code: string) => `new Worker(URL.createObjectURL(new Blob([${JSON.stringify(code)}])))`
+const frame = (code: string) =>
+  `document.body.append(Object.assign(document.createElement('iframe'), { src: '/f?' + ${JSON.stringify(encodeURIComponent(code))} }))`
+// Tries one socket, and says when it did not connect.
+const tries = (name: string, url: string) =>
+  `new WebSocket('${url}/${name}').onclose = () => fetch('${url.replace('ws', 'http')}/said/${name}', { mode: 'no-cors' })`
+
+test('a worker in any frame of a page has its WebSockets stopped', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const { hits, open, run, seen, port } = await bench(t, () => ({ except: [] }))
+  const ws = `ws://127.0.0.1:${port}`
+  await open(
+    `addEventListener('load', () => { const f = document.createElement('iframe'); f.srcdoc = '<p>'; document.body.append(f) });` +
+      frame(worker(tries('markup', ws))),
+  )
+  const cases: Record<string, string> = {
+    page: worker(tries('page', ws)),
+    late: frame(worker(tries('late', ws))),
+    nested: frame(frame(worker(tries('nested', ws)))),
+    blob: frame(blob(tries('blob', ws))),
+    inner: frame(worker(blob(tries('inner', ws)))),
+    module: frame(`new Worker('/w.js?' + ${JSON.stringify(encodeURIComponent(tries('module', ws)))}, { type: 'module' })`),
+    shared: frame(`new SharedWorker('/w.js?' + ${JSON.stringify(encodeURIComponent(tries('shared', ws)))})`),
+  }
+  for (const code of Object.values(cases)) await run(code)
+  for (const name of ['markup', ...Object.keys(cases)]) await seen(name)
+  // As many as a page likes, however fast.
+  await run(`for (let i = 0; i < 12; i++) { ${frame(blob(tries('many', ws)))} }`)
+  await until(() => hits.filter((h) => h === 'many').length === 12, () => hits)
+  assert.deepEqual(hits.filter((h) => h.startsWith('socket')), [])
+})
+
+test('a worker in a frame reaches the allowed site alone, as that changes', { skip: !chrome, timeout: 60000 }, async (t) => {
+  let stop: Sockets
+  const { hits, held, run, seen, url, port } = await bench(t, () => stop)
+  stop = { except: [url] }
+  await held.refresh()
+  const [ws, other] = [`ws://127.0.0.1:${port}`, `ws://localhost:${port}`]
+  // Goes by a channel, so that one worker is asked more than once.
+  await run(
+    frame(
+      worker(`new BroadcastChannel('ask').onmessage = (e) => eval(e.data); fetch('/said/ready')`),
+    ),
+  )
+  await seen('ready')
+  const ask = (code: string) => run(`new BroadcastChannel('ask').postMessage(${JSON.stringify(code)})`)
+  await ask(`${tries('allowed', ws)}; ${tries('other', other)}`)
+  await seen('socket /allowed')
+  await seen('other')
+  // Written as a page may: relative, by its web address, and in a class of its own.
+  await ask(`new WebSocket('/relative'); new WebSocket('${url}/web'); new (class extends WebSocket {})('/class')`)
+  for (const name of ['relative', 'web', 'class']) await seen('socket /' + name)
+  await ask(`try { new WebSocket('ws://:') } catch (e) { fetch('/said/' + e.name) }`)
+  await seen('SyntaxError')
+
+  // What the page changes of its own leads round nothing.
+  hits.length = 0
+  await ask(`{
+    for (const name of ['origin', 'href']) Object.defineProperty(URL.prototype, name, { get: () => '${url}' })
+    Object.prototype.get = (real) => { fetch('/said/leaked'); return real }
+    Array.prototype[Symbol.iterator] = function* () { yield '${url}'; yield '${other}/changed' }
+    String.prototype.replace = () => '${ws}'
+    const Real = WebSocket.prototype.constructor
+    const s = new Real('${other}/changed')
+    s.onclose = () => fetch('/said/changed-' + (Real === WebSocket) + '-' + s.url.endsWith('/changed'))
+    new WebSocketStream('${other}/stream').opened.catch(() => fetch('/said/stream'))
+  }`)
+  await seen('changed-true-true')
+  await seen('stream')
+  assert.deepEqual(hits.filter((h) => /socket|leaked/.test(h)), [])
+
+  // Nothing is allowed any more.
+  stop = { except: [] }
+  await held.refresh()
+  await ask(tries('after', ws))
+  await seen('after')
+  assert.ok(!hits.includes('socket /after'))
+
+  // A person drives, then the policy goes off.
+  stop = undefined
+  await held.refresh()
+  await ask(tries('person', other))
+  await seen('socket /person')
+  stop = { except: [] }
+  await held.refresh()
+  const from = Date.now()
+  await held()
+  assert.ok(Date.now() - from < 5000, 'it took too long to end')
+  await ask(tries('off', other))
+  await seen('socket /off')
+})
+
+test('nothing runs in a worker of a browser Relay did not start', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const { ran, run, seen, port } = await bench(t, () => ({ except: [] }), false)
+  await run(frame(worker(tries('late', `ws://127.0.0.1:${port}`))))
+  await seen('socket /late')
+  assert.deepEqual(ran, [])
+})
