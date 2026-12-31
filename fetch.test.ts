@@ -368,6 +368,58 @@ test('logs carry no URL; attribution needs the agent’s say for a main-frame do
 })
 
 test(
+  'a link to a new tab loads, and its first WebSocket is stopped',
+  { skip: !chrome, timeout: 30000 },
+  async (t) => {
+    const hits: string[] = []
+    const server = createServer((req, res) => {
+      hits.push(req.url!)
+      res.writeHead(200, { 'content-type': 'text/html' }).end(
+        req.url === '/'
+          ? '<title>Links</title>'
+          : `<script>new WebSocket(location.href.replace('http', 'ws')).onerror = () => fetch('/stopped' + location.pathname)</script>`,
+      )
+    }).listen(0, '127.0.0.1')
+    server.on('upgrade', (req, socket) => {
+      hits.push('socket ' + req.url)
+      socket.destroy()
+    })
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${(server.address() as any).port}/`
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    const browser = await launch(chrome!, profile, false)
+    t.after(async () => {
+      await browser.close()
+      server.close()
+      server.closeAllConnections()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    register({ name: 'test', decide: () => ({ continue: true }) })
+    await guard(browser, undefined, undefined, () => ({ except: [] }))
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
+    const send = browser.session(session)
+    await send('Page.enable')
+    await send('Page.setLifecycleEventsEnabled', { enabled: true })
+    await navigate(browser.events, send, session, url)
+    const ways = {
+      opener: `open('/opener')`,
+      noopener: `open('/noopener', '_blank', 'noopener')`,
+      link: `const a = document.createElement('a'); a.href = '/link'; a.target = '_blank'; a.click()`,
+    }
+    for (const [name, expression] of Object.entries(ways)) {
+      await send('Runtime.evaluate', { expression: `{${expression}}0`, userGesture: true })
+      for (let i = 0; !hits.includes('/stopped/' + name); i++) {
+        assert.ok(i < 200, name + ' did not load: ' + hits)
+        await new Promise((r) => setTimeout(r, 25))
+      }
+    }
+    assert.deepEqual(hits.filter((hit) => hit.startsWith('socket')), [])
+  },
+)
+
+test(
   'a real page: popups, cross-site frames and service workers are intercepted; navigations are told apart',
   { skip: !chrome, timeout: 90000 },
   async (t) => {
@@ -589,57 +641,5 @@ test(
     await run(again)
     await until(() => hits.includes('GET /barred-page') && held.length === 1)
     assert.deepEqual(through(), [])
-  },
-)
-
-test(
-  'a link to a new tab loads, and its first WebSocket is stopped',
-  { skip: !chrome, timeout: 30000 },
-  async (t) => {
-    const hits: string[] = []
-    const server = createServer((req, res) => {
-      hits.push(req.url!)
-      res.writeHead(200, { 'content-type': 'text/html' }).end(
-        req.url === '/'
-          ? '<title>Links</title>'
-          : `<script>new WebSocket(location.href.replace('http', 'ws')).onerror = () => fetch('/stopped' + location.pathname)</script>`,
-      )
-    }).listen(0, '127.0.0.1')
-    server.on('upgrade', (req, socket) => {
-      hits.push('socket ' + req.url)
-      socket.destroy()
-    })
-    await once(server, 'listening')
-    const url = `http://127.0.0.1:${(server.address() as any).port}/`
-    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
-    const browser = await launch(chrome!, profile, false)
-    t.after(async () => {
-      await browser.close()
-      server.close()
-      server.closeAllConnections()
-      rmSync(profile, { recursive: true, force: true })
-      reset()
-    })
-    register({ name: 'test', decide: () => ({ continue: true }) })
-    await guard(browser, undefined, undefined, () => ({ except: [] }))
-    const { targetInfos } = await browser.root('Target.getTargets')
-    const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
-    const send = browser.session(session)
-    await send('Page.enable')
-    await send('Page.setLifecycleEventsEnabled', { enabled: true })
-    await navigate(browser.events, send, session, url)
-    const ways = {
-      opener: `open('/opener')`,
-      noopener: `open('/noopener', '_blank', 'noopener')`,
-      link: `const a = document.createElement('a'); a.href = '/link'; a.target = '_blank'; a.click()`,
-    }
-    for (const [name, expression] of Object.entries(ways)) {
-      await send('Runtime.evaluate', { expression: `{${expression}}0`, userGesture: true })
-      for (let i = 0; !hits.includes('/stopped/' + name); i++) {
-        assert.ok(i < 200, name + ' did not load: ' + hits)
-        await new Promise((r) => setTimeout(r, 25))
-      }
-    }
-    assert.deepEqual(hits.filter((hit) => hit.startsWith('socket')), [])
   },
 )
