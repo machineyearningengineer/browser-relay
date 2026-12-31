@@ -557,6 +557,8 @@ export async function attachBrowser(
       })
     }
     const cdp = connect(transport, end)
+    // As for the first, so that a worker too busy to answer holds up neither for longer.
+    cdp.timeout(limit)
     let refresh = async () => {}
     second = {
       close() {
