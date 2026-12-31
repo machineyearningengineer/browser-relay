@@ -11,12 +11,12 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import type { launch } from './pipe.js'
 
-type Browser = Pick<Awaited<ReturnType<typeof launch>>, 'attach' | 'session' | 'events'>
+type Browser = Pick<Awaited<ReturnType<typeof launch>>, 'root' | 'attach' | 'session' | 'events'>
 
 // The key fixes the extension's ID. Its private half was never kept.
 const KEY =
   'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAslmfBbbYSr7tFDr9bbiKw7wR9dIwK17T77GYYFyI5Zlu5FInRNnEYV5rBHk9Bqhht/f+cwWuKKNgA3aP92lu6zpNhVkpIloFoxW32tNd9ALwDJM2+Wp5ii5HtfCUWKZ4+k51sbaKLkxkWSh5Pfq5ExOdBU3FlbXEOLsEw6dII5IyL/y5oAlB8y1QUtqln2ZznLPvsoWSAs01Xp0hb9qPPFwK0adnkxGab0i4cBjW30Kc6Xbq8eZ8SZG4X2xbqcqfvTzFlSlL3JZfARO+kdAmp+ddVvhrx4doN1IHFQd0hiC2hZtpQ5EOuyKtJOV7MGn6J7Gy1y/8KNbiACJH7X8B0wIDAQAB'
-const WORKER = 'chrome-extension://ldgbmjdkmnccpgbiaedcglcbkbnlkidj/background.js'
+export const PAGE = 'chrome-extension://ldgbmjdkmnccpgbiaedcglcbkbnlkidj/page.html'
 const HEADER = 'connection-allowlist'
 // Without the option it stops redirects as well.
 const ALL = '("*://*:*/*");redirects=allow'
@@ -33,15 +33,13 @@ const FILES = {
     permissions: ['declarativeNetRequest'],
     // Without these, a rule cannot change a header.
     host_permissions: ['<all_urls>'],
-    background: { service_worker: 'background.js' },
     declarative_net_request: {
       rule_resources: [{ id: 'hold', enabled: true, path: 'rules.json' }],
     },
     key: KEY,
   }),
-  'background.js': `const HOLD = (on) => chrome.declarativeNetRequest.updateEnabledRulesets(
-  { [on ? 'enableRulesetIds' : 'disableRulesetIds']: ['hold'] })
-`,
+  // The rules are switched from here. A worker would come and go as Chrome likes.
+  'page.html': '<!doctype html><title>Browser Relay hold</title>',
   'rules.json': JSON.stringify([
     { id: 1, action: { type: 'block' }, condition: { resourceTypes: ['webtransport'] } },
     // The first of several lists counts, so a site keeps a stricter one of its own.
@@ -82,62 +80,107 @@ export function extension(dir: string) {
   return path
 }
 
+const pause = (ms: number) => new Promise<void>((go) => void setTimeout(go, ms).unref())
+const within = <T>(ms: number, work: Promise<T>) =>
+  Promise.race([work, pause(ms).then(() => Promise.reject(Error('Too slow')))])
+
 /**
- * Switches the rules of a browser launched with the extension. Listens from now on, for
- * a worker that the browser has yet to report; `ready` settles once they are in force.
+ * Switches the rules of a browser launched with the extension, from a hidden page of
+ * it. They are on as the browser starts, and stay as they are if that page goes.
+ * `ready` says whether it answered in time and they are as they should be.
  */
-export function hold({ attach, session, events }: Browser) {
-  let worker: string | undefined
+export function hold({ root, attach, session, events }: Browser, patience = 10000) {
+  let page: string | undefined
+  let drop = () => {}
   let want = true
-  // What the rules are, once known. They stay so without the worker.
+  // What the rules are, once known.
   let now: boolean | undefined
-  let up!: () => void
-  const ready = new Promise<void>((resolve) => (up = resolve))
-  const run = async (expression: string) => {
-    const { result, exceptionDetails } = await session(worker!)('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    })
+  // Whether the page ever answered, so that the rules can have been switched.
+  let known = false
+  events.on('Target.detachedFromTarget', ({ sessionId }) => {
+    if (sessionId === page) page = undefined
+  })
+  // Its process ended. It stays attached, but never answers.
+  events.on('Inspector.targetCrashed', (_, source) => {
+    if (source === page) drop()
+  })
+  async function run(on: string, expression: string) {
+    const { result, exceptionDetails } = await within(
+      3000,
+      session(on)('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }),
+    )
     if (exceptionDetails) throw Error('The extension failed')
     return result.value
   }
-  async function apply() {
-    const on = want
-    if (on === now) return
-    // Not known while it changes.
-    now = undefined
-    await run(`HOLD(${on})`)
-    now = on
-  }
-  events.on('Target.targetCreated', ({ targetInfo: t }) => {
-    if (t.type === 'service_worker' && t.url === WORKER) void hook(t.targetId)
-  })
-  events.on('Target.detachedFromTarget', ({ sessionId }) => {
-    if (sessionId === worker) worker = undefined
-  })
-  async function hook(targetId: string) {
+  async function reach() {
+    if (page) return page
+    const { targetId } = await within(3000, root('Target.createTarget', { url: PAGE, hidden: true }))
+    const close = () => {
+      page = undefined
+      root('Target.closeTarget', { targetId }).catch(() => {})
+    }
     try {
-      const mine = (worker = await attach(targetId))
-      // The browser reports a worker before its script has run.
-      for (let tries = 200; !(await run("typeof HOLD === 'function'")); tries--) {
-        if (!tries) throw Error('No script')
-        await new Promise((resolve) => setTimeout(resolve, 25))
-        if (worker !== mine) return
+      const mine = await within(3000, attach(targetId))
+      // It answers before it has loaded, and with an error page if there is no such page.
+      for (let tries = 40; ; tries--) {
+        if (await run(mine, "typeof globalThis.chrome?.declarativeNetRequest?.updateEnabledRulesets === 'function'").catch(() => false))
+          break
+        if (!tries) throw Error('No page')
+        await pause(25)
       }
-      await apply()
-      up()
-    } catch {
-      process.stderr.write('policy: the browser did not take the extension that stops WebRTC\n')
+      known = true
+      drop = close
+      return (page = mine)
+    } catch (e) {
+      close()
+      throw e
     }
   }
+  async function change() {
+    const end = Date.now() + patience
+    for (let wait = 50; now !== want; wait = Math.min(wait * 2, 5000)) {
+      try {
+        const mine = await reach()
+        // Read only now: an agent may have come back while the page was opened.
+        const on = want
+        // Not known while it changes.
+        now = undefined
+        await run(mine, `chrome.declarativeNetRequest.updateEnabledRulesets({ ${on ? 'enable' : 'disable'}RulesetIds: ['hold'] })`)
+        now = on
+      } catch {
+        // One that did not answer is not asked again.
+        if (page) drop()
+        // Off is tried until it works, however late, or a person could make no call.
+        if (want && Date.now() > end) return
+        await pause(want ? Math.min(wait, 500) : wait)
+      }
+    }
+  }
+  // One change at a time, always to what is wanted last.
+  let changing: Promise<void> | undefined
+  const settle = () => (changing ??= change().finally(() => (changing = undefined)))
+  const right = () => now === want
+  const ready = Promise.race([settle(), pause(patience)]).then(right)
   return {
     ready,
-    /** Fails if they cannot be put in force. Left in force, they only stop too much. */
+    /**
+     * Fails if they were switched off and cannot be put back in force. Off can come
+     * later: left in force, they only stop too much.
+     */
     async set(on: boolean) {
       want = on
-      if (worker) await apply()
-      else if (on && now === false) throw Error('WebRTC cannot be stopped')
+      // What was going on may have ended just before it could see this, hence the loops.
+      const off = async () => {
+        while (!want && !right()) await settle()
+      }
+      if (!on) return void (await within(1000, off()).catch(() => {}))
+      // Until the page has answered once, they are as the browser started: on.
+      if (!known) return void settle()
+      const end = Date.now() + patience
+      while (want && !right()) {
+        await settle()
+        if (want && !right() && Date.now() > end) throw Error('WebRTC cannot be stopped')
+      }
     },
   }
 }

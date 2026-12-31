@@ -140,7 +140,7 @@ requireThat(
 // Neither takes the extension, and the core then says so.
 if (engine === 'shell' || (binary && googleChrome(binary))) passkeys = false
 // Nor this one (hold.ts), and there WebRTC and WebTransport are not stopped.
-let holds =
+const holds =
   process.env.BROWSER_RELAY_GUARD === '1' &&
   !!binary &&
   !native &&
@@ -546,10 +546,10 @@ requests.begin(process.env.BROWSER_RELAY_GUARD === '1', emit)
 let interception: Awaited<ReturnType<typeof guard>> | undefined
 const holding = holds ? hold(browser) : undefined
 async function intercept() {
-  if (holds)
-    await holding?.set(requests.judging()).catch((e) => {
-      if (!closed) throw e
-    })
+  await holding?.set(requests.judging()).catch((e) => {
+    // Not needed if a person took over meanwhile.
+    if (!closed && requests.judging()) throw e
+  })
   if (closed) return
   if (!wanted()) {
     const ending = interception
@@ -598,7 +598,7 @@ await browser.root('Target.setDiscoverTargets', {
   filter: [
     { type: 'page' },
     { type: 'iframe' },
-    ...(passkeys || holds ? [{ type: 'service_worker' }] : []),
+    ...(passkeys ? [{ type: 'service_worker' }] : []),
   ],
 })
 const initial = [...pages.keys()][0]
@@ -2759,13 +2759,8 @@ if (webauthn)
     new Promise<boolean>((done) => setTimeout(done, 10000, false).unref()),
   ])
 // Before any page is asked for, as a page keeps what it was loaded with.
-if (holding)
-  holds = await Promise.race([
-    holding.ready.then(() => true),
-    new Promise<boolean>((done) => setTimeout(done, 10000, false).unref()),
-  ])
-if (holding && !holds)
-  process.stderr.write('policy: WebRTC and WebTransport are not stopped in this browser\n')
+if (holding && !(await holding.ready))
+  process.stderr.write('policy: WebRTC and WebTransport may not be stopped in this browser\n')
 const queued = early
 early = undefined
 emit({
