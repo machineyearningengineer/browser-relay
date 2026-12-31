@@ -52,7 +52,9 @@ export async function borrowed(t: TestContext) {
 }
 
 export type Packet = { id: number; method: string; params?: any; sessionId?: string }
-export async function proxy(t: TestContext, target: string) {
+// `delay` is how long a message takes each way, in milliseconds.
+export async function proxy(t: TestContext, target: string, delay = 0) {
+  const late = (work: () => void) => (delay ? void setTimeout(work, delay) : work())
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await once(server, 'listening')
   const links = new Set<WebSocket>()
@@ -61,6 +63,9 @@ export async function proxy(t: TestContext, target: string) {
     sent: [] as Packet[],
     // Answers in the browser's place: a reply, or 'hold' for silence.
     answer: (_: Packet): object | 'hold' | undefined => undefined,
+    // Told each message of the browser's.
+    hear: (_: string) => {},
+    open: () => links.size,
     // The URL of each connection, as it was asked for.
     urls: [] as string[],
     down: false,
@@ -95,11 +100,18 @@ export async function proxy(t: TestContext, target: string) {
         near.send(
           JSON.stringify({ id: packet.id, sessionId: packet.sessionId, ...reply }),
         )
-      else if (far.readyState === WebSocket.OPEN) far.send(text)
-      else early.push(text)
+      else
+        late(() => {
+          if (far.readyState === WebSocket.OPEN) far.send(text)
+          else early.push(text)
+        })
     })
     far.on('open', () => early.splice(0).forEach((text) => far.send(text)))
-    far.on('message', (data) => near.send(data.toString()))
+    far.on('message', (data) => {
+      const text = data.toString()
+      state.hear(text)
+      late(() => near.send(text))
+    })
     far.on('error', () => near.terminate())
     far.on('close', () => near.terminate())
     near.on('error', () => {})
