@@ -151,7 +151,7 @@ function forget(wanted: Wanted) {
  */
 const elsewhere = (why: string) =>
   Error(
-    `This browser is on another computer and takes its leases only from the latch set there. An agent here can ask only this computer's latch, and ${why}. If the browser's latch runs on its own computer, run the agent there. A person can still watch from here with browser-relay view --ssh.`,
+    `This browser is on another computer and takes its leases only from the latch set there. An agent here can ask only this computer's latch, and ${why}. If the browser's latch runs on its own computer, run the agent there. If this computer can reach that one over SSH, a person can still watch from here with browser-relay view --ssh.`,
   )
 
 /** Why latch issued no lease, as something a person can act on. */
@@ -312,7 +312,8 @@ export async function handshake(
   }
   // Never one for the other: a lease from the wrong one is worth nothing.
   const latch = channel || said.provider === 'latch'
-  const remote = latch && existsSync(join(dirname(agentSocket), REMOTE))
+  // Also with latch's own channel here, the host may keep grants of its own.
+  const remote = said.provider === 'latch' && existsSync(join(dirname(agentSocket), REMOTE))
   const path = latch ? latchLeases() : leaseSocket(agentSocket)
   // A grant in latch may cover Identities by prefix, and then latch must hear
   // which one. A host from before the header names none: latch then issues
