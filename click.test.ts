@@ -64,6 +64,9 @@ const page =
   'const v=root("x-v","<slot></slot><b></b>");hail.onclick=()=>v.querySelector("b").textContent="Accepted";' +
   'const w=root("x-w","<div></div>").querySelector("div").attachShadow({mode:"closed"});w.innerHTML="<b></b>";ping.onclick=()=>w.querySelector("b").textContent="Accepted";' +
   'const y=document.querySelector("x-y").attachShadow({mode:"open"});y.innerHTML="<b></b>";ring.onclick=()=>y.querySelector("b").textContent="Accepted"}</script>' +
+  // An open one in a closed one, and one just beside a button that many come before.
+  '<x-z></x-z><button id=knock>Knock</button><script>{const z=document.querySelector("x-z").attachShadow({mode:"closed"});z.innerHTML="<x-i></x-i>";const i=z.firstChild.attachShadow({mode:"open"});i.innerHTML="<b></b>";knock.onclick=()=>i.querySelector("b").textContent="Accepted"}</script>' +
+  '<section>' + '<x-many></x-many>'.repeat(120) + '<button id=next>Beside</button><x-n></x-n><script>{const n=document.querySelector("x-n").attachShadow({mode:"closed"});n.innerHTML="<b></b>";next.onclick=()=>n.querySelector("b").textContent="Accepted"}</script></section>' +
   // Fields named like the steps from a node to what holds it.
   '<form><button type=button onclick="document.title=\'form\'">Form</button><select name=assignedSlot></select><input name=parentElement></form>' +
   // Inside something with more in its attributes than one answer can carry.
@@ -145,7 +148,7 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 6000
     await click(name)
     assert.equal(await title(), name.toLowerCase())
   }
-  for (const name of ['Send', 'Post', 'Submit', 'Hail', 'Ping', 'Ring'])
+  for (const name of ['Send', 'Post', 'Submit', 'Hail', 'Ping', 'Ring', 'Knock', 'Beside'])
     assert.equal((await click(name)).effect, undefined, name)
   assert.equal((await click('Inert')).effect, 'none')
   await click('Lazy')
