@@ -85,15 +85,34 @@ export type Host = {
   log: (line: string) => void
 }
 
-export function localHost(): Host {
+// Where Tailscale's Mac app keeps its command when none is on PATH. latch looks
+// there too (crates/latch/src/tailscale.rs).
+const MAC_TAILSCALE = '/Applications/Tailscale.app/Contents/MacOS/Tailscale'
+
+export function localHost(
+  platform = process.platform,
+  app = MAC_TAILSCALE,
+): Host {
+  const which = (command: string) => {
+    const dirs = (process.env.PATH || '').split(':').filter(Boolean)
+    const paths = dirs.map((dir) => join(dir, command))
+    if (command === 'tailscale' && platform === 'darwin') paths.push(app)
+    return paths.find((path) => {
+      try {
+        accessSync(path, constants.X_OK)
+        return true
+      } catch {}
+    })
+  }
   return {
     home: homedir(),
-    platform: process.platform,
+    platform,
     uid: process.getuid?.() ?? 0,
     // Set by the installed launcher: the link on PATH, not the version behind it.
     command: process.env.BROWSER_RELAY_BIN || process.argv[1],
     env: process.env,
     run: (command, args, options) => {
+      if (command === 'tailscale') command = which(command) ?? command
       const result = spawnSync(command, args, {
         encoding: 'utf8',
         stdio: [options?.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -107,15 +126,7 @@ export function localHost(): Host {
         stderr: result.stderr ?? '',
       }
     },
-    which: (command) => {
-      for (const dir of (process.env.PATH || '').split(':')) {
-        if (!dir) continue
-        try {
-          accessSync(join(dir, command), constants.X_OK)
-          return join(dir, command)
-        } catch {}
-      }
-    },
+    which,
     log: (line) => console.log(line),
     free: (port) =>
       spawnSync(

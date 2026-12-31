@@ -1265,6 +1265,31 @@ test('the service takes down and puts up only the address up made', () => {
   }
 })
 
+test("up finds the command of Tailscale's Mac app when PATH has none", () => {
+  const dir = mkdtempSync(join(tmpdir(), 'br-ts-'))
+  const PATH = process.env.PATH
+  const command = (path: string, says: string) =>
+    writeFileSync(path, `#!/bin/sh\necho ${says} "$@"\n`, { mode: 0o755 })
+  const [bin, app] = [join(dir, 'bin'), join(dir, 'Tailscale')]
+  mkdirSync(bin)
+  try {
+    process.env.PATH = bin
+    const mac = localHost('darwin', app)
+    assert.equal(mac.which('tailscale'), undefined)
+    command(app, 'app')
+    assert.equal(mac.which('tailscale'), app)
+    assert.equal(mac.run('tailscale', ['status']).stdout, 'app status\n')
+    assert.equal(mac.which('codex'), undefined)
+    assert.equal(localHost('linux', app).which('tailscale'), undefined)
+    command(join(bin, 'tailscale'), 'path')
+    assert.equal(mac.which('tailscale'), join(bin, 'tailscale'))
+    assert.equal(mac.run('tailscale', ['status']).stdout, 'path status\n')
+  } finally {
+    process.env.PATH = PATH
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('the service uses the tailscale command up found', () => {
   const { host, cleanup, dns } = tailscaleHost({})
   const { run, which } = host
