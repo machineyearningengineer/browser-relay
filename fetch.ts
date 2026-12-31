@@ -341,6 +341,9 @@ export async function guard(
       ) {
         runs = false
         say('fetch: closed a shared worker made from a blob or data URL\n')
+        // Closed while paused, it can still run for a moment first. Once it has answered
+        // this, it has nothing left to run.
+        await send('Runtime.evaluate', { expression: 'self.close()' }).catch(() => {})
         await browser
           .root('Target.closeTarget', { targetId: info.targetId })
           .catch(() => {})

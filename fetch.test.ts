@@ -601,3 +601,61 @@ test(
     assert.deepEqual(through(), [])
   },
 )
+
+test(
+  'none of many workers with their script at hand runs, however late Relay is',
+  { skip: !chrome, timeout: 60000 },
+  async (t) => {
+    const got: string[] = []
+    const server = createServer((req, res) => {
+      got.push(req.url!)
+      res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Many</title>')
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${(server.address() as any).port}`
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    const browser = await launch(chrome!, profile, false)
+    t.after(async () => {
+      await browser.close()
+      server.close()
+      server.closeAllConnections()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    register({ name: 'test', decide: () => ({ continue: true }) })
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
+    // As with a browser elsewhere.
+    const late = (send: any) => async (...args: any[]) => (await pause(20), send(...args))
+    await guard(
+      { ...browser, root: late(browser.root), session: (id?: string) => late(browser.session(id)) } as any,
+      undefined,
+      undefined,
+      () => ({ except: [] }),
+    )
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
+    const send = browser.session(session)
+    await send('Page.enable')
+    await send('Page.setLifecycleEventsEnabled', { enabled: true })
+    await navigate(browser.events, send, session, url + '/')
+    const running = async () =>
+      (await browser.root('Target.getTargets')).targetInfos.filter((x: any) => x.type === 'shared_worker').length
+    for (let i = 0; i < 24; i++) {
+      await send('Runtime.evaluate', {
+        expression: `for (let n = 0; n < 10; n++) {
+          const script = "fetch('${url}/ran-${i}-" + n + "', { method: 'POST', mode: 'no-cors' })"
+          new SharedWorker(n % 2 ? URL.createObjectURL(new Blob([script])) : 'data:text/javascript,' + encodeURIComponent(script))
+        }; 0`,
+      })
+      await pause(80)
+    }
+    for (let i = 0; await running(); i++) {
+      assert.ok(i < 200, 'they are still there')
+      await pause(25)
+    }
+    // Nor as the page goes.
+    await navigate(browser.events, send, session, url + '/next')
+    await pause(300)
+    assert.deepEqual(got.filter((path) => path.startsWith('/ran-')), [])
+  },
+)
