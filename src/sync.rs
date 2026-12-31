@@ -350,11 +350,11 @@ impl Sync {
         if (&disk.provider, &disk.host) != (&provider, &host) {
             // Another provider's grants say nothing here (SEAM C1), nor do
             // latch's to a key this host had before: it lists no device for
-            // that one any more, so it has to be asked about each again.
-            if !provider.is_empty() {
-                for key in disk.logins.keys.values_mut() {
-                    key.granted = false;
-                }
+            // that one any more, so it has to be asked about each again. With
+            // latch gone, nobody can say whom it removed while this was off,
+            // so each device pairs again.
+            for key in disk.logins.keys.values_mut() {
+                key.granted = false;
             }
             disk.provider = provider;
             disk.host = host;
@@ -926,8 +926,8 @@ impl Sync {
             })
         };
         let names: BTreeSet<&String> = logins.sites.keys().chain(self.recipes.keys()).collect();
-        // A removed device learns that, and nothing about the rest.
-        let told = key.removed.is_none();
+        // One removed or not let in yet learns that, and nothing about the rest.
+        let told = logins.member(kid);
         let sites: Vec<V> = names
             .into_iter()
             .filter(|_| told)
@@ -1364,7 +1364,8 @@ impl Sync {
                     "note": inner.notes.get(name)})
             })
             .collect();
-        json!({"sync": switch, "able": self.able, "devices": devices(logins),
+        json!({"sync": switch, "able": self.able, "latch": self.latch.is_some(),
+            "devices": devices(logins),
             "removed": removed(logins),
             "sites": sites, "recipes": self.recipes.keys().collect::<Vec<_>>(),
             "problem": inner.problem})
@@ -1624,9 +1625,11 @@ fn offline(dir: &Path, request: &V) -> Result<V> {
                     "deleting": s.todo.is_some()})
             })
             .collect();
-        return Ok(json!({"sync": sync, "stopped": true,
+        return Ok(
+            json!({"sync": sync, "stopped": true, "latch": latch::setting(dir).is_some(),
             "devices": devices(&disk.logins), "removed": removed(&disk.logins),
-            "sites": sites}));
+            "sites": sites}),
+        );
     }
     // What the last run left is undone before anything else changes.
     disk.logins.reopen();

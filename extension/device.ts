@@ -180,12 +180,14 @@ export const lostSelects = (d: Device, state: SyncState): Item[] =>
 /**
  * Applies the host's signed state, from a state read or with any answer. One
  * older than the last is ignored. A removed browser forgets what it queued.
+ * One that waits to be let in is told of no site, so it keeps what it knew.
  */
 export function learn(d: Device, state: SyncState): Device {
   if (!d.paired || (d.contacted && state.state_seq < d.stateSeq)) return d
   if (state.membership === 'removed')
     return { ...fresh(d.logouts), removed: true, stateSeq: state.state_seq }
-  const on = state.sync === 'on'
+  const on = state.sync === 'on',
+    member = state.membership === 'member'
   const told = new Map(state.sites.map((s) => [s.site as string, s]))
   const deleted = new Set<string>()
   const sites: Record<string, SiteState> = {}
@@ -203,15 +205,15 @@ export function learn(d: Device, state: SyncState): Device {
       d.queue.some((q) => q.kind === 'select' && q.site === name)
     sites[name] = {
       epoch,
-      version: now?.recipe_version ?? 0,
+      version: now?.recipe_version ?? (member ? 0 : was.version),
       asked: was.asked,
-      selected: was.selected && !gone && on && (!!now?.selected || asking),
+      selected: was.selected && !gone && on && ((now ? now.selected : !member) || asking),
     }
   }
   return {
     ...d,
     contacted: true,
-    member: state.membership === 'member',
+    member,
     on,
     locked: state.locked,
     sealingKey: state.sealing_key,
