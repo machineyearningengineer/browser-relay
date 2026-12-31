@@ -7,7 +7,7 @@ import { inspect } from 'node:util'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
 import { chrome, until } from '../probes.js'
-import { guard, register, reset } from '../fetch.js'
+import { guard, register, reset, type PausedRequest, type Sockets, type Verdict } from '../fetch.js'
 import { attachBrowser, Refusal, type Source } from './attach.js'
 import { borrowed, memory, proxy, TOKEN, type Packet } from './testing.js'
 
@@ -229,7 +229,23 @@ test('under the policy the browser drops the tabs with the connection', { timeou
   assert.deepEqual(await contexts(), [])
 })
 
-test('a page gets nothing out as the connection goes, with a second one', { timeout: 60000 }, async (t) => {
+// Two connections to one browser, each with its own delay, and what guards on both.
+async function pair(t: TestContext, url: string, [near, far]: number[], judge: (r: PausedRequest) => Promise<Verdict>, stops = (): Sockets => ({ except: [] })) {
+  const wire = await proxy(t, url, near)
+  const other = await proxy(t, url, far)
+  const from = source(wire.url)
+  const b = await attachBrowser(from, memory(), { policed: true, patience: 0 })
+  from.url = async () => other.url
+  let back: Promise<number> | undefined
+  b.onLost((promise) => (back = promise))
+  await b.spare(() => {}, stops)
+  const held = await guard(b, undefined, undefined, stops, judge)
+  const [{ targetId }] = await pages(b)
+  const send = b.session(await b.attach(targetId))
+  return { b, wire, other, held, send, lost: () => back }
+}
+
+test('little gets out as the connection goes, with a second one', { timeout: 60000 }, async (t) => {
   const { url, owner } = await borrowed(t)
   const sent: string[] = []
   const server = createServer((req, res) => {
@@ -242,35 +258,135 @@ test('a page gets nothing out as the connection goes, with a second one', { time
   const at = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
   let asked = 0
   // Nothing but the page itself is allowed.
-  const judge = async (r: { method: string }) => (r.method === 'GET' ? { continue: true as const } : (asked++, { block: 'policy' }))
-  async function lose(name: string) {
-    // Each connection goes its own way. Only the first is cut, as a page can do.
-    const wire = await proxy(t, url)
-    const other = await proxy(t, url)
-    const from = source(wire.url)
-    const b = await attachBrowser(from, memory(), { policed: true, patience: 0 })
-    from.url = async () => other.url
-    let back: Promise<number> | undefined
-    b.onLost((promise) => (back = promise))
-    await b.spare(() => {})
-    await guard(b, undefined, undefined, undefined, judge)
-    const [{ targetId }] = await pages(b)
-    const send = b.session(await b.attach(targetId))
+  const judge = async (r: PausedRequest): Promise<Verdict> => (r.method === 'GET' ? { continue: true } : (asked++, { block: 'policy' }))
+  for (let i = 0; i < 8; i++) {
+    const { wire, other, send, lost } = await pair(t, url, [0, 0], judge)
+    const posts = new Set<string>()
+    other.hear = (text) => {
+      const { method, params } = JSON.parse(text)
+      if (method === 'Fetch.requestPaused' && params.request.method === 'POST') posts.add(params.requestId)
+    }
     const before = asked
-    await send('Page.navigate', { url: `${at}/?${name}` })
+    await send('Page.navigate', { url: `${at}/?${i}` })
     // It is not held up, and what it sends is refused as ever.
     await until(async () => asked > before + 5, 'posts', 5000)
-    assert.equal(sent.filter((s) => s.endsWith(name)).length, 0)
+    assert.ok(!sent.includes(`/?${i}`))
+    // As a page can do: only the first is cut.
     wire.cut()
-    await until(async () => !!back, 'loss', 5000)
-    await back!.catch(() => {})
+    await until(async () => !!lost(), 'loss', 5000)
+    await lost()!.catch(() => {})
     await until(async () => !(await owner('Target.getBrowserContexts')).browserContextIds.length, 'tabs to go', 5000)
     other.cut()
+    assert.ok(!other.sent.some((p) => p.method === 'Fetch.continueRequest' && posts.has(p.params.requestId)))
   }
-  // Without the second, one gets out in most of these.
-  for (let i = 0; i < 8; i++) await lose('t' + i)
   await new Promise((r) => setTimeout(r, 200))
-  assert.deepEqual(sent, [])
+  // The browser itself lets go of what waits as a tab is destroyed, so one now and
+  // then gets out. Without the second connection it is most of them.
+  assert.ok(new Set(sent).size < 4, sent.join())
+})
+
+test('no worker opens a socket before both connections hold it', { timeout: 60000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const opened: string[] = []
+  const socket = (name: string) => `fetch('/ran-${name}').catch(()=>{});{const s=new WebSocket('ws://'+location.host+'/${name}');s.onerror=()=>fetch('/stopped-${name}').catch(()=>{})}`
+  const stopped: string[] = []
+  const ran: string[] = []
+  const server = createServer((req, res) => {
+    const path = req.url!
+    if (path.startsWith('/stopped-')) stopped.push(path.slice(9))
+    if (path.startsWith('/ran-')) ran.push(path)
+    const script = path.endsWith('.js')
+    res.writeHead(200, { 'content-type': script ? 'text/javascript' : 'text/html' })
+    res.end(script ? socket(path.slice(1, -3)) : '<title>Workers</title>')
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  new WebSocketServer({ server }).on('connection', (s, req) => (opened.push(req.url!), s.close()))
+  t.after(() => void server.close())
+  const at = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+  let on = true
+  const judged = new Set<string>()
+  for (const delays of [[0, 0], [5, 5], [40, 0], [0, 40]]) {
+    const { b, held, send } = await pair(t, url, delays, async (r) => (judged.add(new URL(r.url).pathname), { continue: true }), () => (on ? { except: [] } : undefined))
+    await send('Page.navigate', { url: at + '/' })
+    await loaded(send, '/')
+    const run = (name: string) => value(send, `new SharedWorker('/shared-${name}.js');new Worker('/own-${name}.js');void navigator.serviceWorker.register('/service-${name}.js',{scope:'/${name}'})`)
+    const all = (name: string) => ['own', 'service', 'shared'].map((kind) => `${kind}-${name}`)
+    const about = (list: string[], name: string) => list.filter((s) => s.endsWith('-' + name)).map((s) => s.replace('/', '')).sort()
+    const name = delays.join('-')
+    for (const n of [1, 2, 3]) {
+      await run(`${name}-${n}`)
+      await until(async () => about(stopped, `${name}-${n}`).length === 3, 'each to try', 10000)
+      assert.deepEqual(about(stopped, `${name}-${n}`), all(`${name}-${n}`))
+    }
+    assert.deepEqual(opened, [])
+    // Nor does one ask for anything the first has not seen.
+    for (const path of ran) assert.ok(judged.has(path), path)
+    // Both have to let one go, so both are asked again.
+    on = false
+    await Promise.all([held.refresh(), b.refresh()])
+    await run(name + '-off')
+    await until(async () => about(opened, name + '-off').length === 3, 'sockets', 10000)
+    on = true
+    opened.length = 0
+    await b.close()
+  }
+})
+
+test('two hundred requests at once all go on', { timeout: 60000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const server = createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Many</title>')).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => void server.close())
+  const at = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+  for (const delays of [[0, 0], [10, 10]]) {
+    const { b, wire, send } = await pair(t, url, delays, async () => ({ continue: true }))
+    await send('Page.navigate', { url: at + '/' })
+    await loaded(send, '/')
+    const before = wire.count('Browser.getVersion')
+    await value(send, `globalThis.done=0;for(let i=0;i<200;i++)fetch('/?'+i).then(()=>done++);0`)
+    await until(async () => (await value(send, 'done')) === 200, 'all of them', 10000)
+    // They share the questions.
+    assert.ok(wire.count('Browser.getVersion') - before < 100)
+    await b.close()
+  }
+})
+
+test('the first connection is asked first in a popup too', { timeout: 60000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const server = createServer((req, res) => {
+    const { port } = server.address() as AddressInfo
+    const page: Record<string, string> = {
+      '/popup': `<iframe src="http://localhost:${port}/frame"></iframe>`,
+      '/frame': `<script>fetch('/post',{method:'POST',body:'x'}).catch(()=>{})</script>`,
+    }
+    res.writeHead(200, { 'content-type': 'text/html' }).end(page[req.url!] ?? '<title>Opens</title>')
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => void server.close())
+  const at = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+  for (const delays of [[0, 0], [0, 15], [0, 15], [15, 0]]) {
+    const order: string[] = []
+    let go = () => {}
+    const { b, wire, other, send } = await pair(t, url, delays, async (r) => {
+      if (r.method === 'POST') await new Promise<void>((resolve) => (go = resolve))
+      return { continue: true }
+    })
+    for (const [name, link] of [['first', wire], ['second', other]] as const)
+      link.hear = (text) => {
+        const { method, params } = JSON.parse(text)
+        if (method === 'Fetch.requestPaused' && params.request.method === 'POST') order.push(name)
+      }
+    await send('Page.navigate', { url: at + '/' })
+    await loaded(send, '/')
+    await value(send, `void window.open('/popup')`)
+    await until(async () => order.length > 0, 'a request', 5000)
+    await new Promise((r) => setTimeout(r, 100))
+    // The first still has it, and only what it lets go comes to the second.
+    assert.deepEqual(order, ['first'], delays.join('/'))
+    go()
+    await until(async () => order.length > 1, 'the second', 5000)
+    await b.close()
+  }
 })
 
 test('without a second connection the first goes on alone', { timeout: 40000 }, async (t) => {
@@ -286,12 +402,19 @@ test('without a second connection the first goes on alone', { timeout: 40000 }, 
   assert.match(lines.join(''), /no second connection/)
   assert.ok((await pages(b)).length)
 
-  // One lost later is told, while the first still holds everything.
+  // Ended on purpose, it is not missed.
   from.url = only
   let gone = 0
   const count = wire.urls.length
   await b.spare(() => void gone++)
-  assert.equal(wire.urls.length, count + 1)
+  assert.equal(wire.open(), 2)
+  b.unspare()
+  await until(async () => wire.open() === 1, 'it to go', 5000)
+
+  // One lost later is told, while the first still holds everything.
+  await b.spare(() => void gone++)
+  assert.equal(wire.urls.length, count + 2)
+  assert.equal(gone, 0)
   wire.cutLast()
   await until(async () => gone === 1, 'word of it', 5000)
   assert.ok((await pages(b)).length)

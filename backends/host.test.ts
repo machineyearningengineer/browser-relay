@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
+import { WebSocketServer } from 'ws'
 import { chrome } from '../probes.js'
 import { executable, serve } from '../relay.js'
 import { setPolicy } from '../policy.js'
@@ -451,6 +452,45 @@ test('a page cannot get past the policy by breaking the connection', { skip: !ch
   assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
   assert.match(service.said, /connection lost/)
   assert.doesNotMatch(service.said + everything(base), new RegExp(TOKEN))
+  a.close()
+})
+
+test('the second connection to a borrowed browser follows the policy', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, base, apart, agent } = account(t)
+  let sockets = 0
+  const server = createServer((_, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end(`<title>Live</title><script>new WebSocket('ws://'+location.host)</script>`)
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  new WebSocketServer({ server }).on('connection', (s) => (sockets++, s.close()))
+  t.after(() => void server.close())
+  const site = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const turned = async (what: () => boolean) => {
+    for (let i = 0; !what(); i++) {
+      assert.ok(i < 200)
+      await new Promise((r) => setTimeout(r, 25))
+    }
+  }
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  const policy = (enforced: boolean) => writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced, level: 'default' }))
+  policy(true)
+  grantStore(base).allowSite(TEST_AGENT, 'far', site)
+  await apart()
+  const a = await agent()
+  assert.equal(far.open(), 2)
+  // An allowed action covers the site's sockets, which both have to let through.
+  await a.act(await a.inspect(), 'goto', { url: site + '/' })
+  await turned(() => sockets > 0)
+  policy(false)
+  await a.inspect()
+  await turned(() => far.open() === 1)
+  policy(true)
+  await a.inspect()
+  await turned(() => far.open() === 2)
+  assert.match((await a.inspect()).tree!, /Live/)
   a.close()
 })
 
