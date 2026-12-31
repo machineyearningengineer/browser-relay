@@ -9,6 +9,7 @@ import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519'
 import { fromB64, jarAad, newIdentity, openEnvelope, prove, sealJar, signEnvelope, toB64, utf8 } from './extension/crypto.js'
 import * as device from './extension/device.js'
 import { address } from './extension/address.js'
+import { syncLines } from './sync.js'
 import type { SyncState } from './seam/v1/ts/types.js'
 
 const fixture = (name: string) =>
@@ -181,6 +182,29 @@ test('a choice lost on the way is made again (latch #93)', () => {
   // Taken out of sync, or sync turned off, since: the person has to choose again.
   assert.deepEqual(kinds(next(sent, state({ state_seq: 3, site: { epoch: 1 } }))), [])
   assert.deepEqual(kinds(next(sent, state({ state_seq: 3, sync: 'off' }))), [])
+})
+test('a browser that waits for latch hears of no site and keeps its own choice', () => {
+  const pending = { membership: 'pending' as const, sites: [] as any }
+  const first = device.learn(device.pair(device.fresh()), state(pending))
+  assert.deepEqual([first.contacted, first.member, first.sites], [true, false, {}])
+  // Let in before, and asked about again: no word on the site is no refusal.
+  const waits = device.learn(device.exported(syncing(), jar()), state({ state_seq: 3, last_seq: 1, ...pending }))
+  assert.deepEqual(waits.sites['shop.test'], { epoch: 0, selected: true, asked: 1, version: 1 })
+  assert.deepEqual(kinds(waits), ['jar'])
+  const back = (site: object) => device.learn(waits, state({ state_seq: 4, last_seq: 1, site }))
+  assert.ok(back({ selected: true }).sites['shop.test']!.selected)
+  assert.deepEqual(kinds(back({ selected: true })), ['jar'])
+  // Deleted there meanwhile.
+  assert.ok(!back({ epoch: 1 }).sites['shop.test']!.selected)
+  assert.deepEqual(kinds(back({ epoch: 1 })), [])
+  assert.ok(!device.learn(waits, state({ state_seq: 4, last_seq: 1, sync: 'off', ...pending })).sites['shop.test']!.selected)
+})
+test('the host says what a device that is not allowed waits for', () => {
+  const said = (latch?: boolean) =>
+    syncLines({ sync: 'on', latch, devices: [{ id: 'aa', label: 'Laptop', paired: 0, member: false }], sites: [] }).join()
+  assert.match(said(true), /waiting for latch to let it in/)
+  assert.match(said(false), /has to pair again/)
+  assert.doesNotMatch(said(false), /latch/)
 })
 test('off, a new key and an old state', () => {
   const waiting = device.exported(syncing(), jar())
