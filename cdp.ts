@@ -538,13 +538,16 @@ async function intercept() {
     interception = undefined
     await ending?.()
   } else if (interception) await interception.refresh()
-  else
+  else {
+    // First, as the browser asks the one that came last before it.
+    await borrowed?.spare(quit)
     interception = await guard(
       browser,
       agentGoto,
       (line) => process.stderr.write(line),
       requests.sockets,
     )
+  }
 }
 // One change at a time. The agent's next action waits for it.
 let intercepting = intercept()

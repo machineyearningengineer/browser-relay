@@ -75,6 +75,7 @@ export async function proxy(t: TestContext, target: string) {
     cut() {
       for (const link of links) link.terminate()
     },
+    cutLast: () => [...links].at(-1)?.terminate(),
     count: (method: string) =>
       state.sent.filter((p) => p.method === method).length,
   }

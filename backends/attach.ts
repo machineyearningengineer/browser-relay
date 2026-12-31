@@ -18,7 +18,7 @@
 //
 // The connection URL is a bearer secret. It never appears in an error or a log.
 import { EventEmitter } from 'node:events'
-import { sockets } from '../fetch.js'
+import { guard, sockets } from '../fetch.js'
 import { connect, webSocketTransport } from '../transport.js'
 
 // Where the connection comes from, and what ends with it. A borrowed browser
@@ -145,7 +145,7 @@ export async function attachBrowser(
   // Auto-attach covers the whole browser, and only it stops a popup before its
   // first request. Someone else's target is let go at once, untouched.
   async function leave(
-    { cdp }: Link,
+    { cdp }: Pick<Link, 'cdp'>,
     event: { sessionId: string; waitingForDebugger: boolean },
   ) {
     const { sessionId } = event
@@ -445,8 +445,77 @@ export async function attachBrowser(
     } finally {
       l?.cdp.close()
       l?.close()
+      release()
       await source.release()
     }
+  }
+
+  // The second connection of spare(). It needs only the tabs of Relay's context.
+  let second: { close: () => void } | undefined
+  function release() {
+    second?.close()
+    second = undefined
+  }
+  async function hold(gone: () => void) {
+    // As much as the browser itself will send, or a page that breaks one connection
+    // with a large request would break both.
+    const transport = await webSocketTransport(await source.url(), { largest: 256 * 1024 * 1024 })
+    const events = new EventEmitter()
+    let ready = false
+    let over = false
+    const end = () => {
+      if (over) return
+      over = true
+      clearInterval(beat)
+      transport.close()
+      cdp.drop()
+      if (!ready || !link || closing) return
+      log('backend: the second connection was lost\n')
+      gone()
+    }
+    const cdp = connect(transport, end)
+    second = {
+      close() {
+        ready = false
+        end()
+      },
+    }
+    const root = cdp.session() as Root
+    cdp.events.emit = (method, params, sessionId) => {
+      const info: Info | undefined = params?.targetInfo
+      if (method === 'Target.attachedToTarget' && !sessionId && info!.browserContextId !== context)
+        void leave({ cdp }, params)
+      else events.emit(method, params, sessionId)
+      return true
+    }
+    // Kept in use, or something on the way may close it.
+    const beat = setInterval(() => root('Browser.getVersion').catch(end), heartbeat).unref()
+    await guard(
+      {
+        root: (async (method: string, params: any = {}) => {
+          const reply = await (root as any)(method, params)
+          if (method === 'Target.getTargets')
+            reply.targetInfos = reply.targetInfos.filter((t: Info) => t.browserContextId === context)
+          return reply
+        }) as Root,
+        session: (sessionId) => cdp.session(sessionId),
+        events,
+      },
+      undefined,
+      log,
+      undefined,
+      async () => {
+        const l = link
+        try {
+          await l!.cdp.session()('Browser.getVersion')
+          if (l === link) return { continue: true }
+        } catch {}
+        // Never answered: the tab it came from is about to go.
+        return new Promise(() => {})
+      },
+    )
+    if (over) throw Error('Lost')
+    ready = true
   }
 
   // From here on a failure releases what was made.
@@ -559,6 +628,25 @@ export async function attachBrowser(
     },
     // Settles once it is known whether the connection still answers.
     check: () => check(),
+    /**
+     * Holds the tabs' requests on a second connection as well, for the instant after
+     * this one is lost: the browser then lets go of what it held here before it
+     * removes the tabs. The second lets a request go on only once this one has
+     * answered since. `gone` is called if it is lost itself, while this one still
+     * holds everything. It is no help if both are lost at the same moment, as when this
+     * process is killed, or where a provider allows only one connection.
+     */
+    async spare(gone: () => void) {
+      if (!policed || second) return
+      try {
+        await hold(gone)
+      } catch {
+        release()
+        log(
+          'backend: no second connection to this browser, so if this one is lost, a request made in the same instant may go out unchecked\n',
+        )
+      }
+    },
     // Closes Relay's own tabs and leaves the browser running.
     close: () => finish(link, true),
   }

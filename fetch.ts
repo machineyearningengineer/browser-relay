@@ -178,8 +178,10 @@ export async function guard(
   agent: (target: string, url: string, method: string) => boolean = () => false,
   log: (line: string) => void = () => {},
   stops?: (owner: Owner) => Sockets,
+  // What says whether a request goes on, if not the handlers.
+  verdict = decide,
 ) {
-  if (!handlers.length && !login)
+  if (verdict === decide && !handlers.length && !login)
     return Object.assign(async () => {}, { refresh: async () => {} })
   // A page can try the same thing many times a second.
   const told = new Map<string, number>()
@@ -224,7 +226,7 @@ export async function guard(
   ) => {
     const own = sessions.get(source)
     if (!own) return
-    let verdict: Verdict = { block: 'interception failed' }
+    let said: Verdict = { block: 'interception failed' }
     let request: PausedRequest | undefined
     try {
       const redirect = !!event.redirectedRequestId
@@ -250,9 +252,9 @@ export async function guard(
         ...own.owner,
         from: maker(event.request.headers),
       }
-      verdict = await decide(request)
+      said = await verdict(request)
     } catch {}
-    if ('block' in verdict) {
+    if ('block' in said) {
       say(`fetch: blocked a ${request?.resourceType ?? 'request'}\n`)
       await answer(source, 'Fetch.failRequest', {
         requestId: event.requestId,

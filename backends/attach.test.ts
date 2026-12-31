@@ -229,6 +229,74 @@ test('under the policy the browser drops the tabs with the connection', { timeou
   assert.deepEqual(await contexts(), [])
 })
 
+test('a page gets nothing out as the connection goes, with a second one', { timeout: 60000 }, async (t) => {
+  const { url, owner } = await borrowed(t)
+  const sent: string[] = []
+  const server = createServer((req, res) => {
+    if (req.method === 'POST') sent.push(req.url!)
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end(`<title>Sends</title><script>setInterval(()=>fetch(location.search,{method:'POST',body:'x'}).catch(()=>{}),5)</script>`)
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => void server.close())
+  const at = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+  let asked = 0
+  // Nothing but the page itself is allowed.
+  const judge = async (r: { method: string }) => (r.method === 'GET' ? { continue: true as const } : (asked++, { block: 'policy' }))
+  async function lose(name: string) {
+    // Each connection goes its own way. Only the first is cut, as a page can do.
+    const wire = await proxy(t, url)
+    const other = await proxy(t, url)
+    const from = source(wire.url)
+    const b = await attachBrowser(from, memory(), { policed: true, patience: 0 })
+    from.url = async () => other.url
+    let back: Promise<number> | undefined
+    b.onLost((promise) => (back = promise))
+    await b.spare(() => {})
+    await guard(b, undefined, undefined, undefined, judge)
+    const [{ targetId }] = await pages(b)
+    const send = b.session(await b.attach(targetId))
+    const before = asked
+    await send('Page.navigate', { url: `${at}/?${name}` })
+    // It is not held up, and what it sends is refused as ever.
+    await until(async () => asked > before + 5, 'posts', 5000)
+    assert.equal(sent.filter((s) => s.endsWith(name)).length, 0)
+    wire.cut()
+    await until(async () => !!back, 'loss', 5000)
+    await back!.catch(() => {})
+    await until(async () => !(await owner('Target.getBrowserContexts')).browserContextIds.length, 'tabs to go', 5000)
+    other.cut()
+  }
+  // Without the second, one gets out in most of these.
+  for (let i = 0; i < 8; i++) await lose('t' + i)
+  await new Promise((r) => setTimeout(r, 200))
+  assert.deepEqual(sent, [])
+})
+
+test('without a second connection the first goes on alone', { timeout: 40000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const wire = await proxy(t, url)
+  const lines: string[] = []
+  const from = source(wire.url)
+  const b = await attachBrowser(from, memory(), { policed: true, log: (line) => void lines.push(line) })
+  t.after(() => b.close())
+  const only = from.url
+  from.url = async () => 'ws://127.0.0.1:1/'
+  await b.spare(() => assert.fail('it was never there'))
+  assert.match(lines.join(''), /no second connection/)
+  assert.ok((await pages(b)).length)
+
+  // One lost later is told, while the first still holds everything.
+  from.url = only
+  let gone = 0
+  const count = wire.urls.length
+  await b.spare(() => void gone++)
+  assert.equal(wire.urls.length, count + 1)
+  wire.cutLast()
+  await until(async () => gone === 1, 'word of it', 5000)
+  assert.ok((await pages(b)).length)
+})
+
 test('a silent connection counts as lost, and a lost context ends the session', { timeout: 40000 }, async (t) => {
   const { url, owner } = await borrowed(t)
   const wire = await proxy(t, url)
