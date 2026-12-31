@@ -12,7 +12,8 @@ export type Transition = {
     reason: 'handoff' | 'takeover' | 'handback' | 'disconnect' | 'approval'
   }
 }
-export type Tab = { host: string; active: boolean }
+// `reload`: it tried to make a call, and cannot until a person loads it again.
+export type Tab = { host: string; active: boolean; reload?: true }
 export interface Status {
   protocol?: number
   identity?: string

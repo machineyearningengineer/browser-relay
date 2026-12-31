@@ -557,6 +557,8 @@ export async function attachBrowser(
       })
     }
     const cdp = connect(transport, end)
+    // As for the first, so that a worker too busy to answer holds up neither for longer.
+    cdp.timeout(limit)
     let refresh = async () => {}
     second = {
       close() {
@@ -688,6 +690,8 @@ export async function attachBrowser(
     (await root('Target.attachToTarget', { targetId, flatten: true })).sessionId
 
   return {
+    // Its owner's tabs are in it too.
+    alone: false,
     root,
     session,
     events,

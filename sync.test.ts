@@ -4,7 +4,7 @@
 // its device is removed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { logins } from './logins.js'
 import { removeSynced, sync, syncLines, syncReport } from './sync.js'
@@ -132,4 +132,33 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
     await page('location.reload()')
     await until('its page says so', () => page(`/was removed on the browser host/.test(document.body.textContent)`).catch(() => false))
   })
+})
+
+test('with latch gone, a device sees no site until it pairs again (#169)', { timeout: 60000 }, async (t) => {
+  const b = await syncBench(t)
+  await b.pair()
+  await until('its button', () => b.press('Sync this login'))
+  await until('the choice on the host', () => b.stored()?.selected)
+  // As if latch had let it in, and was switched off while the host was off.
+  await b.stopHost()
+  const file = join(b.dir, 'sync.json')
+  const kept = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(kept.provider, '')
+  writeFileSync(file, JSON.stringify({ ...kept, provider: 'latch-key', host: 'host-key' }))
+  await b.restart()
+  const s = await b.status('sync')
+  assert.deepEqual([s.paired, s.contacted, s.member], [true, true, false])
+  assert.ok(s.sites.every((x) => !x.there), 'the host named no site')
+  assert.match(syncLines(syncReport(b.dir)!).join('\n'), /Laptop .* has to pair again/)
+  const seen = () => b.page(`[document.getElementById('state').textContent, document.getElementById('sites').childElementCount]`)
+  await b.page('location.reload()')
+  await until('its page to say so', async () => {
+    const [said, rows] = await seen().catch(() => ['', -1])
+    return /pair again/.test(said) && rows === 0
+  })
+  await b.status('unpair')
+  await b.page('location.reload()')
+  await until('the form', () => b.page(`document.readyState === 'complete' && !document.getElementById('pair').hidden`).catch(() => false))
+  await b.pair()
+  await until('its sites', async () => (await b.status()).member && (await seen())[1] === 1)
 })

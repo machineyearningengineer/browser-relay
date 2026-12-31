@@ -496,7 +496,7 @@ and refuses a `dispatch_ack`.
 [LOGIN-SYNC](LOGIN-SYNC.md) is the person's guide. The wire is SEAM C2 (`seam.sync`): `SyncToHost` and `SyncToExtension`, one JSON message per WebSocket message.
 
 - `wss://ADDRESS/pair` and `/sync` are on the viewer's server, for a `chrome-extension://` origin only. It passes messages to `sync.sock` and reads none. `src/sync.rs` checks and decides them.
-- `sync.json` holds devices, sites and what is still owed to the browser, never a value. One write is one change, so a crash leaves the state before it or after it. A site is `unwritten` from a change to its login until this browser has run for another minute or closed by itself; one still marked at a start is cleared before agents get in. Sealed logins are files beside it. Where latch decides, it also names latch's key and this host's own. If either is another one at a start, or the host's is not named, every device waits until latch lets it in again.
+- `sync.json` holds devices, sites and what is still owed to the browser, never a value. One write is one change, so a crash leaves the state before it or after it. A site is `unwritten` from a change to its login until this browser has run for another minute or closed by itself; one still marked at a start is cleared before agents get in. Sealed logins are files beside it. Where latch decides, it also names latch's key and this host's own. If either is another one at a start, or the host's is not named, every device waits until latch lets it in again. If latch no longer decides at a start, every device it let in has to pair again. A device that waits is told of no site (`sites` is empty).
 - `sync-off.json` in the account directory turns sync off for every session: `{"locked": true}` for good. A session with the strict policy is locked too.
 - `get_status` has `sync`: `on`, `off` or `locked`.
 - The driver offers `logins: true` in its first message. It then takes `{"login": {"id", "op": "check"|"read"|"load", "recipe", "items"}}` and answers with the same `id`. A driver without it cannot sync, nor can one whose browser is on another host: a login does not leave this one. It exits with 0 only if its browser closed by itself. For 65 seconds after a `load` it watches Chrome's network and storage processes and says nothing before it knows that both are still the ones from before the change. If one is not, it kills the browser and exits with 1 ([written.ts](../written.ts)).
@@ -605,7 +605,8 @@ It is refused where it could not be kept to, and a person's `status` says why in
 
 For a session on [another browser](INSTALL.md#another-browser-for-one-identity)
 it has to be on before the session starts, as only then do its tabs go when the
-connection to them does.
+connection to them does. Do not switch it on there yet: it still has to be tried with a
+real provider.
 
 The setting is `action-policy.json` in the session directory,
 `{"enforced":true,"level":"default"}`. While one is there that cannot be read, or
@@ -719,10 +720,17 @@ allowed action covers, and each other request needs a yes of its own.
 
 What this does not stop:
 
+- What a page asks the browser to load ahead of a visit (speculation rules) is not seen.
+  Chrome or Chromium that Relay starts has it switched off, whatever the policy. The
+  headless shell has no such setting, and a borrowed browser keeps its own.
 - A WebSocket that was open before the agent drove stays open. It is counted, as
   `open_socket`, where Relay saw it open.
 - A shared worker that ran before the policy was switched on, or whose script the
   site's own service worker supplies, can send without being asked about.
+- If the tab, frame or worker that made a request ends while Relay holds it, Chrome can
+  let the request go. In a browser Relay started, Relay catches it then, except from a
+  page or worker already open when the policy was switched on, until it loads again. In a
+  borrowed browser it does not.
 - Once a person takes over, a script the agent left cannot be told from the page,
   and its requests go through. Close the tab and open the site again if in
   doubt. A service worker can outlast even that.
@@ -734,7 +742,17 @@ What this does not stop:
   engine there could reach that page too.
 - Tabs on one site share storage and workers, so a tab the agent never used can
   still be affected by it.
-- WebRTC, WebTransport and lookups such as DNS prefetching are not seen.
+- WebRTC and WebTransport are stopped only in full Chromium that Relay started with
+  the policy on. The headless shell and Google Chrome take no extension, and a browser
+  elsewhere is given none, so in those a page can still send by them. So can one in a
+  session where the policy was switched on later, until the session starts again.
+- Where they are stopped, it is in every tab while an agent drives, on the site of an
+  allowed action too. WebRTC goes by how a page was loaded: one that a person loaded
+  keeps it when an agent takes over, and one loaded for an agent needs a reload before
+  a person can make a call. If it tries to make one while a person has control, the
+  viewer tells them to open its address again. A connection already open stays open. A page that a site's
+  service worker makes itself keeps WebRTC.
+- Lookups such as DNS prefetching are not seen.
 
 A custom driver that does not ask about its actions, its reads and page requests
 cannot be used by an agent while the policy is enforced.

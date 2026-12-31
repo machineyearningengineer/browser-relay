@@ -11,7 +11,7 @@ It is a browser extension on your device and a part of the browser host that tak
 3. On the browser host, run `browser-relay sync pair --label "My laptop"`. Enter the address and the 6-digit code in the extension's page. A code works once, for 5 minutes. One wrong guess uses it up.
 4. In the extension, choose **Sync this login** for a site. Chrome asks you to let the extension reach that site.
 
-Where [latch decides](PROTOCOL.md#leases-from-latch), the device also waits until you let it in there.
+Where [latch decides](PROTOCOL.md#leases-from-latch), the device also waits until you let it in there. Until then the extension shows no sites, and the host does not tell it which ones sync.
 
 ## What to expect
 
@@ -36,6 +36,8 @@ Where [latch decides](PROTOCOL.md#leases-from-latch), the device also waits unti
 | Pair a device again as the same one | `browser-relay sync pair --replaces ID` |
 
 A session that is not running, or a host that was offline when latch removed a device, deletes the logins when it next starts or connects, before any agent can act.
+
+If you turn latch off for a session (`browser-relay latch off`), every device latch let in has to pair again once the session restarts: without latch, the host cannot know whether latch removed one in the meantime. `browser-relay sync` lists those devices. In the extension choose **Forget this host**, then pair with `browser-relay sync pair --replaces ID`. The logins they sent stay on the host. To delete them, run `browser-relay revoke --device ID` with the old ID.
 
 If the host's browser, or a part of it that keeps logins, crashes within a minute of a login being moved in or deleted, the session ends. At the next start that site starts signed out, and then gets its stored login back if it has one. A login someone made there by hand has to be made again.
 

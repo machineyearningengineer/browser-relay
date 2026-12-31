@@ -2,9 +2,10 @@
 // its first input, and only what they were asked about goes ahead.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createServer, type IncomingMessage } from 'node:http'
+import { createServer as listen } from 'node:net'
 import { once } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { chrome, launchViewer, visible } from './probes.js'
@@ -23,7 +24,7 @@ setInterval(async()=>{const name=await(await fetch('/name')).text();if(name)save
 
 type Test = import('node:test').TestContext
 // A session that enforces the policy, an agent, a viewer's socket and a site.
-async function bench(t: Test, level: string, answer: (req: IncomingMessage) => string | undefined) {
+async function bench(t: Test, level: string, answer: (req: IncomingMessage) => string | undefined, browser = chrome) {
   const home = mkdtempSync('/tmp/br-judge-'),
     base = join(home, '.browser-relay'),
     dir = join(base, 'judge')
@@ -52,7 +53,7 @@ async function bench(t: Test, level: string, answer: (req: IncomingMessage) => s
     else process.env.HOME = old
     rmSync(home, { recursive: true, force: true })
   })
-  stop = await serve(dir, { executablePath: chrome })
+  stop = await serve(dir, { executablePath: browser })
   process.env.HOME = home
   a = await connect('judge')
 
@@ -416,6 +417,102 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   assert.equal((await a.status()).policy, 'recording')
 })
 
+// What each rule stops, and how a page tries to get around it, is in hold.test.ts.
+test('what Fetch does not see stays in while an agent drives, and goes out for a person', { skip: !chrome, timeout: 60000 }, async (t) => {
+  let sent = 0
+  const peer = listen((s) => s.on('data', () => sent++).on('error', () => {})).listen(0, '127.0.0.1')
+  await once(peer, 'listening')
+  t.after(() => void peer.close())
+  const { port: to } = peer.address() as import('node:net').AddressInfo
+  const { a, dir, port, until, answer, asked, inspect } = await bench(t, 'default', () =>
+    `<title>Call</title><p id=p>Waiting</p><script>const c=new RTCPeerConnection({iceServers:[{urls:'turn:127.0.0.1:${to}?transport=tcp',username:'text',credential:'x'}]});c.createDataChannel('x');c.setLocalDescription();setTimeout(()=>p.textContent='Tried',1500)</script>`,
+  )
+  const going = a.act(await inspect(), 'goto', { url: 'http://127.0.0.1:' + port })
+  await asked()
+  await answer(true)
+  await going
+  await until(async () => /Tried/.test((await inspect()).tree!))
+  assert.equal(sent, 0)
+  // A person takes over. They are told why the call goes nowhere, and what to do.
+  const ui = await viewer(join(dir, 'viewer.sock'))
+  t.after(() => ui.close())
+  const browser = await launchViewer()
+  t.after(() => browser.close())
+  const person = await browser.newPage()
+  person.setDefaultTimeout(8000)
+  await person.goto('file://' + ui.file)
+  await visible(person, 'Agent has control')
+  const told = () => person.evaluate(() => document.body.innerText.includes('open its address again'))
+  await new Promise((r) => setTimeout(r, 1500))
+  assert.equal(await told(), false)
+  await person.click('#control')
+  await visible(person, 'it cannot make a call yet. To call, open its address again')
+  // They load it again: the call goes out, and there is nothing left to tell.
+  await person.evaluate((url) => {
+    document.querySelector<HTMLInputElement>('#tools input')!.value = url
+    document.querySelector<HTMLFormElement>('#tools')!.requestSubmit()
+  }, 'http://127.0.0.1:' + port)
+  await until(() => sent)
+  await until(async () => !(await told()))
+  await new Promise((r) => setTimeout(r, 2500))
+  assert.equal(await told(), false)
+})
+
+test('a slow start of what stops WebRTC does not keep a person from a call', { skip: !chrome, timeout: 90000 }, async (t) => {
+  // One for each visit, as a call from an earlier one goes on trying.
+  const sent = { first: 0, person: 0, again: 0 }
+  const ports: Record<string, number> = {}
+  for (const visit of Object.keys(sent) as (keyof typeof sent)[]) {
+    const peer = listen((s) => s.on('data', () => sent[visit]++).on('error', () => {})).listen(0, '127.0.0.1')
+    await once(peer, 'listening')
+    t.after(() => void peer.close())
+    ports[visit] = (peer.address() as import('node:net').AddressInfo).port
+  }
+  // The extension's page is away as the browser starts, so Relay gives up waiting.
+  const own = mkdtempSync('/tmp/br-slow-')
+  t.after(() => rmSync(own, { recursive: true, force: true }))
+  const slow = join(own, 'chrome')
+  writeFileSync(
+    slow,
+    `#!/bin/sh
+for a; do case "$a" in --load-extension=*) e="\${a#*=}"; mv "$e/page.html" "$e/later.html"; echo "$e" > '${own}/where' ;; esac; done
+exec '${chrome}' "$@"
+`,
+    { mode: 0o755 },
+  )
+  const { a, port, until, now, send, answer, asked, inspect } = await bench(t, 'default', (req) =>
+    `<title>Call</title><p id=p>Waiting</p><script>const c=new RTCPeerConnection({iceServers:[{urls:'turn:127.0.0.1:${ports[req.url!.slice(1)]}?transport=tcp',username:'text',credential:'x'}]});c.createDataChannel('x');c.setLocalDescription();setTimeout(()=>p.textContent='Tried',1500)</script>`,
+    slow,
+  )
+  const url = `http://127.0.0.1:${port}/`
+  const visit = async (name: string, asks: boolean) => {
+    const going = a.act(await inspect(), 'goto', { url: url + name })
+    if (asks) {
+      await asked()
+      await answer(true)
+    }
+    await going
+    await until(async () => /Tried/.test((await inspect()).tree!))
+  }
+  await visit('first', true)
+  assert.equal(sent.first, 0)
+  // It comes only once a person drives.
+  send('take')
+  await until(() => now().mode === 'human')
+  const where = readFileSync(join(own, 'where'), 'utf8').trim()
+  renameSync(join(where, 'later.html'), join(where, 'page.html'))
+  for (let i = 0; !sent.person; i++) {
+    assert.ok(i < 8, 'a person can make a call')
+    send('goto', { url: url + 'person' })
+    await new Promise((r) => setTimeout(r, 1500))
+  }
+  // Back with the agent, they are on again.
+  send('release')
+  await until(() => now().mode === 'agent')
+  await visit('again', false)
+  assert.equal(sent.again, 0)
+})
+
 test('only a person at the browser host switches the policy', { skip: !chrome, timeout: 90000 }, async (t) => {
   const { a, dir, port, enforce, said: heard, until, now, send, asked, answer, inspect } = await bench(t, 'default', () => '<p>Shop</p>')
   const url = `http://127.0.0.1:${port}`
@@ -466,9 +563,11 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   const person = { ask: async () => reply, say: (line: string) => void (said += line + '\n'), status }
   assert.equal(await setPolicy(dir, 'judge', 'default', person), false)
   assert.equal(enforced(dir), undefined)
-  assert.match(said, /One already open, WebRTC and WebTransport are not stopped/)
+  assert.match(said, /One already open is not stopped\. WebRTC and WebTransport are stopped only in full Chromium/)
   reply = 'y'
   assert.equal(await setPolicy(dir, 'judge', 'default', person), true)
+  assert.match(said, /already running, restart it/)
+  assert.doesNotMatch(said, /Relay did not start/)
   assert.equal((await a.status()).policy, 'enforced')
   assert.ok(!('cannot_enforce' in (await a.status())))
   assert.ok(policyReport(join(dir, '..'))[0].startsWith('Session judge: ' + enforcing('default')))
