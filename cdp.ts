@@ -2010,11 +2010,32 @@ async function fillEditor(
         [held(text), whole(text)].includes(whole(typed[1]))))
   if (!same) throw Error('Fill failed')
 }
+// The components nearest to this element: in its form, its root, those around that
+// and the document. A page can have thousands, so no more than these are looked at.
+const NEAR = `const near = (t) => {
+  const all = new Set()
+  const add = (root) => {
+    const found = root.nodeType === 11
+      ? [...root.querySelectorAll('*')].filter((e) => e.localName.includes('-'))
+      : Document.prototype.evaluate.call(root.ownerDocument || root, './/*[contains(local-name(),"-")]', root, null, 7, null)
+    for (let i = 0; i < (found.length ?? found.snapshotLength) && all.size < 100; i++) {
+      const e = found[i] ?? found.snapshotItem(i)
+      if (all.has(e)) continue
+      all.add(e)
+      if (e.shadowRoot) add(e.shadowRoot)
+    }
+  }
+  const form = t.closest('form')
+  if (form) add(form)
+  for (let n = t; n; n = hostOf(n)) add(n.getRootNode())
+  return all
+}`
 // Watch the node's document so a click that changes nothing (a dead Submit)
 // is told apart from one that worked. Focus moving onto the clicked element
 // doesn't count; navigation, a new tab or any page error counts as a change.
 const WATCH = `function () {
   ${HOST}
+  ${NEAR}
   const d = this.ownerDocument
   const s = { n: 0, t: this, f: d.activeElement, u: d.location.href }
   s.c = this.checked; s.v = this.value; s.o = this.open
@@ -2023,6 +2044,8 @@ const WATCH = `function () {
   // A component shows its state inside its own root, and may be in another's.
   for (let n = this; n; n = up(n)) s.m.observe(n.getRootNode(), all)
   if (this.shadowRoot) s.m.observe(this.shadowRoot, all)
+  // It may also show the change in another one.
+  for (const e of near(this)) if (e.shadowRoot) s.m.observe(e.shadowRoot, all)
   return s
 }`
 const SEEN = `function () {
@@ -2067,6 +2090,27 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
       .catch(() => undefined)
     if (!objectId) return void stop()
     seen.push({ send, objectId })
+    // A reference reaches a closed root, so it is watched like the rest. With too
+    // much to ask about, or if one goes meanwhile, nothing is said of the effect.
+    try {
+      const left = { nodes: 2000, room: 5e6 }
+      const known = new Set<number>()
+      for (let next = [backendNodeId]; next.length; ) {
+        const roots = await batches(next, (id) => closedRoots(send, id, HIDING, left))
+        next = [...new Set(roots.flat())].filter((id) => !known.has(id))
+        await batches(next, async (id) => {
+          known.add(id)
+          const { object } = await resolve(send, id, 'watch')
+          await send('Runtime.callFunctionOn', {
+            objectId,
+            functionDeclaration: ALSO,
+            arguments: [{ objectId: object.objectId }],
+          })
+        })
+      }
+    } catch {
+      return void stop()
+    }
   }
   // Poll for up to 2 s; a change ends the wait at once.
   return async (polls = 20) => {
@@ -2123,6 +2167,30 @@ const ask = (all, nodes, room) => {
   let size = 0
   for (const e of all) for (const a of e.attributes) size += a.name.length + a.value.length
   return all.length > nodes || size > room ? 'much' : Object.assign(all, { size })
+}`
+// Elements around this one, in it or in a closed root, and components near it, that
+// may have a root script cannot see.
+const HIDING = `function (nodes, room) {
+  ${MAYBE}
+  ${HOST}
+  ${NEAR}
+  const all = new Set()
+  const look = (root) => {
+    for (const e of root.querySelectorAll('*')) {
+      if (maybe(e)) all.add(e)
+      if (e.shadowRoot) look(e.shadowRoot)
+    }
+  }
+  look(this)
+  if (this.nodeType === 1) {
+    if (this.shadowRoot) look(this.shadowRoot)
+    for (let n = this; n; n = up(n)) if (maybe(n)) all.add(n)
+    for (const e of near(this)) if (maybe(e)) all.add(e)
+  }
+  return ask([...all], nodes, room)
+}`
+const ALSO = `function (root) {
+  this.m.observe(root, { subtree: true, childList: true, attributes: true, characterData: true })
 }`
 // What HIT passed on its way from the point to the target.
 const PASSED = `function (nodes, room, key) {
