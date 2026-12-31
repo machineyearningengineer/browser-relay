@@ -30,6 +30,7 @@ import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
 import { logins } from './logins.js'
 import { writes } from './written.js'
 import { lines } from './lines.js'
+import { READ, filled, type Text } from './filled.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -1596,6 +1597,7 @@ async function onNode<T>(
   backendNodeId: number,
   fn: string,
   args: unknown[] = [],
+  awaitPromise = false,
 ) {
   const { object } = await resolve(send, backendNodeId).catch(
     () => ({ object: {} as { objectId?: string } }),
@@ -1607,6 +1609,7 @@ async function onNode<T>(
       arguments: args.map((value) => ({ value })),
       functionDeclaration: fn,
       returnByValue: true,
+      awaitPromise,
     })
     return result.value as T
   } finally {
@@ -1808,14 +1811,31 @@ const editable = (send: Send, backendNodeId: number, framed: boolean) =>
 // The editor itself has focus, not a sibling or another field nested inside it.
 const FOCUSED = `if(document.activeElement!==this)return false`
 // Whether an editor can be seen. Some pages keep the old one around, hidden, or in
-// something that is closed to no size.
-const SEEABLE = `(e=>{
-  for(let n=e;n;n=n.parentElement){
+// something that is closed to no size. The browser is asked as well, as only it knows of
+// a closed component or a frame around this one. It answers with the next frame it draws,
+// so not in a tab that is not drawn. An empty editor can be of no size by itself.
+const IN_SIGHT = `async function(empty){
+  if(!this.isConnected||this.ownerDocument!==document||!this.checkVisibility({opacityProperty:true,visibilityProperty:true}))return false
+  for(let n=this;n;n=n.parentElement){
     const {width,height}=n.getBoundingClientRect()
-    if((!width||!height)&&(n===e||getComputedStyle(n).overflow!=='visible'))return false
+    if(empty?!height&&getComputedStyle(n).overflow!=='visible':(!width||!height)&&(n===this||getComputedStyle(n).overflow!=='visible'))return false
   }
-  return e.checkVisibility({opacityProperty:true,visibilityProperty:true})
-})(this)`
+  if(empty)return true
+  return new Promise(done=>{
+    const seen=new IntersectionObserver(([e])=>{
+      seen.disconnect()
+      done(e.intersectionRect.width>0&&e.intersectionRect.height>0)
+    })
+    seen.observe(this)
+    setTimeout(()=>{
+      seen.disconnect()
+      done(true)
+    },500)
+  })
+}`
+// Things in an editor that are not text, so only looking for them tells if they went.
+// So too anything with a shadow root, which can draw what it likes.
+const THINGS = 'img,picture,svg,video,audio,canvas,iframe,object,embed,input,textarea,select,hr'
 // Puts text in place of what is selected in an editor. Text typed through the browser
 // goes to whatever has focus when it arrives, which no check made before it can know.
 // So this checks and inserts in one step, with no page code in between. The page still
@@ -1838,11 +1858,13 @@ const ENTER = `function(text){
     const data=new DataTransfer()
     data.setData('text/plain',text)
     if(!tell(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})))return true
-    if(!held())return false
+    // Some take the caret away and put the text in a moment later. Reading back tells.
+    if(!held())return true
   }
-  // Deleting nothing could still turn an empty heading into a plain line. Only
-  // plain markup is nothing: a text box or a picture has no text here either.
-  if(!text&&!document.activeElement.editContext&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector(':not(p,div,br,span,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,pre,code,a,b,strong,i,em,u,s,font),[contenteditable=false]'))return true
+  // Deleting nothing could still turn an empty heading into a plain line. Only plain
+  // markup around nothing is nothing: a text box or a picture has no text here either,
+  // and an element with nothing in it can be an icon.
+  if(!text&&!document.activeElement.editContext&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector(':not(p,div,br,span,h1,h2,h3,h4,h5,h6,blockquote,pre,code,a,b,strong,i,em,u,s,font,mark,sub,sup,del,small),[contenteditable=false],:empty:not(p,div,br,h1,h2,h3,h4,h5,h6,blockquote,pre)')&&![...this.querySelectorAll('*')].some(e=>e.shadowRoot))return true
   // The browser sends none of these for execCommand, and some editors rely on them.
   if(!tell(new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,targetRanges:[new StaticRange(getSelection().getRangeAt(0))],bubbles:true,cancelable:true,composed:true})))return true
   if(!held())return false
@@ -1867,17 +1889,6 @@ const ENTER = `function(text){
   if(!tell(typed))return true
   return held()&&document.execCommand('insertText',false,text)
 }`
-async function enter(send: Send, backendNodeId: number, text: string) {
-  if (!(await onNode<boolean>(send, backendNodeId, ENTER, [text]))) throw Error('Fill failed')
-  return onNode<[string, string] | null>(
-    send,
-    backendNodeId,
-    // One the page has replaced or hidden may still hold the text, but nobody sees it.
-    // Once cleared, one can shrink to nothing by itself.
-    `function(empty){return this.isConnected&&this.ownerDocument===document&&(empty?this.checkVisibility():this.getClientRects().length&&(${SEEABLE}||!globalThis[Symbol.for('seeable')]))?[this.innerText,this.textContent]:null}`,
-    [!text],
-  )
-}
 async function fillEditor(send: Send, backendNodeId: number, text: string) {
   // Its caret cannot be placed or checked there, so nothing is tried.
   if (
@@ -1892,6 +1903,9 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
     throw new Refused('Editors inside a web component cannot be filled')
   await commit()
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
+  const seen = () => onNode<boolean>(send, backendNodeId, IN_SIGHT, [!text], true)
+  // One that cannot be seen from the start may be how the page takes its text.
+  const visible = await seen()
   // Focus and select the editor's own contents so typing replaces only this field.
   const ready = await onNode<boolean>(
     send,
@@ -1904,40 +1918,34 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
     const sel=getSelection()
     sel.removeAllRanges()
     sel.addRange(range)
-    globalThis[Symbol.for('seeable')]=${SEEABLE}
+    globalThis[Symbol.for('things')]=[...this.querySelectorAll('*')].filter(e=>e.shadowRoot||e.matches('${THINGS}'))
     return true
   }`,
   )
   // Taking focus runs the page's own code, so this is no longer a refusal.
   if (!ready) throw Error('Fill failed')
   // From here text may have arrived, so no failure can claim that it did not.
-  const typed = await enter(send, backendNodeId, text).catch(() => {
-    throw Error('Fill failed')
-  })
-  // Line by line, as a lost break or space changes the text. Editors differ in how
-  // many blank lines they show between two lines, and keep some spaces as
-  // non-breaking ones.
-  const lines = (s: string) =>
-    s
-      .replace(/[\u200b\ufeff]/g, '')
-      .replace(/\u00a0/g, ' ')
-      .split(/\r\n|\r|\n/)
-      .map((line) => line.trimEnd())
-      .filter(Boolean)
-  const shown = (s: string) =>
-    lines(s)
-      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-      .join('\n')
-  const held = (s: string) => lines(s).join('')
-  // With the spaces at the end of each line, which an editor may hold as well.
-  const whole = (s: string) => held(s.replace(/\r?\n|\r/g, ''))
-  // Several spaces can show as one while the editor holds them all.
-  const same =
-    typed &&
-    (lines(typed[0]).join('\n') === lines(text).join('\n') ||
-      (shown(typed[0]) === shown(text) &&
-        [held(text), whole(text)].includes(whole(typed[1]))))
-  if (!same) throw Error('Fill failed')
+  const done = await (async () => {
+    if (!(await onNode<boolean>(send, backendNodeId, ENTER, [text]))) return false
+    // Pages draw again, and some replace the editor, a moment after it changes.
+    await new Promise((r) => setTimeout(r, 100))
+    const has = await onNode<Text | null>(
+      send,
+      backendNodeId,
+      `function(empty){
+      if(!this.isConnected||this.ownerDocument!==document||!this.checkVisibility())return null
+      if(empty&&globalThis[Symbol.for('things')].some(e=>this.contains(e)))return null
+      return ${READ}
+    }`,
+      [!text],
+    )
+    if (!has || !filled(text, has)) return false
+    if (!visible || (await seen())) return true
+    // The page may have scrolled on.
+    await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
+    return seen()
+  })().catch(() => false)
+  if (!done) throw Error('Fill failed')
 }
 // Watch the node's document so a click that changes nothing (a dead Submit)
 // is told apart from one that worked. Focus moving onto the clicked element
