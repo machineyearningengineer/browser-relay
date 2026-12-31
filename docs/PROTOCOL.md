@@ -697,6 +697,9 @@ allowed action covers, and each other request needs a yes of its own.
 
 What this does not stop:
 
+- What a page asks the browser to load ahead of a visit (speculation rules) is not seen.
+  Chrome or Chromium that Relay starts has it switched off, whatever the policy. The
+  headless shell has no such setting, and a borrowed browser keeps its own.
 - A WebSocket that was open before the agent drove stays open. It is counted, as
   `open_socket`, where Relay saw it open.
 - A shared worker that ran before the policy was switched on, or whose script the
