@@ -688,6 +688,8 @@ export async function attachBrowser(
     (await root('Target.attachToTarget', { targetId, flatten: true })).sessionId
 
   return {
+    // Its owner's tabs are in it too.
+    alone: false,
     root,
     session,
     events,

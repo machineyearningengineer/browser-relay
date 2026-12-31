@@ -82,6 +82,7 @@ export async function launch(
   const attach = async (targetId: string) =>
     (await root('Target.attachToTarget', { targetId, flatten: true })).sessionId
   return {
+    alone: true,
     root,
     session,
     events,

@@ -90,6 +90,8 @@ export interface Browser {
   root: Send
   session(sessionId: string): Send
   events: EventEmitter
+  // Relay started it, so everything in it is Relay's to hold.
+  alone?: boolean
 }
 
 // The verdict for one request, failing closed. The deadline counts from the
@@ -165,6 +167,19 @@ function maker(headers: Record<string, string> = {}) {
     }
 }
 
+// A request that Chrome holds for us.
+interface Paused {
+  requestId: string
+  request: { url: string; method: string; headers?: Record<string, string> }
+  frameId: string
+  resourceType: string
+  redirectedRequestId?: string
+}
+
+// Aborted, a tab or frame keeps the page it has.
+const refusal = (event: Paused) =>
+  event.resourceType === 'Document' ? 'Aborted' : 'BlockedByClient'
+
 const INTERCEPTED = ['page', 'iframe', 'service_worker', 'shared_worker']
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -210,22 +225,93 @@ export async function guard(
         await pause(wait)
       }
   }
-  const paused = async (
-    event: {
-      requestId: string
-      request: {
-        url: string
-        method: string
-        headers?: Record<string, string>
+  // Chrome lets go of what a session holds when its target ends, decided or not. The
+  // browser's own session outlasts them all and sees each request after them, so where
+  // everything is Relay's that one holds them too. It goes by what was decided before,
+  // so nobody is asked twice, and decides what no other session saw.
+  const whole = !!browser.alone && (verdict !== decide || handlers.length > 0)
+  type Seen = { said: Promise<Verdict>; now?: Verdict }
+  const seen = new Map<string, Set<Seen>>()
+  const name = ({ frameId, request }: Paused) =>
+    `${frameId} ${request.method} ${request.url}`
+  const forget = (key: string, one: Seen) => {
+    const all = seen.get(key)
+    if (all?.delete(one) && !all.size) seen.delete(key)
+  }
+  // Notes a request being decided. Returns what to call with the verdict.
+  function note(event: Paused) {
+    if (!whole) return () => {}
+    const { promise, resolve } = Promise.withResolvers<Verdict>()
+    const one: Seen = { said: promise }
+    const key = name(event)
+    if (!seen.has(key)) seen.set(key, new Set())
+    seen.get(key)!.add(one)
+    return (verdict: Verdict) => {
+      resolve((one.now = verdict))
+      // One that was refused, or given up, may never come.
+      setTimeout(forget, 10_000, key, one).unref()
+    }
+  }
+  function decided(event: Paused) {
+    const key = name(event)
+    const all = [...(seen.get(key) ?? [])]
+    const one =
+      all.find((s) => s.now && 'continue' in s.now) ??
+      all.find((s) => !s.now) ??
+      all[0]
+    if (one) forget(key, one)
+    return one?.said
+  }
+  let over = false
+  const last = async (event: Paused, source?: string) => {
+    if (source) return
+    const { requestId, request, frameId, resourceType } = event
+    let said: Verdict = { block: 'interception failed' }
+    try {
+      const before = decided(event)
+      if (before) said = await before
+      else {
+        const own = [...sessions.values()].find((s) => s.target === frameId)
+        const found = own
+          ? undefined
+          : await browser
+              .root('Target.getTargetInfo', { targetId: frameId })
+              .catch(() => undefined)
+        const redirectOf = event.redirectedRequestId
+        said = await verdict({
+          url: request.url,
+          method: request.method,
+          resourceType,
+          frameId,
+          navigation: resourceType === 'Document' && own?.type === 'page',
+          redirect: !!redirectOf,
+          id: `browser ${requestId}`,
+          ...(redirectOf && { redirectOf: `browser ${redirectOf}` }),
+          initiator: 'page',
+          extension: !!found?.targetInfo.url.startsWith('chrome-extension://'),
+          ...own?.owner,
+          from: maker(request.headers),
+        })
+        if ('block' in said) say(`fetch: blocked a ${resourceType}\n`)
       }
-      frameId: string
-      resourceType: string
-      redirectedRequestId?: string
-    },
-    source: string,
-  ) => {
+    } catch {}
+    const [method, more] =
+      'block' in said
+        ? ['Fetch.failRequest', { errorReason: refusal(event) }]
+        : ['Fetch.continueRequest', {}]
+    for (let wait = 10; !over; wait = Math.min(wait * 2, 500))
+      try {
+        await browser.root(method, { requestId, ...more })
+        return
+      } catch (e) {
+        if ((e as Error)?.message !== 'Unavailable') return
+        await pause(wait)
+      }
+  }
+  const paused = async (event: Paused, source: string) => {
     const own = sessions.get(source)
     if (!own) return
+    const settle = note(event)
     let said: Verdict = { block: 'interception failed' }
     let request: PausedRequest | undefined
     try {
@@ -254,13 +340,12 @@ export async function guard(
       }
       said = await verdict(request)
     } catch {}
+    settle(said)
     if ('block' in said) {
       say(`fetch: blocked a ${request?.resourceType ?? 'request'}\n`)
       await answer(source, 'Fetch.failRequest', {
         requestId: event.requestId,
-        // Aborted, a tab or frame keeps the page it has.
-        errorReason:
-          event.resourceType === 'Document' ? 'Aborted' : 'BlockedByClient',
+        errorReason: refusal(event),
       })
     } else
       await answer(source, 'Fetch.continueRequest', {
@@ -441,16 +526,23 @@ export async function guard(
     targets.delete(own.target)
   }
   browser.events.on('Fetch.requestPaused', paused)
+  if (whole) browser.events.on('Fetch.requestPaused', last)
   browser.events.on('Fetch.authRequired', challenged)
   browser.events.on('Target.attachedToTarget', attached)
   browser.events.on('Target.detachedFromTarget', detached)
   const ignore = () => {
+    over = true
     browser.events.off('Fetch.requestPaused', paused)
+    browser.events.off('Fetch.requestPaused', last)
     browser.events.off('Fetch.authRequired', challenged)
     browser.events.off('Target.attachedToTarget', attached)
     browser.events.off('Target.detachedFromTarget', detached)
   }
   try {
+    if (whole)
+      await browser.root('Fetch.enable', {
+        patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+      })
     await browser.root('Target.setAutoAttach', {
       autoAttach: true,
       waitForDebuggerOnStart: true,
@@ -478,6 +570,7 @@ export async function guard(
   } catch (error) {
     // The caller may try again, and two would each answer for a request.
     ignore()
+    if (whole) await browser.root('Fetch.disable').catch(() => {})
     throw error
   }
   const stop = async () => {
@@ -501,6 +594,7 @@ export async function guard(
       })
       .catch(() => {})
     ignore()
+    if (whole) await browser.root('Fetch.disable').catch(() => {})
   }
   return Object.assign(stop, {
     async refresh() {

@@ -769,3 +769,81 @@ test(
     assert.deepEqual(got.filter((path) => path.startsWith('/ran-')), [])
   },
 )
+
+test(
+  'what is held stays held when the frame, tab or worker that sent it ends',
+  { skip: !chrome, timeout: 60000 },
+  async (t) => {
+    reset()
+    const posts: string[] = []
+    const post = (name: string) =>
+      `fetch('/${name}', { method: 'POST', keepalive: true }).catch(() => {});`
+    const server = createServer((req, res) => {
+      const [, kind, n] = req.url!.match(/^\/(\w)(\d+)$/) ?? []
+      if (req.method === 'POST') posts.push(req.url!)
+      const js = kind === 'w'
+      res.setHeader('content-type', js ? 'text/javascript' : 'text/html').end(
+        kind === 'f'
+          ? `<script>${post('frame' + n)}</script>`
+          : kind === 't'
+            ? `<script>${post('tab' + n)} setTimeout(() => close(), 20)</script>`
+            : js && `${post('worker' + n)} setTimeout(() => self.close(), 20)`,
+      )
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address() as any
+    const url = `http://127.0.0.1:${port}/`
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    const browser = await launch(chrome!, profile, false)
+    t.after(async () => {
+      await browser.close()
+      server.close()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    const asked: string[] = []
+    register({
+      name: 'test',
+      async decide(r) {
+        if (r.method !== 'POST') return
+        asked.push(new URL(r.url).pathname)
+        await new Promise((r) => setTimeout(r, 150))
+        return { block: 'test' }
+      },
+    })
+    const stop = await guard(browser)
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const tab = targetInfos.find((x: any) => x.type === 'page')!.targetId
+    const sessionId = await browser.attach(tab)
+    const send = browser.session(sessionId)
+    await send('Page.enable')
+    await send('Page.setLifecycleEventsEnabled', { enabled: true })
+    await navigate(browser.events, send, sessionId, url)
+    for (let n = 0; n < 20; n++) {
+      await send('Runtime.evaluate', {
+        userGesture: true,
+        expression: `{
+          const f = document.createElement('iframe')
+          f.src = 'http://localhost:${port}/f${n}'
+          document.body.append(f)
+          setTimeout(() => f.remove(), 150)
+          open('/t${n}')
+          new SharedWorker('/w${n}')
+        }`,
+      })
+      await new Promise((r) => setTimeout(r, 200))
+    }
+    await new Promise((r) => setTimeout(r, 1000))
+    for (const kind of ['frame', 'tab', 'worker'])
+      assert.ok(asked.some((p) => p.startsWith('/' + kind)), `no ${kind} asked`)
+    assert.deepEqual(posts, [])
+    assert.equal(new Set(asked).size, asked.length, 'a request was judged twice')
+    // Switched off, nothing holds the page any more.
+    await stop()
+    await send('Runtime.evaluate', {
+      awaitPromise: true,
+      expression: `fetch('/after', { method: 'POST' })`,
+    })
+    assert.deepEqual(posts, ['/after'])
+  },
+)
