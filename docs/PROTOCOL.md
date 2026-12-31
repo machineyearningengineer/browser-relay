@@ -668,6 +668,10 @@ on it or reads it, and so is any tab opened from one, a tab that was open when
 the service started, and a worker no single tab owns. A tab opened any other way
 is left alone, and so are a browser extension's own frames and workers.
 
+A shared worker made from a `blob:` or `data:` address does not run while the policy
+is enforced, whoever drives. Its script is there at once, so it could send something
+before Relay can hold it.
+
 At `default` a page may read from any site. A page that loads a new site is asked
 about once, and one that sends anything but a plain request (a POST, say) is a
 person's to do, except on the site of the action the agent was just allowed:
@@ -695,6 +699,8 @@ What this does not stop:
 
 - A WebSocket that was open before the agent drove stays open. It is counted, as
   `open_socket`, where Relay saw it open.
+- A shared worker that ran before the policy was switched on, or whose script the
+  site's own service worker supplies, can send without being asked about.
 - Once a person takes over, a script the agent left cannot be told from the page,
   and its requests go through. Close the tab and open the site again if in
   doubt. A service worker can outlast even that.

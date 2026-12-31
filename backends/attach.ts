@@ -18,7 +18,7 @@
 //
 // The connection URL is a bearer secret. It never appears in an error or a log.
 import { EventEmitter } from 'node:events'
-import { sockets } from '../fetch.js'
+import { guard, sockets, type Owner, type Sockets } from '../fetch.js'
 import { connect, webSocketTransport } from '../transport.js'
 
 // Where the connection comes from, and what ends with it. A borrowed browser
@@ -72,6 +72,39 @@ function within<T>(ms: number, work: Promise<T>) {
   return Promise.race([work, late]).finally(() => clearTimeout(timer))
 }
 
+// Which targets something is true of, for others to wait for.
+function marks() {
+  const set = new Set<string>()
+  const waiting = new Map<string, (() => void)[]>()
+  let over = false
+  const tell = (target: string) => {
+    for (const go of waiting.get(target) ?? []) go()
+    waiting.delete(target)
+  }
+  return {
+    set(target: string) {
+      set.add(target)
+      tell(target)
+    },
+    // It is gone, so what waits need not.
+    delete(target: string) {
+      set.delete(target)
+      tell(target)
+    },
+    // What waits for it need not, held or not.
+    free: tell,
+    async wait(target: string) {
+      if (over || set.has(target)) return
+      await new Promise<void>((go) => waiting.set(target, [...(waiting.get(target) ?? []), go]))
+    },
+    // Nobody waits any more.
+    end() {
+      over = true
+      for (const target of [...waiting.keys()]) tell(target)
+    },
+  }
+}
+
 export async function attachBrowser(
   source: Source,
   memory: Memory,
@@ -102,18 +135,27 @@ export async function attachBrowser(
   const own = new Set<string>()
   const known = new Set<string>()
   let seen = new Set<string>()
-  // Sessions on the current connection. An ID from an earlier one is in here
-  // no longer, so nothing meant for it can go out.
-  const sessions = new Set<string>()
+  // Sessions on the current connection, with their target. An ID from an earlier
+  // one is in here no longer, so nothing meant for it can go out.
+  const sessions = new Map<string, string>()
+  // Says whether it was there. The second connection may have heard that a target is
+  // gone before anything here waited for it to hold that one, and says it only once.
+  function drop(sessionId: string) {
+    const target = sessions.get(sessionId)
+    if (target === undefined) return false
+    sessions.delete(sessionId)
+    if (![...sessions.values()].includes(target)) second?.free(target)
+    return true
+  }
 
   function report(l: Link, method: string, params: any, source?: string) {
     // A connection given up as lost can still deliver what was on its way.
     if (l.live && l !== link) return
     if (source) {
       if (!sessions.has(source)) return
-      if (method === 'Target.attachedToTarget') sessions.add(params.sessionId)
-      if (method === 'Target.detachedFromTarget')
-        sessions.delete(params.sessionId)
+      if (method === 'Target.attachedToTarget')
+        sessions.set(params.sessionId, params.targetInfo.targetId)
+      if (method === 'Target.detachedFromTarget') drop(params.sessionId)
       events.emit(method, params, source)
       return
     }
@@ -122,11 +164,11 @@ export async function attachBrowser(
     if (method === 'Target.attachedToTarget') {
       if (mine) {
         own.add(info!.targetId)
-        sessions.add(params.sessionId)
+        sessions.set(params.sessionId, info!.targetId)
         events.emit(method, params)
       } else void leave(l, params)
     } else if (method === 'Target.detachedFromTarget') {
-      if (sessions.delete(params.sessionId)) events.emit(method, params)
+      if (drop(params.sessionId)) events.emit(method, params)
     } else if (method === 'Target.targetCreated') {
       if (!mine) return
       own.add(info!.targetId)
@@ -145,7 +187,7 @@ export async function attachBrowser(
   // Auto-attach covers the whole browser, and only it stops a popup before its
   // first request. Someone else's target is let go at once, untouched.
   async function leave(
-    { cdp }: Link,
+    { cdp }: Pick<Link, 'cdp'>,
     event: { sessionId: string; waitingForDebugger: boolean },
   ) {
     const { sessionId } = event
@@ -337,8 +379,8 @@ export async function attachBrowser(
     // A dead network does not say so itself for a while.
     l.cdp.drop()
     // The driver and interception drop what they knew about each session.
-    for (const sessionId of [...sessions]) {
-      sessions.delete(sessionId)
+    for (const sessionId of [...sessions.keys()]) {
+      drop(sessionId)
       events.emit('Target.detachedFromTarget', { sessionId })
     }
     log('backend: connection lost\n')
@@ -347,7 +389,8 @@ export async function attachBrowser(
     back.catch(() => finish(undefined, false).catch(unreleased))
     onLost(back)
   }
-  // Resolves with how long requests went unchecked, in milliseconds.
+  // Resolves with how long the connection was away, in milliseconds. Only without
+  // the policy, so nothing checked the requests before or after it either.
   async function restore(): Promise<number> {
     const start = Date.now()
     const deadline = start + patience
@@ -376,7 +419,7 @@ export async function attachBrowser(
         if (closing) throw Error('Closing')
         use(next)
         const gap = Date.now() - start
-        log(`backend: connected again; requests were not checked for ${gap} ms\n`)
+        log(`backend: connected again after ${gap} ms\n`)
         return gap
       } catch (error) {
         next?.close()
@@ -445,8 +488,134 @@ export async function attachBrowser(
     } finally {
       l?.cdp.close()
       l?.close()
+      release()
       await source.release()
     }
+  }
+
+  // The second connection of spare(). It needs only the tabs of Relay's context.
+  let second:
+    | {
+        close(): void
+        refresh(): Promise<void>
+        // Settles once it holds this target.
+        holds(target: string): Promise<void>
+        // Ends that wait for a target that is gone.
+        free(target: string): void
+      }
+    | undefined
+  function release() {
+    second?.close()
+    second = undefined
+  }
+  // Whether the first connection still answers. Requests held before a question
+  // is sent share it, as a page can make more than the browser takes questions.
+  const asking = new Set<Promise<boolean>>()
+  let next: Promise<boolean> | undefined
+  const answers = () =>
+    (next ??= new Promise(setImmediate).then(async () => {
+      while (asking.size >= 8) await Promise.race(asking)
+      // One held from here on needs a later question.
+      next = undefined
+      const asked = ask()
+      asking.add(asked)
+      return asked.finally(() => asking.delete(asked))
+    }))
+  async function ask() {
+    for (const l = link; l && l === link && !closing; await pause(10))
+      try {
+        await l.cdp.session()('Browser.getVersion')
+        return l === link
+      } catch (error) {
+        // A full queue is still a connection.
+        if ((error as Error).message !== 'Unavailable') lost(l)
+      }
+    return false
+  }
+  async function hold(gone: () => void, stops?: (owner: Owner) => Sockets) {
+    // As much as the browser itself will send, or a page that breaks one connection
+    // with a large request would break both.
+    const transport = await webSocketTransport(await source.url(), { largest: 256 * 1024 * 1024 })
+    const events = new EventEmitter()
+    let ready = false
+    let over = false
+    const held = marks()
+    const targets = new Map<string, string>()
+    const end = () => {
+      if (over) return
+      over = true
+      clearInterval(beat)
+      transport.close()
+      cdp.drop()
+      held.end()
+      if (!ready) return
+      // Both may be gone, and then the first is what counts.
+      void check().then(() => {
+        if (!link || closing) return
+        log('backend: the second connection was lost\n')
+        gone()
+      })
+    }
+    const cdp = connect(transport, end)
+    let refresh = async () => {}
+    second = {
+      close() {
+        ready = false
+        end()
+      },
+      refresh: () => refresh(),
+      holds: held.wait,
+      free: held.free,
+    }
+    const root = cdp.session() as Root
+    cdp.events.emit = (method, params, sessionId) => {
+      const info: Info | undefined = params?.targetInfo
+      if (method === 'Target.attachedToTarget' && !sessionId && info!.browserContextId !== context) {
+        void leave({ cdp }, params)
+        return true
+      }
+      if (method === 'Target.attachedToTarget') targets.set(params.sessionId, info!.targetId)
+      const gone = method === 'Target.detachedFromTarget' && targets.get(params.sessionId)
+      if (gone) {
+        targets.delete(params.sessionId)
+        held.delete(gone)
+      }
+      events.emit(method, params, sessionId)
+      return true
+    }
+    // Kept in use, or something on the way may close it.
+    const beat = setInterval(() => root('Browser.getVersion').catch(end), heartbeat).unref()
+    const guarding = await guard(
+      {
+        root: (async (method: string, params: any = {}) => {
+          const reply = await (root as any)(method, params)
+          if (method === 'Target.getTargets')
+            reply.targetInfos = reply.targetInfos.filter((t: Info) => t.browserContextId === context)
+          return reply
+        }) as Root,
+        session: (sessionId) => async (method: any, ...params: any[]) => {
+          const send = cdp.session(sessionId) as any
+          const target = targets.get(sessionId)
+          if (!target) throw Error('Target detached')
+          // The last it does with a target.
+          if (method === 'Runtime.runIfWaitingForDebugger') held.set(target)
+          const reply = await send(method, ...params)
+          if (method === 'Target.setAutoAttach') held.set(target)
+          return reply
+        },
+        events,
+      },
+      undefined,
+      log,
+      stops,
+      // Refused, not left waiting: the browser lets go of what waits as a tab goes.
+      async () => ((await answers()) ? { continue: true } : { block: 'connection lost' }),
+    )
+    if (over) throw Error('Lost')
+    refresh = guarding.refresh
+    // As for the first (ready), so that one gone silent is missed as soon.
+    cdp.timeout(8000)
+    ready = true
   }
 
   // From here on a failure releases what was made.
@@ -502,7 +671,17 @@ export async function attachBrowser(
     sessionId === undefined
       ? root
       : ((async (method: any, ...params: any[]) => {
-          if (!link || !sessions.has(sessionId)) throw Error('Target detached')
+          const target = sessions.get(sessionId)
+          if (!link || !target) throw Error('Target detached')
+          // fetch.ts goes on to a new target's children, and lets it run. The second
+          // connection goes before, so that the browser asks this one first there too.
+          if (
+            method === 'Runtime.runIfWaitingForDebugger' ||
+            (method === 'Target.setAutoAttach' && params[0].waitForDebuggerOnStart)
+          ) {
+            await second?.holds(target)
+            if (!link || !sessions.has(sessionId)) throw Error('Target detached')
+          }
           return (link.cdp.session(sessionId) as any)(method, ...params)
         }) as Root)
   const attach = async (targetId: string) =>
@@ -539,7 +718,7 @@ export async function attachBrowser(
     },
     // For a session that ended without its own event, as in transport.ts.
     gone(sessionId: string) {
-      sessions.delete(sessionId)
+      drop(sessionId)
       link?.cdp.gone(sessionId)
     },
     // Fails what waits for a session that goes on, as one with a dialog open.
@@ -551,7 +730,7 @@ export async function attachBrowser(
       link?.cdp.timeout(limit)
     },
     // Called when the connection is lost, with a promise for its return that
-    // gives how long requests went unchecked, in milliseconds. If it fails, the
+    // gives how long it was away, in milliseconds. If it fails, the
     // source is released and this browser is of no more use. By
     // then every session is gone and what was in flight has failed.
     onLost(handler: typeof onLost) {
@@ -559,6 +738,30 @@ export async function attachBrowser(
     },
     // Settles once it is known whether the connection still answers.
     check: () => check(),
+    /**
+     * Holds the tabs' requests on a second connection as well, for the instant after
+     * this one is lost: the browser then lets go of what it held here before it
+     * removes the tabs. The second lets a request go on only once this one has
+     * answered since. `gone` is called if it is lost itself, while this one still
+     * holds everything. It is no help if both are lost at the same moment, as when this
+     * process is killed, or where a provider allows only one connection. `stops` is
+     * what this connection's guard has: a socket goes by the rule of one of the two.
+     */
+    async spare(gone: () => void, stops?: (owner: Owner) => Sockets) {
+      if (!policed || second) return
+      try {
+        await hold(gone, stops)
+      } catch {
+        release()
+        log(
+          'backend: no second connection to this browser, so if this one is lost, a request made in the same instant may go out unchecked\n',
+        )
+      }
+    },
+    // Asks `stops` again, as the guard's own refresh does.
+    refresh: async () => second?.refresh(),
+    // Ends what spare() began.
+    unspare: release,
     // Closes Relay's own tabs and leaves the browser running.
     close: () => finish(link, true),
   }

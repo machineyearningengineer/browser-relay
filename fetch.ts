@@ -178,8 +178,10 @@ export async function guard(
   agent: (target: string, url: string, method: string) => boolean = () => false,
   log: (line: string) => void = () => {},
   stops?: (owner: Owner) => Sockets,
+  // What says whether a request goes on, if not the handlers.
+  verdict = decide,
 ) {
-  if (!handlers.length && !login)
+  if (verdict === decide && !handlers.length && !login)
     return Object.assign(async () => {}, { refresh: async () => {} })
   // A page can try the same thing many times a second.
   const told = new Map<string, number>()
@@ -224,7 +226,7 @@ export async function guard(
   ) => {
     const own = sessions.get(source)
     if (!own) return
-    let verdict: Verdict = { block: 'interception failed' }
+    let said: Verdict = { block: 'interception failed' }
     let request: PausedRequest | undefined
     try {
       const redirect = !!event.redirectedRequestId
@@ -250,9 +252,9 @@ export async function guard(
         ...own.owner,
         from: maker(event.request.headers),
       }
-      verdict = await decide(request)
+      said = await verdict(request)
     } catch {}
-    if ('block' in verdict) {
+    if ('block' in said) {
       say(`fetch: blocked a ${request?.resourceType ?? 'request'}\n`)
       await answer(source, 'Fetch.failRequest', {
         requestId: event.requestId,
@@ -332,6 +334,23 @@ export async function guard(
       // A second session on a target has nothing left to do.
       if (targets.has(info.targetId)) return
       if (worker ? !stops : !INTERCEPTED.includes(info.type)) return
+      // Who sees a shared worker's requests is settled once its script is there, and
+      // this one's is there at once, perhaps before Fetch is on. Not run if not closed.
+      if (
+        info.type === 'shared_worker' &&
+        /^(data:|blob:(?!chrome-extension:))/.test(info.url ?? '') &&
+        handlers.some((h) => h.active?.() ?? true)
+      ) {
+        runs = false
+        say('fetch: closed a shared worker made from a blob or data URL\n')
+        // Closed while paused, it can still run for a moment first. Once it has answered
+        // this, it has nothing left to run.
+        await send('Runtime.evaluate', { expression: 'self.close()' }).catch(() => {})
+        await browser
+          .root('Target.closeTarget', { targetId: info.targetId })
+          .catch(() => {})
+        return
+      }
       targets.add(info.targetId)
       const holder = parent ? sessions.get(parent)?.owner : undefined
       sessions.set(sessionId, {
@@ -383,8 +402,9 @@ export async function guard(
         await send('Runtime.runIfWaitingForDebugger').catch(() => {})
     }
   }
-  // Adoptions under way, which startup waits for: a target counts as
-  // covered from the moment adoption starts, before Fetch is on.
+  // Adoptions under way of targets that already ran, which startup waits for: one
+  // counts as covered from the moment adoption starts, before Fetch is on. A new one
+  // is paused until then, and a page can start those without end.
   const adopting = new Set<Promise<void>>()
   const attached = (
     event: {
@@ -404,6 +424,7 @@ export async function guard(
       event.waitingForDebugger,
       source,
     )
+    if (event.waitingForDebugger) return
     adopting.add(adoption)
     void adoption.finally(() => adopting.delete(adoption))
   }
