@@ -363,20 +363,26 @@ for (const two of [false, true])
 
 test('a busy worker holds up the second connection no longer than the first', { timeout: 60000 }, async (t) => {
   const { url } = await borrowed(t)
-  const server = createServer((req, res) =>
-    res.writeHead(200, { 'content-type': req.url === '/busy.js' ? 'text/javascript' : 'text/html' }).end(req.url === '/busy.js' ? 'for (;;);' : '<title>Busy</title>'),
-  ).listen(0, '127.0.0.1')
+  let busy = false
+  const server = createServer((req, res) => {
+    const js = req.url!.endsWith('.js')
+    // The worker does nothing else while it waits for this, and then never stops.
+    if (req.url === '/more.js') busy = true
+    res.writeHead(200, { 'content-type': js ? 'text/javascript' : 'text/html' })
+    res.end(req.url === '/busy.js' ? `importScripts('/more.js'); for (;;);` : js ? '' : '<title>Busy</title>')
+  }).listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => void server.close())
   const { b, held, send } = await pair(t, url, [0, 0], async () => ({ continue: true }))
   b.ready()
   await send('Page.navigate', { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/` })
   await loaded(send, '/')
-  // Switched off, and on again once the worker answers nothing.
+  // Switched off, and on again once the worker answers nothing. It starts first: one that
+  // starts as a connection closes can stay paused by it, and is then not busy.
   await held()
-  b.unspare()
   await value(send, `new SharedWorker('/busy.js');0`)
-  await after(500)
+  await until(async () => busy, 'the worker to be busy', 10000)
+  b.unspare()
   const start = Date.now()
   await b.spare(() => {}, () => ({ except: [] }))
   assert.ok(Date.now() - start < 15000, `it took ${Date.now() - start} ms`)

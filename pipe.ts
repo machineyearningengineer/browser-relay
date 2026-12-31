@@ -32,16 +32,22 @@ function visitsOnly(profile: string) {
   const file = join(profile, 'Default', 'Preferences')
   let text = '{}'
   try {
-    text = readFileSync(file, 'utf8').trimEnd()
+    // Chrome skips a byte order mark, which JSON.parse refuses.
+    text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trimEnd()
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
-  let all: { net?: { network_prediction_options?: number } }
+  let all: { net?: { network_prediction_options?: number } } | undefined
   try {
-    all = JSON.parse(text)
-  } catch {
-    // Chrome starts a new one in its place, which is seen to at the next start.
-    return
+    const read = JSON.parse(text)
+    if (read && typeof read === 'object' && !Array.isArray(read)) all = read
+  } catch {}
+  // Chrome would start afresh in place of one it cannot read, and load ahead. It does read
+  // some that JSON.parse refuses, such as one with comments: those are set aside as well.
+  const damaged = !all
+  if (!all) {
+    text = '{}'
+    all = {}
   }
   if (all.net?.network_prediction_options === 2) return
   const net = JSON.stringify({ ...all.net, network_prediction_options: 2 })
@@ -49,6 +55,11 @@ function visitsOnly(profile: string) {
   // Of two with one name, the last counts.
   const more = Object.keys(all).length ? ',' : ''
   writeFileSync(file + '.relay', `${text.slice(0, -1)}${more}"net":${net}}`, { mode: 0o600 })
+  if (damaged) {
+    const aside = `${file}.damaged-${Date.now()}`
+    renameSync(file, aside)
+    process.stderr.write(`Chrome's settings were damaged, so it starts with new ones. The old file is kept as ${basename(aside)} beside them\n`)
+  }
   renameSync(file + '.relay', file)
 }
 
