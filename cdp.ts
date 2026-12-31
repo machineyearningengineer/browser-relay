@@ -1577,15 +1577,21 @@ function home(frame: Frame) {
 }
 // A node as the driver's own world sees it. The page can put its code behind any
 // property of its elements, and nothing may run that before the core agrees.
-async function resolve(
-  send: Send,
-  backendNodeId: number,
-  objectGroup?: string,
-) {
+async function isolated(send: Send) {
   const { executionContextId } = await send('Page.createIsolatedWorld', {
     frameId: homes.get(send) ?? page.targetId,
     worldName: 'browser-relay',
   })
+  return executionContextId
+}
+async function resolve(
+  send: Send,
+  backendNodeId: number,
+  objectGroup?: string,
+  // For many at once: where they go, from isolated().
+  world?: number,
+) {
+  const executionContextId = world ?? (await isolated(send))
   return send('DOM.resolveNode', {
     backendNodeId,
     executionContextId,
@@ -1947,11 +1953,46 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
   })().catch(() => false)
   if (!done) throw Error('Fill failed')
 }
+// The components nearest to this element: outward one ancestor at a time, those
+// closest to it first, each time with what they hold. A page can have thousands, so
+// no more than these are looked at. Leaving common tags to the browser is quicker.
+const NEAR = `const parts = (root) => {
+  const tags = ':not(a,b,br,button,div,em,form,i,img,input,label,li,option,p,path,span,strong,svg,td,th,tr,ul)'
+  const found = root.nodeType === 9 ? Document.prototype.querySelectorAll.call(root, tags) : root.querySelectorAll(tags)
+  return [...found].filter((e) => e.localName.includes('-'))
+}
+const near = (t) => {
+  const { compareDocumentPosition, contains } = Node.prototype
+  const holder = native(Node, 'parentNode')
+  const all = new Set(), full = () => all.size >= 100
+  for (let n = t; n && !full(); n = hostOf(n)) {
+    const found = parts(n.getRootNode())
+    let after = 0
+    for (let end = found.length; after < end; ) {
+      const middle = (after + end) >> 1
+      if (compareDocumentPosition.call(n, found[middle]) & 4) end = middle
+      else after = middle + 1
+    }
+    let before = after - 1
+    for (let p = n; p && !full(); p = holder(p)) {
+      const level = []
+      const add = (e) => e && !full() && !all.has(e) && (all.add(e), level.push(e))
+      const here = (e) => !!e && contains.call(p, e)
+      for (let left = true, right = true; (left || right) && !full(); ) {
+        if ((left = here(found[before]))) add(found[before--])
+        if ((right = here(found[after]))) add(found[after++])
+      }
+      for (const e of level) if (e.shadowRoot && !full()) parts(e.shadowRoot).forEach(add)
+    }
+  }
+  return all
+}`
 // Watch the node's document so a click that changes nothing (a dead Submit)
 // is told apart from one that worked. Focus moving onto the clicked element
 // doesn't count; navigation, a new tab or any page error counts as a change.
 const WATCH = `function () {
   ${HOST}
+  ${NEAR}
   const d = this.ownerDocument
   const s = { n: 0, t: this, f: d.activeElement, u: d.location.href }
   s.c = this.checked; s.v = this.value; s.o = this.open
@@ -1960,6 +2001,9 @@ const WATCH = `function () {
   // A component shows its state inside its own root, and may be in another's.
   for (let n = this; n; n = up(n)) s.m.observe(n.getRootNode(), all)
   if (this.shadowRoot) s.m.observe(this.shadowRoot, all)
+  // It may also show the change in another one.
+  s.near = near(this)
+  for (const e of s.near) if (e.shadowRoot) s.m.observe(e.shadowRoot, all)
   return s
 }`
 const SEEN = `function () {
@@ -2004,6 +2048,23 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
       .catch(() => undefined)
     if (!objectId) return void stop()
     seen.push({ send, objectId })
+    // A reference reaches a closed root, so it is watched like the rest. With too
+    // much to ask about, or if one goes meanwhile, nothing is said of the effect.
+    try {
+      const left = { nodes: 2000, room: 5e6 }
+      const known = new Set<number>()
+      const world = await isolated(send)
+      let next: number[] = []
+      do {
+        const roots = await batches(next, (id) => resolve(send, id, 'watch', world))
+        const found = await rootsFrom(send, objectId, SEALED, left, 'watch',
+          roots.map(({ object }) => ({ objectId: object.objectId })))
+        next = [...new Set(found)].filter((id) => !known.has(id))
+        for (const id of next) known.add(id)
+      } while (next.length)
+    } catch {
+      return void stop()
+    }
   }
   // Poll for up to 2 s; a change ends the wait at once.
   return async (polls = 20) => {
@@ -2061,6 +2122,31 @@ const ask = (all, nodes, room) => {
   for (const e of all) for (const a of e.attributes) size += a.name.length + a.value.length
   return all.length > nodes || size > room ? 'much' : Object.assign(all, { size })
 }`
+// Elements that may have a root script cannot see: in what is watched, around it and
+// near it, or in these closed roots, which are watched from now on.
+const SEALED = `function (nodes, room, ...roots) {
+  ${MAYBE}
+  ${HOST}
+  const all = new Set()
+  const watch = (root) => {
+    this.m.observe(root, { subtree: true, childList: true, attributes: true, characterData: true })
+    look(root)
+  }
+  const look = (root) => {
+    for (const e of root.querySelectorAll('*')) {
+      if (maybe(e)) all.add(e)
+      if (e.shadowRoot) watch(e.shadowRoot)
+    }
+  }
+  roots.forEach(watch)
+  if (!roots.length) {
+    look(this.t)
+    if (this.t.shadowRoot) look(this.t.shadowRoot)
+    for (let n = this.t; n; n = up(n)) if (maybe(n)) all.add(n)
+    for (const e of this.near) if (maybe(e)) all.add(e)
+  }
+  return ask([...all], nodes, room)
+}`
 // What HIT passed on its way from the point to the target.
 const PASSED = `function (nodes, room, key) {
   ${MAYBE}
@@ -2091,34 +2177,45 @@ async function closedRoots(
   const objectGroup = 'closed' + ++asked
   try {
     const { object } = await resolve(send, id, objectGroup)
-    const { result } = await send('Runtime.callFunctionOn', {
-      objectId: object.objectId,
-      objectGroup,
-      functionDeclaration: fn,
-      arguments: [left.nodes, left.room, key].map((value) => ({ value })),
-    })
-    if (result.value === 'control') throw new Refused(COVERED)
-    if (result.value === 'much')
-      throw new Refused('Too much inside it to check; use something inside it')
-    if (result.subtype !== 'array') throw new Refused('Inspect again')
-    const { result: items } = await send('Runtime.getProperties', {
-      objectId: result.objectId!,
-      ownProperties: true,
-    })
-    const hosts = items.filter((item) => /^\d+$/.test(item.name))
-    left.nodes -= hosts.length
-    left.room -= items.find((item) => item.name === 'size')!.value!.value
-    const nodes = await batches(hosts, (item) =>
-      send('DOM.describeNode', { objectId: item.value!.objectId }),
-    )
-    return nodes.flatMap(({ node }) =>
-      (node.shadowRoots ?? [])
-        .filter((root) => root.shadowRootType === 'closed')
-        .map((root) => root.backendNodeId),
-    )
+    return await rootsFrom(send, object.objectId!, fn, left, objectGroup, [{ value: key }])
   } finally {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
+}
+// The closed roots of the elements this function gives.
+async function rootsFrom(
+  send: Send,
+  objectId: string,
+  fn: string,
+  left: Budget,
+  objectGroup: string,
+  more: { value?: unknown; objectId?: string }[],
+) {
+  const { result } = await send('Runtime.callFunctionOn', {
+    objectId,
+    objectGroup,
+    functionDeclaration: fn,
+    arguments: [{ value: left.nodes }, { value: left.room }, ...more],
+  })
+  if (result.value === 'control') throw new Refused(COVERED)
+  if (result.value === 'much')
+    throw new Refused('Too much inside it to check; use something inside it')
+  if (result.subtype !== 'array') throw new Refused('Inspect again')
+  const { result: items } = await send('Runtime.getProperties', {
+    objectId: result.objectId!,
+    ownProperties: true,
+  })
+  const hosts = items.filter((item) => /^\d+$/.test(item.name))
+  left.nodes -= hosts.length
+  left.room -= items.find((item) => item.name === 'size')!.value!.value
+  const nodes = await batches(hosts, (item) =>
+    send('DOM.describeNode', { objectId: item.value!.objectId }),
+  )
+  return nodes.flatMap(({ node }) =>
+    (node.shadowRoots ?? [])
+      .filter((root) => root.shadowRootType === 'closed')
+      .map((root) => root.backendNodeId),
+  )
 }
 // For the point that the HIT with this key found.
 async function refuseSealed(send: Send, backendNodeId: number, key: number) {

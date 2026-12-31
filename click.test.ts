@@ -57,6 +57,16 @@ const page =
   // What changes is beside the button, inside the same component.
   '<x-o></x-o><script>document.querySelector("x-o").attachShadow({mode:"open"}).innerHTML="<button onclick=\\"this.nextSibling.textContent=\'Accepted\'\\">Send</button><b></b>"</script>' +
   '<x-p><button onclick="document.querySelector(\'x-p\').shadowRoot.querySelector(\'b\').textContent=\'Accepted\'">Post</button></x-p><script>document.querySelector("x-p").attachShadow({mode:"open"}).innerHTML="<slot></slot><b></b>"</script>' +
+  // The same where no script can see: in the component, around the button, in a
+  // component inside another, and elsewhere on the page, open too. And a dead one.
+  '<x-u></x-u><x-v><button id=hail>Hail</button></x-v><x-w></x-w><button id=ping>Ping</button><x-y></x-y><button id=ring>Ring</button><script>{const root=(name,html)=>{const r=document.querySelector(name).attachShadow({mode:"closed"});r.innerHTML=html;return r};' +
+  'const u=root("x-u","<button>Submit</button><button>Inert</button><b></b>");u.querySelector("button").onclick=()=>u.querySelector("b").textContent="Accepted";' +
+  'const v=root("x-v","<slot></slot><b></b>");hail.onclick=()=>v.querySelector("b").textContent="Accepted";' +
+  'const w=root("x-w","<div></div>").querySelector("div").attachShadow({mode:"closed"});w.innerHTML="<b></b>";ping.onclick=()=>w.querySelector("b").textContent="Accepted";' +
+  'const y=document.querySelector("x-y").attachShadow({mode:"open"});y.innerHTML="<b></b>";ring.onclick=()=>y.querySelector("b").textContent="Accepted"}</script>' +
+  // An open one in a closed one, and one just beside a button that many come before.
+  '<x-z></x-z><button id=knock>Knock</button><script>{const z=document.querySelector("x-z").attachShadow({mode:"closed"});z.innerHTML="<x-i></x-i>";const i=z.firstChild.attachShadow({mode:"open"});i.innerHTML="<b></b>";knock.onclick=()=>i.querySelector("b").textContent="Accepted"}</script>' +
+  '<section>' + '<x-many></x-many>'.repeat(120) + '<button id=next>Beside</button><x-n></x-n><script>{const n=document.querySelector("x-n").attachShadow({mode:"closed"});n.innerHTML="<b></b>";next.onclick=()=>n.querySelector("b").textContent="Accepted"}</script></section>' +
   // Fields named like the steps from a node to what holds it.
   '<form><button type=button onclick="document.title=\'form\'">Form</button><select name=assignedSlot></select><input name=parentElement></form>' +
   // Inside something with more in its attributes than one answer can carry.
@@ -138,8 +148,9 @@ test('clicks after scrolling land; a covered button is refused', { timeout: 6000
     await click(name)
     assert.equal(await title(), name.toLowerCase())
   }
-  for (const name of ['Send', 'Post'])
-    assert.equal((await click(name)).effect, undefined)
+  for (const name of ['Send', 'Post', 'Submit', 'Hail', 'Ping', 'Ring', 'Knock', 'Beside'])
+    assert.equal((await click(name)).effect, undefined, name)
+  assert.equal((await click('Inert')).effect, 'none')
   await click('Lazy')
   assert.equal(await title(), 'lazy')
   await click('Form')
