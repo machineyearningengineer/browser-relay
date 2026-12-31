@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
+import { WebSocketServer } from 'ws'
 import { chrome } from '../probes.js'
 import { executable, serve } from '../relay.js'
 import { setPolicy } from '../policy.js'
@@ -304,6 +305,47 @@ test('an Identity works in a borrowed browser, through a lost connection', { ski
   assert.equal(own.child.exitCode, null)
 })
 
+test('a reconnect goes on when a tab closes or the connection goes again meanwhile', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, start, agent } = account(t)
+  const site = await web(t, (req, res) => {
+    res.setHeader('content-type', 'text/html')
+    res.end(`<title>${req.url}</title><button onclick="window.open('/second')">Open</button>`)
+  })
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  await start()
+  const a = await agent()
+  await a.act(await a.inspect(), 'goto', { url: site + '/first' })
+  await click(a, 'Open').catch(() => {}) // the new tab can make its outcome unknown
+  const tab = async (path: string) =>
+    (await own.owner('Target.getTargets')).targetInfos.find((x) => x.url === site + path)?.targetId
+  const second = await until(() => tab('/second'), 'the second tab')
+  await a.act(await a.inspect(), 'tab', { index: 1 })
+  // What happens as Relay goes back to a tab, once.
+  const once = (method: string, then: () => object | 'hold') => {
+    let left = 1
+    far.answer = (p) => (p.method === method && left-- > 0 ? then() : undefined)
+    return () => left < 1
+  }
+  const works = async (path: string) =>
+    until(async () => a.inspect().then((s) => s.tree!.includes(path), () => false), 'control of ' + path, 20000)
+
+  const lost = once('Target.attachToTarget', () => (far.cut(), 'hold'))
+  far.cut()
+  await until(lost, 'a second loss')
+  await works('/second')
+
+  const closed = once('Target.attachToTarget', () => {
+    void own.owner('Target.closeTarget', { targetId: second })
+    return { error: { code: -32000, message: 'No target with given id found' } }
+  })
+  far.cut()
+  await until(closed, 'the tab closing')
+  await works('/first')
+  assert.equal(await tab('/second'), undefined)
+})
+
 test('a dialog in a borrowed browser with a window waits for a person', { skip: !chrome, timeout: 60000 }, async (t) => {
   const own = await borrowed(t)
   const far = await proxy(t, own.url)
@@ -413,6 +455,45 @@ test('a page cannot get past the policy by breaking the connection', { skip: !ch
   a.close()
 })
 
+test('the second connection to a borrowed browser follows the policy', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, base, apart, agent } = account(t)
+  let sockets = 0
+  const server = createServer((_, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end(`<title>Live</title><script>new WebSocket('ws://'+location.host)</script>`)
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  new WebSocketServer({ server }).on('connection', (s) => (sockets++, s.close()))
+  t.after(() => void server.close())
+  const site = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const turned = async (what: () => boolean) => {
+    for (let i = 0; !what(); i++) {
+      assert.ok(i < 200)
+      await new Promise((r) => setTimeout(r, 25))
+    }
+  }
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  const policy = (enforced: boolean) => writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced, level: 'default' }))
+  policy(true)
+  grantStore(base).allowSite(TEST_AGENT, 'far', site)
+  await apart()
+  const a = await agent()
+  assert.equal(far.open(), 2)
+  // An allowed action covers the site's sockets, which both have to let through.
+  await a.act(await a.inspect(), 'goto', { url: site + '/' })
+  await turned(() => sockets > 0)
+  policy(false)
+  await a.inspect()
+  await turned(() => far.open() === 1)
+  policy(true)
+  await a.inspect()
+  await turned(() => far.open() === 2)
+  assert.match((await a.inspect()).tree!, /Live/)
+  a.close()
+})
+
 test('the policy has to be on before a borrowed browser is used', { skip: !chrome, timeout: 60000 }, async (t) => {
   const own = await borrowed(t)
   const far = await proxy(t, own.url)
@@ -472,6 +553,13 @@ test('a provider’s browser is made for the session and stopped with it', { ski
   const a = await agent()
   assert.equal((await a.status()).engine, 'kernel')
   assert.match((await a.inspect()).tree!, /RootWebArea/)
+  // A start counts as failed until it has lasted, through a lost connection too.
+  const failed = () => JSON.parse(readFileSync(join(dir, 'backend-state.json'), 'utf8')).failed
+  assert.equal(failed().count, 1)
+  far.cut()
+  await until(() => a.inspect().then(() => true, () => false), 'the browser again')
+  assert.equal(failed()?.count, 1)
+  await until(() => !failed(), 'a start that lasted', 15000)
   a.close()
   await stop()
   assert.deepEqual(running(), [])

@@ -114,7 +114,7 @@ export function pipeTransport(input: Writable, output: Readable): Transport {
 // appears in an error. Resolves once the socket is open.
 export async function webSocketTransport(
   url: string,
-  options: { timeout?: number } = {},
+  options: { timeout?: number; largest?: number } = {},
 ): Promise<Transport> {
   // URL and ws errors keep the input (TypeError.input), so neither escapes.
   let protocol
@@ -129,7 +129,7 @@ export async function webSocketTransport(
   try {
     socket = new WebSocket(url, {
       perMessageDeflate: false,
-      maxPayload: MAX_MESSAGE,
+      maxPayload: options.largest ?? MAX_MESSAGE,
       handshakeTimeout: options.timeout ?? 10000,
       followRedirects: false,
     })

@@ -193,8 +193,10 @@ export async function guard(
   agent: (target: string, url: string, method: string) => boolean = () => false,
   log: (line: string) => void = () => {},
   stops?: (owner: Owner) => Sockets,
+  // What says whether a request goes on, if not the handlers.
+  verdict = decide,
 ) {
-  if (!handlers.length && !login)
+  if (verdict === decide && !handlers.length && !login)
     return Object.assign(async () => {}, { refresh: async () => {} })
   // A page can try the same thing many times a second.
   const told = new Map<string, number>()
@@ -227,7 +229,7 @@ export async function guard(
   // browser's own session outlasts them all and sees each request after them, so where
   // everything is Relay's that one holds them too. It goes by what was decided before,
   // so nobody is asked twice, and decides what no other session saw.
-  const whole = !!browser.alone && handlers.length > 0
+  const whole = !!browser.alone && (verdict !== decide || handlers.length > 0)
   type Seen = { said: Promise<Verdict>; now?: Verdict }
   const seen = new Map<string, Set<Seen>>()
   const name = ({ frameId, request }: Paused) =>
@@ -245,8 +247,7 @@ export async function guard(
     if (!seen.has(key)) seen.set(key, new Set())
     seen.get(key)!.add(one)
     return (verdict: Verdict) => {
-      one.now = verdict
-      resolve(verdict)
+      resolve((one.now = verdict))
       // One that was refused, or given up, may never come.
       setTimeout(forget, 10_000, key, one).unref()
     }
@@ -265,10 +266,10 @@ export async function guard(
   const last = async (event: Paused, source?: string) => {
     if (source) return
     const { requestId, request, frameId, resourceType } = event
-    let verdict: Verdict = { block: 'interception failed' }
+    let said: Verdict = { block: 'interception failed' }
     try {
       const before = decided(event)
-      if (before) verdict = await before
+      if (before) said = await before
       else {
         const own = [...sessions.values()].find((s) => s.target === frameId)
         const found = own
@@ -277,7 +278,7 @@ export async function guard(
               .root('Target.getTargetInfo', { targetId: frameId })
               .catch(() => undefined)
         const redirectOf = event.redirectedRequestId
-        verdict = await decide({
+        said = await verdict({
           url: request.url,
           method: request.method,
           resourceType,
@@ -291,11 +292,11 @@ export async function guard(
           ...own?.owner,
           from: maker(request.headers),
         })
-        if ('block' in verdict) say(`fetch: blocked a ${resourceType}\n`)
+        if ('block' in said) say(`fetch: blocked a ${resourceType}\n`)
       }
     } catch {}
     const [method, more] =
-      'block' in verdict
+      'block' in said
         ? ['Fetch.failRequest', { errorReason: refusal(event) }]
         : ['Fetch.continueRequest', {}]
     for (let wait = 10; !over; wait = Math.min(wait * 2, 500))
@@ -311,7 +312,7 @@ export async function guard(
     const own = sessions.get(source)
     if (!own) return
     const settle = note(event)
-    let verdict: Verdict = { block: 'interception failed' }
+    let said: Verdict = { block: 'interception failed' }
     let request: PausedRequest | undefined
     try {
       const redirect = !!event.redirectedRequestId
@@ -337,10 +338,10 @@ export async function guard(
         ...own.owner,
         from: maker(event.request.headers),
       }
-      verdict = await decide(request)
+      said = await verdict(request)
     } catch {}
-    settle(verdict)
-    if ('block' in verdict) {
+    settle(said)
+    if ('block' in said) {
       say(`fetch: blocked a ${request?.resourceType ?? 'request'}\n`)
       await answer(source, 'Fetch.failRequest', {
         requestId: event.requestId,
@@ -486,8 +487,9 @@ export async function guard(
         await send('Runtime.runIfWaitingForDebugger').catch(() => {})
     }
   }
-  // Adoptions under way, which startup waits for: a target counts as
-  // covered from the moment adoption starts, before Fetch is on.
+  // Adoptions under way of targets that already ran, which startup waits for: one
+  // counts as covered from the moment adoption starts, before Fetch is on. A new one
+  // is paused until then, and a page can start those without end.
   const adopting = new Set<Promise<void>>()
   const attached = (
     event: {
@@ -507,6 +509,7 @@ export async function guard(
       event.waitingForDebugger,
       source,
     )
+    if (event.waitingForDebugger) return
     adopting.add(adoption)
     void adoption.finally(() => adopting.delete(adoption))
   }
