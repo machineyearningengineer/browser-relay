@@ -435,24 +435,33 @@ export function checkEndpoint(value: unknown) {
     'Give the hosted endpoint: wss://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/browser-run/devtools/browser?browser=kitesurf. A Kitesurf you run yourself is not accepted: what pages load in it could reach your own network',
   )
 }
-/** The person's setting: none is off, and one that is damaged throws. */
-function readSetting(dir: string): { on: true; endpoint?: string } | undefined {
-  let text
+// `saved`: the store may still hold a token, though no endpoint is set.
+type Setting = { on: boolean; endpoint?: string; saved?: true }
+const DAMAGED =
+  'The page reader setting is damaged, so reading pages is off. A person can set it again, in a terminal on the browser host: browser-relay reader on. open_url works as before.'
+
+/** The person's setting, or none if it is off. One that is damaged throws. src/reader.rs reads it the same way. */
+function readSetting(dir: string): Setting | undefined {
   try {
-    text = readFileSync(join(dir, FILE), 'utf8')
-  } catch (e) {
-    if (/^(ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '')) return
-    throw Error('The page reader setting cannot be read')
-  }
-  try {
-    const { on, endpoint } = JSON.parse(text)
+    const { on, endpoint } = JSON.parse(readFileSync(join(dir, FILE), 'utf8'))
+    if (on === false) return
     if (on !== true) throw 0
     return endpoint === undefined ? { on } : { on, endpoint: checkEndpoint(endpoint) }
-  } catch {
-    throw Error('The page reader setting is damaged, so it is off. Set it again with browser-relay reader')
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw new Refused(DAMAGED)
   }
 }
-function save(dir: string, setting: { on: true; endpoint?: string }) {
+/** Whether Kitesurf was set up here and its token not known to be deleted. */
+function maybeSaved(dir: string) {
+  try {
+    const { endpoint, saved } = JSON.parse(readFileSync(join(dir, FILE), 'utf8'))
+    return endpoint !== undefined || saved !== undefined
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+}
+function save(dir: string, setting: Setting) {
   writeFileSync(join(dir, FILE + '.tmp'), JSON.stringify(setting) + '\n', { mode: 0o600 })
   renameSync(join(dir, FILE + '.tmp'), join(dir, FILE))
 }
@@ -478,10 +487,14 @@ export async function setReader(dir: string, name: string, to: string, { ask, sa
   if (existsSync(join(dir, 'duplex'))) throw Error(`The browser of ${name} is on another host. Set this there`)
   if (!existsSync(dir)) throw Error(`No session ${name} on this host`)
   if (to === 'off') {
-    // First, so it is off whatever the store does.
-    rmSync(join(dir, FILE), { force: true })
+    // Off first, whatever the store does. A token that stays is remembered, so
+    // another go says so too.
+    const had = maybeSaved(dir)
+    if (had) save(dir, { on: false, saved: true })
+    else rmSync(join(dir, FILE), { force: true })
     const { error } = await keep(dir, { op: 'delete', backend: SECRET })
-    if (error) throw Error('Reading pages is off, but the Kitesurf token may still be saved: ' + error)
+    if (error && had) throw Error('Reading pages is off, but the Kitesurf token may still be saved: ' + error)
+    rmSync(join(dir, FILE), { force: true })
     return say(`${name} reads no pages without the browser. One already started may still finish.`)
   }
   if (to === 'on') {
@@ -489,11 +502,12 @@ export async function setReader(dir: string, name: string, to: string, { ask, sa
     try {
       endpoint = readSetting(dir)?.endpoint
     } catch {}
-    save(dir, endpoint ? { on: true, endpoint } : { on: true })
+    save(dir, endpoint ? { on: true, endpoint } : { on: true, ...(maybeSaved(dir) && { saved: true }) })
     return say(`${name}: on, with ${endpoint ? 'Kitesurf for pages that need scripts' : 'a plain fetch only'}. ${PLAIN}`)
   }
   const endpoint = to
   checkEndpoint(endpoint)
+  say(`Saving a token also turns reads on in ${name}. ${PLAIN}`)
   say('Cloudflare will load, and so see, the address and content of each page that needs scripts. Kitesurf is experimental.')
   const token = (await ask('Cloudflare API token with Browser Run - Edit: ', true)).trim()
   if (!/^[\x21-\x7e]{1,1024}$/.test(token)) throw Error('That is not a usable token')
@@ -504,7 +518,7 @@ export async function setReader(dir: string, name: string, to: string, { ask, sa
   })
   if (!reply.stored) throw Error(reply.error ?? 'The token could not be saved')
   save(dir, { on: true, endpoint })
-  say(`${name}: on, with Kitesurf for pages that need scripts, from the next read. ${PLAIN}`)
+  say(`${name}: on, with Kitesurf for pages that need scripts, from the next read.`)
 }
 
 /** One line for each session under `base` where it is on. */

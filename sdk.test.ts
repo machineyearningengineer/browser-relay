@@ -49,6 +49,7 @@ test(
       saved = call
       await assert.rejects(call('device_approval'), /Invalid workflow/)
       await assert.rejects(call('inspect', { id: 10 }), /Invalid workflow/)
+      await assert.rejects(call('read', { url: 'https://a.test/' }), /Invalid workflow/)
       const snapshot = await call('inspect')
       const mine = await change('take', snapshot.epoch)
       await change('release', mine.epoch)

@@ -208,10 +208,12 @@ async function engine(t: TestContext, page: { html: string; url?: string; fail?:
       ws.send(JSON.stringify({ id, sessionId, result: result[method] ?? {} }))
       const idle = (frameId: string, loaderId: string) =>
         ws.send(JSON.stringify({ method: 'Page.lifecycleEvent', sessionId, params: { name: 'networkIdle', frameId, loaderId } }))
-      // The empty page before it falls silent, and then a frame inside it.
-      if (page.early && method === 'Page.setLifecycleEventsEnabled') idle('f', 'blank')
       if (method !== 'Page.navigate') return
-      if (page.early) idle('inner', 'l')
+      // The empty page before it falls silent, and then a frame inside it.
+      if (page.early) {
+        idle('f', 'blank')
+        idle('inner', 'l')
+      }
       setTimeout(() => ((ready = true), idle('f', 'l')), page.early ? 300 : 0)
     })
   })
@@ -335,10 +337,27 @@ test('only the hosted endpoint is taken, and its token only from a person', asyn
   assert.equal(await readEngine(dir, keep), undefined)
   assert.equal(kept.size, 0)
   assert.throws(() => checkRoute(dir, {}), /is off/)
-  // Off even if the store cannot be reached.
+  // Off before the store is asked, and even if it cannot be reached. Where
+  // Kitesurf was never set up there is no token to warn of.
+  const locked = async () => {
+    assert.throws(() => checkRoute(dir, {}), /is off/)
+    return { error: 'locked' }
+  }
   await setReader(dir, 'x', 'on', person, keep)
-  await assert.rejects(setReader(dir, 'x', 'off', person, async () => ({ error: 'locked' })), /is off, but/)
-  assert.throws(() => checkRoute(dir, {}), /is off/)
+  await setReader(dir, 'x', 'off', person, locked)
+  await setReader(dir, 'x', 'off', person, locked)
+  // Where it was, each go says so until the token is gone, also after `on`.
+  said.length = 0
+  const asked = { ...person, ask: async () => (assert.match(said.join(), /token also turns reads on in x/), 'cf-token-1') }
+  await setReader(dir, 'x', ENDPOINT, asked, keep)
+  await assert.rejects(setReader(dir, 'x', 'off', person, locked), /is off, but/)
+  await assert.rejects(setReader(dir, 'x', 'off', person, locked), /is off, but/)
+  await setReader(dir, 'x', 'on', person, keep)
+  assert.equal(await readEngine(dir, keep), undefined)
+  await assert.rejects(setReader(dir, 'x', 'off', person, locked), /is off, but/)
+  await setReader(dir, 'x', 'off', person, keep)
+  assert.equal(kept.size, 0)
+  await setReader(dir, 'x', 'off', person, locked)
 })
 
 test('a host that goes out through a proxy reads nothing, and is told why', (t) => {
@@ -472,11 +491,27 @@ test('reads are off until a person turns them on, and off stops all that have no
   assert.equal(await is(), 'off')
   await assert.rejects(read(), /A person can turn it on.*browser-relay reader on.*open_url works/)
   assert.equal(((await started) as any).page.content, 'page')
-  for (const damaged of ['{', '{"on":"yes"}', '{"endpoint":"x"}', '[]']) {
+  for (const damaged of [
+    '{',
+    '[]',
+    'null',
+    '{"on":"yes"}',
+    '{"endpoint":"x"}',
+    '{"on":true,"endpoint":"ws://127.0.0.1/"}',
+    '{"on":true,"endpoint":5}',
+    '{"on":true,"endpoint":null}',
+    JSON.stringify({ on: true, endpoint: ENDPOINT + '&x' }),
+    JSON.stringify({ on: true, endpoint: ENDPOINT.replace('aaa', 'AAA') }),
+  ]) {
     writeFileSync(setting, damaged)
-    assert.equal(await is(), 'off')
-    await assert.rejects(read(), /is off/)
+    assert.equal(await is(), 'off', damaged)
+    // The service and its helper give the same reason.
+    let why = ''
+    await assert.rejects(read(), (e: Error) => ((why = e.message), /damaged/.test(why)))
+    assert.throws(() => checkRoute(s.dir, {}), { message: why })
   }
+  writeFileSync(setting, '{"on":false,"saved":true}')
+  await assert.rejects(read(), /is off in this session/)
   writeFileSync(setting, JSON.stringify({ on: true, endpoint: ENDPOINT }))
   assert.equal(await is(), 'kitesurf')
   await read()

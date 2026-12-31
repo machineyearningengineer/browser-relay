@@ -34,6 +34,7 @@ const LIMIT: Duration = Duration::from_secs(75);
 /// The largest reply: a screenshot of 1 MiB and 16 KiB of the rest.
 const REPLY: u64 = 2 * 1024 * 1024;
 const OFF: &str = "Reading pages without the browser is off in this session. A person can turn it on, in a terminal on the browser host: browser-relay reader on. open_url works as before.";
+const DAMAGED: &str = "The page reader setting is damaged, so reading pages is off. A person can set it again, in a terminal on the browser host: browser-relay reader on. open_url works as before.";
 const POLICY: &str = "Refused before reading: the action policy is on in this session, and it cannot be applied to a read without the browser. Use open_url.";
 
 pub struct Reader {
@@ -89,17 +90,30 @@ fn site(url: &str) -> V {
     json!(format!("{scheme}://{}", place.to_ascii_lowercase()))
 }
 
-/// The person's switch (`browser-relay reader`), read each time: `off`, `fetch`
-/// or `kitesurf`. One that is missing or damaged is off.
-fn switch(dir: &Path) -> &'static str {
-    let set: V = fs::read(dir.join("reader.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    match (set["on"] == true, set["endpoint"].is_string()) {
-        (false, _) => "off",
-        (true, false) => "fetch",
-        (true, true) => "kitesurf",
+/// The one endpoint reader.ts takes (`checkEndpoint`).
+fn hosted(endpoint: &str) -> bool {
+    endpoint
+        .strip_prefix("wss://api.cloudflare.com/client/v4/accounts/")
+        .and_then(|rest| rest.strip_suffix("/browser-run/devtools/browser?browser=kitesurf"))
+        .is_some_and(|id| {
+            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// The person's switch (`browser-relay reader`), read each time as reader.ts
+/// reads it: `fetch` or `kitesurf`, or why it is off.
+fn switch(dir: &Path) -> Result<&'static str, &'static str> {
+    let bytes = match fs::read(dir.join("reader.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(OFF),
+        Err(_) => return Err(DAMAGED),
+    };
+    let set: V = serde_json::from_slice(&bytes).map_err(|_| DAMAGED)?;
+    match (&set["on"], set.get("endpoint")) {
+        (V::Bool(false), _) => Err(OFF),
+        (V::Bool(true), None) => Ok("fetch"),
+        (V::Bool(true), Some(V::String(e))) if hosted(e) => Ok("kitesurf"),
+        _ => Err(DAMAGED),
     }
 }
 
@@ -140,7 +154,9 @@ impl Session {
     }
     /// What `status` says of the switch, where the service has a reader.
     pub fn reading_pages(&self) -> Option<&'static str> {
-        self.reader.as_ref().map(|_| switch(&self.dir))
+        self.reader
+            .as_ref()
+            .map(|_| switch(&self.dir).unwrap_or("off"))
     }
     pub fn read_page(&mut self, id: Id, a: &V) -> Result<()> {
         let key = &a["id"];
@@ -156,8 +172,8 @@ impl Session {
             return Ok(());
         }
         // Only here: one that has started ends as usual.
-        if switch(&self.dir) == "off" {
-            self.reject(id, key, OFF);
+        if let Err(why) = switch(&self.dir) {
+            self.reject(id, key, why);
             return Ok(());
         }
         // Held until it is recorded, as for any operation.

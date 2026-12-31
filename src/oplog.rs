@@ -521,11 +521,14 @@ mod tests {
     fn page_reads_never_push_out_actions_or_what_is_unfinished() -> Result<()> {
         let dir = temp();
         let (mut log, _) = open(&dir)?;
-        let all = ["admitted", "dispatching", "done"];
-        for i in 0..300 {
-            log.record(&format!("a{i}"), &json!(format!("t{i}")), &all, &[])?;
-        }
+        let act = |log: &mut Log, i: usize| {
+            let all = ["admitted", "dispatching", "done"];
+            log.record(&format!("a{i}"), &json!(format!("t{i}")), &all, &[])
+        };
         log.record("passkey", &V::Null, &["admitted", "dispatching"], &[])?;
+        for i in 0..300 {
+            act(&mut log, i)?;
+        }
         let read = [("read", json!({"site":"https://a.test"}))];
         for i in 0..5000 {
             log.record(&format!("r{i}"), &V::Null, &["admitted"], &read)?;
@@ -534,14 +537,23 @@ mod tests {
         log.compact()?;
         let count = |log: &Log, by: fn(&V) -> bool| log.latest.iter().filter(|v| by(v)).count();
         assert_eq!(count(&log, |v| v["read"].is_object()), KEEP);
+        assert_eq!(count(&log, |v| !v["ticket"].is_null()), 300);
+        // More than are kept, all after the passkey's use.
+        for i in 300..KEEP + 400 {
+            act(&mut log, i)?;
+        }
+        log.compact()?;
         // Cut off by a crash: refused, and by itself no reason for a review.
         log.record("cut", &V::Null, &["admitted"], &read)?;
         drop(log);
         // The passkey's use is what a person has to look at.
         let (log, cut) = open(&dir)?;
         assert!(cut);
-        assert_eq!(count(&log, |v| !v["ticket"].is_null()), 300);
-        assert_eq!(log.last().unwrap()["operation_id"], "a299");
+        assert_eq!(count(&log, |v| !v["ticket"].is_null()), KEEP);
+        assert_eq!(
+            log.last().unwrap()["operation_id"],
+            format!("a{}", KEEP + 399)
+        );
         let state = |id: &str| {
             let mut lines = log.latest.iter();
             lines.find(|v| v["operation_id"] == id).unwrap()["state"].clone()
