@@ -510,9 +510,25 @@ test(
   },
 )
 
+test(
+  'settings that start with a byte order mark are kept',
+  { skip: !chrome, timeout: 60000 },
+  async (t) => {
+    const { folder, file, visit, saved } = await ahead(t)
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(file, '\uFEFF{"net":{"network_prediction_options":0},"relay":{"kept":true}}')
+    assert.deepEqual(await visit(), ['/'])
+    assert.equal(saved().net.network_prediction_options, 2)
+    assert.deepEqual(saved().relay, { kept: true })
+    assert.deepEqual(readdirSync(folder).filter((f) => f.includes('damaged')), [])
+  },
+)
+
 for (const [name, text] of [
   ['cut short', '{"relay":{"kept":true},"net":{"network_pre'],
   ['only null', 'null'],
+  ['empty', ''],
+  ['a list', '[{"relay":{"kept":true}}]'],
 ] as const)
   test(
     `nor with settings that are damaged (${name}), and the damaged file is kept`,

@@ -32,7 +32,8 @@ function visitsOnly(profile: string) {
   const file = join(profile, 'Default', 'Preferences')
   let text = '{}'
   try {
-    text = readFileSync(file, 'utf8').trimEnd()
+    // Chrome skips a byte order mark, which JSON.parse refuses.
+    text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trimEnd()
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
@@ -41,7 +42,8 @@ function visitsOnly(profile: string) {
     const read = JSON.parse(text)
     if (read && typeof read === 'object' && !Array.isArray(read)) all = read
   } catch {}
-  // Chrome would start afresh in place of one it cannot read, and load ahead.
+  // Chrome would start afresh in place of one it cannot read, and load ahead. It does read
+  // some that JSON.parse refuses, such as one with comments: those are set aside as well.
   const damaged = !all
   if (!all) {
     text = '{}'
