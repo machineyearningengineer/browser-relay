@@ -126,6 +126,49 @@ test('text and choices go only into the field that was named', { timeout: 60000 
     assert.doesNotMatch((await a.inspect()).tree!, /Last|Bob/)
   })
 
+  await t.test('nor one that loses a blank line or a space', async () => {
+    await open('/loses')
+    const texts: Record<string, string> = {
+      Blank: 'A\n\nB',
+      Blanks: 'A\n\n\nB',
+      First: '\nA\nB',
+      Ends: 'A  \nB',
+      Shifts: 'A\n  B',
+      Hard: 'A\u00a0B\nC',
+      Zero: 'A\u200bB\nC',
+    }
+    for (const [name, text] of Object.entries(texts)) {
+      await assert.rejects(on('fill', `textbox "${name}"`, { text }), /Outcome uncertain/, name)
+      await on('fill', 'textbox "Whole"', { text })
+    }
+    // Paragraphs show a blank line between them, and hold no other.
+    await on('fill', 'textbox "Paragraphs"', { text: 'A\n\nB\nC\n' })
+    await assert.rejects(on('fill', 'textbox "Paragraphs"', { text: 'A\n\n\nB' }), /Outcome uncertain/)
+    // Laid out side by side, the parts of one line are still one line.
+    await on('fill', 'textbox "Row"', { text: 'Ask @Bob today' })
+  })
+
+  await t.test('nor one that goes a moment later, or out of sight', async () => {
+    for (const name of ['Leaves', 'Later', 'Slotted', 'Framed']) {
+      await open('/vanishes')
+      await assert.rejects(on('fill', `textbox "${name}"`, { text: 'New' }), /Outcome uncertain/, name)
+    }
+    for (const name of ['Fades', 'Shrinks']) {
+      await open('/vanishes')
+      await assert.rejects(on('fill', `textbox "${name}"`, { text: '' }), /Outcome uncertain/, name)
+    }
+  })
+
+  await t.test('clearing leaves no icon, bullet or picture unmentioned', async () => {
+    await open('/icons')
+    for (const name of ['Icon', 'Bullet', 'Marked'])
+      await on('fill', `textbox "${name}"`, { text: '' })
+    for (const name of ['Shadow', 'Keeps'])
+      await assert.rejects(on('fill', `textbox "${name}"`, { text: '' }), /Outcome uncertain/, name)
+    // An empty heading is nothing to clear, whatever its markup.
+    await see(/Left:h1 mark\+#shade span\./)
+  })
+
   await t.test('nor a neighbour or a field inside the editor', async () => {
     for (const path of ['/inside', '/inside?n'])
       for (const text of ['Secret', 'Secret\nlines']) {

@@ -110,6 +110,30 @@ export async function frameBench(t: TestContext) {
       '/block': `<title>Top</title><div contenteditable role=textbox aria-label=Whole><p>First</p><p tabindex=0 role=textbox aria-label=Block>Old</p><p>Last</p></div>`,
       // Draws its own text, which it is sent through an EditContext.
       '/context': `<title>Top</title><div id=e contenteditable role=textbox aria-label=Note style="height:20px">Old</div><script>const c=e.editContext=new EditContext({text:'Old'});document.addEventListener('selectionchange',()=>{const s=getSelection();if(e.contains(s.anchorNode))c.updateSelection(0,s.isCollapsed?0:c.text.length)});c.addEventListener('textupdate',()=>{e.textContent=c.text})</script>`,
+      // Each of these changes what was typed. Two keep it in a way that shows differently.
+      '/loses': `<title>Top</title><style>.pre{white-space:pre-wrap}</style>${Object.entries({
+        // Pastes are drawn by the page, so it can lose any part of them.
+        Blank: "t.replace(/\\n+/g,'\\n')",
+        Blanks: "t.replace(/\\n\\n+/g,'\\n\\n')",
+        First: "t.replace(/^\\n+/,'')",
+        Ends: "t.replace(/ +\\n/g,'\\n')",
+        Shifts: "t.replace(/\\n( +)/g,'$1\\n')",
+        Hard: "t.replace(/\\u00a0/g,' ')",
+        Zero: "t.replace(/\\u200b/g,'')",
+        Whole: 't',
+      })
+        .map(([name, change]) => `<div class=pre contenteditable role=textbox aria-label=${name} onpaste="event.preventDefault();const t=event.clipboardData.getData('text/plain');textContent=${change}">Old</div>`)
+        .join('')}<div contenteditable role=textbox aria-label=Paragraphs onpaste="event.preventDefault();this.innerHTML=event.clipboardData.getData('text/plain').split(/\\n+/).map(t=>'<p>'+t+'</p>').join('')">Old</div><div contenteditable role=textbox aria-label=Row style="display:flex" oninput="this.innerHTML=textContent.replace('@Bob','<b>@Bob</b>')">Old</div>`,
+      // Each hides or replaces the editor in a way that shows late, or only from outside it.
+      '/vanishes': `<title>Top</title><div contenteditable role=textbox aria-label=Leaves oninput="this.style.cssText='position:absolute;left:-9999px'">Old</div><div contenteditable role=textbox aria-label=Later oninput="setTimeout(()=>{const n=this.cloneNode();n.textContent='Kept';this.replaceWith(n)},20)">Old</div><div id=wrap><div contenteditable role=textbox aria-label=Slotted oninput="wrap.shut()">Old</div></div><div contenteditable role=textbox aria-label=Fades oninput="this.style.opacity=0">Old</div><div contenteditable role=textbox aria-label=Shrinks oninput="this.style.cssText='height:0;overflow:hidden'">Old</div><script>const r=wrap.attachShadow({mode:'closed'});r.innerHTML='<div><slot></slot></div>';wrap.shut=()=>r.firstChild.style.cssText='height:0;overflow:hidden'</script><iframe ${style} srcdoc="<div contenteditable role=textbox aria-label=Framed oninput='frameElement.style.height=0;frameElement.style.border=0'>Old</div>"></iframe>`,
+      // What is left has no text, but it is not nothing. The page keeps the last one.
+      '/icons': `<title>Top</title><style>i::before{content:'*'}</style>${Object.entries({
+        Icon: '<i></i>',
+        Bullet: '<ul><li></li></ul>',
+        Marked: '<h1><mark><br></mark></h1>',
+      })
+        .map(([name, html]) => `<div contenteditable role=textbox aria-label=${name}>${html}</div>`)
+        .join('')}<div id=shade contenteditable role=textbox aria-label=Shadow><span></span></div><div contenteditable role=textbox aria-label=Keeps onbeforeinput="event.preventDefault();this.firstChild.data=''">Old<img alt=Pic width=9 height=9></div><p id=now>-</p><script>shade.firstChild.attachShadow({mode:'open'}).innerHTML='Shade';setInterval(()=>now.textContent='Left:'+['i','li','h1 mark','#shade span'].filter(s=>document.querySelector(s)).join('+')+'.',20)</script>`,
       '/empty': `<title>Top</title><div contenteditable role=textbox aria-label=Head onbeforeinput="this.dataset.sent=1;said.textContent='Sent'"><h1><br></h1></div><p id=said>Quiet</p><div contenteditable role=textbox aria-label=Holds oninput="left.textContent=this.querySelector('textarea')?'Still there':'All gone'"><textarea></textarea></div><p id=left>Waiting</p>`,
       '/drops': `<title>Top</title><div contenteditable role=textbox aria-label=Lines onpaste="event.preventDefault()">A B</div><div contenteditable role=textbox aria-label=Spaces>Old</div><div contenteditable role=textbox aria-label=Tidy oninput="textContent=textContent.replace(/\\s+/g,' ')">Old</div><div contenteditable role=textbox aria-label=Redrawn oninput="const n=this.cloneNode();n.textContent='Kept';this.replaceWith(n)">Kept</div>${['display:none', 'opacity:0', 'height:0;overflow:hidden'].map((css, i) => `<div contenteditable role=textbox aria-label=Hides${i} oninput="this.style.cssText='${css}'">Old</div>`).join('')}<section><div contenteditable role=textbox aria-label=Folds oninput="parentNode.style.cssText='height:0;overflow:hidden'">Old</div></section><p><span contenteditable role=textbox aria-label=Small>Bob</span></p>`,
       '/cart': `<title>Top</title><iframe ${style} srcdoc="<title>cart</title><input aria-label=Amount value=1 oninput='value=String()' onchange='document.title=String(1)'><input aria-label=Post oninput='disabled=true' onchange='document.title=String(1)'><form id=other onchange='document.title=String(1)'></form><form><input aria-label=Step oninput='other.append(this)'></form><input type=number aria-label=Count value=5 onchange='document.title=String(1)'><input aria-label=Late value=5 onfocus='type=/number/.source'><input aria-label=Volume value=75 onfocus='type=/range/.source'><input type=email aria-label=Mail value=a@b.test><form><input aria-label=Trip oninput='loose.append(this)'></form><p id=loose onchange='document.title=String(1)'></p><input aria-label=Phone oninput='value=value.trim()' onchange='document.title=String(2)'>"></iframe>`,
