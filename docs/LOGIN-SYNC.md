@@ -26,8 +26,9 @@ Where [latch decides](PROTOCOL.md#leases-from-latch), the device also waits unti
 
 | To | Run on the host |
 |---|---|
-| See devices and sites | `browser-relay sync` |
+| See sites, and each device with its full key ID and whether it is allowed | `browser-relay sync` |
 | Remove a device, with every login it sent | `browser-relay revoke --device ID` (IDs are in `browser-relay devices`) |
+| Remove it in latch too, where latch lets devices in | `latch browser revoke device ID`, on the machine latch runs on. For a device `latch browser` does not list, give the full key ID from `browser-relay sync` |
 | Delete one site's login | `browser-relay sync delete SITE` |
 | Stop, for one session or all | `browser-relay sync off [--all]` |
 | Stop for good on this host | `browser-relay sync lock` |

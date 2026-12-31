@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { logins } from './logins.js'
-import { removeSynced, sync } from './sync.js'
+import { removeSynced, sync, syncLines, syncReport } from './sync.js'
 import { syncBench, until } from './testing-sync.js'
 import { testLogin } from './testsites.js'
 
@@ -26,9 +26,17 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
   const b = await syncBench(t)
   const { home, dir, site, recipe, mine, host, page, shop, status, press, sendInstead, signIn, stored } = b
 
+  let key: RegExp | undefined
   await t.test('pairing takes the code the host shows', async () => {
     const said = await b.pair()
     assert.match(said.at(-1)!, /^Paired Laptop \([0-9a-f]{8}\)\. Choose the sites/)
+    // Its full key ID is there to copy, for latch.
+    const [laptop] = syncReport(dir)!.devices
+    assert.match(laptop!.key!, /^[\w-]{43}$/)
+    assert.equal(Buffer.from(laptop!.key!, 'base64url').toString('hex').slice(0, 8), laptop!.id)
+    const line = (state: string) => new RegExp(`^${laptop!.id}  Laptop  ${state} .*  key ID ${laptop!.key}$`)
+    assert.ok(syncLines(syncReport(dir)!).some((l) => line('paired').test(l) && l.includes('  allowed  ')))
+    key = line('removed')
     const s = await until('the host’s word', async () => {
       const s = await status()
       return s.contacted && s
@@ -116,6 +124,8 @@ test('a login follows its person to the host and back out', { timeout: 60000 }, 
     const said: string[] = []
     assert.equal(await removeSynced(dir, 'all', (line) => said.push(line)), 1)
     assert.match(said[0]!, /Removed Laptop/)
+    assert.deepEqual(syncReport(dir)!.devices, [])
+    assert.ok(syncLines(syncReport(dir)!).some((l) => key!.test(l)))
     assert.match(await host(), /Signed out/)
     const s = await status('sync')
     assert.deepEqual([s.removed, s.paired], [true, false])
