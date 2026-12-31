@@ -558,10 +558,16 @@ test(
     const { targetInfos } = await browser.root('Target.getTargets')
     const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
     const send = browser.session(session)
+    // Shared workers with their script at hand: they could start before Fetch is on.
+    const atHand = `for (const kind of ['blob', 'data']) {
+      const script = "fetch('" + location.origin + "/barred-" + kind + "', { mode: 'no-cors' })"
+      new SharedWorker(kind === 'blob' ? URL.createObjectURL(new Blob([script])) : 'data:text/javascript,' + encodeURIComponent(script))
+    }; 0`
     await send('Page.enable')
     await send('Page.setLifecycleEventsEnabled', { enabled: true })
     await navigate(browser.events, send, session, url)
     const run = (expression: string) => send('Runtime.evaluate', { expression })
+    await run(atHand)
     await run(`new Worker('/own.js'); new SharedWorker('/shared.js')
       navigator.serviceWorker.register('/service.js', { scope: '/none' })
       navigator.sendBeacon('/post-beacon', 'x'); 0`)
@@ -576,8 +582,12 @@ test(
     )
     const through = () => hits.filter((h) => /^(POST|socket)/.test(h))
     assert.deepEqual(through(), [])
+    // Those do not run, and nothing else is held up by them.
+    assert.ok(!hits.some((h) => /barred-(blob|data)/.test(h)), hits.join())
     // Off: the page and its workers are as without it.
     await stop()
+    await run(atHand)
+    await until(() => ['blob', 'data'].every((w) => hits.includes('GET /barred-' + w)))
     const again = `fetch('/post-page', { method: 'POST' }).catch(() => {})
       new WebSocket(location.origin.replace('http', 'ws') + '/socket-page').onerror = () => fetch('/barred-page'); 0`
     await run(again)
@@ -589,5 +599,63 @@ test(
     await run(again)
     await until(() => hits.includes('GET /barred-page') && held.length === 1)
     assert.deepEqual(through(), [])
+  },
+)
+
+test(
+  'none of many workers with their script at hand runs, however late Relay is',
+  { skip: !chrome, timeout: 60000 },
+  async (t) => {
+    const got: string[] = []
+    const server = createServer((req, res) => {
+      got.push(req.url!)
+      res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Many</title>')
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${(server.address() as any).port}`
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    const browser = await launch(chrome!, profile, false)
+    t.after(async () => {
+      await browser.close()
+      server.close()
+      server.closeAllConnections()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    register({ name: 'test', decide: () => ({ continue: true }) })
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
+    // As with a browser elsewhere.
+    const late = (send: any) => async (...args: any[]) => (await pause(20), send(...args))
+    await guard(
+      { ...browser, root: late(browser.root), session: (id?: string) => late(browser.session(id)) } as any,
+      undefined,
+      undefined,
+      () => ({ except: [] }),
+    )
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
+    const send = browser.session(session)
+    await send('Page.enable')
+    await send('Page.setLifecycleEventsEnabled', { enabled: true })
+    await navigate(browser.events, send, session, url + '/')
+    const running = async () =>
+      (await browser.root('Target.getTargets')).targetInfos.filter((x: any) => x.type === 'shared_worker').length
+    for (let i = 0; i < 24; i++) {
+      await send('Runtime.evaluate', {
+        expression: `for (let n = 0; n < 10; n++) {
+          const script = "fetch('${url}/ran-${i}-" + n + "', { method: 'POST', mode: 'no-cors' })"
+          new SharedWorker(n % 2 ? URL.createObjectURL(new Blob([script])) : 'data:text/javascript,' + encodeURIComponent(script))
+        }; 0`,
+      })
+      await pause(80)
+    }
+    for (let i = 0; await running(); i++) {
+      assert.ok(i < 200, 'they are still there')
+      await pause(25)
+    }
+    // Nor as the page goes.
+    await navigate(browser.events, send, session, url + '/next')
+    await pause(300)
+    assert.deepEqual(got.filter((path) => path.startsWith('/ran-')), [])
   },
 )
