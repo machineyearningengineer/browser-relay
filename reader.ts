@@ -440,6 +440,9 @@ type Setting = { on: boolean; endpoint?: string; saved?: true }
 const DAMAGED =
   'The page reader setting is damaged, so reading pages is off. A person can set it again, in a terminal on the browser host: browser-relay reader on. open_url works as before.'
 
+// Nor does a file beside the sessions have one.
+const missing = (e: unknown) => /^(ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '')
+
 /** The person's setting, or none if it is off. One that is damaged throws. src/reader.rs reads it the same way. */
 function readSetting(dir: string): Setting | undefined {
   try {
@@ -448,7 +451,7 @@ function readSetting(dir: string): Setting | undefined {
     if (on !== true) throw 0
     return endpoint === undefined ? { on } : { on, endpoint: checkEndpoint(endpoint) }
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
+    if (missing(e)) return
     throw new Refused(DAMAGED)
   }
 }
@@ -458,7 +461,7 @@ function maybeSaved(dir: string) {
     const { endpoint, saved } = JSON.parse(readFileSync(join(dir, FILE), 'utf8'))
     return endpoint !== undefined || saved !== undefined
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== 'ENOENT'
+    return !missing(e)
   }
 }
 function save(dir: string, setting: Setting) {
@@ -490,11 +493,30 @@ export async function setReader(dir: string, name: string, to: string, { ask, sa
     // Off first, whatever the store does. A token that stays is remembered, so
     // another go says so too.
     const had = maybeSaved(dir)
-    if (had) save(dir, { on: false, saved: true })
-    else rmSync(join(dir, FILE), { force: true })
+    const drop = () => {
+      try {
+        rmSync(join(dir, FILE), { force: true })
+        return true
+      } catch {
+        return false
+      }
+    }
+    let noted = false
+    if (had)
+      try {
+        save(dir, { on: false, saved: true })
+        noted = true
+      } catch {}
+    // With no room to write that down, off still wins over the reminder.
+    const off = noted || drop()
     const { error } = await keep(dir, { op: 'delete', backend: SECRET })
-    if (error && had) throw Error('Reading pages is off, but the Kitesurf token may still be saved: ' + error)
-    rmSync(join(dir, FILE), { force: true })
+    const left = error && had ? 'the Kitesurf token may still be saved: ' + error : ''
+    if (!off)
+      throw Error(`Reading pages may still be on: ${join(dir, FILE)} could not be changed or deleted. Delete it${left && `. Also, ${left}`}`)
+    if (left)
+      throw Error(`Reading pages is off, but ${left}${noted ? '' : '. The setting could not be written, so Relay will not remind you of this again'}`)
+    drop()
+    if (had && !noted) say('The setting could not be written, so it was deleted instead.')
     return say(`${name} reads no pages without the browser. One already started may still finish.`)
   }
   if (to === 'on') {
@@ -521,13 +543,18 @@ export async function setReader(dir: string, name: string, to: string, { ask, sa
   say(`${name}: on, with Kitesurf for pages that need scripts, from the next read.`)
 }
 
-/** One line for each session under `base` where it is on. */
+/** One line for each session under `base` where it is on, or may still hold a token. */
 export function readers(base: string) {
   if (!existsSync(base)) return []
   return readdirSync(base).sort().flatMap((name) => {
     try {
-      const set = readSetting(join(base, name))
-      return set ? [`Session ${name}: on, ${set.endpoint ? 'with Kitesurf at Cloudflare for pages that need scripts' : 'plain fetch only'}`] : []
+      const dir = join(base, name)
+      const set = readSetting(dir)
+      if (set?.endpoint) return [`Session ${name}: on, with Kitesurf at Cloudflare for pages that need scripts`]
+      const token = maybeSaved(dir)
+        ? `. A Kitesurf token may still be saved: run browser-relay reader off --session ${name} again`
+        : ''
+      return set || token ? [`Session ${name}: ${set ? 'on, plain fetch only' : 'off'}${token}`] : []
     } catch (e) {
       return [`Session ${name}: ${(e as Error).message}`]
     }

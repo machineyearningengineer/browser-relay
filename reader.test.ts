@@ -360,6 +360,58 @@ test('only the hosted endpoint is taken, and its token only from a person', asyn
   await setReader(dir, 'x', 'off', person, locked)
 })
 
+test('the list names real sessions only, and a token that may still be saved', async (t) => {
+  const home = mkdtempSync('/tmp/br-reader-')
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const base = join(home, '.browser-relay')
+  const dir = join(base, 'work')
+  mkdirSync(dir, { recursive: true })
+  for (const file of ['grants.json', 'grants.lock']) writeFileSync(join(base, file), '{}')
+  const list = async () => {
+    const cli = spawn(process.execPath, [fileURLToPath(new URL('cli.js', import.meta.url)), 'reader'], {
+      env: { ...process.env, HOME: home },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
+    let out = ''
+    cli.stdout.on('data', (d) => (out += d))
+    await once(cli, 'close')
+    return out.trim()
+  }
+  assert.equal(await list(), 'Off in every session')
+  const said: string[] = []
+  const person = { ask: async () => 'cf-token-1', say: (line: string) => void said.push(line) }
+  const kept = async () => ({ stored: 'test' })
+  const locked = async () => ({ error: 'locked' })
+  await setReader(dir, 'work', 'on', person, kept)
+  assert.equal(await list(), 'Session work: on, plain fetch only')
+  await setReader(dir, 'work', ENDPOINT, person, kept)
+  assert.match(await list(), /^Session work: on, with Kitesurf[^\n]*$/)
+  await assert.rejects(setReader(dir, 'work', 'off', person, locked), /is off, but/)
+  assert.match(await list(), /^Session work: off\. A Kitesurf token may still be saved: run .*reader off --session work again$/)
+  await setReader(dir, 'work', 'on', person, kept)
+  assert.match(readers(base).join(), /^Session work: on, plain fetch only\. A Kitesurf token may/)
+  await setReader(dir, 'work', 'off', person, kept)
+  assert.deepEqual(readers(base), [])
+
+  // Nothing can be written: off wins, and the token is still asked for.
+  const tmp = join(dir, 'reader.json.tmp')
+  let asked = 0
+  for (const store of [locked, kept]) {
+    await setReader(dir, 'work', ENDPOINT, person, kept)
+    mkdirSync(tmp)
+    const off = setReader(dir, 'work', 'off', person, async () => (asked++, store()))
+    if (store === locked) await assert.rejects(off, /is off, but the Kitesurf token.*locked.*could not be written/)
+    else await off
+    assert.ok(!existsSync(join(dir, 'reader.json')))
+    rmSync(tmp, { recursive: true })
+  }
+  assert.match(said.join('\n'), /could not be written, so it was deleted instead/)
+  // Not even deleted: it must not say off.
+  mkdirSync(join(dir, 'reader.json'))
+  await assert.rejects(setReader(dir, 'work', 'off', person, async () => (asked++, kept())), /may still be on: .*Delete it/)
+  assert.equal(asked, 3)
+})
+
 test('a host that goes out through a proxy reads nothing, and is told why', (t) => {
   const dir = mkdtempSync('/tmp/br-reader-')
   t.after(() => rmSync(dir, { recursive: true, force: true }))
