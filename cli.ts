@@ -21,6 +21,7 @@ import { agentName, client, mcp, run } from './client.js'
 import { phoneViewer, viewer } from './view.js'
 import { serve, executable } from './relay.js'
 import {
+  REMOTE,
   VIEWER_DOWN,
   checkName,
   checkNewSession,
@@ -857,6 +858,7 @@ async function main() {
     const tmp = mkdtempSync('/tmp/br-direct-')
     clean.push(() => rmSync(tmp, { recursive: true, force: true }))
     path = join(tmp, 'peer.sock')
+    writeFileSync(join(tmp, REMOTE), '')
     clean.push(
       await direct({
         ...options,
@@ -1046,7 +1048,10 @@ async function main() {
           : 'Could not resolve remote browser directory',
       )
     const remote = join(setup.stdout, role + '.sock')
-    if (!reverse) path = join(tmp, 'relay.sock')
+    if (!reverse) {
+      path = join(tmp, 'relay.sock')
+      writeFileSync(join(tmp, REMOTE), '')
+    }
     const forward = reverse
       ? ['-R', remote + ':' + path]
       : ['-L', path + ':' + remote]

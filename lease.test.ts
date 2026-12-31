@@ -1536,6 +1536,105 @@ test('where latch decides, a client asks latch and nobody else', async (t) => {
   assert.equal(latch.asked.length, 1)
 })
 
+test('over SSH, duplex or a direct route, an agent hears that latch is on the browser host', async (t) => {
+  const { base, dir } = await core(t)
+  asAgent(t)('claude-code')
+  const root = dirname(base)
+  const local = mkdtempSync('/tmp/br-near-')
+  t.after(() => rmSync(local, { recursive: true, force: true }))
+  const far = fakeLatch()
+  const near = fakeLatch()
+  const remote = join(base, 'far')
+  mkdirSync(remote, { mode: 0o700 })
+  const seen = await seamHost(t, join(remote, 'agent.sock'), far.key, {
+    provider: 'latch',
+    identity: 'far',
+  })
+  // As in a latch session, the browser host's own lease socket gives none.
+  symlinkSync(join(dir, 'lease.sock'), join(remote, 'lease.sock'))
+  const bin = join(local, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'ssh'), fakeSsh(root))
+  chmodSync(join(bin, 'ssh'), 0o755)
+  const latchHome = join(local, '.latch')
+  mkdirSync(latchHome)
+  // What a duplex leaves on the agent's computer.
+  const published = join(local, '.browser-relay', 'mac')
+  mkdirSync(published, { recursive: true, mode: 0o700 })
+  writeFileSync(join(published, 'duplex'), 'token')
+  symlinkSync(join(remote, 'agent.sock'), join(published, 'agent.sock'))
+  // The device's end of a direct route.
+  const ids = join(local, 'ids')
+  mkdirSync(ids)
+  const [server, device] = ['server', 'device'].map((n) => {
+    createIdentity(join(ids, n), '127.0.0.1')
+    return join(ids, n)
+  })
+  copyFileSync(join(device, 'cert.pem'), join(server, 'peer.pem'))
+  copyFileSync(join(server, 'cert.pem'), join(device, 'peer.pem'))
+  const probe = createNetServer().listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const { port } = probe.address() as import('node:net').AddressInfo
+  await new Promise((r) => probe.close(r))
+  t.after(
+    await share({
+      host: '127.0.0.1',
+      port,
+      role: 'agent',
+      session: 'far',
+      dir: server,
+      path: join(remote, 'agent.sock'),
+      agents: ['claude-code'],
+    }),
+  )
+  const env = {
+    ...process.env,
+    HOME: local,
+    LATCH_HOME: latchHome,
+    PATH: bin + ':' + process.env.PATH,
+  }
+  const status = (...args: string[]) =>
+    new Promise<string>((resolve) =>
+      execFile(
+        process.execPath,
+        ['cli.js', 'status', ...args],
+        { timeout: 20000, env },
+        (error, out, err) => resolve(error ? err : 'worked: ' + out),
+      ),
+    )
+  const ways = [
+    ['--session', 'far', '--ssh', 'desk'],
+    ['--session', 'mac'],
+    [
+      ...['--session', 'far', '--direct', '127.0.0.1'],
+      ...['--port', String(port), '--peer', device],
+    ],
+  ]
+  const every = async (why: RegExp) => {
+    for (const said of await Promise.all(ways.map((w) => status(...w)))) {
+      assert.match(said, /on another computer.*run the agent there/)
+      assert.match(said, why)
+      assert.doesNotMatch(said, /latch browser grant|Start latch/)
+    }
+  }
+  await every(/it is not running/)
+  const latch = createNetServer(near.answer).listen(
+    join(latchHome, 'lease.sock'),
+  )
+  t.after(() => latch.close())
+  await once(latch, 'listening')
+  near.set.refuse = 'not_granted'
+  await every(/it has no grant that covers this browser/)
+  near.set.refuse = 'unavailable'
+  await every(/it cannot issue one now/)
+  assert.equal(seen.length, 0)
+  // This computer's latch gives a lease, which the browser host refuses.
+  near.set.refuse = ''
+  await every(/the browser does not accept its lease/)
+  assert.equal(seen.length, ways.length)
+  assert.equal(far.asked.length, 0)
+})
+
 // A client whose leases come from descriptor 3: connects once per line.
 const FRONTED = `
 import { createInterface } from 'node:readline'

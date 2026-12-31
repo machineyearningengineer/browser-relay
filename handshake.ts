@@ -5,9 +5,10 @@
 // session key's proof, and the host binds the connection with `welcome`.
 // A host without the header predates grants and gets no handshake.
 import { createHash, sign } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { WebSocket } from 'ws'
-import { grantable, leaseSocket } from './layout.js'
+import { REMOTE, grantable, leaseSocket } from './layout.js'
 import { latchLeases } from './latch.js'
 import {
   LeaseRefused,
@@ -143,9 +144,33 @@ function forget(wanted: Wanted) {
   leases.delete(leaseId(wanted))
 }
 
+/**
+ * Why an agent has no lease for a browser on another host where latch decides.
+ * The latch asked is this machine's, which rarely is the one that host
+ * believes, so a grant here would not help and could replace a good one.
+ */
+const elsewhere = (why: string) =>
+  Error(
+    `This browser is on another computer and takes its leases only from the latch set there. An agent here can ask only this computer's latch, and ${why}. If the browser's latch runs on its own computer, run the agent there. A person can still watch from here with browser-relay view --ssh.`,
+  )
+
 /** Why latch issued no lease, as something a person can act on. */
-function latchRefused(e: unknown, { agent, identity }: Wanted): Error {
+function latchRefused(
+  e: unknown,
+  { agent, identity }: Wanted,
+  remote: boolean,
+): Error {
   const code = (e as { code?: string }).code
+  if (remote) {
+    if (code === 'ENOENT' || code === 'ECONNREFUSED')
+      return elsewhere('it is not running')
+    if (e instanceof LeaseRefused)
+      return elsewhere(
+        e.reason === 'unavailable'
+          ? 'it cannot issue one now, for example while locked'
+          : 'it has no grant that covers this browser',
+      )
+  }
   if (code === 'ENOENT' || code === 'ECONNREFUSED')
     return Error(
       'This browser takes its leases from latch, and latch is not running on this machine. Start latch.',
@@ -287,6 +312,7 @@ export async function handshake(
   }
   // Never one for the other: a lease from the wrong one is worth nothing.
   const latch = channel || said.provider === 'latch'
+  const remote = latch && existsSync(join(dirname(agentSocket), REMOTE))
   const path = latch ? latchLeases() : leaseSocket(agentSocket)
   // A grant in latch may cover Identities by prefix, and then latch must hear
   // which one. A host from before the header names none: latch then issues
@@ -308,7 +334,7 @@ export async function handshake(
     })
   } catch (e) {
     ws.close()
-    if (latch && !signal?.aborted) throw latchRefused(e, wanted)
+    if (latch && !signal?.aborted) throw latchRefused(e, wanted, remote)
     // Maybe no grant, or one that expired or covers other sessions or only
     // observing: grants says which, and keeps its limits when renewing.
     // A route from another machine (duplex or share) passes leases only for
@@ -367,6 +393,8 @@ export async function handshake(
   if (reply.type === 'error') {
     if (reply.tag.startsWith('auth.')) forget(wanted)
     ws.close()
+    if (remote && reply.tag === 'auth.unknown_key')
+      throw elsewhere('the browser does not accept its lease')
     throw hostError(reply)
   }
   if (

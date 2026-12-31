@@ -246,6 +246,12 @@ export function browsers(env: NodeJS.ProcessEnv = process.env) {
 export const leaseSocket = (agentSocket: string) =>
   join(dirname(agentSocket), 'lease.sock')
 
+/**
+ * Beside an agent socket whose browser is on another host: duplex leaves it on
+ * the agent host, and `--ssh` and a direct route beside their own end.
+ */
+export const REMOTE = 'duplex'
+
 /** SEAM's AgentName. */
 export const validAgent = (name: string) =>
   /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)
