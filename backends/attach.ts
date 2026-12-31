@@ -347,7 +347,8 @@ export async function attachBrowser(
     back.catch(() => finish(undefined, false).catch(unreleased))
     onLost(back)
   }
-  // Resolves with how long requests went unchecked, in milliseconds.
+  // Resolves with how long the connection was away, in milliseconds. Only without
+  // the policy, so nothing checked the requests before or after it either.
   async function restore(): Promise<number> {
     const start = Date.now()
     const deadline = start + patience
@@ -376,7 +377,7 @@ export async function attachBrowser(
         if (closing) throw Error('Closing')
         use(next)
         const gap = Date.now() - start
-        log(`backend: connected again; requests were not checked for ${gap} ms\n`)
+        log(`backend: connected again after ${gap} ms\n`)
         return gap
       } catch (error) {
         next?.close()
@@ -620,7 +621,7 @@ export async function attachBrowser(
       link?.cdp.timeout(limit)
     },
     // Called when the connection is lost, with a promise for its return that
-    // gives how long requests went unchecked, in milliseconds. If it fails, the
+    // gives how long it was away, in milliseconds. If it fails, the
     // source is released and this browser is of no more use. By
     // then every session is gone and what was in flight has failed.
     onLost(handler: typeof onLost) {
