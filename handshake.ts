@@ -159,8 +159,14 @@ function latchRefused(
   e: unknown,
   { agent, identity }: Wanted,
   remote: boolean,
+  own: boolean,
 ): Error {
   const code = (e as { code?: string }).code
+  // latch started this agent, but nothing done there opens this browser.
+  if (own && e instanceof LeaseRefused)
+    return Error(
+      'This browser gives out its own grants, so a grant in latch will not help. This agent was started by latch and can ask only there. Ask the person to start it without latch and, on the browser host, run browser-relay grant --agent NAME. Or, to have latch decide for this browser, run browser-relay up --latch KEY there.',
+    )
   if (remote) {
     if (code === 'ENOENT' || code === 'ECONNREFUSED')
       return elsewhere('it is not running')
@@ -335,7 +341,7 @@ export async function handshake(
     })
   } catch (e) {
     ws.close()
-    if (latch && !signal?.aborted) throw latchRefused(e, wanted, remote)
+    if (latch && !signal?.aborted) throw latchRefused(e, wanted, remote, said.provider !== 'latch')
     // Maybe no grant, or one that expired or covers other sessions or only
     // observing: grants says which, and keeps its limits when renewing.
     // A route from another machine (duplex or share) passes leases only for
