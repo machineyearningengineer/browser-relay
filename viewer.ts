@@ -34,6 +34,8 @@ let ws: WebSocket,
   session: Partial<import('./protocol.js').Status> & { mine?: boolean } = {},
   frame = 0,
   previous = '',
+  // The page in the picture tried to make a call and has to be loaded again first.
+  reload = false,
   active = false,
   seen = false
 const approval = $('#approval'),
@@ -280,6 +282,7 @@ function render(s: Status & { mine: boolean; asks?: Asks | null }) {
   // The bar moves when control changes hands; its menu would be left behind.
   if ($('#stage').hasAttribute('data-mine') !== s.mine) closeModes()
   $('#stage').toggleAttribute('data-mine', s.mine)
+  $('#call').hidden = !reload || !s.mine
   $('#stage').removeAttribute('data-pending')
   if (s.mode === 'agent') $('#stage').dataset.agent = s.busy ? 'busy' : 'idle'
   else delete $('#stage').dataset.agent
@@ -551,6 +554,8 @@ function connect() {
       const key = JSON.stringify(msg.tabs)
       if (previous === key) return
       previous = key
+      reload = !!msg.tabs.find((t: Tab) => t.active)?.reload
+      $('#call').hidden = !reload || !session.mine
       $('#host').textContent =
         msg.tabs.find((t: Tab) => t.active)?.host || 'Browser'
       $('nav').replaceChildren(

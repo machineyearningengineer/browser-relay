@@ -197,7 +197,12 @@ const list = () =>
   [...pages].map(([key, url]) => ({
     host: URL.parse(url)?.hostname || 'New tab',
     active: key === page.targetId,
+    ...(key === page.targetId && calling && { reload: true as const }),
   }))
+// Tabs whose page was loaded while calls were stopped (hold.ts), so it can make none
+// until it is loaded again, and whether the page on show has tried to.
+const mute = new Set<string>()
+let calling = false
 // What an agent may see and use: web pages and tabs with nothing in them yet.
 // Not an extension's window (a password manager's, say) or the browser's own
 // pages. Only a person uses those.
@@ -387,6 +392,7 @@ async function activate(targetId: string, notify = true) {
   page = tab(targetId)
   active = nextSend
   id = next
+  calling = false
   refs.clear()
 
   if (previous) {
@@ -419,6 +425,7 @@ events.on('Target.targetCreated', ({ targetInfo: t }) => {
   sort(t)
   if (t.type !== 'page') return
   requests.open(t)
+  if (holding?.on()) mute.add(t.targetId)
   const add = () => {
     pages.set(t.targetId, t.url)
     if (page) emit({ changed: true })
@@ -427,6 +434,7 @@ events.on('Target.targetCreated', ({ targetInfo: t }) => {
 })
 events.on('Target.targetDestroyed', ({ targetId }) => {
   requests.closed(targetId)
+  mute.delete(targetId)
   foreign.delete(targetId)
   hidden.gone(targetId)
   if (!pages.delete(targetId) || !page || closed) return
@@ -612,6 +620,9 @@ requests.watching()
 events.on('Page.frameNavigated', ({ frame }, source) => {
   if (source !== id || frame.parentId) return
   refs.clear()
+  calling = false
+  if (holding?.on()) mute.add(page.targetId)
+  else mute.delete(page.targetId)
   pages.set(page.targetId, frame.url)
 })
 async function documentCheck(
@@ -1275,7 +1286,35 @@ let judged = false
 // is asked has touched nothing yet, so they need not wait for that.
 const changes = ordered<{ stream: boolean; epoch: string }>((msg) => {
   if (!borrowed || borrowed.supports.viewer) void stream(msg.stream ? page : null, msg.epoch)
+  clearInterval(calls)
+  if (holds && msg.stream) calls = setInterval(called, 1000, msg.epoch).unref()
 })
+// A page cannot say why its call goes nowhere, and Chrome tells nobody. But it counts
+// the connections a page makes, stopped ones too. While a person drives, the viewer is
+// told of one, so that they know to load the page again.
+let calls: NodeJS.Timeout | undefined
+let counting = false
+async function called(epoch: string) {
+  const at = id
+  if (counting || calling || requests.judging() || !mute.has(page.targetId)) return
+  counting = true
+  try {
+    const counts = await Promise.all(
+      [at, ...remote.keys()].map(async (session) => {
+        const send = browser.session(session)
+        await within(1500, send('Performance.enable'))
+        const { metrics } = await within(1500, send('Performance.getMetrics'))
+        return metrics.find((m) => m.name === 'RTCPeerConnections')?.value ?? 0
+      }).map((count) => count.catch(() => 0)),
+    )
+    if (at !== id || !mute.has(page.targetId) || !counts.some(Boolean)) return
+    calling = true
+    // A new picture carries it, as the page may not change by itself.
+    void stream(page, epoch)
+  } finally {
+    counting = false
+  }
+}
 let waiting = false
 async function commit() {
   if (!operation || committed) return

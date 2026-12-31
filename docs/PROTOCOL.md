@@ -719,7 +719,8 @@ What this does not stop:
 - Where they are stopped, it is in every tab while an agent drives, on the site of an
   allowed action too. WebRTC goes by how a page was loaded: one that a person loaded
   keeps it when an agent takes over, and one loaded for an agent needs a reload before
-  a person can make a call. A connection already open stays open. A page that a site's
+  a person can make a call. If it tries to make one while a person has control, the
+  viewer tells them to open its address again. A connection already open stays open. A page that a site's
   service worker makes itself keeps WebRTC.
 - Lookups such as DNS prefetching are not seen.
 

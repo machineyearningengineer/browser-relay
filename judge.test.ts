@@ -424,7 +424,7 @@ test('what Fetch does not see stays in while an agent drives, and goes out for a
   await once(peer, 'listening')
   t.after(() => void peer.close())
   const { port: to } = peer.address() as import('node:net').AddressInfo
-  const { a, port, until, now, send, answer, asked, inspect } = await bench(t, 'default', () =>
+  const { a, dir, port, until, answer, asked, inspect } = await bench(t, 'default', () =>
     `<title>Call</title><p id=p>Waiting</p><script>const c=new RTCPeerConnection({iceServers:[{urls:'turn:127.0.0.1:${to}?transport=tcp',username:'text',credential:'x'}]});c.createDataChannel('x');c.setLocalDescription();setTimeout(()=>p.textContent='Tried',1500)</script>`,
   )
   const going = a.act(await inspect(), 'goto', { url: 'http://127.0.0.1:' + port })
@@ -433,11 +433,29 @@ test('what Fetch does not see stays in while an agent drives, and goes out for a
   await going
   await until(async () => /Tried/.test((await inspect()).tree!))
   assert.equal(sent, 0)
-  // A person takes over and loads it again.
-  send('take')
-  await until(() => now().mode === 'human')
-  send('goto', { url: 'http://127.0.0.1:' + port })
+  // A person takes over. They are told why the call goes nowhere, and what to do.
+  const ui = await viewer(join(dir, 'viewer.sock'))
+  t.after(() => ui.close())
+  const browser = await launchViewer()
+  t.after(() => browser.close())
+  const person = await browser.newPage()
+  person.setDefaultTimeout(8000)
+  await person.goto('file://' + ui.file)
+  await visible(person, 'Agent has control')
+  const told = () => person.evaluate(() => document.body.innerText.includes('open its address again'))
+  await new Promise((r) => setTimeout(r, 1500))
+  assert.equal(await told(), false)
+  await person.click('#control')
+  await visible(person, 'it cannot make a call yet. To call, open its address again')
+  // They load it again: the call goes out, and there is nothing left to tell.
+  await person.evaluate((url) => {
+    document.querySelector<HTMLInputElement>('#tools input')!.value = url
+    document.querySelector<HTMLFormElement>('#tools')!.requestSubmit()
+  }, 'http://127.0.0.1:' + port)
   await until(() => sent)
+  await until(async () => !(await told()))
+  await new Promise((r) => setTimeout(r, 2500))
+  assert.equal(await told(), false)
 })
 
 test('a slow start of what stops WebRTC does not keep a person from a call', { skip: !chrome, timeout: 90000 }, async (t) => {

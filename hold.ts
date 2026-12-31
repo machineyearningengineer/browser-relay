@@ -163,6 +163,8 @@ export function hold({ root, attach, session, events }: Browser, patience = 1000
   const ready = Promise.race([settle(), pause(patience)]).then(right)
   return {
     ready,
+    /** Whether a page that loads now is kept from calls. Yes while that is not known. */
+    on: () => now !== false,
     /**
      * Fails if they were switched off and cannot be put back in force. Off can come
      * later: left in force, they only stop too much.
