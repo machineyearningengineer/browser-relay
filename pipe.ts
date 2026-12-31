@@ -16,6 +16,13 @@ function mockKeychain() {
     : ['--password-store=basic']
 }
 
+// Chrome does not pause a sandboxed frame that has a process of its own, so its first
+// requests could go before Relay holds them. Under the policy it shares the process of
+// the page around it, which is held already. Chrome uses the last such list it is given,
+// so a script that starts it with one of its own loses that.
+const together = () =>
+  process.env.BROWSER_RELAY_GUARD === '1' ? ['--disable-features=IsolateSandboxedIframes'] : []
+
 // Launches Chromium as a child over inherited pipes (transport.ts) and owns
 // its lifetime: an unexpected exit or loss of the pipe ends Relay.
 export async function launch(
@@ -45,6 +52,7 @@ export async function launch(
       // A page kept for Back would hold a login that has since been deleted.
       '--disable-back-forward-cache',
       ...mockKeychain(),
+      ...together(),
       ...(extension ? ['--load-extension=' + extension] : []),
       ...args,
       '--user-data-dir=' + profile,

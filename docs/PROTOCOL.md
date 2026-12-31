@@ -708,6 +708,12 @@ What this does not stop:
 - Once a person takes over, a script the agent left cannot be told from the page,
   and its requests go through. Close the tab and open the site again if in
   doubt. A service worker can outlast even that.
+- What a sandboxed frame sends is held from its start only in a browser Relay started
+  with the policy on. In a browser elsewhere, or a session where the policy was
+  switched on later, its first requests can go without being asked about; restart the
+  session for the second. To hold them, such a frame shares a process with the page around it
+  while Chrome would give it its own, so a page that breaks out of Chrome's script
+  engine there could reach that page too.
 - Tabs on one site share storage and workers, so a tab the agent never used can
   still be affected by it.
 - WebRTC, WebTransport and lookups such as DNS prefetching are not seen.

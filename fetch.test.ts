@@ -368,6 +368,58 @@ test('logs carry no URL; attribution needs the agent’s say for a main-frame do
 })
 
 test(
+  'a link to a new tab loads, and its first WebSocket is stopped',
+  { skip: !chrome, timeout: 30000 },
+  async (t) => {
+    const hits: string[] = []
+    const server = createServer((req, res) => {
+      hits.push(req.url!)
+      res.writeHead(200, { 'content-type': 'text/html' }).end(
+        req.url === '/'
+          ? '<title>Links</title>'
+          : `<script>new WebSocket(location.href.replace('http', 'ws')).onerror = () => fetch('/stopped' + location.pathname)</script>`,
+      )
+    }).listen(0, '127.0.0.1')
+    server.on('upgrade', (req, socket) => {
+      hits.push('socket ' + req.url)
+      socket.destroy()
+    })
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${(server.address() as any).port}/`
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    const browser = await launch(chrome!, profile, false)
+    t.after(async () => {
+      await browser.close()
+      server.close()
+      server.closeAllConnections()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    register({ name: 'test', decide: () => ({ continue: true }) })
+    await guard(browser, undefined, undefined, () => ({ except: [] }))
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
+    const send = browser.session(session)
+    await send('Page.enable')
+    await send('Page.setLifecycleEventsEnabled', { enabled: true })
+    await navigate(browser.events, send, session, url)
+    const ways = {
+      opener: `open('/opener')`,
+      noopener: `open('/noopener', '_blank', 'noopener')`,
+      link: `const a = document.createElement('a'); a.href = '/link'; a.target = '_blank'; a.click()`,
+    }
+    for (const [name, expression] of Object.entries(ways)) {
+      await send('Runtime.evaluate', { expression: `{${expression}}0`, userGesture: true })
+      for (let i = 0; !hits.includes('/stopped/' + name); i++) {
+        assert.ok(i < 200, name + ' did not load: ' + hits)
+        await new Promise((r) => setTimeout(r, 25))
+      }
+    }
+    assert.deepEqual(hits.filter((hit) => hit.startsWith('socket')), [])
+  },
+)
+
+test(
   'a real page: popups, cross-site frames and service workers are intercepted; navigations are told apart',
   { skip: !chrome, timeout: 90000 },
   async (t) => {
@@ -500,6 +552,64 @@ test(
     assert.ok(
       seen.some((r) => r.url.endsWith('/popup') && r.initiator === 'page'),
     )
+  },
+)
+
+test(
+  'with the policy on from the start, sandboxed frames are asked about too',
+  { skip: !chrome, timeout: 30000 },
+  async (t) => {
+    const posts: string[] = []
+    const server = createServer((req, res) => {
+      if (req.method === 'POST') posts.push(req.url!)
+      res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Frames</title>')
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${(server.address() as any).port}`
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    const old = process.env.BROWSER_RELAY_GUARD
+    process.env.BROWSER_RELAY_GUARD = '1'
+    const browser = await launch(chrome!, profile, false).finally(() => {
+      if (old === undefined) delete process.env.BROWSER_RELAY_GUARD
+      else process.env.BROWSER_RELAY_GUARD = old
+    })
+    t.after(async () => {
+      await browser.close()
+      server.close()
+      server.closeAllConnections()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    const asked: string[] = []
+    register({
+      name: 'test',
+      decide: (r) => {
+        if (r.method !== 'POST') return
+        asked.push(new URL(r.url).pathname)
+        return { block: 'test' }
+      },
+    })
+    await guard(browser, undefined, undefined, () => ({ except: [] }))
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
+    const send = browser.session(session)
+    await send('Page.enable')
+    await send('Page.setLifecycleEventsEnabled', { enabled: true })
+    await navigate(browser.events, send, session, url + '/')
+    await send('Runtime.evaluate', {
+      expression: `for (let n = 0; n < 10; n++) {
+        const frame = document.createElement('iframe')
+        frame.sandbox = 'allow-scripts'
+        frame.srcdoc = "<script>fetch('${url}/" + n + "', { method: 'POST', mode: 'no-cors' })</scr" + "ipt>"
+        document.body.append(frame)
+      }; 0`,
+    })
+    for (let i = 0; asked.length + posts.length < 10; i++) {
+      assert.ok(i < 200, 'the frames did not run')
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    await new Promise((r) => setTimeout(r, 200))
+    assert.deepEqual(posts, [])
   },
 )
 

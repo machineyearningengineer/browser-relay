@@ -1701,6 +1701,13 @@ test('an adapter latch started takes every lease from its descriptor', async (t)
   }
   // A host of the built-in provider gets the same lease, and refuses it.
   assert.match((await connect(builtin)).error, /auth\.unknown_key/)
+  // If latch gives none, a grant there is not what is missing.
+  for (const reason of ['not_granted', 'unavailable'] as const) {
+    latch.set.refuse = reason
+    assert.match((await connect(builtin)).error, /gives out its own grants, so a grant in latch will not help/)
+  }
+  assert.match((await connect(path)).error, /latch cannot issue a lease now/)
+  latch.set.refuse = ''
   // On another computer too, and only one that takes latch's leases is said to.
   for (const [name, provider] of [['own', undefined], ['latches', 'latch']] as const) {
     const there = join(dir, name)
