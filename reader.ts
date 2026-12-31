@@ -3,6 +3,8 @@
 // set it up, and otherwise a result that says full Chrome is needed. Moving on
 // to Chrome is the caller's to do, with the tools and grants it already has.
 //
+// Off in each session until a person turns it on with `browser-relay reader`.
+//
 // This is not a browser of the Identity's: it has no cookies, saved logins,
 // input, tabs or person watching, and the browser action policy does not cover
 // it, so the service (src/main.rs) refuses it wherever that policy is on.
@@ -75,6 +77,8 @@ const FETCH_MS = 15000
 const ENGINE_MS = 30000
 // How long a page that never falls silent may go on loading.
 const SETTLE_MS = 8000
+// How long to wait for a session to close.
+const CLOSE_MS = 1000
 const BYTES = 4 * 1024 * 1024
 // The tool's reply, 16 KiB at most, holds this and the rest of the result.
 const PART = 12000
@@ -293,7 +297,11 @@ export function readHtml(html: string) {
 
 // ---- Kitesurf
 
-/** Opens a page in a Kitesurf session of its own, which ends with the connection. */
+/**
+ * Opens a page in a Kitesurf session of its own and asks for it to be closed,
+ * however the read went. The engine run locally ends a session with its
+ * connection; nobody has confirmed that the hosted one does.
+ */
 async function renderPage(engine: Engine, url: URL, screenshot: boolean, time: number) {
   const signal = AbortSignal.timeout(time)
   const late = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(Error('late'))))
@@ -302,33 +310,46 @@ async function renderPage(engine: Engine, url: URL, screenshot: boolean, time: n
     headers: { authorization: 'Bearer ' + engine.token },
     largest: 2 * BYTES,
   })
+  let cdp: ReturnType<typeof connect> | undefined
   try {
-    const cdp = connect(await Promise.race([opening, late]), () => {})
+    const { session, events } = (cdp = connect(await Promise.race([opening, late]), () => {}))
     const work = async () => {
-      const browser = cdp.session()
+      const browser = session()
       const { targetId } = await browser('Target.createTarget', { url: 'about:blank' })
       const { sessionId } = await browser('Target.attachToTarget', { targetId, flatten: true })
-      const page = cdp.session(sessionId)
+      const page = session(sessionId)
       await page('Page.enable')
       await page('Page.setLifecycleEventsEnabled', { enabled: true })
-      const quiet = new Promise<void>((resolve) => {
-        cdp.events.on('Page.lifecycleEvent', (e) => e.name === 'networkIdle' && resolve())
-        setTimeout(resolve, SETTLE_MS).unref()
+      // Those of the empty page before it, or of a frame, are not this page's.
+      const idle = new Set<string>()
+      let check = () => {}
+      events.on('Page.lifecycleEvent', (e) => {
+        if (e.name === 'networkIdle') idle.add(e.frameId + ' ' + e.loaderId)
+        check()
       })
-      const { errorText } = await page('Page.navigate', { url: url.href })
+      const settled = new Promise((resolve) => setTimeout(resolve, SETTLE_MS).unref())
+      const { errorText, frameId, loaderId } = await page('Page.navigate', { url: url.href })
       if (errorText) throw Error('navigation')
-      await quiet
+      const quiet = new Promise<void>((resolve) => {
+        check = () => idle.has(frameId + ' ' + loaderId) && resolve()
+        check()
+      })
+      await Promise.race([quiet, settled])
       const { root } = await page('DOM.getDocument', { depth: 0 })
       const { outerHTML } = await page('DOM.getOuterHTML', { nodeId: root.nodeId })
       const { frameTree } = await page('Page.getFrameTree')
       const image = screenshot
         ? (await page('Page.captureScreenshot', { format: 'jpeg', quality: 60 })).data
         : undefined
-      await browser('Browser.close').catch(() => {})
       return { url: frameTree.frame.url, html: outerHTML, image }
     }
     return await Promise.race([work(), late])
   } finally {
+    if (cdp)
+      await Promise.race([
+        cdp.session()('Browser.close').catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, CLOSE_MS)),
+      ])
     opening.then((transport) => transport.close(), () => {})
   }
 }
@@ -414,7 +435,8 @@ export function checkEndpoint(value: unknown) {
     'Give the hosted endpoint: wss://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/browser-run/devtools/browser?browser=kitesurf. A Kitesurf you run yourself is not accepted: what pages load in it could reach your own network',
   )
 }
-function readEndpoint(dir: string) {
+/** The person's setting: none is off, and one that is damaged throws. */
+function readSetting(dir: string): { on: true; endpoint?: string } | undefined {
   let text
   try {
     text = readFileSync(join(dir, FILE), 'utf8')
@@ -423,15 +445,21 @@ function readEndpoint(dir: string) {
     throw Error('The page reader setting cannot be read')
   }
   try {
-    return checkEndpoint(JSON.parse(text).endpoint)
+    const { on, endpoint } = JSON.parse(text)
+    if (on !== true) throw 0
+    return endpoint === undefined ? { on } : { on, endpoint: checkEndpoint(endpoint) }
   } catch {
-    throw Error('The page reader setting is damaged. Set it again with browser-relay reader')
+    throw Error('The page reader setting is damaged, so it is off. Set it again with browser-relay reader')
   }
+}
+function save(dir: string, setting: { on: true; endpoint?: string }) {
+  writeFileSync(join(dir, FILE + '.tmp'), JSON.stringify(setting) + '\n', { mode: 0o600 })
+  renameSync(join(dir, FILE + '.tmp'), join(dir, FILE))
 }
 
 /** The engine a person set up, with its token, or none. */
 export async function readEngine(dir: string, ask = store): Promise<Engine | undefined> {
-  const endpoint = readEndpoint(dir)
+  const endpoint = readSetting(dir)?.endpoint
   if (!endpoint) return
   const { secret } = await ask(dir, { op: 'read', backend: SECRET })
   try {
@@ -442,17 +470,29 @@ export async function readEngine(dir: string, ask = store): Promise<Engine | und
   throw new Refused('The Kitesurf token could not be read. Set it again with browser-relay reader')
 }
 
-/** `browser-relay reader ENDPOINT|off`: only for a person, like the proxy. */
-export async function setReader(dir: string, name: string, endpoint: string, { ask, say }: Person, keep = store) {
+const PLAIN = 'Agents that may act can read public pages straight from this machine, outside the action policy.'
+
+/** `browser-relay reader on|off|ENDPOINT`: only for a person, like the proxy. */
+export async function setReader(dir: string, name: string, to: string, { ask, say }: Person, keep = store) {
   if (!ask) throw Error('Only a person can change this. Run it in a terminal on the browser host')
   if (existsSync(join(dir, 'duplex'))) throw Error(`The browser of ${name} is on another host. Set this there`)
   if (!existsSync(dir)) throw Error(`No session ${name} on this host`)
-  if (endpoint === 'off') {
+  if (to === 'off') {
+    // First, so it is off whatever the store does.
     rmSync(join(dir, FILE), { force: true })
     const { error } = await keep(dir, { op: 'delete', backend: SECRET })
-    if (error) throw Error('Kitesurf is off, but its token may still be saved: ' + error)
-    return say(`${name} reads pages with a plain fetch only.`)
+    if (error) throw Error('Reading pages is off, but the Kitesurf token may still be saved: ' + error)
+    return say(`${name} reads no pages without the browser. One already started may still finish.`)
   }
+  if (to === 'on') {
+    let endpoint
+    try {
+      endpoint = readSetting(dir)?.endpoint
+    } catch {}
+    save(dir, endpoint ? { on: true, endpoint } : { on: true })
+    return say(`${name}: on, with ${endpoint ? 'Kitesurf for pages that need scripts' : 'a plain fetch only'}. ${PLAIN}`)
+  }
+  const endpoint = to
   checkEndpoint(endpoint)
   say('Cloudflare will load, and so see, the address and content of each page that needs scripts. Kitesurf is experimental.')
   const token = (await ask('Cloudflare API token with Browser Run - Edit: ', true)).trim()
@@ -463,17 +503,17 @@ export async function setReader(dir: string, name: string, endpoint: string, { a
     secret: Buffer.from(JSON.stringify({ endpoint, token })).toString('base64url'),
   })
   if (!reply.stored) throw Error(reply.error ?? 'The token could not be saved')
-  writeFileSync(join(dir, FILE + '.tmp'), JSON.stringify({ endpoint }) + '\n', { mode: 0o600 })
-  renameSync(join(dir, FILE + '.tmp'), join(dir, FILE))
-  say(`${name} reads pages that need scripts with Kitesurf at Cloudflare, from the next read.`)
+  save(dir, { on: true, endpoint })
+  say(`${name}: on, with Kitesurf for pages that need scripts, from the next read. ${PLAIN}`)
 }
 
-/** One line for each session under `base` with Kitesurf set up. */
+/** One line for each session under `base` where it is on. */
 export function readers(base: string) {
   if (!existsSync(base)) return []
   return readdirSync(base).sort().flatMap((name) => {
     try {
-      return readEndpoint(join(base, name)) ? [`Session ${name}: Kitesurf at Cloudflare for pages that need scripts`] : []
+      const set = readSetting(join(base, name))
+      return set ? [`Session ${name}: on, ${set.endpoint ? 'with Kitesurf at Cloudflare for pages that need scripts' : 'plain fetch only'}`] : []
     } catch (e) {
       return [`Session ${name}: ${(e as Error).message}`]
     }
@@ -482,8 +522,13 @@ export function readers(base: string) {
 
 // ---- The service's helper
 
-/** A session whose own traffic leaves from elsewhere must not go out from here. */
-export function checkRoute(dir: string) {
+/** Off, or traffic that must leave from elsewhere: nothing goes out from here. */
+export function checkRoute(dir: string, env = process.env) {
+  // Turned off since the service let this one through.
+  if (!readSetting(dir)) throw new Refused('Reading pages without the browser is off in this session.')
+  const proxy = Object.keys(env).find((name) => /^(https?|all)_proxy$/i.test(name) && env[name])
+  if (proxy)
+    throw new Refused(`The browser host is set to go out through a proxy (${proxy}), which a page read would not use. Use open_url.`)
   if (readProxy(dir))
     throw new Refused('This session goes out through a proxy, which a page read would not use. Use open_url.')
   if (readBackend(dir))

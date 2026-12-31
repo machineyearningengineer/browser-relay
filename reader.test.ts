@@ -12,7 +12,7 @@ import { gzipSync } from 'node:zlib'
 import { WebSocketServer } from 'ws'
 import { client } from './client.js'
 import { grantStore } from './grants.js'
-import { checkEndpoint, publicAddress, readEngine, readHtml, readPage, setReader, type Options } from './reader.js'
+import { checkEndpoint, checkRoute, publicAddress, readEngine, readHtml, readPage, readers, setReader, type Options } from './reader.js'
 import { executable } from './relay.js'
 import { content } from './tools.js'
 
@@ -182,29 +182,37 @@ test('long pages come in parts that fit one tool reply', async (t) => {
 })
 
 // A stand-in for the hosted engine; the real one is scripts/live/kitesurf.sh.
-async function engine(t: TestContext, page: { html: string; url?: string; fail?: boolean; image?: string }) {
+async function engine(t: TestContext, page: { html: string; url?: string; fail?: boolean; image?: string; stuck?: string; early?: boolean }) {
   const server = new WebSocketServer({ port: 0, host: '127.0.0.1' })
   await once(server, 'listening')
   t.after(() => server.close())
-  const seen: { auth?: string; methods: string[]; opened: string[] } = { methods: [], opened: [] }
+  const seen: { auth?: string; methods: string[]; opened: string[]; closed: number } = { methods: [], opened: [], closed: 0 }
   server.on('connection', (ws, req) => {
     seen.auth = req.headers.authorization
+    let ready = !page.early
+    ws.on('close', () => seen.closed++)
     ws.on('message', (raw) => {
       const { id, method, params, sessionId } = JSON.parse(raw.toString())
       seen.methods.push(method)
+      if (method === page.stuck) return
       const result: Record<string, object> = {
         'Target.createTarget': { targetId: 't' },
         'Target.attachToTarget': { sessionId: 's' },
-        'Page.navigate': page.fail ? { errorText: 'net::ERR_FAILED' } : { frameId: 'f' },
+        'Page.navigate': page.fail ? { errorText: 'net::ERR_FAILED' } : { frameId: 'f', loaderId: 'l' },
         'DOM.getDocument': { root: { nodeId: 1 } },
-        'DOM.getOuterHTML': { outerHTML: page.html },
+        'DOM.getOuterHTML': { outerHTML: ready ? page.html : SHELL },
         'Page.getFrameTree': { frameTree: { frame: { url: page.url ?? params?.url ?? seen.opened[0] } } },
         'Page.captureScreenshot': { data: page.image ?? 'aW1n' },
       }
       if (method === 'Page.navigate') seen.opened.push(params.url)
       ws.send(JSON.stringify({ id, sessionId, result: result[method] ?? {} }))
-      if (method === 'Page.navigate')
-        ws.send(JSON.stringify({ method: 'Page.lifecycleEvent', sessionId, params: { name: 'networkIdle' } }))
+      const idle = (frameId: string, loaderId: string) =>
+        ws.send(JSON.stringify({ method: 'Page.lifecycleEvent', sessionId, params: { name: 'networkIdle', frameId, loaderId } }))
+      // The empty page before it falls silent, and then a frame inside it.
+      if (page.early && method === 'Page.setLifecycleEventsEnabled') idle('f', 'blank')
+      if (method !== 'Page.navigate') return
+      if (page.early) idle('inner', 'l')
+      setTimeout(() => ((ready = true), idle('f', 'l')), page.early ? 300 : 0)
     })
   })
   const { port } = server.address() as AddressInfo
@@ -261,6 +269,29 @@ test('a plain fetch is first, then Kitesurf, and full Chrome is only named', asy
   assert.equal(late.outcome, 'needs_chrome')
 })
 
+test('Kitesurf is asked to close however a read went, and its page is waited for', async (t) => {
+  const s = await site(t, html(SHELL))
+  const shown = `<p>${TEXT}</p>`
+  const read = async (reply: Parameters<typeof engine>[1], engineMs?: number) => {
+    const k = await engine(t, reply)
+    const start = Date.now()
+    const page = await readPage({ url: s.url('/app') }, { ...s.options, engine: k.engine, engineMs })
+    const took = Date.now() - start
+    for (let i = 0; i < 100 && !k.seen.closed; i++) await sleep(10)
+    assert.equal(k.seen.methods.filter((m) => m === 'Browser.close').length, 1)
+    assert.equal(k.seen.closed, 1)
+    return { page, took }
+  }
+  // Silence of the page before, or of a frame, is not this page's.
+  assert.equal((await read({ html: shown, early: true })).page.outcome, 'read')
+  assert.equal((await read({ html: shown, fail: true })).page.outcome, 'needs_chrome')
+  assert.equal((await read({ html: shown, stuck: 'DOM.getDocument' }, 300)).page.outcome, 'needs_chrome')
+  // No answer to the close costs a second, never the page.
+  const { page, took } = await read({ html: shown, stuck: 'Browser.close' })
+  assert.deepEqual([page.outcome, page.content], ['read', TEXT.trim()])
+  assert.ok(took >= 900 && took < 5000, String(took))
+})
+
 test('only the hosted endpoint is taken, and its token only from a person', async (t) => {
   assert.equal(checkEndpoint(ENDPOINT), ENDPOINT)
   for (const bad of [
@@ -282,18 +313,45 @@ test('only the hosted endpoint is taken, and its token only from a person', asyn
   const said: string[] = []
   const person = { ask: async () => 'cf-token-1', say: (line: string) => void said.push(line) }
   await assert.rejects(setReader(dir, 'x', ENDPOINT, { say() {} }, keep), /Only a person/)
+  await assert.rejects(setReader(dir, 'x', 'on', { say() {} }, keep), /Only a person/)
+  assert.throws(() => checkRoute(dir, {}), /is off/)
+  assert.deepEqual(readers(join(dir, '..')).filter((l) => l.includes(dir.split('/').at(-1)!)), [])
+  // On is a plain fetch. Kitesurf also takes its endpoint and token.
+  await setReader(dir, 'x', 'on', person, keep)
+  checkRoute(dir, {})
   assert.equal(await readEngine(dir, keep), undefined)
   await setReader(dir, 'x', ENDPOINT, person, keep)
   assert.deepEqual(await readEngine(dir, keep), { endpoint: ENDPOINT, token: 'cf-token-1' })
+  await setReader(dir, 'x', 'on', person, keep)
+  assert.deepEqual(await readEngine(dir, keep), { endpoint: ENDPOINT, token: 'cf-token-1' })
   assert.doesNotMatch(readFileSync(join(dir, 'reader.json'), 'utf8') + said.join(), /cf-token-1/)
   // Another endpoint written into the setting never gets this token.
-  writeFileSync(join(dir, 'reader.json'), JSON.stringify({ endpoint: ENDPOINT.replace('aaaa', 'bbbb') }))
+  writeFileSync(join(dir, 'reader.json'), JSON.stringify({ on: true, endpoint: ENDPOINT.replace('aaaa', 'bbbb') }))
   await assert.rejects(readEngine(dir, keep), /could not be read/)
-  writeFileSync(join(dir, 'reader.json'), '{"endpoint":"ws://127.0.0.1/"}')
+  writeFileSync(join(dir, 'reader.json'), '{"on":true,"endpoint":"ws://127.0.0.1/"}')
   await assert.rejects(readEngine(dir, keep), /damaged/)
+  assert.throws(() => checkRoute(dir, {}), /damaged/)
   await setReader(dir, 'x', 'off', person, keep)
   assert.equal(await readEngine(dir, keep), undefined)
   assert.equal(kept.size, 0)
+  assert.throws(() => checkRoute(dir, {}), /is off/)
+  // Off even if the store cannot be reached.
+  await setReader(dir, 'x', 'on', person, keep)
+  await assert.rejects(setReader(dir, 'x', 'off', person, async () => ({ error: 'locked' })), /is off, but/)
+  assert.throws(() => checkRoute(dir, {}), /is off/)
+})
+
+test('a host that goes out through a proxy reads nothing, and is told why', (t) => {
+  const dir = mkdtempSync('/tmp/br-reader-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'reader.json'), '{"on":true}')
+  for (const name of ['HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy'])
+    assert.throws(() => checkRoute(dir, { [name]: 'http://user:pw@proxy.test' }), (e: Error) => {
+      assert.match(e.message, new RegExp(`through a proxy \\(${name}\\)`))
+      assert.doesNotMatch(e.message, /pw|proxy\.test/)
+      return true
+    })
+  checkRoute(dir, { HTTP_PROXY: '', NO_PROXY: 'a.test' })
 })
 
 // The real service, with a driver that only says hello.
@@ -311,11 +369,15 @@ process.stdin.on('end', () => process.exit(0)).resume()
 `,
   )
   chmodSync(driver, 0o755)
+  writeFileSync(join(dir, 'reader.json'), '{"on":true}')
   const script = reader && join(base, 'reader.mjs')
   if (script) writeFileSync(script, reader)
   const child = spawn(executable('browser-relay-core'), [dir, driver, '', ''], {
     stdio: ['pipe', 'pipe', 'inherit'],
-    env: { ...process.env, BROWSER_RELAY_READER: script ?? fileURLToPath(new URL('reader.js', import.meta.url)) },
+    env: {
+      ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(https?|all)_proxy$/i.test(name))),
+      BROWSER_RELAY_READER: script ?? fileURLToPath(new URL('reader.js', import.meta.url)),
+    },
   })
   const gone = once(child, 'close')
   t.after(async () => {
@@ -365,6 +427,10 @@ console.log(JSON.stringify({ result: { outcome: 'read', engine: 'fetch', url: r.
   )
   assert.doesNotMatch(readFileSync(join(s.dir, 'operations.jsonl'), 'utf8'), /private-path|key=v/)
 
+  // A login the URL is refused for never reaches the log, even in part.
+  await worker.call({ op: 'read', url: 'https://bob:hunter/2@a.test/' })
+  assert.doesNotMatch(readFileSync(join(s.dir, 'operations.jsonl'), 'utf8'), /bob|hunter/)
+
   // Four at once at most.
   const slow = 'https://slow.test/'
   const many = await Promise.allSettled(Array.from({ length: 5 }, () => worker.call({ op: 'read', url: slow })))
@@ -387,6 +453,46 @@ console.log(JSON.stringify({ result: { outcome: 'read', engine: 'fetch', url: r.
   viewer.call({ op: 'take', epoch }).catch(() => {})
   while ((await worker.call({ op: 'status' })).mode !== 'human') await sleep(20)
   await assert.rejects(worker.call({ op: 'read', url }), /access paused/)
+})
+
+test('reads are off until a person turns them on, and off stops all that have not started', async (t) => {
+  const s = await service(
+    t,
+    `await new Promise((d) => setTimeout(d, 500)); console.log('{"result":{"url":"https://a.test/","content":"page"}}')`,
+  )
+  const setting = join(s.dir, 'reader.json')
+  s.store.grant('worker', ['act', 'observe'], { days: 1 })
+  const worker = await s.as('worker')
+  const read = () => worker.call({ op: 'read', url: 'https://a.test/' })
+  const is = async () => (await worker.call({ op: 'status' })).reader
+  assert.equal(await is(), 'fetch')
+  const started = read()
+  await sleep(150)
+  rmSync(setting)
+  assert.equal(await is(), 'off')
+  await assert.rejects(read(), /A person can turn it on.*browser-relay reader on.*open_url works/)
+  assert.equal(((await started) as any).page.content, 'page')
+  for (const damaged of ['{', '{"on":"yes"}', '{"endpoint":"x"}', '[]']) {
+    writeFileSync(setting, damaged)
+    assert.equal(await is(), 'off')
+    await assert.rejects(read(), /is off/)
+  }
+  writeFileSync(setting, JSON.stringify({ on: true, endpoint: ENDPOINT }))
+  assert.equal(await is(), 'kitesurf')
+  await read()
+  // Nothing refused at the switch was started or logged as a read.
+  assert.equal(s.log().filter((l) => l.state === 'admitted').length, 2)
+
+  // The command takes a person at a terminal, which an agent is not.
+  const cli = spawn(process.execPath, [fileURLToPath(new URL('cli.js', import.meta.url)), 'reader', 'on', '--session', 'work'], {
+    env: { ...process.env, HOME: join(s.dir, '..', '..') },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  })
+  let said = ''
+  cli.stderr.on('data', (d) => (said += d))
+  const [code] = await once(cli, 'close')
+  assert.notEqual(code, 0)
+  assert.match(said, /Only a person/)
 })
 
 test('a grant revoked during a read withholds the page', async (t) => {

@@ -799,6 +799,10 @@ impl Session {
         if let Some(told) = self.passkeys.told() {
             status["passkey"] = told;
         }
+        #[cfg(not(fuzzing))]
+        if let Some(reader) = self.reading_pages() {
+            status["reader"] = json!(reader);
+        }
         if self.blind {
             status["no_view"] = json!(true);
         }

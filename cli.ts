@@ -239,7 +239,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|reader|latch|passkey|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [KITESURF_ENDPOINT|off] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--latch LATCH_KEY [--check]] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|reader|latch|passkey|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [on|off|KITESURF_ENDPOINT] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--latch LATCH_KEY [--check]] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -422,8 +422,8 @@ async function main() {
     if (Object.keys(v).some((k) => k !== 'session')) throw Error('reader takes only --session')
     const base = join(homedir(), '.browser-relay')
     if (!positionals[1])
-      return console.log(readers(base).join('\n') || 'Every session reads pages with a plain fetch only')
-    const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
+      return console.log(readers(base).join('\n') || 'Off in every session')
+    const person = process.stdin.isTTY && process.stdout.isTTY && !agentRuns()
     lendKey()
     try {
       await setReader(join(base, v.session), v.session, positionals[1], {

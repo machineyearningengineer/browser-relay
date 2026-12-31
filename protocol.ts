@@ -40,6 +40,8 @@ export interface Status {
   provider?: 'latch'
   // Whether this browser takes logins that people's own browsers sync to it.
   sync?: 'on' | 'off' | 'locked'
+  // Whether agents may read public pages without the browser (reader.ts).
+  reader?: 'off' | 'fetch' | 'kitesurf'
   // A sign-in with the agent's own passkey: a person is being asked about one
   // for this site, or why the last one was refused.
   passkey?: { waiting: string } | { refused: string }

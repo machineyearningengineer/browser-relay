@@ -194,14 +194,20 @@ The address and the key are secrets, kept where a proxy login is. An address mus
 
 ### Read public pages without the browser
 
-Agents can read a public page with a plain fetch, with no browser tab and no logins ([`read_page`](PROTOCOL.md#read-a-public-page-without-the-browser)). Pages that need scripts can use Kitesurf, Cloudflare's experimental browser engine. That is off until you set it up, in a terminal on the browser host:
+Agents can read a public page with a plain fetch, with no browser tab and no logins ([`read_page`](PROTOCOL.md#read-a-public-page-without-the-browser)). It is off in each session until you turn it on, in a terminal on the browser host. An agent cannot:
+
+```sh
+browser-relay reader on --session shop            # plain fetch only
+browser-relay reader                              # which sessions have it on
+browser-relay reader off --session shop           # no reads at all, and forget the token
+```
+
+Pages that need scripts can also use Kitesurf, Cloudflare's experimental browser engine. This turns reads on as well:
 
 ```sh
 browser-relay reader 'wss://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/browser-run/devtools/browser?browser=kitesurf' --session shop
-browser-relay reader                              # which sessions use Kitesurf
-browser-relay reader off --session shop           # plain fetch only, and forget the token
 ```
 
-It asks for a Cloudflare API token with `Browser Run - Edit` and keeps it where a proxy login is. Cloudflare then sees the address and content of each page read that way. The hosted service has not been tried with Relay yet: only [the engine itself](LIVE-CHECKS.md), on pages made for the test.
+It asks for a Cloudflare API token with `Browser Run - Edit` and keeps it where a proxy login is. Cloudflare then sees the address and content of each page read that way. The hosted service has not been tried with Relay yet: only [the engine itself](LIVE-CHECKS.md), on pages made for the test. To go back to plain fetch only, turn it off and on. Changes apply from the next read, without a restart.
 
 [Pair another device and handle passkeys](HANDOFF.md) · [Design and prior art](DESIGN.md) · [Contribute](../CONTRIBUTING.md)

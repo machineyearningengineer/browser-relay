@@ -6,7 +6,7 @@ One Rust actor owns each browser's control state. Clients can disappear independ
 
 The driver talks CDP through two layers. `transport.ts` moves whole messages and reports when the channel is gone. `pipeTransport` frames them with NUL bytes on the inherited pipes of a launched Chromium, and `webSocketTransport` carries text frames to a browser-level `ws:` or `wss:` URL, never naming that URL in an error because it can hold a bearer token. After the channel is lost, every further request fails at once. `connect()` turns either into a CDP client with numbered requests, per-request timeouts, at most 64 in flight per session and events by method name. Neither layer exits the process or stops a browser. `pipe.ts` owns a launched Chromium's lifetime: its flags, its exit, and ending Relay when the pipe is lost unexpectedly. A borrowed or cloud browser gets its own lifecycle over the same client.
 
-Reading a public page needs none of this. `reader.ts` is a separate, read-only path that tries a plain fetch, then hosted Kitesurf if a person set it up, and otherwise names full Chrome as the next step. It is not a driver or a backend, because Kitesurf cannot hold a page's requests until the action policy decides ([limits](PROTOCOL.md#read-a-public-page-without-the-browser)).
+Reading a public page needs none of this. `reader.ts` is a separate, read-only path, off until a person turns it on, that tries a plain fetch, then hosted Kitesurf if a person set it up, and otherwise names full Chrome as the next step. It is not a driver or a backend, because Kitesurf cannot hold a page's requests until the action policy decides ([limits](PROTOCOL.md#read-a-public-page-without-the-browser)).
 
 ## What transfers from other projects
 

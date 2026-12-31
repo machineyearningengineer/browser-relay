@@ -1,5 +1,7 @@
 //! An agent's read of a public page without the browser (reader.ts).
 //!
+//! Off in each session until a person turns it on (`browser-relay reader`).
+//!
 //! The service decides who may and writes it down; a helper process does the
 //! rest. It needs `act`, as every operation but `status` does (`connection`),
 //! and agent control, so a person who takes over stops it too. The browser
@@ -12,7 +14,12 @@
 use crate::{Control, Event, Id, NOT_GRANTED, Role, Session, fresh};
 use anyhow::{Context, Result};
 use serde_json::{Value as V, json};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -23,9 +30,10 @@ use tokio::{
 /// Reads at once in one session.
 const MOST: usize = 4;
 /// Longer than the helper's own limits together.
-const LIMIT: Duration = Duration::from_secs(60);
+const LIMIT: Duration = Duration::from_secs(75);
 /// The largest reply: a screenshot of 1 MiB and 16 KiB of the rest.
 const REPLY: u64 = 2 * 1024 * 1024;
+const OFF: &str = "Reading pages without the browser is off in this session. A person can turn it on, in a terminal on the browser host: browser-relay reader on. open_url works as before.";
 const POLICY: &str = "Refused before reading: the action policy is on in this session, and it cannot be applied to a read without the browser. Use open_url.";
 
 pub struct Reader {
@@ -52,17 +60,47 @@ pub struct Done {
     reply: V,
 }
 
-/// `scheme://host:port` of an address, with no credentials, path or query.
+/// `scheme://host:port` of an address, or none unless it is exactly that: what
+/// is not a host and a numeric port can be part of a login.
 fn site(url: &str) -> V {
     let Some((scheme, rest)) = url.split_once("://") else {
         return V::Null;
     };
-    let host = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or("");
-    if !matches!(scheme, "http" | "https") || host.is_empty() || host.len() > 260 {
+    let scheme = scheme.to_ascii_lowercase();
+    let place = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let (host, port) = match place.rfind(':') {
+        Some(i) if !place.ends_with(']') => (&place[..i], Some(&place[i + 1..])),
+        _ => (place, None),
+    };
+    let named = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
+    let numeric =
+        port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok());
+    if !matches!(&*scheme, "http" | "https") || !(named || literal) || host.len() > 253 || !numeric
+    {
         return V::Null;
     }
-    json!(format!("{scheme}://{host}"))
+    json!(format!("{scheme}://{}", place.to_ascii_lowercase()))
+}
+
+/// The person's switch (`browser-relay reader`), read each time: `off`, `fetch`
+/// or `kitesurf`. One that is missing or damaged is off.
+fn switch(dir: &Path) -> &'static str {
+    let set: V = fs::read(dir.join("reader.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    match (set["on"] == true, set["endpoint"].is_string()) {
+        (false, _) => "off",
+        (true, false) => "fetch",
+        (true, true) => "kitesurf",
+    }
 }
 
 async fn run(script: PathBuf, dir: PathBuf, request: V) -> Result<V> {
@@ -100,6 +138,10 @@ impl Session {
             None
         }
     }
+    /// What `status` says of the switch, where the service has a reader.
+    pub fn reading_pages(&self) -> Option<&'static str> {
+        self.reader.as_ref().map(|_| switch(&self.dir))
+    }
     pub fn read_page(&mut self, id: Id, a: &V) -> Result<()> {
         let key = &a["id"];
         let agent = match self.peers.get(&id) {
@@ -111,6 +153,11 @@ impl Session {
         };
         if let Some(why) = self.unread(id) {
             self.reject(id, key, why);
+            return Ok(());
+        }
+        // Only here: one that has started ends as usual.
+        if switch(&self.dir) == "off" {
+            self.reject(id, key, OFF);
             return Ok(());
         }
         // Held until it is recorded, as for any operation.
@@ -188,13 +235,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_site_never_holds_credentials_or_a_path() {
+    fn a_site_is_a_host_and_port_or_nothing() {
         for (url, expected) in [
             ("https://a.test/secret?k=v#f", json!("https://a.test")),
-            ("http://a.test:81", json!("http://a.test:81")),
-            ("https://user:pass@a.test/", json!("https://a.test")),
-            ("https://user:p@ss@a.test\\x", json!("https://a.test")),
+            ("HTTP://A.test:81", json!("http://a.test:81")),
+            (
+                "https://[2606:4700::1]:8443/x",
+                json!("https://[2606:4700::1]:8443"),
+            ),
+            ("https://[2606:4700::1]", json!("https://[2606:4700::1]")),
             ("https://a.test?u=x@y", json!("https://a.test")),
+            ("https://bob:hunter/2@a.test/", V::Null),
+            ("https://bob:hunter?2@a.test/", V::Null),
+            ("https://bob:hunter\\2@a.test/", V::Null),
+            ("https://bob:99999/2@a.test/", V::Null),
+            ("https://user:pass@a.test/", V::Null),
+            ("https://token@a.test/", V::Null),
+            ("https://pass word/@a.test/", V::Null),
+            ("https://[hunter]/", V::Null),
+            ("https://:80/", V::Null),
             ("file:///etc/passwd", V::Null),
             ("a.test", V::Null),
             ("", V::Null),

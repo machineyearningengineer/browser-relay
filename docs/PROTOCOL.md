@@ -49,6 +49,8 @@ The tree lists the page first, then each visible iframe followed by those inside
 
 `read_page` (op `read`) returns the text or HTML of one public `http` or `https` page, in parts of up to 12 KB, and with `screenshot` a picture. It opens no tab, needs no inspection, epoch or ticket, and leaves the driver slot alone. It has no cookies, saved logins, form input, takeover or handoff.
 
+It is off in each session until a person [turns it on](INSTALL.md#read-public-pages-without-the-browser). `status` says which is on, as `reader`: `off`, `fetch` or `kitesurf`. While it is off, `read_page` says that a person can turn it on, and `open_url` works as before. Turning it off stops every read that has not started. A setting that cannot be read is off.
+
 1. A plain fetch, always first.
 2. If the page needs scripts, or `render` or `screenshot` asks for them, [Kitesurf](https://kitesurf.dev), where a person [set it up](INSTALL.md#read-public-pages-without-the-browser).
 3. Otherwise the result says so, and nothing more happens. To go on in full Chrome the agent calls `open_url`, under its own grant.
@@ -62,10 +64,10 @@ The tree lists the page first, then each visible iframe followed by those inside
 Whether a page needs scripts is a guess: it has scripts and under 200 characters of text, or asks for JavaScript. If the content looks incomplete, pass `render`.
 
 - **Who may.** An agent whose grant has `act`, while agents have control. The grant is checked before the read and again before the result is given. At most four run at once in a session.
-- **Not under the action policy.** Every result says `"policy":"not enforced"`. Where the [action policy](#browser-action-policy) is on, or latch decides, a read is refused. It is also refused in a session with a proxy or a browser elsewhere, since it would leave from this machine.
+- **Not under the action policy.** Every result says `"policy":"not enforced"`. Where the [action policy](#browser-action-policy) is on, or latch decides, a read is refused. It is also refused in a session with a proxy or a browser elsewhere, and on a host whose service has `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` set, since it would leave straight from this machine.
 - **Where it may go.** Private, loopback, link-local, tailnet and metadata addresses are refused, and so are this machine's own networks, credentials in the URL and other schemes. The connection goes to the very address that was checked, and each redirect (five at most) is checked again. A plain fetch has 15 seconds and 4 MiB once unpacked; Kitesurf has 30 seconds.
 - **What Kitesurf loads by itself is not held to that rule.** Its own check knows host names, not what they resolve to, and it lets a paused request go on after 5 seconds. So Relay accepts only Cloudflare's hosted Kitesurf, whose requests leave from Cloudflare's network, never one you run.
-- **What is recorded.** `operations.jsonl` gets the agent, the site before and after redirects, the engine and the outcome, under `read`. Never the path, query or content.
+- **What is recorded.** `operations.jsonl` gets the agent, the site before and after redirects, the engine and the outcome, under `read`. Never the path, query or content, and no site if the address is not a plain host and port. The newest 512 reads are kept, counted apart from other operations.
 
 ### Checks for a person
 

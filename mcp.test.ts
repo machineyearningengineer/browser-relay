@@ -670,10 +670,16 @@ test(
       await use(name, { ...args, epoch: state.epoch, ticket: state.last.next })
     }
     await use('get_status')
-    // The page is on this machine, so the reader refuses what the browser opens.
-    const refused = await rpc('tools/call', { name: 'read_page', arguments: { url } })
-    assert.ok(refused.isError)
-    assert.match(refused.content[0].text, /not on the public internet/)
+    // Off until a person turns it on. Then it still refuses this page, which is
+    // on this machine and which the browser opens.
+    const why = async () => {
+      const refused = await rpc('tools/call', { name: 'read_page', arguments: { url } })
+      assert.ok(refused.isError)
+      return refused.content[0].text
+    }
+    assert.match(await why(), /A person can turn it on/)
+    writeFileSync(dir + '/reader.json', '{"on":true}')
+    assert.match(await why(), /not on the public internet|through a proxy/)
     remaining.delete('read_page')
     await act('open_url', { url })
     await use('capture_screenshot', { epoch: state.epoch })
