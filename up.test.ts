@@ -64,7 +64,8 @@ function fake(
       return { status, stdout }
     },
     listens: () => true,
-    which: (command) => (tools.includes(command) ? '/usr/bin/' + command : undefined),
+    // Nowhere a real one is, as some code looks whether it is there.
+    which: (command) => (tools.includes(command) ? '/nowhere/' + command : undefined),
     log: (line) => lines.push(line),
   }
   return { host, calls, lines, cleanup: () => rmSync(home, { recursive: true, force: true }) }
@@ -1262,6 +1263,46 @@ test('the service takes down and puts up only the address up made', () => {
     assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith('view')), [])
   } finally {
     cleanup()
+  }
+})
+
+test("up finds the command of Tailscale's Mac app when there is no other", () => {
+  const dir = mkdtempSync(join(tmpdir(), 'br-ts-'))
+  const before = { ...process.env }
+  const command = (path: string, says: string) =>
+    writeFileSync(path, `#!/bin/sh\necho ${says} "$TAILSCALE_BE_CLI" "$@"\n`, { mode: 0o755 })
+  const [bin, later, brew, app] = ['bin', 'later', 'brew/tailscale', 'Tailscale'].map((name) => join(dir, name))
+  for (const made of [bin, later, dirname(brew)]) mkdirSync(made)
+  try {
+    process.env.PATH = bin + ':' + later
+    // As in the service: nothing here says there is a terminal.
+    for (const name of ['TERM', 'SHLVL', 'TERM_PROGRAM', 'PS1', 'TAILSCALE_BE_CLI']) delete process.env[name]
+    const mac = localHost('darwin', [brew, app])
+    const said = () => mac.run('tailscale', ['status']).stdout
+    assert.equal(mac.which('tailscale'), undefined)
+    command(app, 'app')
+    assert.equal(mac.which('tailscale'), app)
+    // Without that 1 the app may open its window instead.
+    assert.equal(said(), 'app 1 status\n')
+    assert.equal(mac.run(app, ['status']).stdout, 'app 1 status\n')
+    assert.equal(mac.which('codex'), undefined)
+    // Any other goes before it.
+    command(brew, 'brew')
+    assert.equal(said(), 'brew 1 status\n')
+    command(join(later, 'tailscale'), 'path')
+    assert.equal(said(), 'path 1 status\n')
+    // A folder of that name is not a command, and a link to one is.
+    mkdirSync(join(bin, 'tailscale'))
+    assert.equal(mac.which('tailscale'), join(later, 'tailscale'))
+    const linux = localHost('linux', [])
+    assert.equal(linux.run('tailscale', ['status']).stdout, 'path  status\n')
+    rmSync(join(bin, 'tailscale'), { recursive: true })
+    symlinkSync(join(later, 'tailscale'), join(bin, 'tailscale'))
+    assert.equal(linux.which('tailscale'), join(bin, 'tailscale'))
+  } finally {
+    for (const name of Object.keys(process.env)) if (!(name in before)) delete process.env[name]
+    Object.assign(process.env, before)
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

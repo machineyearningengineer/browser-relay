@@ -433,8 +433,9 @@ struct Moving {
     ready: Option<tokio::sync::oneshot::Sender<bool>>,
     must: bool,
     until: std::time::Instant,
-    /// A person who asked for control meanwhile. They get it right after.
-    asked: Option<(Id, V)>,
+    /// People who asked for control meanwhile, each once. The first still here
+    /// gets it right after, and the others hear that they did not.
+    asked: Vec<(Id, V)>,
 }
 
 /// An action held before its first input while a person is asked about it.
@@ -700,7 +701,7 @@ impl Session {
                     ready: Some(ready),
                     must,
                     until: std::time::Instant::now() + sync::PATIENCE,
-                    asked: None,
+                    asked: vec![],
                 });
                 // What must go does not wait for a question to be answered, and an
                 // agent hears nothing of what it was still doing under it.
@@ -714,9 +715,11 @@ impl Session {
                 self.pipe.try_send(json!({"login":ask}))?;
             }
             sync::Order::Free => {
-                if let Some((id, mut a)) = self.moving.take().and_then(|m| m.asked) {
-                    // It was good when they asked. The move changed it since.
-                    a["epoch"] = json!(self.epoch);
+                // It was good when they asked. The move changed it since, and the
+                // first to get control changes it again.
+                let epoch = json!(self.epoch);
+                for (id, mut a) in self.moving.take().map(|m| m.asked).unwrap_or_default() {
+                    a["epoch"] = epoch.clone();
                     self.request(id, a)?;
                 }
                 self.notify();
@@ -1620,7 +1623,10 @@ impl Session {
                 && !moving.must
                 && !matches!(self.control, Control::Human(_))
             {
-                moving.asked = Some((id, a));
+                match moving.asked.iter_mut().find(|(other, _)| *other == id) {
+                    Some(asked) => asked.1 = a,
+                    None => moving.asked.push((id, a)),
+                }
                 return Ok(());
             }
         }
@@ -4404,6 +4410,53 @@ mod tests {
                 assert!(s.moving.is_none());
                 fs::remove_dir_all(dir)?;
             }
+        }
+        Ok(())
+    }
+    #[cfg(not(fuzzing))]
+    #[test]
+    fn of_two_people_who_ask_while_a_login_moves_one_gets_control_and_both_hear() -> Result<()> {
+        for left in [false, true] {
+            let dir = std::env::temp_dir().join(fresh());
+            fs::create_dir(&dir)?;
+            let (tx, _driver) = mpsc::channel(16);
+            let mut s = Session::new(dir.clone(), tx, vec!["inspect".into()])?;
+            let mut screens = vec![];
+            for id in [2, 3] {
+                let (tx, screen) = mpsc::channel(16);
+                screens.push(screen);
+                let peer = Peer {
+                    role: Role::Viewer,
+                    tx,
+                    sent: 0,
+                    waiting: false,
+                    watch: false,
+                    hidden: false,
+                    bound: None,
+                    from: None,
+                };
+                s.event(Event::Join(id, peer))?;
+            }
+            let (ready, mut rest) = tokio::sync::oneshot::channel();
+            s.order(sync::Order::Hold { must: false, ready })?;
+            assert!(rest.try_recv()?);
+            // The first presses twice, and keeps its place.
+            for (id, key) in [(2, 1), (3, 1), (2, 2)] {
+                let epoch = s.epoch.clone();
+                s.request(id, json!({"op":"take","epoch":epoch,"id":key}))?;
+            }
+            assert_eq!(s.control, Control::Agent);
+            if left {
+                s.event(Event::Gone(2))?;
+            }
+            s.order(sync::Order::Free)?;
+            assert_eq!(s.control, Control::Human(if left { 3 } else { 2 }));
+            let mut told = false;
+            while let Ok(m) = screens[1].try_recv() {
+                told |= m.into_text()?.contains("Control changed");
+            }
+            assert_eq!(told, !left, "only one who did not get it hears so");
+            fs::remove_dir_all(dir)?;
         }
         Ok(())
     }

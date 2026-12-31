@@ -264,9 +264,19 @@ fn chosen(logins: &Logins, id: &str) -> BTreeSet<String> {
 fn devices(logins: &Logins) -> V {
     let live = logins.keys.iter().filter(|(_, k)| k.removed.is_none());
     live.map(|(kid, k)| {
-        json!({"id": short(kid), "label": k.label, "paired": k.paired, "member": k.granted})
+        json!({"id": short(kid), "key": kid, "label": k.label, "paired": k.paired,
+            "member": k.granted})
     })
     .collect()
+}
+
+/// Those removed here. latch may still allow one, and then wants its full key.
+fn removed(logins: &Logins) -> V {
+    let gone = logins.keys.iter().filter_map(|(kid, k)| {
+        let at = k.removed?;
+        Some(json!({"id": short(kid), "key": kid, "label": k.label, "removed": at}))
+    });
+    gone.collect()
 }
 
 /// What a removal, switch or deletion does to the state alone, for a session
@@ -1355,6 +1365,7 @@ impl Sync {
             })
             .collect();
         json!({"sync": switch, "able": self.able, "devices": devices(logins),
+            "removed": removed(logins),
             "sites": sites, "recipes": self.recipes.keys().collect::<Vec<_>>(),
             "problem": inner.problem})
     }
@@ -1614,7 +1625,8 @@ fn offline(dir: &Path, request: &V) -> Result<V> {
             })
             .collect();
         return Ok(json!({"sync": sync, "stopped": true,
-            "devices": devices(&disk.logins), "sites": sites}));
+            "devices": devices(&disk.logins), "removed": removed(&disk.logins),
+            "sites": sites}));
     }
     // What the last run left is undone before anything else changes.
     disk.logins.reopen();
