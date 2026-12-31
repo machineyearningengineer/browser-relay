@@ -30,6 +30,7 @@ import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
 import { logins } from './logins.js'
 import { writes } from './written.js'
 import { lines } from './lines.js'
+import { READ, filled, type Text } from './filled.js'
 
 function requireThat(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -1580,15 +1581,21 @@ function home(frame: Frame) {
 }
 // A node as the driver's own world sees it. The page can put its code behind any
 // property of its elements, and nothing may run that before the core agrees.
-async function resolve(
-  send: Send,
-  backendNodeId: number,
-  objectGroup?: string,
-) {
+async function isolated(send: Send) {
   const { executionContextId } = await send('Page.createIsolatedWorld', {
     frameId: homes.get(send) ?? page.targetId,
     worldName: 'browser-relay',
   })
+  return executionContextId
+}
+async function resolve(
+  send: Send,
+  backendNodeId: number,
+  objectGroup?: string,
+  // For many at once: where they go, from isolated().
+  world?: number,
+) {
+  const executionContextId = world ?? (await isolated(send))
   return send('DOM.resolveNode', {
     backendNodeId,
     executionContextId,
@@ -1600,6 +1607,7 @@ async function onNode<T>(
   backendNodeId: number,
   fn: string,
   args: unknown[] = [],
+  awaitPromise = false,
 ) {
   const { object } = await resolve(send, backendNodeId).catch(
     () => ({ object: {} as { objectId?: string } }),
@@ -1611,6 +1619,7 @@ async function onNode<T>(
       arguments: args.map((value) => ({ value })),
       functionDeclaration: fn,
       returnByValue: true,
+      awaitPromise,
     })
     return result.value as T
   } finally {
@@ -1812,148 +1821,85 @@ const editable = (send: Send, backendNodeId: number, framed: boolean) =>
 // The editor itself has focus, not a sibling or another field nested inside it.
 const FOCUSED = `if(document.activeElement!==this)return false`
 // Whether an editor can be seen. Some pages keep the old one around, hidden, or in
-// something that is closed to no size.
-const SEEABLE = `(e=>{
-  for(let n=e;n;n=n.parentElement){
+// something that is closed to no size. The browser is asked as well, as only it knows of
+// a closed component or a frame around this one. It answers with the next frame it draws,
+// so not in a tab that is not drawn. An empty editor can be of no size by itself.
+const IN_SIGHT = `async function(empty){
+  if(!this.isConnected||this.ownerDocument!==document||!this.checkVisibility({opacityProperty:true,visibilityProperty:true}))return false
+  for(let n=this;n;n=n.parentElement){
     const {width,height}=n.getBoundingClientRect()
-    if((!width||!height)&&(n===e||getComputedStyle(n).overflow!=='visible'))return false
+    if(empty?!height&&getComputedStyle(n).overflow!=='visible':(!width||!height)&&(n===this||getComputedStyle(n).overflow!=='visible'))return false
   }
-  return e.checkVisibility({opacityProperty:true,visibilityProperty:true})
-})(this)`
-// Typed text goes to whatever has focus when it arrives: the browser sends
-// beforeinput, then textInput, and only then looks up the focus. So this holds the
-// editor's focus through both, and stops this text if bound for anything else. A
-// person's typing has other text, so it neither ends the guard nor is stopped.
-const GUARD = `function(text){
-  ${FOCUSED}
-  const guard={landed:false,stray:false}
-  let event
-  const stop=(e,moved)=>{
-    guard.stray=true
-    e.preventDefault()
-    // A passive listener cannot stop it, so then the focus goes back, before the
-    // field that got it can take it again.
-    if(!e.defaultPrevented){
-      moved?.stopImmediatePropagation()
-      this.focus()
-    }
-  }
-  const check=e=>{
-    if(e.data!==text)return
-    // A handler before this one may already have moved the focus.
-    if(document.activeElement===this&&this.contains(e.target)){
-      guard.landed=true
-      event=e.type==='textInput'?e:undefined
-    }else{
-      stop(e)
-      e.stopImmediatePropagation()
-    }
-  }
-  // No check comes after textInput, so there any move of the focus is one too many.
-  // Heard as focus, since the browser holds focusin back until the text is in.
-  const taken=e=>{if(e.target!==this&&event?.eventPhase)stop(event,e)}
-  const all={beforeinput:check,textInput:check,focus:taken}
-  guard.stop=()=>{for(const name in all)removeEventListener(name,all[name],true)}
-  for(const name in all)addEventListener(name,all[name],true)
-  setTimeout(guard.stop,10000)
-  globalThis[Symbol.for('guard')]=guard
-  return true
+  if(empty)return true
+  return new Promise(done=>{
+    const seen=new IntersectionObserver(([e])=>{
+      seen.disconnect()
+      done(e.intersectionRect.width>0&&e.intersectionRect.height>0)
+    })
+    seen.observe(this)
+    setTimeout(()=>{
+      seen.disconnect()
+      done(true)
+    },500)
+  })
 }`
-// Whether the text reached the editor and nothing else. Some versions of the browser
-// send no such events to an editor with an EditContext. There the text read back
-// has to do.
-const UNGUARD = `function(){
-  const guard=globalThis[Symbol.for('guard')]
-  guard?.stop()
-  return !!guard&&(guard.landed||!!this.editContext)&&!guard.stray
-}`
-async function enter(
-  send: Send,
-  backendNodeId: number,
-  text: string,
-  framed: boolean,
-) {
+// Things in an editor that are not text, so only looking for them tells if they went.
+// So too anything with a shadow root, which can draw what it likes.
+const THINGS = 'img,picture,svg,video,audio,canvas,iframe,object,embed,input,textarea,select,hr'
+// Puts text in place of what is selected in an editor. Text typed through the browser
+// goes to whatever has focus when it arrives, which no check made before it can know.
+// So this checks and inserts in one step, with no page code in between. The page still
+// gets the events of typing, and may take the text from any of them. True if it did, or
+// if the text went in here.
+const ENTER = `function(text){
+  // The caret is in this editor's own content, not in an editor inside it. Selecting in
+  // a block of a larger editor moves the focus to that one.
+  const own=(n,to)=>{
+    for(;n&&n!==to;n=n.parentNode)
+      if(n.nodeType===1&&(n.getAttribute('contenteditable')??'false')!=='false')return false
+    return n===to}
+  const held=()=>{
+    const at=document.activeElement,caret=getSelection()
+    return (at===this||at?.isContentEditable&&own(this,at))&&own(caret.anchorNode,this)&&own(caret.focusNode,this)}
+  const tell=e=>document.activeElement.dispatchEvent(e)
+  if(!held())return false
   // Rich editors split typed newlines unpredictably; they all handle a paste.
-  const pasted =
-    text.includes('\n') &&
-    (await onNode<boolean | null>(
-      send,
-      backendNodeId,
-      `function(text){
-    const held=()=>{${FOCUSED}
-    return true}
-    if(!held())return null
+  if(text.includes('\\n')){
     const data=new DataTransfer()
     data.setData('text/plain',text)
-    const event=new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})
-    document.activeElement.dispatchEvent(event)
-    return event.defaultPrevented
-  }`,
-      [text],
-    ))
-  if (pasted === null) throw Error('Fill failed')
-  // Typed input goes to whatever has focus when it arrives. In a frame, or after
-  // a paste handler that may have moved focus, check and insert in one step. So
-  // too to clear an editor, as typing nothing may send no event to check. One with an
-  // EditContext can only be typed in.
-  const step =
-    framed ||
-    text.includes('\n') ||
-    (!text && !(await onNode<boolean>(send, backendNodeId, `function(){return !!this.editContext}`)))
-  if (!pasted && step) {
-    const done = await onNode<boolean>(
-      send,
-      backendNodeId,
-      `function(text){
-    const held=()=>{${FOCUSED}
-    // The caret is in this editor's own content, not in an editor inside it.
-    const own=n=>{
-      for(;n&&n!==this;n=n.parentNode)
-        if(n.nodeType===1&&(n.getAttribute('contenteditable')??'false')!=='false')return false
-      return n===this}
-    const caret=getSelection()
-    return own(caret.anchorNode)&&own(caret.focusNode)}
-    if(!held())return false
-    // Deleting nothing could still turn an empty heading into a plain line. Only
-    // plain markup is nothing: a text box or a picture has no text here either.
-    if(!text&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector(':not(p,div,br,span,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,pre,code,a,b,strong,i,em,u,s,font),[contenteditable=false]'))return true
-    // execCommand skips beforeinput, which some editors rely on.
-    const event=new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,bubbles:true,cancelable:true,composed:true})
-    if(!document.activeElement.dispatchEvent(event))return true
-    if(!held())return false
-    if(text)return document.execCommand('insertText',false,text)
+    if(!tell(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})))return true
+    // Some take the caret away and put the text in a moment later. Reading back tells.
+    if(!held())return true
+  }
+  // Deleting nothing could still turn an empty heading into a plain line. Only plain
+  // markup around nothing is nothing: a text box or a picture has no text here either,
+  // and an element with nothing in it can be an icon.
+  if(!text&&!document.activeElement.editContext&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector(':not(p,div,br,span,h1,h2,h3,h4,h5,h6,blockquote,pre,code,a,b,strong,i,em,u,s,font,mark,sub,sup,del,small),[contenteditable=false],:empty:not(p,div,br,h1,h2,h3,h4,h5,h6,blockquote,pre)')&&![...this.querySelectorAll('*')].some(e=>e.shadowRoot))return true
+  // The browser sends none of these for execCommand, and some editors rely on them.
+  if(!tell(new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,targetRanges:[new StaticRange(getSelection().getRangeAt(0))],bubbles:true,cancelable:true,composed:true})))return true
+  if(!held())return false
+  // Such an editor draws its own text. The browser only tells it what to change.
+  const context=document.activeElement.editContext
+  if(context){
+    const from=Math.min(context.selectionStart,context.selectionEnd)
+    const to=Math.max(context.selectionStart,context.selectionEnd)
+    const caret=from+text.length
+    context.updateText(from,to,text)
+    context.updateSelection(caret,caret)
+    context.dispatchEvent(new TextUpdateEvent('textupdate',{text,updateRangeStart:from,updateRangeEnd:to,selectionStart:caret,selectionEnd:caret}))
+    return true
+  }
+  if(!text){
     // False if there was nothing to delete. The text is read back either way.
     document.execCommand('delete')
     return true
-  }`,
-      [text],
-    )
-    if (!done) throw Error('Fill failed')
-  } else if (!pasted) {
-    if (!(await onNode<boolean>(send, backendNodeId, GUARD, [text]))) throw Error('Fill failed')
-    let landed = false
-    try {
-      await send('Input.insertText', { text })
-    } finally {
-      landed = await onNode<boolean>(send, backendNodeId, UNGUARD)
-    }
-    if (!landed) throw Error('Fill failed')
   }
-  return onNode<[string, string] | null>(
-    send,
-    backendNodeId,
-    // One the page has replaced or hidden may still hold the text, but nobody sees it.
-    // Once cleared, one can shrink to nothing by itself.
-    `function(empty){return this.isConnected&&this.ownerDocument===document&&(empty?this.checkVisibility():this.getClientRects().length&&(${SEEABLE}||!globalThis[Symbol.for('seeable')]))?[this.innerText,this.textContent]:null}`,
-    [!text],
-  )
-}
-async function fillEditor(
-  send: Send,
-  backendNodeId: number,
-  text: string,
-  framed: boolean,
-) {
+  const typed=document.createEvent('TextEvent')
+  typed.initTextEvent('textInput',true,true,window,text)
+  if(!tell(typed))return true
+  return held()&&document.execCommand('insertText',false,text)
+}`
+async function fillEditor(send: Send, backendNodeId: number, text: string) {
   // Its caret cannot be placed or checked there, so nothing is tried.
   if (
     !(await before(
@@ -1967,6 +1913,9 @@ async function fillEditor(
     throw new Refused('Editors inside a web component cannot be filled')
   await commit()
   await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
+  const seen = () => onNode<boolean>(send, backendNodeId, IN_SIGHT, [!text], true)
+  // One that cannot be seen from the start may be how the page takes its text.
+  const visible = await seen()
   // Focus and select the editor's own contents so typing replaces only this field.
   const ready = await onNode<boolean>(
     send,
@@ -1979,46 +1928,75 @@ async function fillEditor(
     const sel=getSelection()
     sel.removeAllRanges()
     sel.addRange(range)
-    globalThis[Symbol.for('seeable')]=${SEEABLE}
+    globalThis[Symbol.for('things')]=[...this.querySelectorAll('*')].filter(e=>e.shadowRoot||e.matches('${THINGS}'))
     return true
   }`,
   )
   // Taking focus runs the page's own code, so this is no longer a refusal.
   if (!ready) throw Error('Fill failed')
   // From here text may have arrived, so no failure can claim that it did not.
-  const typed = await enter(send, backendNodeId, text, framed).catch(() => {
-    throw Error('Fill failed')
-  })
-  // Line by line, as a lost break or space changes the text. Editors differ in how
-  // many blank lines they show between two lines, and keep some spaces as
-  // non-breaking ones.
-  const lines = (s: string) =>
-    s
-      .replace(/[\u200b\ufeff]/g, '')
-      .replace(/\u00a0/g, ' ')
-      .split(/\r\n|\r|\n/)
-      .map((line) => line.trimEnd())
-      .filter(Boolean)
-  const shown = (s: string) =>
-    lines(s)
-      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-      .join('\n')
-  const held = (s: string) => lines(s).join('')
-  // With the spaces at the end of each line, which an editor may hold as well.
-  const whole = (s: string) => held(s.replace(/\r?\n|\r/g, ''))
-  // Several spaces can show as one while the editor holds them all.
-  const same =
-    typed &&
-    (lines(typed[0]).join('\n') === lines(text).join('\n') ||
-      (shown(typed[0]) === shown(text) &&
-        [held(text), whole(text)].includes(whole(typed[1]))))
-  if (!same) throw Error('Fill failed')
+  const done = await (async () => {
+    if (!(await onNode<boolean>(send, backendNodeId, ENTER, [text]))) return false
+    // Pages draw again, and some replace the editor, a moment after it changes.
+    await new Promise((r) => setTimeout(r, 100))
+    const has = await onNode<Text | null>(
+      send,
+      backendNodeId,
+      `function(empty){
+      if(!this.isConnected||this.ownerDocument!==document||!this.checkVisibility())return null
+      if(empty&&globalThis[Symbol.for('things')].some(e=>this.contains(e)))return null
+      return ${READ}
+    }`,
+      [!text],
+    )
+    if (!has || !filled(text, has)) return false
+    if (!visible || (await seen())) return true
+    // The page may have scrolled on.
+    await send('DOM.scrollIntoViewIfNeeded', { backendNodeId })
+    return seen()
+  })().catch(() => false)
+  if (!done) throw Error('Fill failed')
 }
+// The components nearest to this element: outward one ancestor at a time, those
+// closest to it first, each time with what they hold. A page can have thousands, so
+// no more than these are looked at. Leaving common tags to the browser is quicker.
+const NEAR = `const parts = (root) => {
+  const tags = ':not(a,b,br,button,div,em,form,i,img,input,label,li,option,p,path,span,strong,svg,td,th,tr,ul)'
+  const found = root.nodeType === 9 ? Document.prototype.querySelectorAll.call(root, tags) : root.querySelectorAll(tags)
+  return [...found].filter((e) => e.localName.includes('-'))
+}
+const near = (t) => {
+  const { compareDocumentPosition, contains } = Node.prototype
+  const holder = native(Node, 'parentNode')
+  const all = new Set(), full = () => all.size >= 100
+  for (let n = t; n && !full(); n = hostOf(n)) {
+    const found = parts(n.getRootNode())
+    let after = 0
+    for (let end = found.length; after < end; ) {
+      const middle = (after + end) >> 1
+      if (compareDocumentPosition.call(n, found[middle]) & 4) end = middle
+      else after = middle + 1
+    }
+    let before = after - 1
+    for (let p = n; p && !full(); p = holder(p)) {
+      const level = []
+      const add = (e) => e && !full() && !all.has(e) && (all.add(e), level.push(e))
+      const here = (e) => !!e && contains.call(p, e)
+      for (let left = true, right = true; (left || right) && !full(); ) {
+        if ((left = here(found[before]))) add(found[before--])
+        if ((right = here(found[after]))) add(found[after++])
+      }
+      for (const e of level) if (e.shadowRoot && !full()) parts(e.shadowRoot).forEach(add)
+    }
+  }
+  return all
+}`
 // Watch the node's document so a click that changes nothing (a dead Submit)
 // is told apart from one that worked. Focus moving onto the clicked element
 // doesn't count; navigation, a new tab or any page error counts as a change.
 const WATCH = `function () {
   ${HOST}
+  ${NEAR}
   const d = this.ownerDocument
   const s = { n: 0, t: this, f: d.activeElement, u: d.location.href }
   s.c = this.checked; s.v = this.value; s.o = this.open
@@ -2027,6 +2005,9 @@ const WATCH = `function () {
   // A component shows its state inside its own root, and may be in another's.
   for (let n = this; n; n = up(n)) s.m.observe(n.getRootNode(), all)
   if (this.shadowRoot) s.m.observe(this.shadowRoot, all)
+  // It may also show the change in another one.
+  s.near = near(this)
+  for (const e of s.near) if (e.shadowRoot) s.m.observe(e.shadowRoot, all)
   return s
 }`
 const SEEN = `function () {
@@ -2071,6 +2052,23 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
       .catch(() => undefined)
     if (!objectId) return void stop()
     seen.push({ send, objectId })
+    // A reference reaches a closed root, so it is watched like the rest. With too
+    // much to ask about, or if one goes meanwhile, nothing is said of the effect.
+    try {
+      const left = { nodes: 2000, room: 5e6 }
+      const known = new Set<number>()
+      const world = await isolated(send)
+      let next: number[] = []
+      do {
+        const roots = await batches(next, (id) => resolve(send, id, 'watch', world))
+        const found = await rootsFrom(send, objectId, SEALED, left, 'watch',
+          roots.map(({ object }) => ({ objectId: object.objectId })))
+        next = [...new Set(found)].filter((id) => !known.has(id))
+        for (const id of next) known.add(id)
+      } while (next.length)
+    } catch {
+      return void stop()
+    }
   }
   // Poll for up to 2 s; a change ends the wait at once.
   return async (polls = 20) => {
@@ -2128,6 +2126,31 @@ const ask = (all, nodes, room) => {
   for (const e of all) for (const a of e.attributes) size += a.name.length + a.value.length
   return all.length > nodes || size > room ? 'much' : Object.assign(all, { size })
 }`
+// Elements that may have a root script cannot see: in what is watched, around it and
+// near it, or in these closed roots, which are watched from now on.
+const SEALED = `function (nodes, room, ...roots) {
+  ${MAYBE}
+  ${HOST}
+  const all = new Set()
+  const watch = (root) => {
+    this.m.observe(root, { subtree: true, childList: true, attributes: true, characterData: true })
+    look(root)
+  }
+  const look = (root) => {
+    for (const e of root.querySelectorAll('*')) {
+      if (maybe(e)) all.add(e)
+      if (e.shadowRoot) watch(e.shadowRoot)
+    }
+  }
+  roots.forEach(watch)
+  if (!roots.length) {
+    look(this.t)
+    if (this.t.shadowRoot) look(this.t.shadowRoot)
+    for (let n = this.t; n; n = up(n)) if (maybe(n)) all.add(n)
+    for (const e of this.near) if (maybe(e)) all.add(e)
+  }
+  return ask([...all], nodes, room)
+}`
 // What HIT passed on its way from the point to the target.
 const PASSED = `function (nodes, room, key) {
   ${MAYBE}
@@ -2158,34 +2181,45 @@ async function closedRoots(
   const objectGroup = 'closed' + ++asked
   try {
     const { object } = await resolve(send, id, objectGroup)
-    const { result } = await send('Runtime.callFunctionOn', {
-      objectId: object.objectId,
-      objectGroup,
-      functionDeclaration: fn,
-      arguments: [left.nodes, left.room, key].map((value) => ({ value })),
-    })
-    if (result.value === 'control') throw new Refused(COVERED)
-    if (result.value === 'much')
-      throw new Refused('Too much inside it to check; use something inside it')
-    if (result.subtype !== 'array') throw new Refused('Inspect again')
-    const { result: items } = await send('Runtime.getProperties', {
-      objectId: result.objectId!,
-      ownProperties: true,
-    })
-    const hosts = items.filter((item) => /^\d+$/.test(item.name))
-    left.nodes -= hosts.length
-    left.room -= items.find((item) => item.name === 'size')!.value!.value
-    const nodes = await batches(hosts, (item) =>
-      send('DOM.describeNode', { objectId: item.value!.objectId }),
-    )
-    return nodes.flatMap(({ node }) =>
-      (node.shadowRoots ?? [])
-        .filter((root) => root.shadowRootType === 'closed')
-        .map((root) => root.backendNodeId),
-    )
+    return await rootsFrom(send, object.objectId!, fn, left, objectGroup, [{ value: key }])
   } finally {
     send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
   }
+}
+// The closed roots of the elements this function gives.
+async function rootsFrom(
+  send: Send,
+  objectId: string,
+  fn: string,
+  left: Budget,
+  objectGroup: string,
+  more: { value?: unknown; objectId?: string }[],
+) {
+  const { result } = await send('Runtime.callFunctionOn', {
+    objectId,
+    objectGroup,
+    functionDeclaration: fn,
+    arguments: [{ value: left.nodes }, { value: left.room }, ...more],
+  })
+  if (result.value === 'control') throw new Refused(COVERED)
+  if (result.value === 'much')
+    throw new Refused('Too much inside it to check; use something inside it')
+  if (result.subtype !== 'array') throw new Refused('Inspect again')
+  const { result: items } = await send('Runtime.getProperties', {
+    objectId: result.objectId!,
+    ownProperties: true,
+  })
+  const hosts = items.filter((item) => /^\d+$/.test(item.name))
+  left.nodes -= hosts.length
+  left.room -= items.find((item) => item.name === 'size')!.value!.value
+  const nodes = await batches(hosts, (item) =>
+    send('DOM.describeNode', { objectId: item.value!.objectId }),
+  )
+  return nodes.flatMap(({ node }) =>
+    (node.shadowRoots ?? [])
+      .filter((root) => root.shadowRootType === 'closed')
+      .map((root) => root.backendNodeId),
+  )
 }
 // For the point that the HIT with this key found.
 async function refuseSealed(send: Send, backendNodeId: number, key: number) {
@@ -2680,7 +2714,7 @@ async function operate(a: DriverAction, human: boolean) {
       throw new Refused('Expected a select')
     if (a.op === 'fill' && !['input', 'textarea'].includes(node.localName)) {
       if (await before(editable(own, backendNodeId, !!frame)))
-        return fillEditor(own, backendNodeId, a.text, !!frame)
+        return fillEditor(own, backendNodeId, a.text)
       // Finding the editor a cell opens would be a guess, and the text replaces
       // all that is in it. So the agent looks first and names it itself.
       throw new Refused(

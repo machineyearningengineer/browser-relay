@@ -43,7 +43,7 @@ This stdio adapter uses one process per caller. A trusted launcher can map an au
 
 Text results are limited to 16 KiB. A longer page tree is cut between lines and returns `truncated` with `nextOffset`. Pass that as `offset` to `inspect_page` for the next part. Each part is a fresh inspection, so only its own references work and lines can shift if the page changes. Restart at 0 when that happens. Invalid arguments are refused before anything reaches the service, and the error names the argument. Encoded screenshots over 1 MiB return an error. Retrieve a fresh snapshot after a failed capture.
 
-The tree lists the page first, then each visible iframe followed by those inside it. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused. `fill` works only on a field itself. A cell that opens its editor on a click is refused before any input: click it, inspect, check the field that opened, then fill that. The line of the element with keyboard focus starts with `focused`, and is listed even if it has no name or text. Frames are read one after another, so if focus moves meanwhile, two lines or none can be marked: inspect again. A rich-text editor inside a web component can be marked but not filled. A fill replaces everything in the field. In a rich-text editor it reports the outcome as uncertain if a line break or space was lost, but not if only blank lines or spaces at the end of a line were. Several spaces that show as one, but that the editor holds, are not lost. A cross-origin frame that does not answer within a few seconds is left out. Its `Iframe` line remains, and a `Note:` line at the end of the tree says so.
+The tree lists the page first, then each visible iframe followed by those inside it. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused. `fill` works only on a field itself. A cell that opens its editor on a click is refused before any input: click it, inspect, check the field that opened, then fill that. The line of the element with keyboard focus starts with `focused`, and is listed even if it has no name or text. Frames are read one after another, so if focus moves meanwhile, two lines or none can be marked: inspect again. A rich-text editor inside a web component can be marked but not filled. A fill replaces everything in the field. A rich-text editor is read back a moment later. If a line, a blank line, a space or a zero-width character is missing or changed, or the editor was replaced or can no longer be seen, the outcome is reported as uncertain. A paragraph break counts as one blank line. Several spaces that show as one, but that the editor holds, are not lost. A cross-origin frame that does not answer within a few seconds is left out. Its `Iframe` line remains, and a `Note:` line at the end of the tree says so.
 
 ### Checks for a person
 
@@ -420,6 +420,14 @@ itself starts the adapter it passes `mcp --lease-fd 3`: every lease then comes
 from that descriptor, which must be a Unix stream socket, and names no agent.
 Once latch closes it, the adapter opens no new connection and exits when its last
 lease runs out. Neither way falls back to the other or to built-in grants.
+
+So where the browser host's own latch decides, an agent on another computer gets
+no lease: `--ssh`, `duplex` and direct routes carry the session's `lease.sock`,
+never latch's, which answers only programs on its own machine. `status`, `mcp`
+and other agent commands then fail, say so, and name no grant to make, as one
+made on the agent's computer would not count. Run the agent on the browser host.
+A person's `view --ssh`, and `status --ssh` without `BROWSER_RELAY_AGENT`, still
+work.
 
 **Decisions.** The [action policy](#browser-action-policy) stays the switch, off
 by default. While it is on in such a session, latch decides instead of the
