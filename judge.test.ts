@@ -322,6 +322,7 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
     }
     hits.push(`${req.method} ${req.headers.host!.split(':')[0]}${path}`)
     if (path === '/worker.js') return `new WebSocket('ws://' + location.host + '/worker-socket').onerror = () => fetch('/worker-barred')`
+    if (path === '/framed') return `<script>new Worker('/worker.js')</script>`
     return planted
   })
   // Answers with a redirect, to this site or the other, once let to.
@@ -394,7 +395,12 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   await says(/Plain/)
   await plant('socket(); new Worker("/worker.js"); new SharedWorker("/worker.js")')
   await says(/barred/)
-  await until(() => hits.filter((h) => h.includes('worker-barred')).length === 2)
+  const barred = () => hits.filter((h) => h.includes('worker-barred')).length
+  await until(() => barred() === 2)
+  // Nor from a worker in a frame that the page adds later.
+  const framed = `document.body.append(Object.assign(document.createElement('iframe'), { src: '/framed' }))`
+  for (let i = 0; i < 5; i++) await plant(framed)
+  await until(() => barred() === 7)
   assert.equal(sockets(), 1)
 
   // Once a person drives, the page is theirs, until an agent drives again.
@@ -404,6 +410,8 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   await until(() => hits.filter((h) => h.startsWith('POST')).length > sent)
   await until(() => sockets() === 2)
   assert.ok(!hits.includes('socket /worker-socket'))
+  await plant(framed)
+  await until(() => hits.includes('socket /worker-socket'))
   send('release')
   await until(() => now().mode === 'agent')
   await a.inspect()
