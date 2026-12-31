@@ -364,7 +364,7 @@ for (const two of [false, true])
 test('a busy worker holds up the second connection no longer than the first', { timeout: 60000 }, async (t) => {
   const { url } = await borrowed(t)
   const server = createServer((req, res) =>
-    res.writeHead(200, { 'content-type': req.url === '/busy.js' ? 'text/javascript' : 'text/html' }).end(req.url === '/busy.js' ? 'for (;;);' : '<title>Busy</title>'),
+    res.writeHead(200, { 'content-type': req.url === '/busy.js' ? 'text/javascript' : 'text/html' }).end(req.url === '/busy.js' ? 'onconnect = (e) => { e.ports[0].postMessage(0); for (;;); }' : '<title>Busy</title>'),
   ).listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => void server.close())
@@ -375,8 +375,8 @@ test('a busy worker holds up the second connection no longer than the first', { 
   // Switched off, and on again once the worker answers nothing.
   await held()
   b.unspare()
-  await value(send, `new SharedWorker('/busy.js');0`)
-  await after(500)
+  await value(send, `globalThis.busy=0;new SharedWorker('/busy.js').port.onmessage=()=>busy=1;0`)
+  await until(async () => (await value(send, 'busy')) === 1, 'the worker to be busy', 10000)
   const start = Date.now()
   await b.spare(() => {}, () => ({ except: [] }))
   assert.ok(Date.now() - start < 15000, `it took ${Date.now() - start} ms`)

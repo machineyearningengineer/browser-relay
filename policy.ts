@@ -107,6 +107,7 @@ function save(dir: string, level: Level) {
 export function enforceDefault(dir: string, name: string, say: Person['say']) {
   save(dir, 'default')
   say(`${DEFAULT_MEANS(name)} ${SOCKETS} ${RESTART(name)} Switch it off with: browser-relay policy off --session ${name}`)
+  if (borrows(dir)) say(ELSEWHERE)
 }
 
 /**

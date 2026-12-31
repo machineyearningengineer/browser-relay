@@ -1,10 +1,10 @@
 // Fetch interception (fetch.ts): handlers decide every request any target
 // makes, fail closed, never log URLs, and tell the agent's goto apart.
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -447,58 +447,86 @@ test(
   },
 )
 
+// Starts Chrome on a profile whose page asks for others ahead of a visit, and says
+// which were fetched.
+async function ahead(t: TestContext) {
+  reset()
+  const rules = (kind: string) =>
+    `<script type="speculationrules">{"${kind}":[{"source":"list","urls":["/${kind}"],"eagerness":"immediate"}]}</script>`
+  const hits: string[] = []
+  const server = createServer((req, res) => {
+    hits.push(req.url!)
+    res
+      .writeHead(200, { 'content-type': 'text/html' })
+      .end(req.url === '/' ? '<title>Ahead</title>' + rules('prefetch') + rules('prerender') : '')
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+  t.after(() => {
+    server.close()
+    rmSync(profile, { recursive: true, force: true })
+    reset()
+  })
+  register({
+    name: 'test',
+    decide: (r) => (new URL(r.url).pathname === '/' ? undefined : { block: 'test' }),
+  })
+  const folder = join(profile, 'Default')
+  const file = join(folder, 'Preferences')
+  const visit = async () => {
+    hits.length = 0
+    const browser = await launch(chrome!, profile, false)
+    try {
+      const stop = await guard(browser)
+      const { targetInfos } = await browser.root('Target.getTargets')
+      const tab = targetInfos.find((x: any) => x.type === 'page')!.targetId
+      const send = browser.session(await browser.attach(tab))
+      await send('Page.navigate', { url: `http://127.0.0.1:${(server.address() as any).port}/` })
+      await new Promise((r) => setTimeout(r, 2500))
+      await stop()
+    } finally {
+      await browser.close()
+    }
+    return [...hits]
+  }
+  return { folder, file, visit, saved: () => JSON.parse(readFileSync(file, 'utf8')) }
+}
+
 test(
   'nothing is loaded ahead of a visit, in a new profile or one with settings',
   { skip: !chrome, timeout: 60000 },
   async (t) => {
-    reset()
-    const rules = (kind: string) =>
-      `<script type="speculationrules">{"${kind}":[{"source":"list","urls":["/${kind}"],"eagerness":"immediate"}]}</script>`
-    const hits: string[] = []
-    const server = createServer((req, res) => {
-      hits.push(req.url!)
-      res
-        .writeHead(200, { 'content-type': 'text/html' })
-        .end(req.url === '/' ? '<title>Ahead</title>' + rules('prefetch') + rules('prerender') : '')
-    }).listen(0, '127.0.0.1')
-    await once(server, 'listening')
-    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
-    t.after(() => {
-      server.close()
-      rmSync(profile, { recursive: true, force: true })
-      reset()
-    })
-    register({
-      name: 'test',
-      decide: (r) => (new URL(r.url).pathname === '/' ? undefined : { block: 'test' }),
-    })
-    const file = join(profile, 'Default', 'Preferences')
-    const saved = () => JSON.parse(readFileSync(file, 'utf8'))
+    const { file, visit, saved } = await ahead(t)
     for (const kept of [undefined, { net: { network_prediction_options: 0, other: 1 }, relay: { kept: true } }]) {
       if (kept) {
         const { net: _, ...rest } = saved()
         writeFileSync(file, JSON.stringify({ ...rest, ...kept }))
       }
-      hits.length = 0
-      const browser = await launch(chrome!, profile, false)
-      try {
-        const stop = await guard(browser)
-        const { targetInfos } = await browser.root('Target.getTargets')
-        const tab = targetInfos.find((x: any) => x.type === 'page')!.targetId
-        const send = browser.session(await browser.attach(tab))
-        await send('Page.navigate', { url: `http://127.0.0.1:${(server.address() as any).port}/` })
-        await new Promise((r) => setTimeout(r, 2500))
-        await stop()
-      } finally {
-        await browser.close()
-      }
-      assert.deepEqual(hits, ['/'])
+      assert.deepEqual(await visit(), ['/'])
       assert.equal(saved().net.network_prediction_options, 2)
     }
     // The rest of what was there is.
     assert.deepEqual(saved().relay, { kept: true })
   },
 )
+
+for (const [name, text] of [
+  ['cut short', '{"relay":{"kept":true},"net":{"network_pre'],
+  ['only null', 'null'],
+] as const)
+  test(
+    `nor with settings that are damaged (${name}), and the damaged file is kept`,
+    { skip: !chrome, timeout: 60000 },
+    async (t) => {
+      const { folder, file, visit, saved } = await ahead(t)
+      mkdirSync(folder, { recursive: true })
+      writeFileSync(file, text)
+      assert.deepEqual(await visit(), ['/'])
+      assert.equal(saved().net.network_prediction_options, 2)
+      const aside = readdirSync(folder).filter((f) => f.startsWith('Preferences.damaged-'))
+      assert.deepEqual(aside.map((f) => readFileSync(join(folder, f), 'utf8')), [text])
+    },
+  )
 
 test(
   'a real page: popups, cross-site frames and service workers are intercepted; navigations are told apart',

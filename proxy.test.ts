@@ -63,6 +63,8 @@ async function mock(t: TestContext, login?: typeof LOGIN) {
   })
   server.on('connect', (req, socket) => {
     asked.push({ url: req.url!, sent: req.headers['proxy-authorization'] })
+    // Chrome may drop it at any time.
+    socket.on('error', () => {})
     socket.end(refuse(req) ? 'HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm="proxy"\r\n\r\n' : 'HTTP/1.1 502 No\r\n\r\n')
   })
   server.listen(0, '127.0.0.1')
