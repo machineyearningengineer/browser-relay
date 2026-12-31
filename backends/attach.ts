@@ -510,7 +510,7 @@ export async function attachBrowser(
       return asked.finally(() => asking.delete(asked))
     }))
   async function ask() {
-    for (const l = link; l && l === link; await pause(10))
+    for (const l = link; l && l === link && !closing; await pause(10))
       try {
         await l.cdp.session()('Browser.getVersion')
         return l === link
