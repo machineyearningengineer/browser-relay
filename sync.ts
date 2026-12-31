@@ -26,7 +26,9 @@ export interface Report {
   sync: 'on' | 'off' | 'locked'
   able?: boolean
   stopped?: true
-  devices: { id: string; label: string; paired: number; member: boolean }[]
+  // `key` is the full key ID, which a core from before it does not say.
+  devices: { id: string; key?: string; label: string; paired: number; member: boolean }[]
+  removed?: { id: string; key: string; label: string; removed: number }[]
   sites: {
     site: string
     selected: boolean
@@ -111,7 +113,10 @@ export function syncLines(r: Report): string[] {
     ...(r.problem ? ['Stored logins cannot be opened: ' + r.problem] : []),
     ...r.devices.map(
       (d) =>
-        `${d.id}  ${d.label}  paired ${date(d.paired)}${d.member ? '' : '  waiting for latch to let it in'}`,
+        `${d.id}  ${d.label}  paired ${date(d.paired)}  ${d.member ? 'allowed' : 'waiting for latch to let it in'}${d.key ? '  key ID ' + d.key : ''}`,
+    ),
+    ...(r.removed ?? []).map(
+      (d) => `${d.id}  ${d.label}  removed ${date(d.removed)}  key ID ${d.key}`,
     ),
     ...r.sites
       .filter((s) => s.selected || s.stored || s.deleting || s.note)
