@@ -28,8 +28,8 @@ async function bench(
   t: Test,
   stops: () => Sockets,
   own = true,
-  // Runs as Relay sets up a worker, before it does.
-  meanwhile = async (_held: Held) => {},
+  // Runs before Relay sends a target anything. What it throws is the answer.
+  meanwhile = async (_method: string, _id: string, _held: Held) => {},
 ) {
   reset()
   register({ name: 'test', decide: () => undefined })
@@ -63,7 +63,7 @@ async function bench(
         alone: own,
         session: (id: string) => async (method: any, ...params: any[]) => {
           if (/^Runtime\.(evaluate|call)/.test(method)) ran.push(method)
-          if (method === 'Runtime.evaluate') await meanwhile(held)
+          await meanwhile(method, id, held!)
           return (browser.session(id) as any)(method, ...params)
         },
       },
@@ -71,7 +71,8 @@ async function bench(
       undefined,
       stops,
     )
-  const held: Held = await start()
+  let held: Held | undefined
+  held = await start()
   const { targetInfos } = await browser.root('Target.getTargets')
   const session = await browser.attach(targetInfos.find((x) => x.type === 'page')!.targetId)
   const send = browser.session(session)
@@ -189,7 +190,8 @@ test('nothing runs in a worker of a browser Relay did not start', { skip: !chrom
 
 test('a worker waits for the policy where it is applied again as the worker starts', { skip: !chrome, timeout: 60000 }, async (t) => {
   const asked: Promise<void>[] = []
-  const { hits, run, port } = await bench(t, () => ({ except: [] }), true, async (held) => {
+  const { hits, run, port } = await bench(t, () => ({ except: [] }), true, async (method, _, held) => {
+    if (method !== 'Runtime.evaluate') return
     asked.push(held.refresh())
     // Long enough for all of it but what has to wait for this.
     await wait(50)
@@ -231,4 +233,56 @@ test('a busy worker does not hold up the end of the policy', { skip: !chrome, ti
   await seen('freed')
   await run(`new BroadcastChannel('ask').postMessage(0)`)
   await seen('socket /freed')
+})
+
+for (const fails of [false, true])
+  test(`a worker waits for a change as it starts${fails ? ', even one that failed at first' : ''}`, { skip: !chrome, timeout: 60000 }, async (t) => {
+    let stop: Sockets = { except: [] }
+    let worked: string | undefined
+    let changed = false
+    let failed = 0
+    const { hits, run, seen, url, port } = await bench(t, () => stop, true, async (method, id, held) => {
+      if (method === 'Runtime.evaluate') worked = id
+      if (id !== worked) return
+      if (method === 'Runtime.callFunctionOn' && changed) {
+        if (fails && !failed++) throw Error('Unavailable')
+        await wait(100)
+      }
+      if (method !== 'Target.setAutoAttach') return
+      // Its gate has been told that the site is allowed.
+      changed = true
+      stop = { except: [] }
+      const refreshed = held.refresh()
+      if (fails) await assert.rejects(refreshed)
+      else refreshed.catch(() => {})
+    })
+    stop = { except: [url] }
+    await run(frame(worker(tries('changed', `ws://127.0.0.1:${port}`))))
+    await until(() => hits.some((h) => h.includes('changed')), () => hits)
+    await seen('changed')
+    assert.ok(changed)
+    assert.deepEqual(hits.filter((h) => h.startsWith('socket')), [])
+  })
+
+test('a change under way as the policy ends stops nothing after it', { skip: !chrome, timeout: 60000 }, async (t) => {
+  let stop: Sockets
+  let late = false
+  const { held, run, seen, port } = await bench(t, () => stop, true, async (method) => {
+    if (late && method === 'Network.emulateNetworkConditionsByRule') await wait(150)
+  })
+  const listens = (name: string, code: string) =>
+    frame(worker(`new BroadcastChannel('${name}').onmessage = () => { ${code} }; fetch('/said/${name}')`))
+  await run(listens('idle', tries('after', `ws://127.0.0.1:${port}`)))
+  // One that is busy keeps the end waiting a moment, in which the change arrives.
+  await run(listens('busy', `for (const end = Date.now() + 2000; Date.now() < end; );`))
+  await seen('idle')
+  await seen('busy')
+  await run(`new BroadcastChannel('busy').postMessage(0)`)
+  await wait(200)
+  late = true
+  stop = { except: [] }
+  held.refresh().catch(() => {})
+  await held()
+  await run(`new BroadcastChannel('idle').postMessage(0)`)
+  await seen('socket /after')
 })
