@@ -2053,7 +2053,7 @@ test('up --latch without a person at a terminal changes nothing', async () => {
 // script (util-linux) gives the command a terminal; stdout goes to a file.
 test('up --latch at a terminal asks nothing and prints one JSON line on stdout', {
   skip: process.platform !== 'linux' || !existsSync('/usr/bin/script'),
-}, () => {
+}, async () => {
   const home = mkdtempSync(join(tmpdir(), 'relay-up-'))
   try {
     // The only command it can find: a systemctl that knows whether the unit was
@@ -2115,6 +2115,10 @@ esac
     assert.equal(unseen.status, 1)
     assert.match(readFileSync(out + '.err', 'utf8'), /^Only a person/)
     assert.ok(!existsSync(join(home, '.browser-relay')))
+    // Its port comes from the session's name, so another run of this test at the same
+    // time would take it after both found it free.
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(dir, 'view.json'), JSON.stringify({ port: await freePort() }), { mode: 0o600 })
     // This key starts with -.
     const r = run(OTHER)
     assert.equal(r.status, 0, r.stdout)

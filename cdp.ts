@@ -1976,38 +1976,22 @@ async function fillEditor(send: Send, backendNodeId: number, text: string) {
   })().catch(() => false)
   if (!done) throw Error('Fill failed')
 }
-// The components nearest to this element: outward one ancestor at a time, those
-// closest to it first, each time with what they hold. A page can have thousands, so
-// no more than these are looked at. Leaving common tags to the browser is quicker.
-const NEAR = `const parts = (root) => {
+// The components in the documents and roots around this element, and in those they
+// hold. A page can have thousands, so no more than these are looked for. Leaving
+// common tags to the browser is quicker.
+const COMPONENTS = `const components = (t, most) => {
   const tags = ':not(a,b,br,button,div,em,form,i,img,input,label,li,option,p,path,span,strong,svg,td,th,tr,ul)'
-  const found = root.nodeType === 9 ? Document.prototype.querySelectorAll.call(root, tags) : root.querySelectorAll(tags)
-  return [...found].filter((e) => e.localName.includes('-'))
-}
-const near = (t) => {
-  const { compareDocumentPosition, contains } = Node.prototype
-  const holder = native(Node, 'parentNode')
-  const all = new Set(), full = () => all.size >= 100
-  for (let n = t; n && !full(); n = hostOf(n)) {
-    const found = parts(n.getRootNode())
-    let after = 0
-    for (let end = found.length; after < end; ) {
-      const middle = (after + end) >> 1
-      if (compareDocumentPosition.call(n, found[middle]) & 4) end = middle
-      else after = middle + 1
-    }
-    let before = after - 1
-    for (let p = n; p && !full(); p = holder(p)) {
-      const level = []
-      const add = (e) => e && !full() && !all.has(e) && (all.add(e), level.push(e))
-      const here = (e) => !!e && contains.call(p, e)
-      for (let left = true, right = true; (left || right) && !full(); ) {
-        if ((left = here(found[before]))) add(found[before--])
-        if ((right = here(found[after]))) add(found[after++])
-      }
-      for (const e of level) if (e.shadowRoot && !full()) parts(e.shadowRoot).forEach(add)
+  const all = new Set()
+  const look = (root) => {
+    const found = root.nodeType === 9 ? Document.prototype.querySelectorAll.call(root, tags) : root.querySelectorAll(tags)
+    for (const e of found) {
+      if (all.size >= most) return
+      if (!e.localName.includes('-') || all.has(e)) continue
+      all.add(e)
+      if (e.shadowRoot) look(e.shadowRoot)
     }
   }
+  for (let n = t; n; n = hostOf(n)) look(n.getRootNode())
   return all
 }`
 // Watch the node's document so a click that changes nothing (a dead Submit)
@@ -2015,9 +1999,11 @@ const near = (t) => {
 // doesn't count; navigation, a new tab or any page error counts as a change.
 const WATCH = `function () {
   ${HOST}
-  ${NEAR}
-  const d = this.ownerDocument
-  const s = { n: 0, t: this, f: d.activeElement, u: d.location.href }
+  ${COMPONENTS}
+  const d = this.ownerDocument, found = components(this, 100)
+  // Others may be left out, and one of those could show the change.
+  if (found.size >= 100) return
+  const s = { others: found, n: 0, t: this, f: d.activeElement, u: d.location.href }
   s.c = this.checked; s.v = this.value; s.o = this.open
   s.m = new MutationObserver((r) => { s.n += r.length })
   const all = { subtree: true, childList: true, attributes: true, characterData: true }
@@ -2025,8 +2011,7 @@ const WATCH = `function () {
   for (let n = this; n; n = up(n)) s.m.observe(n.getRootNode(), all)
   if (this.shadowRoot) s.m.observe(this.shadowRoot, all)
   // It may also show the change in another one.
-  s.near = near(this)
-  for (const e of s.near) if (e.shadowRoot) s.m.observe(e.shadowRoot, all)
+  for (const e of s.others) if (e.shadowRoot) s.m.observe(e.shadowRoot, all)
   return s
 }`
 const SEEN = `function () {
@@ -2074,7 +2059,8 @@ async function watch(send: Send, backendNodeId: number, frame?: Frame) {
     // A reference reaches a closed root, so it is watched like the rest. With too
     // much to ask about, or if one goes meanwhile, nothing is said of the effect.
     try {
-      const left = { nodes: 2000, room: 5e6 }
+      // Each costs about 35 µs, on every click.
+      const left = { nodes: 500, room: 5e6 }
       const known = new Set<number>()
       const world = await isolated(send)
       let next: number[] = []
@@ -2145,8 +2131,8 @@ const ask = (all, nodes, room) => {
   for (const e of all) for (const a of e.attributes) size += a.name.length + a.value.length
   return all.length > nodes || size > room ? 'much' : Object.assign(all, { size })
 }`
-// Elements that may have a root script cannot see: in what is watched, around it and
-// near it, or in these closed roots, which are watched from now on.
+// Elements that may have a root script cannot see: in what is watched, around it, in
+// other components, or in these closed roots, which are watched from now on.
 const SEALED = `function (nodes, room, ...roots) {
   ${MAYBE}
   ${HOST}
@@ -2166,7 +2152,7 @@ const SEALED = `function (nodes, room, ...roots) {
     look(this.t)
     if (this.t.shadowRoot) look(this.t.shadowRoot)
     for (let n = this.t; n; n = up(n)) if (maybe(n)) all.add(n)
-    for (const e of this.near) if (maybe(e)) all.add(e)
+    for (const e of this.others) if (maybe(e)) all.add(e)
   }
   return ask([...all], nodes, room)
 }`

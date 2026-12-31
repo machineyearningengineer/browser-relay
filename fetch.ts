@@ -315,6 +315,12 @@ export async function guard(
       for (const sent of both) sent.catch(() => {})
       return
     }
+    if (starting && own.type === 'page') {
+      // Nor does a tab that cannot reach its opener, as most links to a new tab
+      // make. The rule does answer, and holds without it.
+      on.then(rule).catch(() => {})
+      return void (await rule())
+    }
     await on
     await rule()
   }
