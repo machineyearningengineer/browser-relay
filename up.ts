@@ -22,7 +22,7 @@ import {
 } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import {
   browsers,
   checkNewSession,
@@ -85,22 +85,28 @@ export type Host = {
   log: (line: string) => void
 }
 
-// Where Tailscale's Mac app keeps its command when none is on PATH. latch looks
-// there too (crates/latch/src/tailscale.rs).
-const MAC_TAILSCALE = '/Applications/Tailscale.app/Contents/MacOS/Tailscale'
+// Where else Tailscale's command may be: the service's PATH is shorter than a
+// person's. Last, the Mac app's own, where latch looks too
+// (crates/latch/src/tailscale.rs).
+const TAILSCALE = [
+  '/opt/homebrew/bin/tailscale',
+  '/run/current-system/sw/bin/tailscale',
+  '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+]
 
 export function localHost(
   platform = process.platform,
-  app = MAC_TAILSCALE,
+  places = TAILSCALE,
 ): Host {
   const which = (command: string) => {
     const dirs = (process.env.PATH || '').split(':').filter(Boolean)
     const paths = dirs.map((dir) => join(dir, command))
-    if (command === 'tailscale' && platform === 'darwin') paths.push(app)
+    if (command === 'tailscale') paths.push(...places)
     return paths.find((path) => {
       try {
         accessSync(path, constants.X_OK)
-        return true
+        // A folder passes that too.
+        return statSync(path).isFile()
       } catch {}
     })
   }
@@ -113,7 +119,11 @@ export function localHost(
     env: process.env,
     run: (command, args, options) => {
       if (command === 'tailscale') command = which(command) ?? command
+      // The Mac app opens its window instead, unless it is told this or finds the
+      // settings of a terminal, which the service has not.
+      const cli = platform === 'darwin' && /^tailscale$/i.test(basename(command))
       const result = spawnSync(command, args, {
+        env: cli ? { ...process.env, TAILSCALE_BE_CLI: '1' } : process.env,
         encoding: 'utf8',
         stdio: [options?.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         input: options?.input,
@@ -1130,18 +1140,12 @@ const CHANGE_TIMEOUT = 5000
  * origin is the person's own and is not touched.
  */
 export function viewerAddress(given: Host, session: string) {
-  // The one up found, else one on the PATH or where the service's PATH does
-  // not look.
+  // The one up found, else any other.
   const which = (command: string) => {
     const { tailscale } = readView(given, session)
     if (command === 'tailscale' && tailscale && existsSync(tailscale))
       return tailscale
-    return (
-      given.which(command) ??
-      ['/opt/homebrew/bin', '/run/current-system/sw/bin']
-        .map((dir) => join(dir, command))
-        .find((path) => existsSync(path))
-    )
+    return given.which(command)
   }
   const told = new Set<string>()
   const log = (line: string) => {
