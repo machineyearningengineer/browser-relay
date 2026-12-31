@@ -68,6 +68,43 @@ test('text and choices go only into the field that was named', { timeout: 60000 
     await see(/All gone/)
   })
 
+  await t.test('nor when the page gets around the checks', async () => {
+    for (const path of ['/hides', '/clings']) {
+      await open(path)
+      await on('fill', 'textbox "Note"', { text: 'New' }).catch((e: Error) =>
+        assert.match(e.message, /Outcome uncertain/),
+      )
+      await see(/textbox "Filter" "keep"/)
+    }
+    // Into a frame, at any moment from the focus to the end of the fill.
+    for (let ms = 0.4; ms < 3.4; ms += 0.1) {
+      await open('/enters?' + ms)
+      await see(/textbox "Filter"/)
+      await on('fill', 'textbox "Note"', { text: 'New' }).catch((e: Error) =>
+        assert.match(e.message, /Outcome uncertain/),
+      )
+      assert.match((await a.inspect()).tree!, /textbox "Filter" "keep"/, `after ${ms} ms`)
+    }
+  })
+
+  await t.test('a block of a larger editor is filled by itself', async () => {
+    await open('/block')
+    for (const text of ['New', '']) {
+      await on('fill', 'textbox "Block"', { text })
+      const { tree } = await a.inspect()
+      assert.match(tree!, /First[^]*Last/)
+      assert.doesNotMatch(tree!, text ? /Old/ : /New/)
+    }
+  })
+
+  await t.test('an editor with an EditContext is filled and cleared', async () => {
+    await open('/context')
+    await on('fill', 'textbox "Note"', { text: 'New' })
+    await see(/textbox "Note" "New"/)
+    await on('fill', 'textbox "Note"', { text: '' })
+    assert.doesNotMatch((await a.inspect()).tree!, /New/)
+  })
+
   await t.test('an editor that loses the text is not reported as filled', async () => {
     await open('/drops')
     for (const [name, text] of [

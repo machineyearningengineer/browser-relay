@@ -1816,125 +1816,59 @@ const SEEABLE = `(e=>{
   }
   return e.checkVisibility({opacityProperty:true,visibilityProperty:true})
 })(this)`
-// Typed text goes to whatever has focus when it arrives: the browser sends
-// beforeinput, then textInput, and only then looks up the focus. So this holds the
-// editor's focus through both, and stops this text if bound for anything else. A
-// person's typing has other text, so it neither ends the guard nor is stopped.
-const GUARD = `function(text){
-  ${FOCUSED}
-  const guard={landed:false,stray:false}
-  let event
-  const stop=(e,moved)=>{
-    guard.stray=true
-    e.preventDefault()
-    // A passive listener cannot stop it, so then the focus goes back, before the
-    // field that got it can take it again.
-    if(!e.defaultPrevented){
-      moved?.stopImmediatePropagation()
-      this.focus()
-    }
-  }
-  const check=e=>{
-    if(e.data!==text)return
-    // A handler before this one may already have moved the focus.
-    if(document.activeElement===this&&this.contains(e.target)){
-      guard.landed=true
-      event=e.type==='textInput'?e:undefined
-    }else{
-      stop(e)
-      e.stopImmediatePropagation()
-    }
-  }
-  // No check comes after textInput, so there any move of the focus is one too many.
-  // Heard as focus, since the browser holds focusin back until the text is in.
-  const taken=e=>{if(e.target!==this&&event?.eventPhase)stop(event,e)}
-  const all={beforeinput:check,textInput:check,focus:taken}
-  guard.stop=()=>{for(const name in all)removeEventListener(name,all[name],true)}
-  for(const name in all)addEventListener(name,all[name],true)
-  setTimeout(guard.stop,10000)
-  globalThis[Symbol.for('guard')]=guard
-  return true
-}`
-// Whether the text reached the editor and nothing else. Some versions of the browser
-// send no such events to an editor with an EditContext. There the text read back
-// has to do.
-const UNGUARD = `function(){
-  const guard=globalThis[Symbol.for('guard')]
-  guard?.stop()
-  return !!guard&&(guard.landed||!!this.editContext)&&!guard.stray
-}`
-async function enter(
-  send: Send,
-  backendNodeId: number,
-  text: string,
-  framed: boolean,
-) {
+// Puts text in place of what is selected in an editor. Text typed through the browser
+// goes to whatever has focus when it arrives, which no check made before it can know.
+// So this checks and inserts in one step, with no page code in between. The page still
+// gets the events of typing, and may take the text from any of them. True if it did, or
+// if the text went in here.
+const ENTER = `function(text){
+  // The caret is in this editor's own content, not in an editor inside it. Selecting in
+  // a block of a larger editor moves the focus to that one.
+  const own=(n,to)=>{
+    for(;n&&n!==to;n=n.parentNode)
+      if(n.nodeType===1&&(n.getAttribute('contenteditable')??'false')!=='false')return false
+    return n===to}
+  const held=()=>{
+    const at=document.activeElement,caret=getSelection()
+    return (at===this||at?.isContentEditable&&own(this,at))&&own(caret.anchorNode,this)&&own(caret.focusNode,this)}
+  const tell=e=>document.activeElement.dispatchEvent(e)
+  if(!held())return false
   // Rich editors split typed newlines unpredictably; they all handle a paste.
-  const pasted =
-    text.includes('\n') &&
-    (await onNode<boolean | null>(
-      send,
-      backendNodeId,
-      `function(text){
-    const held=()=>{${FOCUSED}
-    return true}
-    if(!held())return null
+  if(text.includes('\\n')){
     const data=new DataTransfer()
     data.setData('text/plain',text)
-    const event=new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})
-    document.activeElement.dispatchEvent(event)
-    return event.defaultPrevented
-  }`,
-      [text],
-    ))
-  if (pasted === null) throw Error('Fill failed')
-  // Typed input goes to whatever has focus when it arrives. In a frame, or after
-  // a paste handler that may have moved focus, check and insert in one step. So
-  // too to clear an editor, as typing nothing may send no event to check. One with an
-  // EditContext can only be typed in.
-  const step =
-    framed ||
-    text.includes('\n') ||
-    (!text && !(await onNode<boolean>(send, backendNodeId, `function(){return !!this.editContext}`)))
-  if (!pasted && step) {
-    const done = await onNode<boolean>(
-      send,
-      backendNodeId,
-      `function(text){
-    const held=()=>{${FOCUSED}
-    // The caret is in this editor's own content, not in an editor inside it.
-    const own=n=>{
-      for(;n&&n!==this;n=n.parentNode)
-        if(n.nodeType===1&&(n.getAttribute('contenteditable')??'false')!=='false')return false
-      return n===this}
-    const caret=getSelection()
-    return own(caret.anchorNode)&&own(caret.focusNode)}
+    if(!tell(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})))return true
     if(!held())return false
-    // Deleting nothing could still turn an empty heading into a plain line. Only
-    // plain markup is nothing: a text box or a picture has no text here either.
-    if(!text&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector(':not(p,div,br,span,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,pre,code,a,b,strong,i,em,u,s,font),[contenteditable=false]'))return true
-    // execCommand skips beforeinput, which some editors rely on.
-    const event=new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,bubbles:true,cancelable:true,composed:true})
-    if(!document.activeElement.dispatchEvent(event))return true
-    if(!held())return false
-    if(text)return document.execCommand('insertText',false,text)
+  }
+  // Deleting nothing could still turn an empty heading into a plain line. Only
+  // plain markup is nothing: a text box or a picture has no text here either.
+  if(!text&&!document.activeElement.editContext&&/^[\\u200b\\ufeff]*\\n?$/.test(this.innerText)&&!this.querySelector(':not(p,div,br,span,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote,pre,code,a,b,strong,i,em,u,s,font),[contenteditable=false]'))return true
+  // The browser sends none of these for execCommand, and some editors rely on them.
+  if(!tell(new InputEvent('beforeinput',{inputType:text?'insertText':'deleteContentBackward',data:text||null,targetRanges:[new StaticRange(getSelection().getRangeAt(0))],bubbles:true,cancelable:true,composed:true})))return true
+  if(!held())return false
+  // Such an editor draws its own text. The browser only tells it what to change.
+  const context=document.activeElement.editContext
+  if(context){
+    const from=Math.min(context.selectionStart,context.selectionEnd)
+    const to=Math.max(context.selectionStart,context.selectionEnd)
+    const caret=from+text.length
+    context.updateText(from,to,text)
+    context.updateSelection(caret,caret)
+    context.dispatchEvent(new TextUpdateEvent('textupdate',{text,updateRangeStart:from,updateRangeEnd:to,selectionStart:caret,selectionEnd:caret}))
+    return true
+  }
+  if(!text){
     // False if there was nothing to delete. The text is read back either way.
     document.execCommand('delete')
     return true
-  }`,
-      [text],
-    )
-    if (!done) throw Error('Fill failed')
-  } else if (!pasted) {
-    if (!(await onNode<boolean>(send, backendNodeId, GUARD, [text]))) throw Error('Fill failed')
-    let landed = false
-    try {
-      await send('Input.insertText', { text })
-    } finally {
-      landed = await onNode<boolean>(send, backendNodeId, UNGUARD)
-    }
-    if (!landed) throw Error('Fill failed')
   }
+  const typed=document.createEvent('TextEvent')
+  typed.initTextEvent('textInput',true,true,window,text)
+  if(!tell(typed))return true
+  return held()&&document.execCommand('insertText',false,text)
+}`
+async function enter(send: Send, backendNodeId: number, text: string) {
+  if (!(await onNode<boolean>(send, backendNodeId, ENTER, [text]))) throw Error('Fill failed')
   return onNode<[string, string] | null>(
     send,
     backendNodeId,
@@ -1944,12 +1878,7 @@ async function enter(
     [!text],
   )
 }
-async function fillEditor(
-  send: Send,
-  backendNodeId: number,
-  text: string,
-  framed: boolean,
-) {
+async function fillEditor(send: Send, backendNodeId: number, text: string) {
   // Its caret cannot be placed or checked there, so nothing is tried.
   if (
     !(await before(
@@ -1982,7 +1911,7 @@ async function fillEditor(
   // Taking focus runs the page's own code, so this is no longer a refusal.
   if (!ready) throw Error('Fill failed')
   // From here text may have arrived, so no failure can claim that it did not.
-  const typed = await enter(send, backendNodeId, text, framed).catch(() => {
+  const typed = await enter(send, backendNodeId, text).catch(() => {
     throw Error('Fill failed')
   })
   // Line by line, as a lost break or space changes the text. Editors differ in how
@@ -2676,7 +2605,7 @@ async function operate(a: DriverAction, human: boolean) {
       throw new Refused('Expected a select')
     if (a.op === 'fill' && !['input', 'textarea'].includes(node.localName)) {
       if (await before(editable(own, backendNodeId, !!frame)))
-        return fillEditor(own, backendNodeId, a.text, !!frame)
+        return fillEditor(own, backendNodeId, a.text)
       // Finding the editor a cell opens would be a guess, and the text replaces
       // all that is in it. So the agent looks first and names it itself.
       throw new Refused(
