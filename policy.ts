@@ -40,12 +40,12 @@ export function enforced(dir: string): Level | 'damaged' | undefined {
 
 const SOCKETS =
   'In tabs an agent used, a new WebSocket connects only to the site of an action it was just allowed. One already open, WebRTC and WebTransport are not stopped.'
-// One of Chrome's settings that the policy needs is only read as the browser starts.
-const RESTART = (name: string) =>
-  `If ${name} is already running, restart it: until then, what a sandboxed frame sends first can go without being asked about.`
 export const DAMAGED =
   'its action policy setting cannot be read, so agents are allowed nothing. Run browser-relay policy on, or policy off, for it'
 
+// One of Chrome's settings that the policy needs is only read as the browser starts.
+const RESTART = (name: string) =>
+  `If ${name} is already running, restart it: until then, what a sandboxed frame sends first can go without being asked about.`
 // What is not Relay's own in such a browser is not Relay's to hold.
 const ELSEWHERE =
   'This session uses a browser that Relay did not start, so it cannot hold everything there: it does not check the tabs and workers that are not its own. It has not been tried with a real provider yet. For strict work, use a browser that Relay starts.'
