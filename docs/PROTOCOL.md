@@ -692,7 +692,16 @@ What this does not stop:
   doubt. A service worker can outlast even that.
 - Tabs on one site share storage and workers, so a tab the agent never used can
   still be affected by it.
-- WebRTC, WebTransport and lookups such as DNS prefetching are not seen.
+- WebRTC and WebTransport are stopped only in full Chromium that Relay started with
+  the policy on. The headless shell and Google Chrome take no extension, and a browser
+  elsewhere is given none, so in those a page can still send by them. So can one in a
+  session where the policy was switched on later, until the session starts again.
+- Where they are stopped, it is in every tab while an agent drives, on the site of an
+  allowed action too. WebRTC goes by how a page was loaded: one that a person loaded
+  keeps it when an agent takes over, and one loaded for an agent needs a reload before
+  a person can make a call. A connection already open stays open. A page that a site's
+  service worker makes itself keeps WebRTC.
+- Lookups such as DNS prefetching are not seen.
 
 A custom driver that does not ask about its actions, its reads and page requests
 cannot be used by an agent while the policy is enforced.

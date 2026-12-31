@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createServer, type IncomingMessage } from 'node:http'
+import { createServer as listen } from 'node:net'
 import { once } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { chrome, launchViewer, visible } from './probes.js'
@@ -416,6 +417,29 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
   assert.equal((await a.status()).policy, 'recording')
 })
 
+// What each rule stops, and how a page tries to get around it, is in hold.test.ts.
+test('what Fetch does not see stays in while an agent drives, and goes out for a person', { skip: !chrome, timeout: 60000 }, async (t) => {
+  let sent = 0
+  const peer = listen((s) => s.on('data', () => sent++).on('error', () => {})).listen(0, '127.0.0.1')
+  await once(peer, 'listening')
+  t.after(() => void peer.close())
+  const { port: to } = peer.address() as import('node:net').AddressInfo
+  const { a, port, until, now, send, answer, asked, inspect } = await bench(t, 'default', () =>
+    `<title>Call</title><p id=p>Waiting</p><script>const c=new RTCPeerConnection({iceServers:[{urls:'turn:127.0.0.1:${to}?transport=tcp',username:'text',credential:'x'}]});c.createDataChannel('x');c.setLocalDescription();setTimeout(()=>p.textContent='Tried',1500)</script>`,
+  )
+  const going = a.act(await inspect(), 'goto', { url: 'http://127.0.0.1:' + port })
+  await asked()
+  await answer(true)
+  await going
+  await until(async () => /Tried/.test((await inspect()).tree!))
+  assert.equal(sent, 0)
+  // A person takes over and loads it again.
+  send('take')
+  await until(() => now().mode === 'human')
+  send('goto', { url: 'http://127.0.0.1:' + port })
+  await until(() => sent)
+})
+
 test('only a person at the browser host switches the policy', { skip: !chrome, timeout: 90000 }, async (t) => {
   const { a, dir, port, enforce, said: heard, until, now, send, asked, answer, inspect } = await bench(t, 'default', () => '<p>Shop</p>')
   const url = `http://127.0.0.1:${port}`
@@ -466,7 +490,7 @@ test('only a person at the browser host switches the policy', { skip: !chrome, t
   const person = { ask: async () => reply, say: (line: string) => void (said += line + '\n'), status }
   assert.equal(await setPolicy(dir, 'judge', 'default', person), false)
   assert.equal(enforced(dir), undefined)
-  assert.match(said, /One already open, WebRTC and WebTransport are not stopped/)
+  assert.match(said, /One already open is not stopped\. WebRTC and WebTransport are stopped only in full Chromium/)
   reply = 'y'
   assert.equal(await setPolicy(dir, 'judge', 'default', person), true)
   assert.equal((await a.status()).policy, 'enforced')

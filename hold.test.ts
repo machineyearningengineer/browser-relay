@@ -1,0 +1,111 @@
+// WebRTC and WebTransport under the enforced policy (hold.ts), against listeners that
+// count what reaches them: a page's own word is not enough.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createSocket } from 'node:dgram'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { createServer as listen, type AddressInfo } from 'node:net'
+import { join } from 'node:path'
+import { extension, hold } from './hold.js'
+import { launch } from './pipe.js'
+import { chrome } from './probes.js'
+
+type Test = import('node:test').TestContext
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+async function site(t: Test) {
+  const got = { tcp: 0, udp: 0, transport: 0 }
+  // What a TURN server over TCP is sent holds text that the page chose.
+  const tcp = listen((s) => s.on('data', (d) => (got.tcp += d.length)).on('error', () => {})).listen(0, '127.0.0.1')
+  const udp = createSocket('udp4').on('message', () => got.udp++).bind(0, '127.0.0.1')
+  // A new one for each try, as the browser goes on for a while with an earlier page's.
+  const tries: ReturnType<typeof createSocket>[] = []
+  async function fresh() {
+    const socket = createSocket('udp4').bind(0, '127.0.0.1')
+    await once(socket, 'listening')
+    socket.on('message', () => void (socket === tries[0] && got.transport++))
+    tries.unshift(socket)
+    Object.assign(got, { tcp: 0, udp: 0, transport: 0 })
+  }
+  await Promise.all([tcp, udp].map((s) => once(s, 'listening')))
+  await fresh()
+  const port = (s: { address(): unknown }) => (s.address() as AddressInfo).port
+  const transport = () => `{const w=new WebTransport('https://127.0.0.1:${port(tries[0])}/');w.ready.catch(()=>{});w.closed.catch(()=>{})}`
+  const peer = `{const c=new RTCPeerConnection({iceServers:[{urls:'turn:127.0.0.1:${port(tcp)}?transport=tcp',username:'text',credential:'x'},{urls:'stun:127.0.0.1:${port(udp)}'}]});c.createDataChannel('x');c.setLocalDescription()}`
+  const web = createServer((req, res) => {
+    const { pathname, search } = new URL(req.url!, 'http://x')
+    if (pathname === '/worker.js')
+      return res.writeHead(200, { 'content-type': 'text/javascript' }).end(transport())
+    if (pathname === '/moved')
+      return res.writeHead(307, { 'access-control-allow-origin': '*', location: '/plain' }).end()
+    if (pathname === '/plain')
+      return res.writeHead(200, { 'access-control-allow-origin': '*' }).end('plain')
+    const inside = JSON.stringify(peer + transport())
+    const run =
+      {
+        '/frame': `const f=document.createElement('iframe');document.body.append(f);f.contentWindow.eval(${inside})`,
+        '/popup': `open('about:blank').eval(${inside})`,
+        '/workers': `new Worker('/worker.js');new SharedWorker('/worker.js')`,
+      }[pathname] ?? peer + transport()
+    res
+      .writeHead(200, {
+        'content-type': 'text/html',
+        ...(search && { 'connection-allowlist': decodeURIComponent(search.slice(1)) }),
+      })
+      .end(`<title>Tries</title><body><p id=p>Waiting</p><script>${run};fetch('http://127.0.0.1:${port(web)}/moved').then(r=>r.text()).then(x=>p.textContent=x,()=>p.textContent='limited')</script>`)
+  }).listen(0, '127.0.0.1')
+  await once(web, 'listening')
+  t.after(() => {
+    for (const s of [tcp, udp, ...tries, web]) s.close()
+    web.closeAllConnections()
+  })
+  return { got, fresh, url: `http://localhost:${port(web)}` }
+}
+
+test('no peer connection or WebTransport leaves a held browser', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const { got, fresh, url } = await site(t)
+  const home = mkdtempSync('/tmp/br-hold-')
+  const browser = await launch(chrome, join(home, 'held'), false, undefined, extension(home))
+  t.after(async () => {
+    await browser.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const held = hold(browser)
+  await browser.root('Target.setDiscoverTargets', {
+    discover: true,
+    filter: [{ type: 'page' }, { type: 'service_worker' }],
+  })
+  await held.ready
+  // Counts what a page sends in a while, and says how its own fetch to another site went.
+  async function sent(path: string) {
+    const { targetId } = await browser.root('Target.createTarget', { url: 'about:blank' })
+    const send = browser.session(await browser.attach(targetId))
+    await fresh()
+    await send('Page.navigate', { url: url + path })
+    await wait(1200)
+    const { result } = await send('Runtime.evaluate', { expression: 'p.textContent' })
+    await browser.root('Target.closeTarget', { targetId })
+    return [got.tcp > 0, got.udp > 0, got.transport > 0, result.value]
+  }
+  const nothing = [false, false, false]
+  for (const path of [
+    '/',
+    '/frame',
+    '/workers',
+    // A site cannot ask for it back.
+    '/?' + encodeURIComponent('("*://*:*/*");redirects=allow;webrtc=allow'),
+    '/?' + encodeURIComponent('("*://*:*/*");redirects=allow;webrtc=any'),
+  ])
+    assert.deepEqual(await sent(path), [...nothing, 'plain'], path)
+  // One that limits itself stays limited.
+  assert.deepEqual(await sent('/?(response-origin)'), [...nothing, 'limited'])
+
+  // A person drives: all of it goes out, which also shows that these tries would.
+  await held.set(false)
+  assert.deepEqual(await sent('/'), [true, true, true, 'plain'])
+  assert.deepEqual((await sent('/workers'))[2], true)
+  await held.set(true)
+  assert.deepEqual(await sent('/'), [...nothing, 'plain'])
+})

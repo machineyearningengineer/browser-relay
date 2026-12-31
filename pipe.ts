@@ -24,7 +24,7 @@ export async function launch(
   headed: boolean,
   // For tests: a password store of their own.
   store?: Parameters<typeof proxyLogin>[2],
-  // A directory to load as an extension (passkeys.ts).
+  // Directories to load as extensions, with commas between (passkeys.ts, hold.ts).
   extension?: string,
 ) {
   // Only an Identity's own profile sits in a session directory (layout.ts).

@@ -25,6 +25,7 @@ import { watch as overhear } from './watch.js'
 import { PAGE_REQUESTS_OFF, enforced } from './policy.js'
 import './fetch-handlers.js'
 import { COVERS, requests } from './requests.js'
+import { extension as holdExtension, headlessShell, hold } from './hold.js'
 import { extension as passkeyExtension, googleChrome, proxy } from './passkeys.js'
 import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
 import { logins } from './logins.js'
@@ -137,6 +138,14 @@ requireThat(
 )
 // Neither takes the extension, and the core then says so.
 if (engine === 'shell' || (binary && googleChrome(binary))) passkeys = false
+// Nor this one (hold.ts), and there WebRTC and WebTransport are not stopped.
+let holds =
+  process.env.BROWSER_RELAY_GUARD === '1' &&
+  !!binary &&
+  !native &&
+  !backend &&
+  !headlessShell(realpathSync(binary)) &&
+  !googleChrome(binary)
 // Ctrl-C in a terminal reaches this process too. A borrowed browser is let go
 // of first, which happens as the core goes and stdin closes.
 if (backend) for (const signal of ['SIGINT', 'SIGHUP'] as const) process.on(signal, () => {})
@@ -155,7 +164,9 @@ const browser =
     profileDir,
     native || headed,
     undefined,
-    passkeys ? passkeyExtension(dir) : undefined,
+    [passkeys && passkeyExtension(dir), holds && holdExtension(dir)]
+      .filter(Boolean)
+      .join(',') || undefined,
   ))
 // A person can use the window itself, which Relay does not see.
 const visible = borrowed ? borrowed.visible : native || headed
@@ -532,7 +543,13 @@ borrowed?.onLost((back) => {
 // has something to decide: from before any page runs, if so at the start.
 requests.begin(process.env.BROWSER_RELAY_GUARD === '1', emit)
 let interception: Awaited<ReturnType<typeof guard>> | undefined
+const holding = holds ? hold(browser) : undefined
 async function intercept() {
+  if (holds)
+    await holding?.set(requests.judging()).catch((e) => {
+      if (!closed) throw e
+    })
+  if (closed) return
   if (!wanted()) {
     const ending = interception
     interception = undefined
@@ -559,7 +576,9 @@ async function touch(targetId: string) {
 }
 function sync() {
   intercepting = intercepting.then(intercept)
-  intercepting.catch(fail)
+  intercepting.catch((e) => {
+    if (!closed) fail(e)
+  })
   return intercepting
 }
 // An allowed action covers its site for a while, WebSockets included.
@@ -578,7 +597,7 @@ await browser.root('Target.setDiscoverTargets', {
   filter: [
     { type: 'page' },
     { type: 'iframe' },
-    ...(passkeys ? [{ type: 'service_worker' }] : []),
+    ...(passkeys || holds ? [{ type: 'service_worker' }] : []),
   ],
 })
 const initial = [...pages.keys()][0]
@@ -2703,8 +2722,16 @@ async function operate(a: DriverAction, human: boolean) {
 if (webauthn)
   passkeys = await Promise.race([
     webauthn.ready.then(() => true),
-    new Promise<boolean>((done) => setTimeout(done, 10000, false)),
+    new Promise<boolean>((done) => setTimeout(done, 10000, false).unref()),
   ])
+// Before any page is asked for, as a page keeps what it was loaded with.
+if (holding)
+  holds = await Promise.race([
+    holding.ready.then(() => true),
+    new Promise<boolean>((done) => setTimeout(done, 10000, false).unref()),
+  ])
+if (holding && !holds)
+  process.stderr.write('policy: WebRTC and WebTransport are not stopped in this browser\n')
 const queued = early
 early = undefined
 emit({
