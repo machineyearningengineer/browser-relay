@@ -385,8 +385,9 @@ export async function guard(
         await send('Runtime.runIfWaitingForDebugger').catch(() => {})
     }
   }
-  // Adoptions under way, which startup waits for: a target counts as
-  // covered from the moment adoption starts, before Fetch is on.
+  // Adoptions under way of targets that already ran, which startup waits for: one
+  // counts as covered from the moment adoption starts, before Fetch is on. A new one
+  // is paused until then, and a page can start those without end.
   const adopting = new Set<Promise<void>>()
   const attached = (
     event: {
@@ -406,6 +407,7 @@ export async function guard(
       event.waitingForDebugger,
       source,
     )
+    if (event.waitingForDebugger) return
     adopting.add(adoption)
     void adoption.finally(() => adopting.delete(adoption))
   }

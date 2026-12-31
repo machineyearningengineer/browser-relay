@@ -91,6 +91,8 @@ function marks() {
       set.delete(target)
       tell(target)
     },
+    // What waits for it need not, held or not.
+    free: tell,
     async wait(target: string) {
       if (over || set.has(target)) return
       await new Promise<void>((go) => waiting.set(target, [...(waiting.get(target) ?? []), go]))
@@ -136,6 +138,15 @@ export async function attachBrowser(
   // Sessions on the current connection, with their target. An ID from an earlier
   // one is in here no longer, so nothing meant for it can go out.
   const sessions = new Map<string, string>()
+  // Says whether it was there. The second connection may have heard that a target is
+  // gone before anything here waited for it to hold that one, and says it only once.
+  function drop(sessionId: string) {
+    const target = sessions.get(sessionId)
+    if (target === undefined) return false
+    sessions.delete(sessionId)
+    if (![...sessions.values()].includes(target)) second?.free(target)
+    return true
+  }
 
   function report(l: Link, method: string, params: any, source?: string) {
     // A connection given up as lost can still deliver what was on its way.
@@ -144,8 +155,7 @@ export async function attachBrowser(
       if (!sessions.has(source)) return
       if (method === 'Target.attachedToTarget')
         sessions.set(params.sessionId, params.targetInfo.targetId)
-      if (method === 'Target.detachedFromTarget')
-        sessions.delete(params.sessionId)
+      if (method === 'Target.detachedFromTarget') drop(params.sessionId)
       events.emit(method, params, source)
       return
     }
@@ -158,7 +168,7 @@ export async function attachBrowser(
         events.emit(method, params)
       } else void leave(l, params)
     } else if (method === 'Target.detachedFromTarget') {
-      if (sessions.delete(params.sessionId)) events.emit(method, params)
+      if (drop(params.sessionId)) events.emit(method, params)
     } else if (method === 'Target.targetCreated') {
       if (!mine) return
       own.add(info!.targetId)
@@ -370,7 +380,7 @@ export async function attachBrowser(
     l.cdp.drop()
     // The driver and interception drop what they knew about each session.
     for (const sessionId of [...sessions.keys()]) {
-      sessions.delete(sessionId)
+      drop(sessionId)
       events.emit('Target.detachedFromTarget', { sessionId })
     }
     log('backend: connection lost\n')
@@ -489,6 +499,8 @@ export async function attachBrowser(
         refresh(): Promise<void>
         // Settles once it holds this target.
         holds(target: string): Promise<void>
+        // Ends that wait for a target that is gone.
+        free(target: string): void
       }
     | undefined
   function release() {
@@ -552,6 +564,7 @@ export async function attachBrowser(
       },
       refresh: () => refresh(),
       holds: held.wait,
+      free: held.free,
     }
     const root = cdp.session() as Root
     cdp.events.emit = (method, params, sessionId) => {
@@ -599,6 +612,8 @@ export async function attachBrowser(
     )
     if (over) throw Error('Lost')
     refresh = guarding.refresh
+    // As for the first (ready), so that one gone silent is missed as soon.
+    cdp.timeout(8000)
     ready = true
   }
 
@@ -702,7 +717,7 @@ export async function attachBrowser(
     },
     // For a session that ended without its own event, as in transport.ts.
     gone(sessionId: string) {
-      sessions.delete(sessionId)
+      drop(sessionId)
       link?.cdp.gone(sessionId)
     },
     // Fails what waits for a session that goes on, as one with a dialog open.

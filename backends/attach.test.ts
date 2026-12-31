@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { inspect } from 'node:util'
+import { setTimeout as after } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
 import { chrome, until } from '../probes.js'
@@ -332,6 +333,34 @@ test('no worker opens a socket before both connections hold it', { timeout: 6000
   }
 })
 
+for (const two of [false, true])
+  test(`the policy can be switched off and on while workers come and go, with ${two ? 'two connections' : 'one'}`, { timeout: 60000 }, async (t) => {
+    const { url } = await borrowed(t)
+    const server = createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Short</title>')).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => void server.close())
+    const go = async () => ({ continue: true }) as const
+    // The second hears that a worker is gone well before the first asks about it.
+    const { b, held, send } = await pair(t, url, [20, 0], go)
+    await send('Page.navigate', { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/` })
+    await loaded(send, '/')
+    // Faster than they can be attached, and with some that end at any moment of it.
+    await value(send, `let n=0;setInterval(()=>{const w=new Worker(URL.createObjectURL(new Blob(['0'])));setTimeout(()=>w.terminate(),n++*7%150)},5);0`)
+    let stop: () => Promise<void> = held
+    for (let time = 1; time <= 8; time++) {
+      await stop()
+      b.unspare()
+      const on = (async () => {
+        if (two) await b.spare(() => {}, () => ({ except: [] }))
+        return guard(b, undefined, undefined, () => ({ except: [] }), go)
+      })()
+      const next = await Promise.race([on, after(6000, undefined, { ref: false })])
+      assert.ok(next, 'switched on again, time ' + time)
+      stop = next
+    }
+    await b.close()
+  })
+
 test('two hundred requests at once all go on', { timeout: 60000 }, async (t) => {
   const { url } = await borrowed(t)
   const server = createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Many</title>')).listen(0, '127.0.0.1')
@@ -418,6 +447,20 @@ test('without a second connection the first goes on alone', { timeout: 40000 }, 
   wire.cutLast()
   await until(async () => gone === 1, 'word of it', 5000)
   assert.ok((await pages(b)).length)
+})
+
+test('a second connection that goes silent is missed as soon as the first would be', { timeout: 40000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const wire = await proxy(t, url)
+  const other = await proxy(t, url)
+  const from = source(wire.url)
+  const b = await attachBrowser(from, memory(), { policed: true, heartbeat: 1000 })
+  t.after(() => b.close())
+  from.url = async () => other.url
+  let gone = false
+  await b.spare(() => (gone = true))
+  other.answer = () => 'hold'
+  await until(async () => gone, 'word of it', 12000)
 })
 
 test('a silent connection counts as lost, and a lost context ends the session', { timeout: 40000 }, async (t) => {
