@@ -558,10 +558,16 @@ test(
     const { targetInfos } = await browser.root('Target.getTargets')
     const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
     const send = browser.session(session)
+    // Shared workers with their script at hand: they could start before Fetch is on.
+    const atHand = `for (const kind of ['blob', 'data']) {
+      const script = "fetch('" + location.origin + "/barred-" + kind + "', { mode: 'no-cors' })"
+      new SharedWorker(kind === 'blob' ? URL.createObjectURL(new Blob([script])) : 'data:text/javascript,' + encodeURIComponent(script))
+    }; 0`
     await send('Page.enable')
     await send('Page.setLifecycleEventsEnabled', { enabled: true })
     await navigate(browser.events, send, session, url)
     const run = (expression: string) => send('Runtime.evaluate', { expression })
+    await run(atHand)
     await run(`new Worker('/own.js'); new SharedWorker('/shared.js')
       navigator.serviceWorker.register('/service.js', { scope: '/none' })
       navigator.sendBeacon('/post-beacon', 'x'); 0`)
@@ -576,8 +582,12 @@ test(
     )
     const through = () => hits.filter((h) => /^(POST|socket)/.test(h))
     assert.deepEqual(through(), [])
+    // Those do not run, and nothing else is held up by them.
+    assert.ok(!hits.some((h) => /barred-(blob|data)/.test(h)), hits.join())
     // Off: the page and its workers are as without it.
     await stop()
+    await run(atHand)
+    await until(() => ['blob', 'data'].every((w) => hits.includes('GET /barred-' + w)))
     const again = `fetch('/post-page', { method: 'POST' }).catch(() => {})
       new WebSocket(location.origin.replace('http', 'ws') + '/socket-page').onerror = () => fetch('/barred-page'); 0`
     await run(again)

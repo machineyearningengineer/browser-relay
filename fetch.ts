@@ -332,6 +332,20 @@ export async function guard(
       // A second session on a target has nothing left to do.
       if (targets.has(info.targetId)) return
       if (worker ? !stops : !INTERCEPTED.includes(info.type)) return
+      // Who sees a shared worker's requests is settled once its script is there, and
+      // this one's is there at once, perhaps before Fetch is on. Not run if not closed.
+      if (
+        info.type === 'shared_worker' &&
+        /^(data:|blob:(?!chrome-extension:))/.test(info.url ?? '') &&
+        handlers.some((h) => h.active?.() ?? true)
+      ) {
+        runs = false
+        say('fetch: closed a shared worker made from a blob or data URL\n')
+        await browser
+          .root('Target.closeTarget', { targetId: info.targetId })
+          .catch(() => {})
+        return
+      }
       targets.add(info.targetId)
       const holder = parent ? sessions.get(parent)?.owner : undefined
       sessions.set(sessionId, {
