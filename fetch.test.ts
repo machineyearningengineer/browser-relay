@@ -386,6 +386,41 @@ test('logs carry no URL; attribution needs the agent’s say for a main-frame do
   )
 })
 
+test('a tab that is slow to start is sent the latest WebSocket rule last', async (t) => {
+  reset()
+  register({ name: 'test', decide: () => undefined })
+  const f = fake()
+  const answers: (() => void)[] = []
+  const rules: number[] = []
+  let except = ['https://a.test']
+  const browser = {
+    ...f.browser,
+    session: (id: string) => async (method: string, params?: any) => {
+      if (method === 'Network.enable') await new Promise<void>((go) => answers.push(go))
+      if (method === 'Network.emulateNetworkConditionsByRule')
+        rules.push(params.matchedNetworkConditions.length)
+      return f.browser.session(id)(method, params)
+    },
+  }
+  const stop = await guard(browser as any, undefined, undefined, () => ({ except }))
+  t.after(async () => {
+    await stop()
+    reset()
+  })
+  const settle = () => new Promise((r) => setTimeout(r, 20))
+  f.attach('page', 'p1')
+  await settle()
+  except = []
+  const refreshed = stop.refresh()
+  await settle()
+  while (answers.length) answers.pop()!()
+  await refreshed
+  await settle()
+  // One for each site allowed, and two for the rest.
+  assert.equal(rules[0], 3)
+  assert.equal(rules.at(-1), 2)
+})
+
 test(
   'a link to a new tab loads, and its first WebSocket is stopped',
   { skip: !chrome, timeout: 30000 },

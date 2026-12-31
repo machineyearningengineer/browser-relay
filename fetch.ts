@@ -277,6 +277,8 @@ export async function guard(
       send: Send
       owner: Owner
       stopped: string
+      // What that key is of.
+      stop?: Sockets
       // Paused at its start, still.
       starting: boolean
       // Settles once what `stopped` says is in force.
@@ -474,7 +476,8 @@ export async function guard(
     // Someone else may have asked for the same a moment ago.
     if (!own || own.stopped === key) return own?.applying
     own.stopped = key
-    const applying = (own.applying = enforce(own, stop))
+    own.stop = stop
+    const applying = (own.applying = enforce(own))
     return applying.catch((e) => {
       // Tried again the next time.
       if (own.applying === applying) {
@@ -485,12 +488,12 @@ export async function guard(
     })
   }
   async function enforce(
-    own: { type: string; send: Send; starting: boolean; gate?: Promise<string> },
-    stop: Sockets,
+    own: { type: string; send: Send; starting: boolean; stop?: Sockets; gate?: Promise<string> },
   ) {
     const { starting } = own
+    // What holds as it is sent, which may be newer than what this was called for.
     const rule = () =>
-      own.send('Network.emulateNetworkConditionsByRule', sockets(stop))
+      own.send('Network.emulateNetworkConditionsByRule', sockets(own.stop))
     // Nothing is kept for reading back.
     const on = own.send('Network.enable', {
       maxTotalBufferSize: 0,
@@ -511,7 +514,7 @@ export async function guard(
     }
     await on
     await rule()
-    await tell(own, stop)
+    await tell(own, own.stop)
   }
   // Adopts one session: Fetch on, children paused at start, then it runs.
   async function adopt(
@@ -605,8 +608,8 @@ export async function guard(
             waitForDebuggerOnStart: true,
             flatten: true,
           })
-        // What is allowed may have changed since.
-        if (worker) await own.applying
+        // What is allowed may have changed since, and telling it may have failed.
+        if (worker) await apply(sessionId)
       } catch {
         if (!sessions.has(sessionId)) return
         // It stays paused at its start: no other command can end one.
