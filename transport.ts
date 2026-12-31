@@ -114,7 +114,11 @@ export function pipeTransport(input: Writable, output: Readable): Transport {
 // appears in an error. Resolves once the socket is open.
 export async function webSocketTransport(
   url: string,
-  options: { timeout?: number; largest?: number } = {},
+  options: {
+    timeout?: number
+    largest?: number
+    headers?: Record<string, string>
+  } = {},
 ): Promise<Transport> {
   // URL and ws errors keep the input (TypeError.input), so neither escapes.
   let protocol
@@ -132,6 +136,7 @@ export async function webSocketTransport(
       maxPayload: options.largest ?? MAX_MESSAGE,
       handshakeTimeout: options.timeout ?? 10000,
       followRedirects: false,
+      headers: options.headers,
     })
   } catch {
     throw Error('Invalid CDP endpoint')

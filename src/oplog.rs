@@ -17,6 +17,9 @@
 //! ticket. Its `receipt` also names the passkey, the site and the approval,
 //! wherever it was decided.
 //!
+//! A page read without the browser (src/reader.rs) is one too, with no ticket.
+//! `read` names the agent, the site and what read it.
+//!
 //! `caller` holds the tag its caller sent, if any (SEAM C6), to match an
 //! operation with the caller's own records. Nothing is decided by it.
 use anyhow::{Context, Result, bail};
@@ -255,6 +258,9 @@ impl Log {
             if v["caller"].is_object() {
                 line["caller"] = v["caller"].clone();
             }
+            if v["read"].is_object() {
+                line["read"] = v["read"].clone();
+            }
             if v["receipt"].is_object() {
                 line["receipt"] = v["receipt"].clone();
                 line["receipt"]["seq"] = json!(next_seq(latest.iter().chain(carried.iter())));
@@ -340,9 +346,12 @@ impl Log {
         let was = was.find(|v| v["operation_id"] == operation_id);
         let mut receipt = was.map_or(V::Null, |v| v["receipt"].clone());
         let mut caller = was.map_or(V::Null, |v| v["caller"].clone());
+        let mut read = V::Null;
         for (key, value) in add {
             if *key == "caller" {
                 caller = value.clone();
+            } else if *key == "read" {
+                read = value.clone();
             } else {
                 receipt[*key] = value.clone();
             }
@@ -354,6 +363,9 @@ impl Log {
                     "state":state,"time":now()});
                 if caller.is_object() {
                     line["caller"] = caller.clone();
+                }
+                if read.is_object() {
+                    line["read"] = read.clone();
                 }
                 if receipt.is_object() {
                     line["receipt"] = receipt.clone();
@@ -427,6 +439,8 @@ impl Log {
     /// renamed over the old one.
     fn compact(&mut self) -> Result<()> {
         let extra = self.latest.len().saturating_sub(KEEP);
+        // However many page reads came after it, or a restart would forget it.
+        let last = self.latest.iter().rposition(|v| !v["ticket"].is_null());
         let mut unacked = 0;
         let latest = std::mem::take(&mut self.latest);
         // Newest first, so of too many receipts the oldest go.
@@ -435,7 +449,7 @@ impl Log {
             let old = i < extra;
             let owed = !v["receipt"]["seq"].is_null() && v["receipt"]["acked"] != true;
             unacked += usize::from(old && owed);
-            if !old || (owed && unacked <= UNACKED) {
+            if !old || last == Some(i) || (owed && unacked <= UNACKED) {
                 kept.push_front(v);
             }
         }
@@ -494,6 +508,34 @@ mod tests {
     }
     fn open(dir: &Path) -> Result<(Log, bool)> {
         Log::open(dir, || Ok(()))
+    }
+
+    #[test]
+    fn page_reads_never_push_out_the_last_action_or_need_a_review() -> Result<()> {
+        let dir = temp();
+        let (mut log, _) = open(&dir)?;
+        log.record(
+            "act",
+            &json!("t1"),
+            &["admitted", "dispatching", "done"],
+            &[],
+        )?;
+        let read = [("read", json!({"site":"https://a.test"}))];
+        for i in 0..LIMIT {
+            log.record(&format!("r{i}"), &V::Null, &["done"], &read)?;
+        }
+        assert!(log.latest.len() < LIMIT);
+        // Cut off by a crash: refused, and nobody has to look at the browser.
+        log.record("cut", &V::Null, &["admitted"], &read)?;
+        drop(log);
+        let (log, cut) = open(&dir)?;
+        assert!(!cut);
+        assert_eq!(log.last().unwrap()["operation_id"], "act");
+        let line = log.latest.back().unwrap();
+        assert_eq!(line["state"], "refused");
+        assert_eq!(line["read"]["site"], "https://a.test");
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

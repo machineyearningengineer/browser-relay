@@ -73,6 +73,8 @@ export async function serve(
       // The sites whose logins may sync (src/sync.rs).
       BROWSER_RELAY_RECIPES:
         process.env.BROWSER_RELAY_RECIPES || local('../recipes'),
+      // Reads public pages without the browser (reader.ts).
+      BROWSER_RELAY_READER: local('reader.js'),
       // systemd or launchd starts it again, so it may stop for a newer install.
       ...(supervised(
         process.env,

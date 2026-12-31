@@ -57,6 +57,7 @@ import {
 } from './policy.js'
 import { proxies, setProxy } from './proxy.js'
 import { backends, setBackend } from './backends/host.js'
+import { readers, setReader } from './reader.js'
 import { latchDecides, latchSocket, setLatch } from './latch.js'
 import { removeSynced, sync, syncReport } from './sync.js'
 
@@ -238,7 +239,7 @@ async function main() {
   }
   if (!cmd || v.help)
     return console.log(
-      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|latch|passkey|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--latch LATCH_KEY [--check]] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
+      'browser-relay up|down|doctor|pair|devices|revoke|grant|grants|policy|proxy|backend|reader|latch|passkey|sync|serve|list|terminal|identity|share|approve|view|status|mcp|luau|duplex [--session NAME] [--engine auto|shell|full] [--direct IP|--listen IP --peer DIR --port PORT] [--role viewer|agent|approval] [--site HTTPS_ORIGIN] [--ssh USER@HOST] [--identity PATH] [--headed] [--passkeys] [--uploads DIR] [--no-open] [--pair-origin HTTPS_ORIGIN --port PORT] [--device ID|all] [on|off|allow SITE|disallow SITE|remove PASSKEY] [--strict] [ADDRESS|off] [local|cdp|kernel|browserbase|browser-use] [KITESURF_ENDPOINT|off] [--timezone ZONE] [--languages LIST] [--lease-fd 3] [--key LATCH_KEY] [--socket PATH] [--latch LATCH_KEY [--check]] [pair|on|off|lock|delete SITE|new-key] [--all] [--label NAME] [--replaces ID] [--ready] [--forget-unnamed SESSION] [--agent NAME [--observe] [--days N]] [--agent NAME ...]',
     )
   checkName(v.session)
   if (
@@ -254,6 +255,7 @@ async function main() {
       'policy',
       'proxy',
       'backend',
+      'reader',
       'latch',
       'sync',
       'passkey',
@@ -272,7 +274,7 @@ async function main() {
     positionals.length !==
       (/^(policy|latch|passkey)$/.test(cmd) && /^(on|off)$/.test(positionals[1] ?? '')
         ? 2
-        : /^(proxy|backend)$/.test(cmd) && positionals[1]
+        : /^(proxy|backend|reader)$/.test(cmd) && positionals[1]
           ? 2
         : cmd === 'sync' && /^(pair|on|off|lock|new-key)$/.test(positionals[1] ?? '')
           ? 2
@@ -410,6 +412,23 @@ async function main() {
           if (status !== 0 && status !== 3) throw Error(`Could not tell whether ${v.session} is running`)
           return status === 0
         },
+      })
+    } finally {
+      await stop()
+    }
+    return
+  }
+  if (cmd === 'reader') {
+    if (Object.keys(v).some((k) => k !== 'session')) throw Error('reader takes only --session')
+    const base = join(homedir(), '.browser-relay')
+    if (!positionals[1])
+      return console.log(readers(base).join('\n') || 'Every session reads pages with a plain fetch only')
+    const person = process.stdin.isTTY && process.stdout.isTTY && !agentName()
+    lendKey()
+    try {
+      await setReader(join(base, v.session), v.session, positionals[1], {
+        ask: person ? (question, secret) => prompt(question, secret, true) : undefined,
+        say: console.log,
       })
     } finally {
       await stop()

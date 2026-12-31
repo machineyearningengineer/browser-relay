@@ -1,3 +1,5 @@
+import type { PageRead } from './reader.js'
+
 export type Mode = 'agent' | 'paused' | 'human'
 export type Purpose = 'authentication' | 'verification' | 'question'
 export type Transition = {
@@ -78,6 +80,8 @@ export interface Result extends Status {
   // focus move, new tab or control state change. After any action, one of the
   // driver's fixed sentences (cdp.ts) if the page opened a dialog.
   effect?: string
+  // What `read` found (reader.ts). Such a reply has nothing else in it.
+  page?: PageRead
   // fill_password's receipt: never the value (#33).
   password?: {
     origin: string

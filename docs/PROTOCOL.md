@@ -11,7 +11,7 @@ Run `browser-relay 'mcp?toolsets=observe,navigate' --session demo` or `browser-r
 | Toolset | MCP tools |
 |---|---|
 | observe | get_status, inspect_page, capture_screenshot |
-| navigate | open_url, go_back, switch_tab, close_tab |
+| navigate | open_url, read_page, go_back, switch_tab, close_tab |
 | interact | click_element, click_point, scroll_page, press_key, type_text, fill_form, fill_password, upload_file |
 | control | hand_off |
 | workflow | run_workflow |
@@ -44,6 +44,28 @@ This stdio adapter uses one process per caller. A trusted launcher can map an au
 Text results are limited to 16 KiB. A longer page tree is cut between lines and returns `truncated` with `nextOffset`. Pass that as `offset` to `inspect_page` for the next part. Each part is a fresh inspection, so only its own references work and lines can shift if the page changes. Restart at 0 when that happens. Invalid arguments are refused before anything reaches the service, and the error names the argument. Encoded screenshots over 1 MiB return an error. Retrieve a fresh snapshot after a failed capture.
 
 The tree lists the page first, then each visible iframe followed by those inside it. A frame starts at its own `RootWebArea` line, marked `frame=` with the host it came from, or `inline` when it has no address. Use an `@eN` reference inside a frame, because CSS selectors only search the page itself. A reference is refused once its frame has navigated. A click in a frame is sent only after every document from that frame up to the page confirms the target is on top at that point. Rotated or skewed frames are refused. `fill` works only on a field itself. A cell that opens its editor on a click is refused before any input: click it, inspect, check the field that opened, then fill that. The line of the element with keyboard focus starts with `focused`, and is listed even if it has no name or text. Frames are read one after another, so if focus moves meanwhile, two lines or none can be marked: inspect again. A rich-text editor inside a web component can be marked but not filled. A fill replaces everything in the field. A rich-text editor is read back a moment later. If a line, a blank line, a space or a zero-width character is missing or changed, or the editor was replaced or can no longer be seen, the outcome is reported as uncertain. A paragraph break counts as one blank line. Several spaces that show as one, but that the editor holds, are not lost. A cross-origin frame that does not answer within a few seconds is left out. Its `Iframe` line remains, and a `Note:` line at the end of the tree says so.
+
+### Read a public page without the browser
+
+`read_page` (op `read`) returns the text or HTML of one public `http` or `https` page, in parts of up to 12 KB, and with `screenshot` a picture. It opens no tab, needs no inspection, epoch or ticket, and leaves the driver slot alone. It has no cookies, saved logins, form input, takeover or handoff.
+
+1. A plain fetch, always first.
+2. If the page needs scripts, or `render` or `screenshot` asks for them, [Kitesurf](https://kitesurf.dev), where a person [set it up](INSTALL.md#read-public-pages-without-the-browser).
+3. Otherwise the result says so, and nothing more happens. To go on in full Chrome the agent calls `open_url`, under its own grant.
+
+| `outcome` | Meaning |
+|---|---|
+| `read` | `content` is the page. `nextOffset` is there if more follows; each part is a new read |
+| `needs_kitesurf` | It needs scripts and Kitesurf is not set up. `content` is what the plain page had |
+| `needs_chrome` | The site refused, the file is not text, or Kitesurf failed or found almost no text |
+
+Whether a page needs scripts is a guess: it has scripts and under 200 characters of text, or asks for JavaScript. If the content looks incomplete, pass `render`.
+
+- **Who may.** An agent whose grant has `act`, while agents have control. The grant is checked before the read and again before the result is given. At most four run at once in a session.
+- **Not under the action policy.** Every result says `"policy":"not enforced"`. Where the [action policy](#browser-action-policy) is on, or latch decides, a read is refused. It is also refused in a session with a proxy or a browser elsewhere, since it would leave from this machine.
+- **Where it may go.** Private, loopback, link-local, tailnet and metadata addresses are refused, and so are this machine's own networks, credentials in the URL and other schemes. The connection goes to the very address that was checked, and each redirect (five at most) is checked again. A plain fetch has 15 seconds and 4 MiB once unpacked; Kitesurf has 30 seconds.
+- **What Kitesurf loads by itself is not held to that rule.** Its own check knows host names, not what they resolve to, and it lets a paused request go on after 5 seconds. So Relay accepts only Cloudflare's hosted Kitesurf, whose requests leave from Cloudflare's network, never one you run.
+- **What is recorded.** `operations.jsonl` gets the agent, the site before and after redirects, the engine and the outcome, under `read`. Never the path, query or content.
 
 ### Checks for a person
 

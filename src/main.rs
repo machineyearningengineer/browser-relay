@@ -156,6 +156,8 @@ mod host {
 #[cfg(not(fuzzing))]
 mod drove;
 #[cfg(not(fuzzing))]
+mod reader;
+#[cfg(not(fuzzing))]
 mod record;
 // Built-in grants and the lease channel (SEAM C0, C1). Not part of the fuzzed actor.
 #[cfg(not(fuzzing))]
@@ -232,6 +234,9 @@ enum Event {
     /// The store of secrets answered about a passkey.
     #[cfg(not(fuzzing))]
     Passkey(passkey::Kept),
+    /// The page reader is done (src/reader.rs).
+    #[cfg(not(fuzzing))]
+    Read(reader::Done),
 }
 /// The grants lock, held shared while a revoke must wait; none without grants.
 type Hold = Option<fs::File>;
@@ -550,6 +555,8 @@ struct Session {
     moving: Option<Moving>,
     #[cfg(not(fuzzing))]
     passkeys: passkey::Desk,
+    #[cfg(not(fuzzing))]
+    reader: Option<reader::Reader>,
     // When an agent or a person last did something here.
     touched: Option<std::time::Instant>,
     // What this install was at start, and its `current` link, when a
@@ -606,6 +613,8 @@ impl Session {
         Ok(Self {
             #[cfg(not(fuzzing))]
             passkeys: passkey::Desk::new(&dir),
+            #[cfg(not(fuzzing))]
+            reader: None,
             dir,
             control,
             epoch: fresh(),
@@ -1586,6 +1595,11 @@ impl Session {
             self.reply(id, key, status);
             return Ok(());
         }
+        // It touches no tab, so it takes neither the driver slot nor a ticket.
+        #[cfg(not(fuzzing))]
+        if op == "read" && self.reader.is_some() {
+            return self.read_page(id, &a);
+        }
         // Which step a link from latch's inbox means. Only told, never done.
         #[cfg(not(fuzzing))]
         if op == "step" && human && !approver {
@@ -2428,6 +2442,8 @@ impl Session {
                 self.passkey_kept(kept)?;
                 self.receipts();
             }
+            #[cfg(not(fuzzing))]
+            Event::Read(done) => self.page_read(done)?,
         }
         Ok(())
     }
@@ -2670,6 +2686,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(not(fuzzing))]
     {
         state.passkeys.events = Some(events.clone());
+        if let Some(script) = std::env::var_os("BROWSER_RELAY_READER") {
+            state.ops.push("read".into());
+            state.reader = Some(reader::Reader::new(script.into(), events.clone()));
+        }
         if passkeys && hello["passkeys"] != true {
             state.passkeys.unsupported();
         }

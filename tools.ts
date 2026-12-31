@@ -178,7 +178,7 @@ export function catalog(
   ) {
     const readOnlyHint = op === 'status'
     const base: Properties = {}
-    if (!['status', 'inspect', 'run'].includes(op)) {
+    if (!['status', 'inspect', 'run', 'read'].includes(op)) {
       base.epoch = string
       if (!['screenshot', 'handoff'].includes(op)) base.ticket = string
     }
@@ -228,6 +228,21 @@ export function catalog(
       'Navigate the active tab to an http or https URL. Keep credentials and private links out of URLs.',
       { url: string },
       true,
+    ),
+    tool(
+      'navigate',
+      'read',
+      'read_page',
+      'Read a public page without the browser: no logins, no tab, no ticket. If outcome is not "read", its note says what is needed. Pass nextOffset as offset for more. render runs scripts.',
+      {
+        url: { ...string, minLength: 1, maxLength: 2048 },
+        format: { type: 'string', enum: ['text', 'html'] },
+        render: { type: 'boolean' },
+        screenshot: { type: 'boolean' },
+        offset: { ...integer, minimum: 0 },
+      },
+      false,
+      'format render screenshot offset',
     ),
     tool(
       'navigate',
@@ -371,7 +386,10 @@ export function catalog(
     if (!permits(schema.name)) return false
     if (op === 'status') return caller.sets.includes(group)
     // Inspection takes exclusive control. Even a screenshot needs that claim.
-    if (caller.readOnly || !canInspect) return false
+    if (caller.readOnly) return false
+    // It claims nothing, so it needs no inspection first.
+    if (op === 'read') return caller.sets.includes(group) && ops.includes(op)
+    if (!canInspect) return false
     if (op === 'inspect') return true
     if (!caller.sets.includes(group)) return false
     if (op === 'form') return modes.length > 0
@@ -435,6 +453,13 @@ export function content(
   data: Result & { filled?: number; truncated?: boolean; offset?: number },
   offset = 0,
 ) {
+  if (data.page) {
+    const { image, ...page } = data.page
+    return [
+      { type: 'text', text: JSON.stringify(page) },
+      ...(image ? [{ type: 'image', data: image, mimeType: 'image/jpeg' }] : []),
+    ]
+  }
   const {
     password,
     mode,
