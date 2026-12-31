@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -276,6 +276,25 @@ test('startup waits for every adoption it began', async (t) => {
   assert.equal(ready, true)
 })
 
+test('a worker that ends before it is attached to does not stop the start, one still there does', async (t) => {
+  t.after(reset)
+  reset()
+  register({ name: 'pass', decide: () => undefined })
+  for (const ends of [true, false]) {
+    let asked = 0
+    const worker = { targetId: 'w1', type: 'shared_worker' }
+    const session = () => async (method: string, params?: any) => {
+      if (method === 'Target.getTargets')
+        return { targetInfos: asked++ && ends ? [] : [worker] }
+      if (params?.targetId === 'w1') throw Error('CDP command failed')
+      return {}
+    }
+    const started = guard({ root: session(), session, events: new EventEmitter() })
+    if (ends) t.after(await started)
+    else await assert.rejects(started, /CDP command failed/)
+  }
+})
+
 test('a target that cannot be intercepted is closed, then let go', async (t) => {
   t.after(reset)
   reset()
@@ -396,7 +415,16 @@ test(
       reset()
     })
     register({ name: 'test', decide: () => ({ continue: true }) })
-    await guard(browser, undefined, undefined, () => ({ except: [] }))
+    // The rule is slow to arrive, so a tab that does not wait for it is too early.
+    const slow = (id: string) => {
+      const send = browser.session(id) as (method: string, params?: object) => Promise<any>
+      return async (method: string, params?: object) => {
+        if (method === 'Network.emulateNetworkConditionsByRule')
+          await new Promise((r) => setTimeout(r, 300))
+        return send(method, params)
+      }
+    }
+    await guard({ ...browser, session: slow }, undefined, undefined, () => ({ except: [] }))
     const { targetInfos } = await browser.root('Target.getTargets')
     const session = await browser.attach(targetInfos.find((x: any) => x.type === 'page')!.targetId)
     const send = browser.session(session)
@@ -416,6 +444,59 @@ test(
       }
     }
     assert.deepEqual(hits.filter((hit) => hit.startsWith('socket')), [])
+  },
+)
+
+test(
+  'nothing is loaded ahead of a visit, in a new profile or one with settings',
+  { skip: !chrome, timeout: 60000 },
+  async (t) => {
+    reset()
+    const rules = (kind: string) =>
+      `<script type="speculationrules">{"${kind}":[{"source":"list","urls":["/${kind}"],"eagerness":"immediate"}]}</script>`
+    const hits: string[] = []
+    const server = createServer((req, res) => {
+      hits.push(req.url!)
+      res
+        .writeHead(200, { 'content-type': 'text/html' })
+        .end(req.url === '/' ? '<title>Ahead</title>' + rules('prefetch') + rules('prerender') : '')
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    t.after(() => {
+      server.close()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    register({
+      name: 'test',
+      decide: (r) => (new URL(r.url).pathname === '/' ? undefined : { block: 'test' }),
+    })
+    const file = join(profile, 'Default', 'Preferences')
+    const saved = () => JSON.parse(readFileSync(file, 'utf8'))
+    for (const kept of [undefined, { net: { network_prediction_options: 0, other: 1 }, relay: { kept: true } }]) {
+      if (kept) {
+        const { net: _, ...rest } = saved()
+        writeFileSync(file, JSON.stringify({ ...rest, ...kept }))
+      }
+      hits.length = 0
+      const browser = await launch(chrome!, profile, false)
+      try {
+        const stop = await guard(browser)
+        const { targetInfos } = await browser.root('Target.getTargets')
+        const tab = targetInfos.find((x: any) => x.type === 'page')!.targetId
+        const send = browser.session(await browser.attach(tab))
+        await send('Page.navigate', { url: `http://127.0.0.1:${(server.address() as any).port}/` })
+        await new Promise((r) => setTimeout(r, 2500))
+        await stop()
+      } finally {
+        await browser.close()
+      }
+      assert.deepEqual(hits, ['/'])
+      assert.equal(saved().net.network_prediction_options, 2)
+    }
+    // The rest of what was there is.
+    assert.deepEqual(saved().relay, { kept: true })
   },
 )
 
@@ -767,5 +848,83 @@ test(
     await navigate(browser.events, send, session, url + '/next')
     await pause(300)
     assert.deepEqual(got.filter((path) => path.startsWith('/ran-')), [])
+  },
+)
+
+test(
+  'what is held stays held when the frame, tab or worker that sent it ends',
+  { skip: !chrome, timeout: 60000 },
+  async (t) => {
+    reset()
+    const posts: string[] = []
+    const post = (name: string) =>
+      `fetch('/${name}', { method: 'POST', keepalive: true }).catch(() => {});`
+    const server = createServer((req, res) => {
+      const [, kind, n] = req.url!.match(/^\/(\w)(\d+)$/) ?? []
+      if (req.method === 'POST') posts.push(req.url!)
+      const js = kind === 'w'
+      res.setHeader('content-type', js ? 'text/javascript' : 'text/html').end(
+        kind === 'f'
+          ? `<script>${post('frame' + n)}</script>`
+          : kind === 't'
+            ? `<script>${post('tab' + n)} setTimeout(() => close(), 20)</script>`
+            : js && `${post('worker' + n)} setTimeout(() => self.close(), 20)`,
+      )
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address() as any
+    const url = `http://127.0.0.1:${port}/`
+    const profile = mkdtempSync(join(tmpdir(), 'relay-fetch-'))
+    const browser = await launch(chrome!, profile, false)
+    t.after(async () => {
+      await browser.close()
+      server.close()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
+    const asked: string[] = []
+    register({
+      name: 'test',
+      async decide(r) {
+        if (r.method !== 'POST') return
+        asked.push(new URL(r.url).pathname)
+        await new Promise((r) => setTimeout(r, 150))
+        return { block: 'test' }
+      },
+    })
+    const stop = await guard(browser)
+    const { targetInfos } = await browser.root('Target.getTargets')
+    const tab = targetInfos.find((x: any) => x.type === 'page')!.targetId
+    const sessionId = await browser.attach(tab)
+    const send = browser.session(sessionId)
+    await send('Page.enable')
+    await send('Page.setLifecycleEventsEnabled', { enabled: true })
+    await navigate(browser.events, send, sessionId, url)
+    for (let n = 0; n < 20; n++) {
+      await send('Runtime.evaluate', {
+        userGesture: true,
+        expression: `{
+          const f = document.createElement('iframe')
+          f.src = 'http://localhost:${port}/f${n}'
+          document.body.append(f)
+          setTimeout(() => f.remove(), 150)
+          open('/t${n}')
+          new SharedWorker('/w${n}')
+        }`,
+      })
+      await new Promise((r) => setTimeout(r, 200))
+    }
+    await new Promise((r) => setTimeout(r, 1000))
+    for (const kind of ['frame', 'tab', 'worker'])
+      assert.ok(asked.some((p) => p.startsWith('/' + kind)), `no ${kind} asked`)
+    assert.deepEqual(posts, [])
+    assert.equal(new Set(asked).size, asked.length, 'a request was judged twice')
+    // Switched off, nothing holds the page any more.
+    await stop()
+    await send('Runtime.evaluate', {
+      awaitPromise: true,
+      expression: `fetch('/after', { method: 'POST' })`,
+    })
+    assert.deepEqual(posts, ['/after'])
   },
 )

@@ -1,8 +1,9 @@
 // Only the Chromium child inherits these two pipes. No debugging port or public evaluate API.
 import { spawn } from 'node:child_process'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { once, type EventEmitter } from 'node:events'
 import type { Readable, Writable } from 'node:stream'
-import { basename, dirname } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { answerProxy } from './fetch.js'
 import { launchOptions, proxyLogin, readProxy } from './proxy.js'
 import { connect, pipeTransport } from './transport.js'
@@ -23,6 +24,34 @@ function mockKeychain() {
 const together = () =>
   process.env.BROWSER_RELAY_GUARD === '1' ? ['--disable-features=IsolateSandboxedIframes'] : []
 
+// What a page asks Chrome to load ahead of a visit is fetched by the browser itself, where
+// no request can be held. Chrome's own setting for it is off in every profile Relay starts,
+// so that a policy switched on later finds it off too. The rest of the file stays as Chrome
+// wrote it, as it checks some of what is in there.
+function visitsOnly(profile: string) {
+  const file = join(profile, 'Default', 'Preferences')
+  let text = '{}'
+  try {
+    text = readFileSync(file, 'utf8').trimEnd()
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  }
+  let all: { net?: { network_prediction_options?: number } }
+  try {
+    all = JSON.parse(text)
+  } catch {
+    // Chrome starts a new one in its place, which is seen to at the next start.
+    return
+  }
+  if (all.net?.network_prediction_options === 2) return
+  const net = JSON.stringify({ ...all.net, network_prediction_options: 2 })
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  // Of two with one name, the last counts.
+  const more = Object.keys(all).length ? ',' : ''
+  writeFileSync(file + '.relay', `${text.slice(0, -1)}${more}"net":${net}}`, { mode: 0o600 })
+  renameSync(file + '.relay', file)
+}
+
 // Launches Chromium as a child over inherited pipes (transport.ts) and owns
 // its lifetime: an unexpected exit or loss of the pipe ends Relay.
 export async function launch(
@@ -31,7 +60,7 @@ export async function launch(
   headed: boolean,
   // For tests: a password store of their own.
   store?: Parameters<typeof proxyLogin>[2],
-  // A directory to load as an extension (passkeys.ts).
+  // Directories to load as extensions, with commas between (passkeys.ts, hold.ts).
   extension?: string,
 ) {
   // Only an Identity's own profile sits in a session directory (layout.ts).
@@ -39,6 +68,7 @@ export async function launch(
   const proxy = dir ? readProxy(dir) : undefined
   if (dir && proxy?.login) answerProxy(proxyLogin(dir, proxy, store))
   const { args, env } = launchOptions(proxy)
+  visitsOnly(profile)
   const child = spawn(
     executable,
     [

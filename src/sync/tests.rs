@@ -935,14 +935,7 @@ async fn a_jar_opens_only_for_what_it_was_sealed_for() {
 #[tokio::test]
 async fn a_new_host_key_ends_every_grant_until_latch_gives_it_again() {
     let mut b = Bench::new();
-    let provider = SigningKey::from_bytes(&[9; 32]);
-    fs::write(
-        b.dir.join(latch::FILE),
-        json!({"provider": "latch", "socket": "/nowhere/provider.sock",
-            "key": b64url_encode(provider.verifying_key().as_bytes())})
-        .to_string(),
-    )
-    .unwrap();
+    set_latch(&b);
     let start = |b: &mut Bench| {
         let latch = Latch::open(&b.dir).unwrap();
         b.sync = Bench::start(&b.dir, &b.browser, &b.key, &b.gate, &b.person, latch);
@@ -975,6 +968,72 @@ async fn a_new_host_key_ends_every_grant_until_latch_gives_it_again() {
     fs::write(&path, disk.to_string()).unwrap();
     start(&mut b);
     assert_eq!(is(&b), ["pending", "removed"], "a key nobody knows");
+}
+
+/// Has latch, which is not running, decide for this session from its next start.
+fn set_latch(b: &Bench) {
+    let provider = SigningKey::from_bytes(&[9; 32]);
+    fs::write(
+        b.dir.join(latch::FILE),
+        json!({"provider": "latch", "socket": "/nowhere/provider.sock",
+            "key": b64url_encode(provider.verifying_key().as_bytes())})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// #169: without latch nobody can say whom it removed while this host was off,
+/// so every device it let in pairs again. Pairing is all that lets one in.
+#[tokio::test]
+async fn without_the_latch_that_let_them_in_devices_pair_again() {
+    let mut b = Bench::new();
+    let start = |b: &mut Bench| {
+        let latch = Latch::open(&b.dir).unwrap();
+        b.sync = Bench::start(&b.dir, &b.browser, &b.key, &b.gate, &b.person, latch);
+    };
+    set_latch(&b);
+    start(&mut b);
+    let (mut old, gone) = (Device::paired(&b, 1, None), Device::paired(&b, 2, None));
+    b.sync.removed(&BTreeSet::from([gone.kid()])).unwrap();
+    let is = |b: &Bench, d: &Device| b.sync.state(&d.kid())["membership"].clone();
+    assert_eq!(is(&b, &old), "member");
+    assert_eq!(b.sync.report()["latch"], true);
+    fs::remove_file(b.dir.join(latch::FILE)).unwrap();
+    for _ in 0..2 {
+        start(&mut b);
+        assert_eq!(is(&b, &old), "pending");
+        assert_eq!(is(&b, &gone), "removed");
+    }
+    assert_eq!(b.sync.report()["latch"], false);
+    let f = old.frame(&b, "select");
+    assert_eq!(old.send(&b, f).await, "not_member");
+    // Its sign-out still counts: that only ever takes a login away.
+    let f = old.frame(&b, "logout");
+    assert_eq!(old.send(&b, f).await, "logout");
+    let mut new = Device::paired(&b, 3, Some(&old));
+    new.select(&b).await;
+    start(&mut b);
+    assert_eq!(is(&b, &new), "member", "paired without latch, so it stays");
+    assert_eq!(is(&b, &old), "pending");
+}
+
+/// #169: which sites sync here is for members only.
+#[tokio::test]
+async fn a_device_that_waits_for_latch_is_told_of_no_site() {
+    let mut b = Bench::new();
+    let mut member = Device::paired(&b, 1, None);
+    member.select(&b).await;
+    set_latch(&b);
+    let latch = Latch::open(&b.dir).unwrap();
+    b.sync = Bench::start(&b.dir, &b.browser, &b.key, &b.gate, &b.person, latch);
+    let told = b.sync.state(&member.kid());
+    assert_eq!(told["membership"], "pending");
+    assert_eq!(told["sites"], json!([]));
+    b.sync.granted(&member.kid());
+    let told = b.sync.state(&member.kid());
+    assert_eq!(told["membership"], "member");
+    assert_eq!(told["sites"][0]["site"], "shop.test");
+    assert_eq!(told["sites"][0]["selected"], true);
 }
 
 /// latch #103: whatever prints these, no login comes out.

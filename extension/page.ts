@@ -39,7 +39,7 @@ function state(s: Status) {
   if (!s.contacted) return host + 'It has not answered yet.'
   if (s.locked) return host + 'Login sync is locked off there.'
   if (!s.on) return host + 'Login sync is off there.'
-  if (!s.member) return host + 'Let this browser in, in latch. Until then nothing is sent.'
+  if (!s.member) return host + 'Let this browser in, in latch, to see and choose sites. If that host no longer uses latch, choose “Forget this host” and pair again.'
   return host + 'Only the sites you choose are sent, encrypted to that host.'
 }
 
@@ -49,7 +49,8 @@ function show(s: Status) {
   error.textContent = s.problem
   form.hidden = s.paired
   $('more').hidden = !s.paired
-  const rows = !s.paired
+  // Until it is let in, the host does not say which sites sync there.
+  const rows = !s.paired || !s.member
     ? []
     : s.sites.map((site) => {
         const row = document.createElement('li'),
@@ -91,7 +92,7 @@ function show(s: Status) {
           button('Delete from host', () => ask({ op: 'remove', site: site.site }))
         return row
       })
-  if (s.paired && !rows.length) {
+  if (s.member && !rows.length) {
     const none = document.createElement('li')
     none.textContent = 'This build has no site rules yet.'
     rows.push(none)

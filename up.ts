@@ -1520,7 +1520,7 @@ export function doctor(host: Host, live: Set<string>) {
   }
   for (const { name, level } of held)
     if (level === 'damaged') add('fail', `Session ${name}: ${DAMAGED}`)
-    else add('ok', `Session ${name}: ${enforcing(level)}`)
+    else add('ok', `Session ${name}: ${enforcing(level, { dir: join(base, name) })}`)
   if (!held.length || held.length < sessions.length)
     add(
       'ok',

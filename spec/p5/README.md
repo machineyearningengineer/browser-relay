@@ -11,13 +11,14 @@ After every step both sides must hold the same: the host's switch, site epoch an
 
 The trace itself plays the site, the clock, the wire and latch's side, so these are not checked here: latch's log and heartbeats (`src/latch.rs` and the seam suite), and the order of awaits around an import (`src/sync/tests.rs`, and `sync.test.ts` with real browsers).
 
-Five things differ on purpose:
+Six things differ on purpose:
 
 - A session the site has ended counts as signed out in the browser on both sides. The host only learns of it when it asks.
 - `liveSignIn` first tells the host the old login is gone, as a person's takeover does. A person who signs in by hand in the browser's own window is not modelled ([SECURITY](../../SECURITY.md)).
 - An extension sends a sign-out again until the host answers it. In the model that is the wire's `replay`.
 - A sign-out deletes what an earlier key of the device sent whatever its count, as an extension installed anew counts from 0. In the model a device's count never falls, so the two agree there.
 - The model's browser keeps a change the moment it is made. Chrome writes it to disk later, so a real one that is killed can come back with an older login. The host marks the site until the change is written and clears it at the next start (`Logins::reopen`). The same goes for the one process of it that dies alone (`written.ts`). `src/sync/tests.rs` and `sync-kill.test.ts` test that; the replay restarts only a browser that had the time.
+- The model's host tells a device that waits for its provider about the site. This one does not, and the extension keeps what it knew until it is let in. The replay tells it, as the model does; `src/sync/tests.rs`, `login-extension.test.ts` and `sync.test.ts` test the difference.
 
 To write `traces.json` again after a change to the model:
 
