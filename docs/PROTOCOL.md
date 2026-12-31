@@ -701,6 +701,10 @@ What this does not stop:
   `open_socket`, where Relay saw it open.
 - A shared worker that ran before the policy was switched on, or whose script the
   site's own service worker supplies, can send without being asked about.
+- If the tab, frame or worker that made a request ends while Relay holds it, Chrome can
+  let the request go. In a browser Relay started, Relay catches it then, except from a
+  page or worker already open when the policy was switched on, until it loads again. In a
+  borrowed browser it does not.
 - Once a person takes over, a script the agent left cannot be told from the page,
   and its requests go through. Close the tab and open the site again if in
   doubt. A service worker can outlast even that.
