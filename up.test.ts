@@ -96,6 +96,8 @@ test('the launchd agent keeps a session alive after a non-zero exit', () => {
     )
     assert.match(unit.text, /<key>SuccessfulExit<\/key>\s*<false\/>/)
     assert.match(unit.text, /<string>\/a&amp;b<\/string>/)
+    // Longer than launchd's own 20 seconds: a provider's browser is stopped first.
+    assert.match(unit.text, /<key>ExitTimeOut<\/key>\s*<integer>90<\/integer>/)
     for (const bad of ['/a\nb', '/a\u0000b', '/a\ud800b'])
       assert.throws(() => service({ ...host, env: { BROWSER_RELAY_FULL: bad } }, 'default'), /control character/)
   } finally {
