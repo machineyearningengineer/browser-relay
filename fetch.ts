@@ -162,7 +162,8 @@ export function sockets(stop: Sockets) {
 // Its WebSockets go by what the function this returns was last given, as `sockets`
 // has it. The worker's script shares these objects, so nothing here goes by what it
 // could have changed since (not even to take an array apart), and only the gates lead
-// to the real constructors.
+// to the real constructors. It is Relay's code beside the page's, not a rule Chrome
+// enforces, and so weaker than one.
 function gate() {
   const { apply, construct, defineProperty, getOwnPropertyDescriptor } = Reflect
   const Address = URL
@@ -171,6 +172,7 @@ function gate() {
     getOwnPropertyDescriptor(type.prototype, name)!.get!
   const origin = read(Address, 'origin')
   const href = read(Address, 'href')
+  const protocol = read(Address, 'protocol')
   // Not read yet: a worker without its script has no address, and waits for one.
   const place = read(scope.WorkerGlobalScope, 'location')
   const base = read(scope.WorkerLocation, 'href')
@@ -180,10 +182,12 @@ function gate() {
     construct(real: Function, args: any[], made: Function) {
       if (!only || !args.length) return construct(real, args, made)
       const given = `${args[0]}`
-      let url: URL
+      let url: URL | undefined
       try {
         url = new Address(given, apply(base, apply(place, scope, []), []))
-      } catch {
+      } catch {}
+      const kind = url && apply(protocol, url, [])
+      if (kind !== 'ws:' && kind !== 'wss:' && kind !== 'http:' && kind !== 'https:') {
         // The browser's own error for one it cannot read.
         args[0] = 'ws://:'
         return construct(real, args, made)
@@ -273,8 +277,12 @@ export async function guard(
       send: Send
       owner: Owner
       stopped: string
-      // The gate in it (gate), where it has one.
-      gate?: string
+      // Paused at its start, still.
+      starting: boolean
+      // Settles once what `stopped` says is in force.
+      applying?: Promise<void>
+      // The gate in it (gate), where it has one, once that is there.
+      gate?: Promise<string>
     }
   >()
   const targets = new Set<string>()
@@ -446,10 +454,10 @@ export async function guard(
   }
   // Tells the gate in a worker which of its WebSockets to stop: none, once this is over.
   let ended = false
-  async function tell(own: { send: Send; gate?: string }, stop: Sockets) {
+  async function tell(own: { send: Send; gate?: Promise<string> }, stop: Sockets) {
     if (!own.gate) return
     const { exceptionDetails } = await own.send('Runtime.callFunctionOn', {
-      objectId: own.gate,
+      objectId: await own.gate,
       functionDeclaration: 'function (sites) { this(sites) }',
       // The page may write either.
       arguments: [
@@ -459,12 +467,28 @@ export async function guard(
     if (exceptionDetails) throw Error('The gate failed')
   }
   // Stops one target's WebSockets, or lets them connect again.
-  async function apply(sessionId: string, starting = false) {
+  async function apply(sessionId: string) {
     const own = sessions.get(sessionId)
     const stop = own && stops?.(own.owner)
     const key = stop ? JSON.stringify(stop) : ''
-    if (!own || own.stopped === key) return
+    // Someone else may have asked for the same a moment ago.
+    if (!own || own.stopped === key) return own?.applying
     own.stopped = key
+    const applying = (own.applying = enforce(own, stop))
+    return applying.catch((e) => {
+      // Tried again the next time.
+      if (own.applying === applying) {
+        own.applying = undefined
+        own.stopped = 'failed'
+      }
+      throw e
+    })
+  }
+  async function enforce(
+    own: { type: string; send: Send; starting: boolean; gate?: Promise<string> },
+    stop: Sockets,
+  ) {
+    const { starting } = own
     const rule = () =>
       own.send('Network.emulateNetworkConditionsByRule', sockets(stop))
     // Nothing is kept for reading back.
@@ -529,6 +553,7 @@ export async function guard(
         type: info.type,
         send,
         stopped: '',
+        starting: waiting,
         owner: {
           page:
             info.type === 'page'
@@ -552,20 +577,25 @@ export async function guard(
         // not its own. A frame in the process of the page around it has no session, so
         // no rule either. Relay's own code holds them there.
         const starter = parent && sessions.get(parent)
+        const own = sessions.get(sessionId)!
         if (
           worker &&
+          // One that runs already may have changed what the gate would go by.
+          waiting &&
           browser.alone &&
           starter &&
           starter.type !== 'worker' &&
           info.parentFrameId !== starter.target
-        ) {
-          const { result, exceptionDetails } = await send('Runtime.evaluate', {
+        )
+          // Set at once, so that whoever applies the policy meanwhile waits for it.
+          own.gate = send('Runtime.evaluate', {
             expression: `'use strict'; (${gate})()`,
+          }).then(({ result, exceptionDetails }) => {
+            if (exceptionDetails || !result.objectId) throw Error('No gate')
+            return result.objectId
           })
-          if (exceptionDetails || !result.objectId) throw Error('No gate')
-          sessions.get(sessionId)!.gate = result.objectId
-        }
-        await apply(sessionId, waiting)
+        await own.gate
+        await apply(sessionId)
         if (
           info.type !== 'service_worker' &&
           (stops || !/worker/.test(info.type))
@@ -575,6 +605,8 @@ export async function guard(
             waitForDebuggerOnStart: true,
             flatten: true,
           })
+        // What is allowed may have changed since.
+        if (worker) await own.applying
       } catch {
         if (!sessions.has(sessionId)) return
         // It stays paused at its start: no other command can end one.
@@ -586,6 +618,8 @@ export async function guard(
           .catch(() => {})
       }
     } finally {
+      const own = sessions.get(sessionId)
+      if (own) own.starting = false
       if (waiting && runs)
         await send('Runtime.runIfWaitingForDebugger').catch(() => {})
     }
@@ -675,9 +709,13 @@ export async function guard(
   }
   const stop = async () => {
     browser.events.off('Target.attachedToTarget', attached)
-    // First, as a worker's session goes with that of its page.
+    // First, as a worker's session goes with that of its page. One too busy to answer
+    // is not waited for.
     ended = true
-    await Promise.allSettled([...sessions.values()].map((own) => tell(own, undefined)))
+    await Promise.race([
+      Promise.allSettled([...sessions.values()].map((own) => tell(own, undefined))),
+      pause(500),
+    ])
     // What is paused then goes on, and so does a target paused at its start.
     await Promise.allSettled(
       [...sessions].map(async ([sessionId, own]) => {

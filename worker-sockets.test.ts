@@ -13,6 +13,7 @@ import { launch, navigate } from './pipe.js'
 import { chrome } from './probes.js'
 
 type Test = import('node:test').TestContext
+type Held = Awaited<ReturnType<typeof guard>>
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 async function until(ok: () => unknown, what: () => unknown) {
   for (let i = 0; !ok(); i++) {
@@ -23,7 +24,13 @@ async function until(ok: () => unknown, what: () => unknown) {
 
 // A page under the guard. `hits` has each socket that reached the site, and each page
 // or worker that says how its own went. `/f?CODE` is a frame that runs CODE.
-async function bench(t: Test, stops: () => Sockets, own = true) {
+async function bench(
+  t: Test,
+  stops: () => Sockets,
+  own = true,
+  // Runs as Relay sets up a worker, before it does.
+  meanwhile = async (_held: Held) => {},
+) {
   reset()
   register({ name: 'test', decide: () => undefined })
   const hits: string[] = []
@@ -49,19 +56,22 @@ async function bench(t: Test, stops: () => Sockets, own = true) {
   })
   // What Relay sends to run in a target.
   const ran: string[] = []
-  const held = await guard(
-    {
-      ...browser,
-      alone: own,
-      session: (id: string) => (method: any, ...params: any[]) => {
-        if (/^Runtime\.(evaluate|call)/.test(method)) ran.push(method)
-        return (browser.session(id) as any)(method, ...params)
+  const start = () =>
+    guard(
+      {
+        ...browser,
+        alone: own,
+        session: (id: string) => async (method: any, ...params: any[]) => {
+          if (/^Runtime\.(evaluate|call)/.test(method)) ran.push(method)
+          if (method === 'Runtime.evaluate') await meanwhile(held)
+          return (browser.session(id) as any)(method, ...params)
+        },
       },
-    },
-    undefined,
-    undefined,
-    stops,
-  )
+      undefined,
+      undefined,
+      stops,
+    )
+  const held: Held = await start()
   const { targetInfos } = await browser.root('Target.getTargets')
   const session = await browser.attach(targetInfos.find((x) => x.type === 'page')!.targetId)
   const send = browser.session(session)
@@ -72,7 +82,7 @@ async function bench(t: Test, stops: () => Sockets, own = true) {
     navigate(browser.events, send, session, `${url}/f?${encodeURIComponent(code)}`)
   await open('')
   const run = (expression: string) => send('Runtime.evaluate', { expression: expression + ';0' })
-  return { hits, held, ran, open, run, url, port, seen: (hit: string) => until(() => hits.includes(hit), () => hits) }
+  return { hits, held, start, ran, open, run, url, port, seen: (hit: string) => until(() => hits.includes(hit), () => hits) }
 }
 
 // Code that starts a worker, and code that adds a frame which runs other code.
@@ -130,6 +140,8 @@ test('a worker in a frame reaches the allowed site alone, as that changes', { sk
   for (const name of ['relative', 'web', 'class']) await seen('socket /' + name)
   await ask(`try { new WebSocket('ws://:') } catch (e) { fetch('/said/' + e.name) }`)
   await seen('SyntaxError')
+  await ask(`try { new WebSocket('ftp://x') } catch (e) { fetch('/said/ftp-' + e.name) }`)
+  await seen('ftp-SyntaxError')
 
   // What the page changes of its own leads round nothing.
   hits.length = 0
@@ -173,4 +185,50 @@ test('nothing runs in a worker of a browser Relay did not start', { skip: !chrom
   await run(frame(worker(tries('late', `ws://127.0.0.1:${port}`))))
   await seen('socket /late')
   assert.deepEqual(ran, [])
+})
+
+test('a worker waits for the policy where it is applied again as the worker starts', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const asked: Promise<void>[] = []
+  const { hits, run, port } = await bench(t, () => ({ except: [] }), true, async (held) => {
+    asked.push(held.refresh())
+    // Long enough for all of it but what has to wait for this.
+    await wait(50)
+  })
+  const code = `const s = new WebSocket('ws://127.0.0.1:${port}/again'); s.onopen = s.onerror = () => fetch('http://127.0.0.1:${port}/said/again', { mode: 'no-cors' })`
+  await run(`for (let i = 0; i < 4; i++) { ${frame(`for (let i = 0; i < 25; i++) ${blob(code)}`)} }`)
+  await until(() => hits.filter((h) => h === 'again').length === 100, () => hits.length)
+  await Promise.all(asked)
+  assert.equal(asked.length, 100)
+  assert.deepEqual(hits.filter((h) => h.startsWith('socket')), [])
+})
+
+test('what a worker that already ran starts is still held', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const { hits, held, start, run, seen, port } = await bench(t, () => ({ except: [] }))
+  await held()
+  await run(
+    frame(worker(`self.URL = undefined; new BroadcastChannel('ask').onmessage = (e) => eval(e.data); fetch('/said/ready')`)),
+  )
+  await seen('ready')
+  const again = await start()
+  await run(`new BroadcastChannel('ask').postMessage(${JSON.stringify(worker(tries('later', `ws://127.0.0.1:${port}`)))})`)
+  await seen('later')
+  assert.ok(!hits.includes('socket /later'))
+  await again()
+})
+
+test('a busy worker does not hold up the end of the policy', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const { held, run, seen, port } = await bench(t, () => ({ except: [] }))
+  // Told from outside when to start, once Relay is done with it.
+  await run(
+    frame(worker(`new BroadcastChannel('ask').onmessage = () => { for (const end = Date.now() + 6000; Date.now() < end; ); ${tries('freed', `ws://127.0.0.1:${port}`)} }; fetch('/said/ready')`)),
+  )
+  await seen('ready')
+  await run(`new BroadcastChannel('ask').postMessage(0)`)
+  await wait(200)
+  const from = Date.now()
+  await held()
+  assert.ok(Date.now() - from < 2500, 'it took ' + (Date.now() - from))
+  await seen('freed')
+  await run(`new BroadcastChannel('ask').postMessage(0)`)
+  await seen('socket /freed')
 })
