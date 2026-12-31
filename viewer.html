@@ -533,13 +533,14 @@
       width: max-content;
       overflow-wrap: anywhere;
     }
-    #messages:has(#approval[hidden]):has(#feedback:empty) {
+    #messages:has(#approval[hidden]):has(#call[hidden]):has(#feedback:empty) {
       display: none;
     }
     #feedback {
       color: #ffcb99;
     }
-    #approval {
+    #approval,
+    #call {
       margin: 0;
     }
     @media (max-width: 760px) {
@@ -703,6 +704,10 @@
         <strong>Check the site before signing in.</strong>
         <a target="_blank" rel="noopener noreferrer"></a> · Approve only a
         request you started. Return here to check the result.
+      </p>
+      <p id="call" role="status" hidden>
+        An agent opened this page, so it cannot make a call yet. To call, open
+        its address again.
       </p>
       <span id="feedback" role="alert"></span>
     </div>

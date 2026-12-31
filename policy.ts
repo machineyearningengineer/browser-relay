@@ -39,7 +39,7 @@ export function enforced(dir: string): Level | 'damaged' | undefined {
 }
 
 const SOCKETS =
-  'In tabs an agent used, a new WebSocket connects only to the site of an action it was just allowed. One already open, WebRTC and WebTransport are not stopped.'
+  'In tabs an agent used, a new WebSocket connects only to the site of an action it was just allowed. One already open is not stopped. WebRTC and WebTransport are stopped only in full Chromium that Relay started with the policy on, and not in the headless shell, Google Chrome or a browser elsewhere.'
 export const DAMAGED =
   'its action policy setting cannot be read, so agents are allowed nothing. Run browser-relay policy on, or policy off, for it'
 

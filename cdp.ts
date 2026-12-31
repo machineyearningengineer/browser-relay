@@ -25,6 +25,7 @@ import { watch as overhear } from './watch.js'
 import { PAGE_REQUESTS_OFF, enforced } from './policy.js'
 import './fetch-handlers.js'
 import { COVERS, requests } from './requests.js'
+import { extension as holdExtension, headlessShell, hold } from './hold.js'
 import { extension as passkeyExtension, googleChrome, proxy } from './passkeys.js'
 import { HANDOFF, PERSONS, challengeOf, tries } from './challenge.js'
 import { logins } from './logins.js'
@@ -138,6 +139,14 @@ requireThat(
 )
 // Neither takes the extension, and the core then says so.
 if (engine === 'shell' || (binary && googleChrome(binary))) passkeys = false
+// Nor this one (hold.ts), and there WebRTC and WebTransport are not stopped.
+const holds =
+  process.env.BROWSER_RELAY_GUARD === '1' &&
+  !!binary &&
+  !native &&
+  !backend &&
+  !headlessShell(realpathSync(binary)) &&
+  !googleChrome(binary)
 // Ctrl-C in a terminal reaches this process too. A borrowed browser is let go
 // of first, which happens as the core goes and stdin closes.
 if (backend) for (const signal of ['SIGINT', 'SIGHUP'] as const) process.on(signal, () => {})
@@ -156,7 +165,9 @@ const browser =
     profileDir,
     native || headed,
     undefined,
-    passkeys ? passkeyExtension(dir) : undefined,
+    [passkeys && passkeyExtension(dir), holds && holdExtension(dir)]
+      .filter(Boolean)
+      .join(',') || undefined,
   ))
 // A person can use the window itself, which Relay does not see.
 const visible = borrowed ? borrowed.visible : native || headed
@@ -186,7 +197,12 @@ const list = () =>
   [...pages].map(([key, url]) => ({
     host: URL.parse(url)?.hostname || 'New tab',
     active: key === page.targetId,
+    ...(key === page.targetId && calling && { reload: true as const }),
   }))
+// Tabs whose page was loaded while calls were stopped (hold.ts), so it can make none
+// until it is loaded again, and whether the page on show has tried to.
+const mute = new Set<string>()
+let calling = false
 // What an agent may see and use: web pages and tabs with nothing in them yet.
 // Not an extension's window (a password manager's, say) or the browser's own
 // pages. Only a person uses those.
@@ -376,6 +392,7 @@ async function activate(targetId: string, notify = true) {
   page = tab(targetId)
   active = nextSend
   id = next
+  calling = false
   refs.clear()
 
   if (previous) {
@@ -408,6 +425,7 @@ events.on('Target.targetCreated', ({ targetInfo: t }) => {
   sort(t)
   if (t.type !== 'page') return
   requests.open(t)
+  if (holding?.on()) mute.add(t.targetId)
   const add = () => {
     pages.set(t.targetId, t.url)
     if (page) emit({ changed: true })
@@ -416,6 +434,7 @@ events.on('Target.targetCreated', ({ targetInfo: t }) => {
 })
 events.on('Target.targetDestroyed', ({ targetId }) => {
   requests.closed(targetId)
+  mute.delete(targetId)
   foreign.delete(targetId)
   hidden.gone(targetId)
   if (!pages.delete(targetId) || !page || closed) return
@@ -533,7 +552,13 @@ borrowed?.onLost((back) => {
 // has something to decide: from before any page runs, if so at the start.
 requests.begin(process.env.BROWSER_RELAY_GUARD === '1', emit)
 let interception: Awaited<ReturnType<typeof guard>> | undefined
+const holding = holds ? hold(browser) : undefined
 async function intercept() {
+  await holding?.set(requests.judging()).catch((e) => {
+    // Not needed if a person took over meanwhile.
+    if (!closed && requests.judging()) throw e
+  })
+  if (closed) return
   if (!wanted()) {
     const ending = interception
     interception = undefined
@@ -564,7 +589,9 @@ async function touch(targetId: string) {
 }
 function sync() {
   intercepting = intercepting.then(intercept)
-  intercepting.catch(fail)
+  intercepting.catch((e) => {
+    if (!closed) fail(e)
+  })
   return intercepting
 }
 // An allowed action covers its site for a while, WebSockets included.
@@ -593,6 +620,9 @@ requests.watching()
 events.on('Page.frameNavigated', ({ frame }, source) => {
   if (source !== id || frame.parentId) return
   refs.clear()
+  calling = false
+  if (holding?.on()) mute.add(page.targetId)
+  else mute.delete(page.targetId)
   pages.set(page.targetId, frame.url)
 })
 async function documentCheck(
@@ -1256,7 +1286,35 @@ let judged = false
 // is asked has touched nothing yet, so they need not wait for that.
 const changes = ordered<{ stream: boolean; epoch: string }>((msg) => {
   if (!borrowed || borrowed.supports.viewer) void stream(msg.stream ? page : null, msg.epoch)
+  clearInterval(calls)
+  if (holds && msg.stream) calls = setInterval(called, 1000, msg.epoch).unref()
 })
+// A page cannot say why its call goes nowhere, and Chrome tells nobody. But it counts
+// the connections a page makes, stopped ones too. While a person drives, the viewer is
+// told of one, so that they know to load the page again.
+let calls: NodeJS.Timeout | undefined
+let counting = false
+async function called(epoch: string) {
+  const at = id
+  if (counting || calling || requests.judging() || !mute.has(page.targetId)) return
+  counting = true
+  try {
+    const counts = await Promise.all(
+      [at, ...remote.keys()].map(async (session) => {
+        const send = browser.session(session)
+        await within(1500, send('Performance.enable'))
+        const { metrics } = await within(1500, send('Performance.getMetrics'))
+        return metrics.find((m) => m.name === 'RTCPeerConnections')?.value ?? 0
+      }).map((count) => count.catch(() => 0)),
+    )
+    if (at !== id || !mute.has(page.targetId) || !counts.some(Boolean)) return
+    calling = true
+    // A new picture carries it, as the page may not change by itself.
+    void stream(page, epoch)
+  } finally {
+    counting = false
+  }
+}
 let waiting = false
 async function commit() {
   if (!operation || committed) return
@@ -2727,8 +2785,11 @@ async function operate(a: DriverAction, human: boolean) {
 if (webauthn)
   passkeys = await Promise.race([
     webauthn.ready.then(() => true),
-    new Promise<boolean>((done) => setTimeout(done, 10000, false)),
+    new Promise<boolean>((done) => setTimeout(done, 10000, false).unref()),
   ])
+// Before any page is asked for, as a page keeps what it was loaded with.
+if (holding && !(await holding.ready))
+  process.stderr.write('policy: WebRTC and WebTransport may not be stopped in this browser\n')
 const queued = early
 early = undefined
 emit({

@@ -96,6 +96,8 @@ export const requests = {
     started = true
   },
   on: () => on,
+  // Whether what a page does now may be an agent's doing.
+  judging: () => on && judging,
   set(guard: { on: boolean; judge: boolean; live: boolean }) {
     on = guard.on
     judging = guard.judge
