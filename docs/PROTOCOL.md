@@ -421,6 +421,14 @@ from that descriptor, which must be a Unix stream socket, and names no agent.
 Once latch closes it, the adapter opens no new connection and exits when its last
 lease runs out. Neither way falls back to the other or to built-in grants.
 
+So where the browser host's own latch decides, an agent on another computer gets
+no lease: `--ssh`, `duplex` and direct routes carry the session's `lease.sock`,
+never latch's, which answers only programs on its own machine. `status`, `mcp`
+and other agent commands then fail, say so, and name no grant to make, as one
+made on the agent's computer would not count. Run the agent on the browser host.
+A person's `view --ssh`, and `status --ssh` without `BROWSER_RELAY_AGENT`, still
+work.
+
 **Decisions.** The [action policy](#browser-action-policy) stays the switch, off
 by default. While it is on in such a session, latch decides instead of the
 built-in provider, on the same descriptions and under the same checks, and the
