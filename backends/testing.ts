@@ -63,6 +63,8 @@ export async function proxy(t: TestContext, target: string, delay = 0) {
     sent: [] as Packet[],
     // Answers in the browser's place: a reply, or 'hold' for silence.
     answer: (_: Packet): object | 'hold' | undefined => undefined,
+    // What to wait for before a message goes on to the browser.
+    wait: (_: Packet): Promise<void> | undefined => undefined,
     // Told each message of the browser's.
     hear: (_: string) => {},
     open: () => links.size,
@@ -100,11 +102,16 @@ export async function proxy(t: TestContext, target: string, delay = 0) {
         near.send(
           JSON.stringify({ id: packet.id, sessionId: packet.sessionId, ...reply }),
         )
-      else
-        late(() => {
-          if (far.readyState === WebSocket.OPEN) far.send(text)
-          else early.push(text)
-        })
+      else {
+        const go = () =>
+          late(() => {
+            if (far.readyState === WebSocket.OPEN) far.send(text)
+            else early.push(text)
+          })
+        const first = state.wait(packet)
+        if (first) void first.then(go)
+        else go()
+      }
     })
     far.on('open', () => early.splice(0).forEach((text) => far.send(text)))
     far.on('message', (data) => {

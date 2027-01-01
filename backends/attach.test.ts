@@ -349,7 +349,7 @@ for (const two of [false, true])
     let stop: () => Promise<void> = held
     for (let time = 1; time <= 8; time++) {
       await stop()
-      b.unspare()
+      await b.unspare()
       const on = (async () => {
         if (two) await b.spare(() => {}, () => ({ except: [] }))
         return guard(b, undefined, undefined, () => ({ except: [] }), go)
@@ -382,7 +382,7 @@ test('a busy worker holds up the second connection no longer than the first', { 
   await held()
   await value(send, `new SharedWorker('/busy.js');0`)
   await until(async () => busy, 'the worker to be busy', 10000)
-  b.unspare()
+  await b.unspare()
   const start = Date.now()
   await b.spare(() => {}, () => ({ except: [] }))
   assert.ok(Date.now() - start < 15000, `it took ${Date.now() - start} ms`)
@@ -439,7 +439,7 @@ for (const [method, silent] of [['Network.enable', false], ['Target.setAutoAttac
 test('the policy is switched on over a worker that runs, where the second connection cannot set it up', { timeout: 60000 }, async (t) => {
   const { b, held, send, ran, go, refused } = await partial(t, 'Network.enable')
   await held()
-  b.unspare()
+  await b.unspare()
   await value(send, `self.w=new Worker('/outer.js');0`)
   await until(async () => ran.includes('outer'), 'the worker', 5000)
   await b.spare(() => {}, () => ({ except: [] }))
@@ -471,10 +471,13 @@ for (const [method, more] of [['Fetch.enable'], ['Network.enable'], ['Target.set
     const [{ targetId }] = await pages(b)
     const outer = new Set<string>()
     const frames = new Set<string>()
+    let page: string | undefined
     let refused = 0
     wire.hear = (text) => {
       const { method, params, sessionId } = JSON.parse(text)
       if (method !== 'Target.attachedToTarget' || params.targetInfo.type !== 'iframe') return
+      // The first one is in the page itself.
+      page ??= sessionId
       ;(more === 'nested' && !outer.has(sessionId) ? outer : frames).add(params.sessionId)
     }
     wire.answer = (p) => {
@@ -487,12 +490,98 @@ for (const [method, more] of [['Fetch.enable'], ['Network.enable'], ['Target.set
     const ids = async () => (await owner('Target.getTargets')).targetInfos.map((x: any) => x.targetId)
     await until(async () => !(await ids()).includes(targetId), 'the tab to close', more === 'silent' ? 15000 : 5000)
     await after(300)
+    // What the page was loading ends, not only what the frame was.
+    assert.deepEqual(wire.sent.filter((p) => p.method === 'Page.stopLoading').map((p) => p.sessionId), [page])
     // Relay never starts it.
     assert.ok(!wire.sent.some((p) => p.method === 'Runtime.runIfWaitingForDebugger' && frames.has(p.sessionId!)))
     assert.ok(!hits.includes('/from-frame'), hits.join())
     assert.ok((await ids()).includes(theirs))
     await b.close()
   })
+
+// A person's page that starts a shared worker, which both connections are told of.
+// Neither's word to let it run reaches the browser before `go` is called for it.
+async function person(t: TestContext) {
+  const { url, owner, session } = await borrowed(t)
+  let ran = false
+  const server = createServer((req, res) => {
+    if (req.url === '/ran') ran = true
+    res.writeHead(200, { 'content-type': req.url === '/worker.js' ? 'text/javascript' : 'text/html' })
+    res.end(req.url === '/worker.js' ? `fetch('/ran')` : '<title>Theirs</title>')
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => void server.close())
+  const { b, wire, other, held } = await pair(t, url, [0, 0], async () => ({ continue: true }))
+  b.ready()
+  const at = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+  const { targetId } = await owner('Target.createTarget', { url: at })
+  const theirs = session((await owner('Target.attachToTarget', { targetId, flatten: true })).sessionId)
+  await loaded(theirs, '/')
+  let worker = ''
+  const watch = (wire: Awaited<ReturnType<typeof proxy>>) => {
+    const ids = new Set<string>()
+    let go!: () => void
+    const gate = new Promise<void>((resolve) => (go = resolve))
+    wire.hear = (text) => {
+      const { method, params } = JSON.parse(text)
+      if (method !== 'Target.attachedToTarget' || !params.targetInfo.url.endsWith('/worker.js')) return
+      worker = params.targetInfo.targetId
+      ids.add(params.sessionId)
+    }
+    const mine = (method: string) => wire.sent.filter((p) => p.method === method && ids.has(p.sessionId!)).length
+    wire.wait = (p) => (p.method === 'Runtime.runIfWaitingForDebugger' && ids.has(p.sessionId!) && mine(p.method) === 1 ? gate : undefined)
+    const before = wire.sent.length
+    // Whether auto-attach was changed to this since.
+    const auto = (key: string, is: boolean) => wire.sent.slice(before).some((p) => p.method === 'Target.setAutoAttach' && !p.sessionId && p.params[key] === is)
+    return { wire, go, ids, auto, asked: () => mine('Runtime.runIfWaitingForDebugger') }
+  }
+  const [near, far] = [watch(wire), watch(other)]
+  await value(theirs, `globalThis.worker=new SharedWorker('/worker.js');0`)
+  await until(async () => near.asked() && far.asked(), 'the worker', 10000)
+  t.after(() => {
+    // Nothing else was ever asked of it.
+    for (const { wire, ids } of [near, far])
+      assert.ok(wire.sent.every((p) => !ids.has(p.sessionId!) || p.method === 'Runtime.runIfWaitingForDebugger'))
+  })
+  return { b, held, near, far, worker, runs: () => until(async () => ran, 'it to run', 10000) }
+}
+
+for (const how of ['the second connection ends', 'the first stops holding', 'Relay closes'])
+  test(`a worker of the person's is let go before ${how}`, { timeout: 60000 }, async (t) => {
+    const { b, held, near, far, runs } = await person(t)
+    const ends = how === 'Relay closes' ? [near, far] : how === 'the first stops holding' ? [near] : [far]
+    const end = how === 'Relay closes' ? b.close() : ends[0] === near ? held() : b.unspare()
+    // No other will wait, and this one is still waited for.
+    await until(async () => ends.every((e) => e.auto('waitForDebuggerOnStart', false)), 'auto-attach to change', 15000)
+    for (const e of ends) assert.ok(e.wire.open() && !e.auto('autoAttach', false))
+    near.go()
+    far.go()
+    await end
+    await runs()
+    await b.close()
+  })
+
+for (const lost of ['first', 'second'])
+  test(`a worker of the person's is let go where the ${lost} connection was lost before it could`, { timeout: 60000 }, async (t) => {
+    const { b, near, far, worker, runs } = await person(t)
+    const [gone, left] = lost === 'first' ? [near, far] : [far, near]
+    left.go()
+    gone.wire.cut()
+    await until(async () => left.wire.sent.some((p) => p.method === 'Target.attachToTarget' && p.params.targetId === worker), 'the other to do it', 15000)
+    await until(async () => left.asked() === 2, 'its word', 10000)
+    await runs()
+    await b.close()
+  })
+
+test('a browser that does not answer does not hold up the end of a connection', { timeout: 60000 }, async (t) => {
+  const { b, far } = await person(t)
+  far.wire.answer = () => 'hold'
+  const start = Date.now()
+  await b.unspare()
+  assert.ok(Date.now() - start < 8000, `it took ${Date.now() - start} ms`)
+  await until(async () => !far.wire.open(), 'it to close', 5000)
+  await b.close()
+})
 
 test('two hundred requests at once all go on', { timeout: 60000 }, async (t) => {
   const { url } = await borrowed(t)
@@ -570,7 +659,7 @@ test('without a second connection the first goes on alone', { timeout: 40000 }, 
   const count = wire.urls.length
   await b.spare(() => void gone++)
   assert.equal(wire.open(), 2)
-  b.unspare()
+  await b.unspare()
   await until(async () => wire.open() === 1, 'it to go', 5000)
 
   // One lost later is told, while the first still holds everything.

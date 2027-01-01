@@ -562,8 +562,7 @@ async function intercept() {
   if (!wanted()) {
     const ending = interception
     interception = undefined
-    borrowed?.unspare()
-    await ending?.()
+    await Promise.all([borrowed?.unspare(), ending?.()])
   } else if (interception) await Promise.all([interception.refresh(), borrowed?.refresh()])
   else {
     // First, as the browser asks the one that came last before it.

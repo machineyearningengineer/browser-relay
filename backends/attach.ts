@@ -60,8 +60,12 @@ type Link = {
   cdp: Client
   // Set once the browser is ready for use; a loss before that fails the setup.
   live: boolean
+  // Targets that are not Relay's, being let go.
+  leaving: Set<Promise<void>>
   close(): void
 }
+
+type Attached = { sessionId: string; targetInfo: Info; waitingForDebugger: boolean }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 function within<T>(ms: number, work: Promise<T>) {
@@ -174,7 +178,7 @@ export async function attachBrowser(
         own.add(info!.targetId)
         sessions.set(params.sessionId, info!.targetId)
         events.emit(method, params)
-      } else void leave(l, params)
+      } else leave(l, params)
     } else if (method === 'Target.detachedFromTarget') {
       if (drop(params.sessionId)) events.emit(method, params)
     } else if (method === 'Target.targetCreated') {
@@ -194,24 +198,73 @@ export async function attachBrowser(
   }
   // Auto-attach covers the whole browser, and only it stops a popup before its
   // first request. Someone else's target is let go at once, untouched.
-  async function leave(
-    { cdp }: Pick<Link, 'cdp'>,
-    event: { sessionId: string; waitingForDebugger: boolean },
+  function leave(
+    { cdp, leaving }: Pick<Link, 'cdp' | 'leaving'>,
+    { sessionId, targetInfo: { targetId }, waitingForDebugger }: Attached,
   ) {
-    const { sessionId } = event
-    if (event.waitingForDebugger)
-      await cdp
-        .session(sessionId)('Runtime.runIfWaitingForDebugger')
-        .catch(() => {})
-    await cdp
-      .session()('Target.detachFromTarget', { sessionId })
-      .catch(() => {})
+    if (waitingForDebugger && !paused.has(targetId)) {
+      forget()
+      paused.set(targetId, { at: Date.now(), let: 0 })
+    }
+    const left = letGo(cdp, sessionId, waitingForDebugger).then((went) => {
+      leaving.delete(left)
+      const one = paused.get(targetId)
+      if (went && one && ++one.let >= (second ? 2 : 1)) paused.delete(targetId)
+    })
+    leaving.add(left)
   }
+  // Says whether the browser answered.
+  async function letGo(cdp: Client, sessionId: string, waiting: boolean) {
+    try {
+      if (waiting) await cdp.session(sessionId)('Runtime.runIfWaitingForDebugger')
+      await cdp.session()('Target.detachFromTarget', { sessionId })
+      return true
+    } catch {
+      return false
+    }
+  }
+  // Those paused that not every connection is known to have let go. One that is lost
+  // first leaves them so, and another can still do it.
+  const paused = new Map<string, { at: number; let: number }>()
+  function forget() {
+    for (const [targetId, { at }] of paused) {
+      if (Date.now() - at < 60000) return
+      paused.delete(targetId)
+    }
+  }
+  async function free(cdp: Client) {
+    forget()
+    const left = [...paused.keys()]
+    const next = async () => {
+      for (let targetId; (targetId = left.pop()); )
+        await cdp
+          .session()('Target.attachToTarget', { targetId, flatten: true })
+          .then(({ sessionId }) => letGo(cdp, sessionId, true))
+          // Gone already.
+          .catch(() => {})
+    }
+    await within(2000, Promise.all(Array.from({ length: 16 }, next))).catch(() => {})
+  }
+  // Before auto-attach or its connection ends: one still paused then can stay so for good.
+  // New targets no longer wait, and those that do are let go. A browser that does not
+  // answer is not waited for.
+  const settle = ({ cdp, leaving }: Pick<Link, 'cdp' | 'leaving'>) =>
+    within(
+      2000,
+      cdp
+        .session()('Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        })
+        .then(() => Promise.all(leaving))
+        .then(() => free(cdp)),
+    ).catch(() => {})
 
   // A channel to the browser, not yet in use.
   async function dial(): Promise<Link> {
     const transport = await webSocketTransport(await source.url())
-    const l: Link = { cdp: undefined!, live: false, close: transport.close }
+    const l: Link = { cdp: undefined!, live: false, leaving: new Set(), close: transport.close }
     l.cdp = connect(transport, () => lost(l))
     l.cdp.timeout(limit)
     // Everything the browser says passes through report(), in order.
@@ -392,6 +445,7 @@ export async function attachBrowser(
       events.emit('Target.detachedFromTarget', { sessionId })
     }
     log('backend: connection lost\n')
+    if (second) void free(second.cdp)
     const back = restore()
     // Nothing is left to close, but a provider's session is still billed.
     back.catch(() => finish(undefined, false).catch(unreleased))
@@ -494,9 +548,9 @@ export async function attachBrowser(
     } catch {
       // Its ID stays saved, so the next start finds the context.
     } finally {
+      await Promise.all([l && settle(l), unspare()])
       l?.cdp.close()
       l?.close()
-      release()
       await source.release()
     }
   }
@@ -504,7 +558,8 @@ export async function attachBrowser(
   // The second connection of spare(). It needs only the tabs of Relay's context.
   let second:
     | {
-        close(): void
+        cdp: Client
+        close(): Promise<void>
         refresh(): Promise<void>
         // Settles once it holds this target.
         holds(target: string): Promise<void>
@@ -512,9 +567,12 @@ export async function attachBrowser(
         free(target: string): void
       }
     | undefined
-  function release() {
-    second?.close()
+  // Settles once every one that was made has ended.
+  let ending: Promise<unknown> = Promise.resolve()
+  async function unspare() {
+    if (second) ending = Promise.all([ending, second.close()])
     second = undefined
+    await ending
   }
   // Whether the first connection still answers. Requests held before a question
   // is sent share it, as a page can make more than the browser takes questions.
@@ -548,6 +606,7 @@ export async function attachBrowser(
     let ready = false
     let over = false
     const held = marks()
+    const leaving = new Set<Promise<void>>()
     const targets = new Map<string, string>()
     // Those it holds what they start of, and those it could not set up. It never hears
     // of what one of the second kind starts, so the first does not wait for that.
@@ -569,6 +628,7 @@ export async function attachBrowser(
       void check().then(() => {
         if (!link || closing) return
         log('backend: the second connection was lost\n')
+        void free(link.cdp)
         gone()
       })
     }
@@ -577,8 +637,10 @@ export async function attachBrowser(
     cdp.timeout(limit)
     let refresh = async () => {}
     second = {
-      close() {
+      cdp,
+      async close() {
         ready = false
+        if (!over) await settle({ cdp, leaving })
         end()
       },
       refresh: () => refresh(),
@@ -589,7 +651,7 @@ export async function attachBrowser(
     cdp.events.emit = (method, params, sessionId) => {
       const info: Info | undefined = params?.targetInfo
       if (method === 'Target.attachedToTarget' && !sessionId && info!.browserContextId !== context) {
-        void leave({ cdp }, params)
+        leave({ cdp, leaving }, params)
         return true
       }
       if (method === 'Target.attachedToTarget') targets.set(params.sessionId, info!.targetId)
@@ -673,8 +735,10 @@ export async function attachBrowser(
   const root = (async (method: string, params: any = {}) => {
     const send = current() as (method: string, params: object) => Promise<any>
     switch (method) {
-      case 'Browser.getVersion':
       case 'Target.setAutoAttach':
+        if (!params.autoAttach) await settle(link!)
+        return send(method, params)
+      case 'Browser.getVersion':
         return send(method, params)
       case 'Target.setDiscoverTargets':
         discover = params
@@ -786,7 +850,7 @@ export async function attachBrowser(
       try {
         await hold(gone, stops)
       } catch {
-        release()
+        await unspare()
         log(
           'backend: no second connection to this browser, so if this one is lost, a request made in the same instant may go out unchecked\n',
         )
@@ -795,7 +859,7 @@ export async function attachBrowser(
     // Asks `stops` again, as the guard's own refresh does.
     refresh: async () => second?.refresh(),
     // Ends what spare() began.
-    unspare: release,
+    unspare,
     // Closes Relay's own tabs and leaves the browser running.
     close: () => finish(link, true),
   }
