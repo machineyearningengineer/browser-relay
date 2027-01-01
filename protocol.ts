@@ -1,3 +1,5 @@
+import type { PageRead } from './reader.js'
+
 export type Mode = 'agent' | 'paused' | 'human'
 export type Purpose = 'authentication' | 'verification' | 'question'
 export type Transition = {
@@ -38,6 +40,8 @@ export interface Status {
   provider?: 'latch'
   // Whether this browser takes logins that people's own browsers sync to it.
   sync?: 'on' | 'off' | 'locked'
+  // Whether agents may read public pages without the browser (reader.ts).
+  reader?: 'off' | 'fetch' | 'kitesurf'
   // A sign-in with the agent's own passkey: a person is being asked about one
   // for this site, or why the last one was refused.
   passkey?: { waiting: string } | { refused: string }
@@ -79,6 +83,8 @@ export interface Result extends Status {
   // focus move, new tab or control state change. After any action, one of the
   // driver's fixed sentences (cdp.ts) if the page opened a dialog.
   effect?: string
+  // What `read` found (reader.ts). Such a reply has nothing else in it.
+  page?: PageRead
   // fill_password's receipt: never the value (#33).
   password?: {
     origin: string

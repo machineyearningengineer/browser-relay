@@ -16,6 +16,10 @@ const examples: Record<string, [string, object]> = {
   inspect_page: ['inspect', { offset: 0 }],
   capture_screenshot: ['screenshot', {}],
   open_url: ['goto', { url: 'https://example.org' }],
+  read_page: [
+    'read',
+    { url: 'https://example.org', format: 'text', render: false, screenshot: false, offset: 0 },
+  ],
   go_back: ['back', {}],
   switch_tab: ['tab', { index: 0 }],
   close_tab: ['close', { index: 1 }],
@@ -56,6 +60,7 @@ const operations = [
   'inspect',
   'screenshot',
   'goto',
+  'read',
   'back',
   'tab',
   'close',
@@ -71,7 +76,7 @@ const operations = [
 ]
 function valid(name: string) {
   const [, extra] = examples[name]
-  if (['get_status', 'inspect_page', 'run_workflow'].includes(name))
+  if (['get_status', 'inspect_page', 'read_page', 'run_workflow'].includes(name))
     return extra
   return {
     ...extra,
@@ -82,7 +87,7 @@ function valid(name: string) {
   }
 }
 const observe = ['get_status', 'inspect_page', 'capture_screenshot']
-const navigate = ['open_url', 'go_back', 'switch_tab', 'close_tab']
+const navigate = ['open_url', 'read_page', 'go_back', 'switch_tab', 'close_tab']
 const interact = [
   'click_element',
   'click_point',
@@ -304,7 +309,7 @@ test(
           assert.ok(calls.slice(before).includes(op as string))
           assert.doesNotMatch(r.content[0].text, /operations|slot|purpose/)
           if (!['fill_form', 'run_workflow', 'get_status'].includes(name))
-            assert.deepEqual(sent, { ...args, epoch: 'e' })
+            assert.deepEqual(sent, name === 'read_page' ? args : { ...args, epoch: 'e' })
           if (name === 'capture_screenshot')
             assert.equal(r.content[1].type, 'image')
           // Accepted under its old name too, with the same arguments, but never
@@ -665,6 +670,17 @@ test(
       await use(name, { ...args, epoch: state.epoch, ticket: state.last.next })
     }
     await use('get_status')
+    // Off until a person turns it on. Then it still refuses this page, which is
+    // on this machine and which the browser opens.
+    const why = async () => {
+      const refused = await rpc('tools/call', { name: 'read_page', arguments: { url } })
+      assert.ok(refused.isError)
+      return refused.content[0].text
+    }
+    assert.match(await why(), /A person can turn it on/)
+    writeFileSync(dir + '/reader.json', '{"on":true}')
+    assert.match(await why(), /not on the public internet|through a proxy/)
+    remaining.delete('read_page')
     await act('open_url', { url })
     await use('capture_screenshot', { epoch: state.epoch })
     await act('fill_form', { fields: [{ selector: '#name', text: 'Ada' }] })

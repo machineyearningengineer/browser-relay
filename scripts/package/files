@@ -64,6 +64,8 @@ dist/protocol.js
 dist/proxy.js
 dist/proxy.d.ts
 dist/protocol.d.ts
+dist/reader.js
+dist/reader.d.ts
 dist/relay.js
 dist/relay.d.ts
 dist/sdk.js

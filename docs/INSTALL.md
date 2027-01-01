@@ -192,4 +192,22 @@ The address and the key are secrets, kept where a proxy login is. An address mus
 - **What is left out.** Filling saved passwords, uploads, agent passkeys and the proxy work only with the browser on this machine.
 - **A lost connection.** Relay reconnects for up to a minute, then ends the session. The agent has to inspect again, and nothing it sent is repeated. The pages run on meanwhile, and the service log says for how long. Without the action policy their requests are not checked at any time. With the [action policy](PROTOCOL.md#browser-action-policy) on, at either level, there is no reconnecting: the browser drops Relay's tabs with their logins, and the session ends. Relay keeps a second connection to that browser, which goes on holding requests and stopping WebSockets while the tabs go, so a page gains little by breaking the first. If the second one is lost, the session ends too. One can still get out now and then, as Chrome lets go of what it holds for a tab while it removes it. It is likely if both connections are lost at the same moment, as when Relay is killed, or if the browser's provider allows only one, which the service log says. The policy has to be on before the session starts.
 
+### Read public pages without the browser
+
+Agents can read a public page with a plain fetch, with no browser tab and no logins ([`read_page`](PROTOCOL.md#read-a-public-page-without-the-browser)). It is off in each session until you turn it on, in a terminal on the browser host. An agent cannot:
+
+```sh
+browser-relay reader on --session shop            # plain fetch only
+browser-relay reader                              # which sessions have it on
+browser-relay reader off --session shop           # no reads at all, and forget the token
+```
+
+Pages that need scripts can also use Kitesurf, Cloudflare's experimental browser engine. This turns reads on as well:
+
+```sh
+browser-relay reader 'wss://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/browser-run/devtools/browser?browser=kitesurf' --session shop
+```
+
+It asks for a Cloudflare API token with `Browser Run - Edit` and keeps it where a proxy login is. Cloudflare then sees the address and content of each page read that way. The hosted service has not been tried with Relay yet: only [the engine itself](LIVE-CHECKS.md), on pages made for the test. To go back to plain fetch only, turn it off and on. Changes apply from the next read, without a restart.
+
 [Pair another device and handle passkeys](HANDOFF.md) · [Design and prior art](DESIGN.md) · [Contribute](../CONTRIBUTING.md)

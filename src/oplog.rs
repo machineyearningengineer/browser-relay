@@ -17,6 +17,9 @@
 //! ticket. Its `receipt` also names the passkey, the site and the approval,
 //! wherever it was decided.
 //!
+//! A page read without the browser (src/reader.rs) is one too, with no ticket.
+//! `read` names the agent, the site and what read it.
+//!
 //! `caller` holds the tag its caller sent, if any (SEAM C6), to match an
 //! operation with the caller's own records. Nothing is decided by it.
 use anyhow::{Context, Result, bail};
@@ -31,7 +34,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const FILE: &str = "operations.jsonl";
 /// The record this log replaces; read once to carry its receipt over.
 const LEGACY: &str = "last.json";
-/// Lines kept when the log is compacted, and the length that triggers it.
+/// Finished operations kept when the log is compacted, page reads counted
+/// apart from the rest, and the length that triggers it.
 const KEEP: usize = 512;
 const LIMIT: usize = 4096;
 /// Receipts latch has not acked are kept beyond `KEEP`, up to this many.
@@ -255,6 +259,9 @@ impl Log {
             if v["caller"].is_object() {
                 line["caller"] = v["caller"].clone();
             }
+            if v["read"].is_object() {
+                line["read"] = v["read"].clone();
+            }
             if v["receipt"].is_object() {
                 line["receipt"] = v["receipt"].clone();
                 line["receipt"]["seq"] = json!(next_seq(latest.iter().chain(carried.iter())));
@@ -340,9 +347,12 @@ impl Log {
         let was = was.find(|v| v["operation_id"] == operation_id);
         let mut receipt = was.map_or(V::Null, |v| v["receipt"].clone());
         let mut caller = was.map_or(V::Null, |v| v["caller"].clone());
+        let mut read = V::Null;
         for (key, value) in add {
             if *key == "caller" {
                 caller = value.clone();
+            } else if *key == "read" {
+                read = value.clone();
             } else {
                 receipt[*key] = value.clone();
             }
@@ -354,6 +364,9 @@ impl Log {
                     "state":state,"time":now()});
                 if caller.is_object() {
                     line["caller"] = caller.clone();
+                }
+                if read.is_object() {
+                    line["read"] = read.clone();
                 }
                 if receipt.is_object() {
                     line["receipt"] = receipt.clone();
@@ -426,16 +439,24 @@ impl Log {
     /// Keeps the latest line of the newest operations: a new file, synced, then
     /// renamed over the old one.
     fn compact(&mut self) -> Result<()> {
-        let extra = self.latest.len().saturating_sub(KEEP);
-        let mut unacked = 0;
+        // Page reads are counted apart, so they never push out anything else.
+        let (mut others, mut reads, mut unacked) = (0, 0, 0);
         let latest = std::mem::take(&mut self.latest);
         // Newest first, so of too many receipts the oldest go.
         let mut kept: VecDeque<V> = VecDeque::new();
-        for (i, v) in latest.into_iter().enumerate().rev() {
-            let old = i < extra;
+        for v in latest.into_iter().rev() {
+            let count = if v["read"].is_object() {
+                &mut reads
+            } else {
+                &mut others
+            };
+            *count += 1;
+            let old = *count > KEEP;
+            // A restart has yet to finish it, and may need a person to look.
+            let open = !finished(v["state"].as_str().unwrap_or(""));
             let owed = !v["receipt"]["seq"].is_null() && v["receipt"]["acked"] != true;
             unacked += usize::from(old && owed);
-            if !old || (owed && unacked <= UNACKED) {
+            if !old || open || (owed && unacked <= UNACKED) {
                 kept.push_front(v);
             }
         }
@@ -494,6 +515,67 @@ mod tests {
     }
     fn open(dir: &Path) -> Result<(Log, bool)> {
         Log::open(dir, || Ok(()))
+    }
+
+    #[test]
+    fn page_reads_never_push_out_actions_or_what_is_unfinished() -> Result<()> {
+        let dir = temp();
+        let (mut log, _) = open(&dir)?;
+        let act = |log: &mut Log, i: usize| {
+            let all = ["admitted", "dispatching", "done"];
+            log.record(&format!("a{i}"), &json!(format!("t{i}")), &all, &[])
+        };
+        log.record("passkey", &V::Null, &["admitted", "dispatching"], &[])?;
+        for i in 0..300 {
+            act(&mut log, i)?;
+        }
+        let read = [("read", json!({"site":"https://a.test"}))];
+        for i in 0..5000 {
+            log.record(&format!("r{i}"), &V::Null, &["admitted"], &read)?;
+            log.record(&format!("r{i}"), &V::Null, &["done"], &read)?;
+        }
+        log.compact()?;
+        let count = |log: &Log, by: fn(&V) -> bool| log.latest.iter().filter(|v| by(v)).count();
+        assert_eq!(count(&log, |v| v["read"].is_object()), KEEP);
+        assert_eq!(count(&log, |v| !v["ticket"].is_null()), 300);
+        // More than are kept, all after the passkey's use.
+        for i in 300..KEEP + 400 {
+            act(&mut log, i)?;
+        }
+        log.compact()?;
+        // Cut off by a crash: refused, and by itself no reason for a review.
+        log.record("cut", &V::Null, &["admitted"], &read)?;
+        drop(log);
+        // The passkey's use is what a person has to look at.
+        let (log, cut) = open(&dir)?;
+        assert!(cut);
+        assert_eq!(count(&log, |v| !v["ticket"].is_null()), KEEP);
+        assert_eq!(
+            log.last().unwrap()["operation_id"],
+            format!("a{}", KEEP + 399)
+        );
+        let state = |id: &str| {
+            let mut lines = log.latest.iter();
+            lines.find(|v| v["operation_id"] == id).unwrap()["state"].clone()
+        };
+        assert_eq!(
+            (state("passkey"), state("cut")),
+            (json!("unknown"), json!("refused"))
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_read_cut_off_needs_no_review() -> Result<()> {
+        let dir = temp();
+        let read = [("read", json!({"site":"https://a.test"}))];
+        open(&dir)?.0.record("r", &V::Null, &["admitted"], &read)?;
+        let (log, cut) = open(&dir)?;
+        assert!(!cut);
+        assert_eq!(log.latest[0]["read"]["site"], "https://a.test");
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

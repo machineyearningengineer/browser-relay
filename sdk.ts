@@ -80,6 +80,8 @@ export async function run<T>(
     const allowed = new Set(initial.operations)
     allowed.delete('device_approval')
     allowed.delete('check_resume')
+    // Its reply is a page alone, with no state of the browser to go on from.
+    allowed.delete('read')
     allowed.add('handoff')
     let current: Result
     const call = async (op: string, args: Record<string, unknown> = {}) => {
