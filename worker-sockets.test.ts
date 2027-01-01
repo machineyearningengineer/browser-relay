@@ -123,15 +123,16 @@ test('a worker in any frame of a page has its WebSockets stopped', { skip: !chro
   // As many as a page likes, however fast.
   await run(`for (let i = 0; i < 12; i++) { ${frame(blob(tries('many', ws)))} }`)
   await until(() => hits.filter((h) => h === 'many').length === 12, () => hits)
-  // Nor does one that a frame starts as it loads, where Chrome starts it at all.
+  // Nor does one that a frame starts as it loads. Chrome does not start them all.
   told.clear()
   await run(`for (let i = 0; i < 12; i++) { ${frame(worker(tries('early', ws)))} }`)
-  await wait(1500)
+  const resumed = (sent: string[]) => sent.indexOf('Runtime.runIfWaitingForDebugger')
+  const early = () => hits.filter((h) => h === 'early').length
+  await until(() => told.size && [...told.values()].every((sent) => resumed(sent) >= 0) && early() === told.size, () => [early(), ...told.values()])
   for (const sent of told.values()) {
     const gated = sent.indexOf('Runtime.evaluate')
-    assert.ok(gated >= 0 && gated < sent.indexOf('Runtime.runIfWaitingForDebugger'), sent.join())
+    assert.ok(gated >= 0 && gated < resumed(sent), sent.join())
   }
-  t.diagnostic(`${told.size} of 12 started as their frame loaded`)
   assert.deepEqual(hits.filter((h) => h.startsWith('socket')), [])
 })
 

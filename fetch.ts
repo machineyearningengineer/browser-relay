@@ -629,7 +629,8 @@ export async function guard(
       }
     } finally {
       const own = sessions.get(sessionId)
-      if (own) own.starting = false
+      // One that is still paused answers no more than it did.
+      if (own && runs) own.starting = false
       if (waiting && runs)
         await send('Runtime.runIfWaitingForDebugger').catch(() => {})
     }
