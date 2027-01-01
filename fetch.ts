@@ -616,9 +616,10 @@ export async function guard(
         // Relay did not start may be a person's own, and always runs.
         if (worker) return void (runs = !browser.alone)
         // Unseen requests would fail open: the target goes instead.
+        // A frame goes with its page, which is what a borrowed browser lets Relay close.
         say(`fetch: closed a ${info.type} that could not be intercepted\n`)
         await browser
-          .root('Target.closeTarget', { targetId: info.targetId })
+          .root('Target.closeTarget', { targetId: sessions.get(sessionId)?.owner.page ?? info.targetId })
           .catch(() => {})
       }
     } finally {
