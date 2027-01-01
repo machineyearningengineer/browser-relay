@@ -97,6 +97,7 @@ function marks() {
       if (over || set.has(target)) return
       await new Promise<void>((go) => waiting.set(target, [...(waiting.get(target) ?? []), go]))
     },
+    waited: () => [...waiting.keys()],
     // Nobody waits any more.
     end() {
       over = true
@@ -138,13 +139,18 @@ export async function attachBrowser(
   // Sessions on the current connection, with their target. An ID from an earlier
   // one is in here no longer, so nothing meant for it can go out.
   const sessions = new Map<string, string>()
+  // The target that started each, a page or frame or worker, where one did.
+  const starters = new Map<string, string>()
   // Says whether it was there. The second connection may have heard that a target is
   // gone before anything here waited for it to hold that one, and says it only once.
   function drop(sessionId: string) {
     const target = sessions.get(sessionId)
     if (target === undefined) return false
     sessions.delete(sessionId)
-    if (![...sessions.values()].includes(target)) second?.free(target)
+    if (![...sessions.values()].includes(target)) {
+      second?.free(target)
+      starters.delete(target)
+    }
     return true
   }
 
@@ -153,8 +159,10 @@ export async function attachBrowser(
     if (l.live && l !== link) return
     if (source) {
       if (!sessions.has(source)) return
-      if (method === 'Target.attachedToTarget')
+      if (method === 'Target.attachedToTarget') {
         sessions.set(params.sessionId, params.targetInfo.targetId)
+        starters.set(params.targetInfo.targetId, sessions.get(source)!)
+      }
       if (method === 'Target.detachedFromTarget') drop(params.sessionId)
       events.emit(method, params, source)
       return
@@ -541,6 +549,14 @@ export async function attachBrowser(
     let over = false
     const held = marks()
     const targets = new Map<string, string>()
+    // Those it holds what they start of, and those it could not set up. It never hears
+    // of what one of the second kind starts, so the first does not wait for that.
+    const set = new Set<string>()
+    const unset = new Set<string>()
+    const unheard = (target?: string) => {
+      while (target && !unset.has(target)) target = starters.get(target)
+      return !!target
+    }
     const end = () => {
       if (over) return
       over = true
@@ -566,7 +582,7 @@ export async function attachBrowser(
         end()
       },
       refresh: () => refresh(),
-      holds: held.wait,
+      holds: async (target) => (unheard(target) ? undefined : held.wait(target)),
       free: held.free,
     }
     const root = cdp.session() as Root
@@ -581,6 +597,8 @@ export async function attachBrowser(
       if (gone) {
         targets.delete(params.sessionId)
         held.delete(gone)
+        set.delete(gone)
+        unset.delete(gone)
       }
       events.emit(method, params, sessionId)
       return true
@@ -601,9 +619,21 @@ export async function attachBrowser(
           if (!target) throw Error('Target detached')
           // The last it does with a target.
           if (method === 'Runtime.runIfWaitingForDebugger') held.set(target)
-          const reply = await send(method, ...params)
-          if (method === 'Target.setAutoAttach') held.set(target)
-          return reply
+          try {
+            const reply = await send(method, ...params)
+            if (method === 'Target.setAutoAttach') {
+              set.add(target)
+              unset.delete(target)
+              held.set(target)
+            }
+            return reply
+          } catch (error) {
+            if (/^(Fetch\.enable|Network\..+|Target\.setAutoAttach)$/.test(method) && !set.has(target) && targets.has(sessionId)) {
+              unset.add(target)
+              for (const waited of held.waited()) if (unheard(waited)) held.free(waited)
+            }
+            throw error
+          }
         },
         events,
       },
