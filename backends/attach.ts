@@ -60,9 +60,7 @@ type Link = {
   cdp: Client
   // Set once the browser is ready for use; a loss before that fails the setup.
   live: boolean
-  // Whether it attaches to all that starts.
-  auto: boolean
-  // Goes up each time the driver changes that.
+  // Goes up each time the driver turns auto-attach on or off.
   turn: number
   // Every target it was told of.
   met: Set<string>
@@ -73,7 +71,7 @@ type Link = {
 
 type Attached = { sessionId: string; targetInfo: Info; waitingForDebugger: boolean }
 
-const idleLink = () => ({ live: false, auto: false, turn: 0, met: new Set<string>(), leaving: new Set<Promise<void>>() })
+const idleLink = () => ({ live: false, turn: 0, met: new Set<string>(), leaving: new Set<Promise<void>>() })
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 function within<T>(ms: number, work: Promise<T>) {
   let timer: NodeJS.Timeout
@@ -207,12 +205,12 @@ export async function attachBrowser(
   }
   // Auto-attach covers the whole browser, and only it stops a popup before its
   // first request. Someone else's target is let go at once, untouched.
-  function leave(l: Link, { sessionId, targetInfo: { targetId }, waitingForDebugger }: Attached) {
-    // It may be paused for another connection, which could be lost before it lets it go,
-    // or already have been.
-    const other = l.auto && !l.met.has(targetId)
+  function leave(l: Link, { sessionId, targetInfo: { targetId, type }, waitingForDebugger }: Attached) {
+    // A worker may be paused for another connection, which could be lost before it lets
+    // it go, or already have been. Nothing says so here.
+    const may = type !== 'page' && !l.met.has(targetId)
     l.met.add(targetId)
-    if (!waitingForDebugger && !other)
+    if (!waitingForDebugger && !may)
       return void l.cdp.session()('Target.detachFromTarget', { sessionId }).catch(() => {})
     const left = letGo(l, sessionId).finally(() => l.leaving.delete(left))
     l.leaving.add(left)
@@ -235,16 +233,15 @@ export async function attachBrowser(
   }
   // The connections that attach to what starts, while they do or still let something go.
   const links = new Set<Link>()
-  async function automatic(l: Link, params: any) {
+  function automatic(l: Link, params: any) {
     l.turn++
     links.add(l)
-    const reply = await l.cdp.session()('Target.setAutoAttach', params)
-    l.auto = true
-    return reply
+    return l.cdp.session()('Target.setAutoAttach', params)
   }
   // Nothing that starts is paused from here on, for any of these. Says whether the
   // browser answered. Before one ends, so that none is left with what only it knew of.
-  async function ease(all = [...links]) {
+  async function ease() {
+    const all = [...links]
     const each = (work: (l: Link) => Promise<unknown>) =>
       Promise.allSettled(all.map(work)).then((done) => done.every((d, i) => d.status === 'fulfilled' || !links.has(all[i])))
     const eased = await each((l) =>
@@ -257,18 +254,13 @@ export async function attachBrowser(
         filter: [...['browser', 'tab', 'page'].map((type) => ({ type, exclude: true })), {}],
       }),
     )
-    // By then each has heard of all that was paused for another.
-    const heard = await each((l) => l.cdp.session()('Browser.getVersion'))
-    return eased && heard
+    // By the first answer each has heard of all that was paused for another, and by the
+    // second the browser has what each said to that.
+    const ask = () => each((l) => l.cdp.session()('Browser.getVersion'))
+    return (await ask()) && (await ask()) && eased
   }
-  // Settles once all that is paused for these now has been let go.
-  const idle = (all = [...links]) => Promise.all(all.flatMap((l) => [...l.leaving]))
-  // What ends in its own time, as a slow script can take long to load.
-  let ending: Promise<unknown> = Promise.resolve()
-  async function later(work: Promise<unknown>) {
-    ending = Promise.allSettled([ending, work])
-    await within(2000, work).catch(() => {})
-  }
+  // Settles once all that is paused now has been let go.
+  const idle = () => Promise.all([...links].flatMap((l) => [...l.leaving]))
 
   // A channel to the browser, not yet in use.
   async function dial(): Promise<Link> {
@@ -561,16 +553,18 @@ export async function attachBrowser(
       // they have to be gone before anything starts without a pause.
       if (!l && second && context && policed)
         await within(3000, second.l.cdp.session()('Target.disposeBrowserContext', { browserContextId: context })).catch(() => {})
-      // A browser that answers gets longer for what is slow to start: this process may
-      // be about to end.
-      if (await within(2000, ease()).catch(() => false))
-        await within(20000, Promise.all([idle(), ending])).catch(() => {})
+      // What is billed ends even if this process is ended meanwhile.
+      const released = source.release()
+      released.catch(() => {})
+      // A browser that answers gets a little longer for what is slow to start. All of
+      // this has to fit in what the core allows (src/main.rs).
+      if (await within(2000, ease()).catch(() => false)) await within(4000, idle()).catch(() => {})
       const left = [...links]
       links.clear()
       for (const other of left) other.close()
       l?.cdp.close()
       l?.close()
-      await source.release()
+      await released
     }
   }
 
@@ -585,11 +579,15 @@ export async function attachBrowser(
         free(target: string): void
       }
     | undefined
-  // Once the policy is off: the first pauses nothing either from then on.
+  // Once the policy is off, or this could not be set up. The first has told all that is
+  // paused to run by the time this goes, so a slow one keeps only that waiting.
   async function unspare() {
     const l = second?.l
     second = undefined
-    if (l) await later(ease().then(() => idle()).then(l.close))
+    if (!l) return
+    if (link) links.add(link)
+    await within(2000, ease()).catch(() => {})
+    l.close()
   }
   // Whether the first connection still answers. Requests held before a question
   // is sent share it, as a page can make more than the browser takes questions.
@@ -752,17 +750,18 @@ export async function attachBrowser(
   // Its end, as an end of the policy. What is paused stays so if this goes first.
   async function manual(l: Link) {
     const turn = ++l.turn
-    await later(
-      ease()
-        .then(() => idle())
-        .then(async () => {
-          // Switched on again meanwhile.
-          if (l.turn !== turn || !links.has(l)) return
-          links.delete(l)
-          l.auto = false
-          await l.cdp.session()('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true })
-        }),
-    )
+    const eased = ease()
+    void eased
+      .then(idle)
+      .then(async () => {
+        // Switched on again meanwhile.
+        if (l.turn !== turn || !links.has(l)) return
+        links.delete(l)
+        await l.cdp.session()('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true })
+      })
+      .catch(() => {})
+    // The caller is not kept for what is slow.
+    await within(2000, eased).catch(() => {})
     return {}
   }
   const current = () => {
@@ -888,9 +887,7 @@ export async function attachBrowser(
         await hold(gone, stops)
       } catch {
         // The first goes on as it was.
-        const failed = (second as { l: Link } | undefined)?.l
-        second = undefined
-        if (failed) await later(ease([failed]).then(() => idle([failed])).then(failed.close))
+        await unspare()
         log(
           'backend: no second connection to this browser, so if this one is lost, a request made in the same instant may go out unchecked\n',
         )

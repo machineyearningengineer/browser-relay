@@ -522,10 +522,12 @@ for (const [method, more] of [['Fetch.enable'], ['Network.enable'], ['Target.set
     await b.close()
   })
 
-// A person's page that can start workers whose scripts take `slow` ms to come, and what
+// A person's page that can start workers whose scripts take `slow` ms to come, or come
+// only with load() where that is Infinity, and what
 // has run there. `attached` is how many of the person's targets have more than the test's
 // own session, which is on the page.
-async function person(t: TestContext, slow = 0, policed = true) {
+async function person(t: TestContext, slow = 0) {
+  const waiting: (() => void)[] = []
   const { url, owner, session } = await borrowed(t)
   const ran: string[] = []
   const server = createServer((req, res) => {
@@ -533,7 +535,9 @@ async function person(t: TestContext, slow = 0, policed = true) {
     if (path.startsWith('/ran-')) ran.push(path.slice(5))
     const script = path.endsWith('.js')
     res.writeHead(200, { 'content-type': script ? 'text/javascript' : 'text/html' })
-    setTimeout(() => res.end(script ? `fetch('/ran-${path.slice(1, -3)}')` : '<title>Theirs</title>'), script ? slow : 0)
+    const end = () => res.end(script ? `fetch('/ran-${path.slice(1, -3)}')` : '<title>Theirs</title>')
+    if (script && slow === Infinity) waiting.push(end)
+    else setTimeout(end, script ? slow : 0)
   }).listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => {
@@ -555,10 +559,10 @@ async function person(t: TestContext, slow = 0, policed = true) {
     start: () => value(theirs, `globalThis.kept=[new SharedWorker('/shared.js'),new Worker('/own.js')];void navigator.serviceWorker.register('/service.js')`),
     // All of them have, and nothing of Relay's is left on one.
     ran: async () => {
-      await until(async () => ['shared', 'own', 'service'].every((name) => ran.includes(name)), 'each to run', slow + 10000)
+      await until(async () => ['shared', 'own', 'service'].every((name) => ran.includes(name)), 'each to run', (slow === Infinity ? 0 : slow) + 10000)
       await until(async () => !(await attached()), 'each to be let go', 5000)
     },
-    had: () => ran,
+    load: () => waiting.splice(0).forEach((end) => end()),
   }
 }
 const seen = (wire: Awaited<ReturnType<typeof proxy>>, name: string) => {
@@ -574,8 +578,10 @@ const untouched = (wires: Awaited<ReturnType<typeof proxy>>[], ids: string[]) =>
   for (const wire of wires) for (const p of wire.sent) assert.ok(!ids.includes(p.sessionId!) || p.method === 'Runtime.runIfWaitingForDebugger', p.method)
 }
 
-for (const slow of [0, 4000, 10000])
-  for (const how of ['the policy goes off', 'Relay closes', 'the first connection is lost', 'the second connection is lost'])
+for (const slow of [0, 2000, 10000])
+  for (const how of ['the policy goes off', 'Relay closes', 'the first connection is lost', 'the second connection is lost']) {
+    // An end waits only so long (docs/PROTOCOL.md).
+    if (slow === 10000 && /Relay|first/.test(how)) continue
     test(`a person's workers run where ${how} as they start, with scripts that take ${slow} ms`, { timeout: 60000 }, async (t) => {
       const p = await person(t, slow)
       const { b, wire, other, held } = await pair(t, p.url, [0, 0], async () => ({ continue: true }))
@@ -587,16 +593,89 @@ for (const slow of [0, 4000, 10000])
       if (how === 'the policy goes off') {
         await Promise.all([b.unspare(), held()])
         // The caller is not kept for what is slow.
-        assert.ok(Date.now() - start < 6000, `it took ${Date.now() - start} ms`)
+        assert.ok(Date.now() - start < 1500, `it took ${Date.now() - start} ms`)
       } else if (how === 'Relay closes') {
         await b.close()
-        assert.ok(Date.now() - start < slow + 8000, `it took ${Date.now() - start} ms`)
+        assert.ok(Date.now() - start < slow + 2000, `it took ${Date.now() - start} ms`)
       }
       else (how.includes('first') ? wire : other).cut()
       await p.ran()
       untouched([wire, other], ids.flatMap((x) => x()))
       await b.close()
     })
+  }
+
+test("a person's worker that never loads keeps nothing of the policy, and no more connections", { timeout: 60000 }, async (t) => {
+  const p = await person(t, Infinity)
+  let judged = 0
+  const judge = async (): Promise<Verdict> => (judged++, { continue: true })
+  const { b, wire, other, held, send } = await pair(t, p.url, [0, 0], judge)
+  b.ready()
+  const ids = [seen(wire, '/shared.js'), seen(other, '/shared.js')]
+  await p.start()
+  await until(async () => ids.every((x) => x().length), 'the worker', 5000)
+  // Elsewhere, so as not to count as the person's.
+  await send('Page.navigate', { url: p.at.replace('127.0.0.1', 'localhost') + 'relay' })
+  await loaded(send, '/relay')
+  const fetched = async () => {
+    await value(send, `globalThis.done=0;void fetch('/again').then(()=>{done=1})`)
+    await until(async () => (await value(send, 'done')) === 1, 'the request', 5000)
+  }
+  let off: () => Promise<unknown> = held
+  for (let i = 0; i < 4; i++) {
+    judged = 0
+    await fetched()
+    assert.ok(judged > 0)
+    await Promise.all([b.unspare(), off()])
+    // Relay's own page goes by it no longer, as the second connection has gone.
+    await until(async () => !other.open(), 'the second connection to go', 1000)
+    judged = 0
+    await fetched()
+    assert.equal(judged, 0)
+    await b.spare(() => {}, () => ({ except: [] }))
+    off = await guard(b, undefined, undefined, () => ({ except: [] }), judge)
+    assert.equal(other.open(), 1)
+  }
+  // Nor does what waited for it turn off the policy that is on again.
+  wire.sent.length = 0
+  p.load()
+  await p.ran()
+  await after(300)
+  assert.ok(!wire.sent.some((x) => x.method === 'Target.setAutoAttach' && !x.sessionId))
+  await b.close()
+})
+
+test("the source is released while a person's worker is still waited for", { timeout: 60000 }, async (t) => {
+  const p = await person(t, Infinity)
+  let released = 0
+  const b = await attachBrowser({ ...source(p.url), release: async () => void (released = Date.now()) }, memory(), { patience: 0 })
+  await b.root('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
+  await p.start()
+  await until(async () => (await p.attached()) > 0, 'the worker', 5000)
+  const start = Date.now()
+  await b.close()
+  assert.ok(released - start < 2000, `released after ${released - start} ms`)
+  assert.ok(Date.now() - released > 2000, 'it waited')
+  assert.ok(Date.now() - start < 7000, `it took ${Date.now() - start} ms`)
+})
+
+test('with the first connection lost, the tabs of Relay go before anything starts without a pause', { timeout: 60000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const { wire, other, lost } = await pair(t, url, [0, 0], async () => ({ continue: true }))
+  let gone = false
+  let early = false
+  other.wait = (p) => (p.method === 'Target.disposeBrowserContext' ? after(500).then(() => void (gone = true)) : undefined)
+  other.answer = (p) => {
+    if (p.method === 'Target.setAutoAttach' && !p.sessionId && !gone) early = true
+    return undefined
+  }
+  wire.cut()
+  await until(async () => !!lost(), 'the loss', 5000)
+  await lost()!.catch(() => {})
+  await until(async () => !other.open(), 'the end', 10000)
+  assert.ok(gone)
+  assert.ok(!early)
+})
 
 for (const [lost, how, when] of ['before', 'after'].flatMap((when) => [['first', 'the policy goes off', when], ['second', 'the policy goes off', when], ['first', 'Relay closes', when], ['second', 'Relay closes', when]]))
   test(`a worker only the ${lost} connection has paused runs where that is lost as ${how}, ${when} the other hears of it`, { timeout: 60000 }, async (t) => {

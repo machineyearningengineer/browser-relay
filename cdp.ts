@@ -491,7 +491,7 @@ async function finish() {
 function quit(): Promise<never> {
   if (!borrowed) process.exit(1)
   closed = true
-  setTimeout(() => process.exit(1), 30000)
+  setTimeout(() => process.exit(1), 15000)
   return borrowed.close().catch(() => {}).then(() => process.exit(1))
 }
 // So does a start that fails, or a core that is gone and reads no more.
