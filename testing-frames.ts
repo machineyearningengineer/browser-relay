@@ -15,7 +15,8 @@ import type { Result } from './protocol.js'
 // localhost are different sites, so Chromium runs a localhost frame in its own
 // process with its own CDP session. Every page reports what reached it.
 const report = `<script>
-  const say = (m) => fetch('/said?' + encodeURIComponent(m))
+  // Sent also where its frame goes at once.
+  const say = (m) => fetch('/said?' + encodeURIComponent(m), { keepalive: true })
   addEventListener('click', (e) => say(document.title + ':' + (e.target.id || e.target.tagName)), true)
 </script>`
 const inner = (title: string, extra = '') =>
