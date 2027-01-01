@@ -65,6 +65,8 @@ export async function proxy(t: TestContext, target: string, delay = 0) {
     answer: (_: Packet): object | 'hold' | undefined => undefined,
     // What to wait for before a message goes on to the browser.
     wait: (_: Packet): Promise<void> | undefined => undefined,
+    // What to wait for before a message of the browser's goes on, and all after it.
+    keep: (_: string): Promise<void> | undefined => undefined,
     // Told each message of the browser's.
     hear: (_: string) => {},
     open: () => links.size,
@@ -91,6 +93,7 @@ export async function proxy(t: TestContext, target: string, delay = 0) {
     if (state.down) return near.terminate()
     const far = new WebSocket(target)
     const early: string[] = []
+    let kept: Promise<void> | undefined
     links.add(near)
     near.on('message', (data) => {
       const text = data.toString()
@@ -117,7 +120,13 @@ export async function proxy(t: TestContext, target: string, delay = 0) {
     far.on('message', (data) => {
       const text = data.toString()
       state.hear(text)
-      late(() => near.send(text))
+      const first = state.keep(text)
+      if (first || kept) {
+        const now = (kept = Promise.all([kept, first]).then(() => {
+          near.send(text)
+          if (kept === now) kept = undefined
+        }))
+      } else late(() => near.send(text))
     })
     far.on('error', () => near.terminate())
     far.on('close', () => near.terminate())

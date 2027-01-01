@@ -575,8 +575,8 @@ for (const slow of [0, 4000, 10000])
       await b.close()
     })
 
-for (const [lost, how] of [['first', 'the policy goes off'], ['second', 'the policy goes off'], ['first', 'Relay closes'], ['second', 'Relay closes']])
-  test(`a worker only the ${lost} connection has paused runs where that is lost as ${how}`, { timeout: 60000 }, async (t) => {
+for (const [lost, how, when] of ['before', 'after'].flatMap((when) => [['first', 'the policy goes off', when], ['second', 'the policy goes off', when], ['first', 'Relay closes', when], ['second', 'Relay closes', when]]))
+  test(`a worker only the ${lost} connection has paused runs where that is lost as ${how}, ${when} the other hears of it`, { timeout: 60000 }, async (t) => {
     const p = await person(t)
     const { b, wire, other, held } = await pair(t, p.url, [0, 0], async () => ({ continue: true }))
     b.ready()
@@ -594,9 +594,16 @@ for (const [lost, how] of [['first', 'the policy goes off'], ['second', 'the pol
     await until(async () => eased > 0, 'the change', 5000)
     const ids = seen(gone, '/shared.js')
     gone.wait = (p) => (p.method === 'Runtime.runIfWaitingForDebugger' && ids().includes(p.sessionId!) ? never : undefined)
+    const others = seen(left, '/shared.js')
+    let hear = () => {}
+    const noticed = new Promise<void>((resolve) => (hear = resolve))
+    if (when === 'before') left.keep = (text) => (text.includes('/shared.js') ? noticed : undefined)
     await p.start()
-    await until(async () => ids().length > 0, 'the worker', 5000)
+    await until(async () => ids().length > 0 && others().length > 0, 'the worker', 5000)
+    if (when === 'after') await until(async () => left.sent.some((p) => others().includes(p.sessionId!)), 'the other to hear of it', 5000)
     gone.cut()
+    await after(300)
+    hear()
     await p.ran()
     await off
     await b.close()

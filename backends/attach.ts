@@ -60,9 +60,8 @@ type Link = {
   cdp: Client
   // Set once the browser is ready for use; a loss before that fails the setup.
   live: boolean
-  // Whether it attaches to all that starts, and whether that is paused for it then.
+  // Whether it attaches to all that starts.
   auto: boolean
-  pausing: boolean
   // Goes up each time the driver changes that.
   turn: number
   // Every target it was told of.
@@ -74,7 +73,7 @@ type Link = {
 
 type Attached = { sessionId: string; targetInfo: Info; waitingForDebugger: boolean }
 
-const idleLink = () => ({ live: false, auto: false, pausing: false, turn: 0, met: new Set<string>(), leaving: new Set<Promise<void>>() })
+const idleLink = () => ({ live: false, auto: false, turn: 0, met: new Set<string>(), leaving: new Set<Promise<void>>() })
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 function within<T>(ms: number, work: Promise<T>) {
   let timer: NodeJS.Timeout
@@ -209,8 +208,9 @@ export async function attachBrowser(
   // Auto-attach covers the whole browser, and only it stops a popup before its
   // first request. Someone else's target is let go at once, untouched.
   function leave(l: Link, { sessionId, targetInfo: { targetId }, waitingForDebugger }: Attached) {
-    // It may be paused for the other connection, which could be lost before it lets it go.
-    const other = l.auto && !l.met.has(targetId) && [...links].some((o) => o !== l && o.pausing)
+    // It may be paused for another connection, which could be lost before it lets it go,
+    // or already have been.
+    const other = l.auto && !l.met.has(targetId)
     l.met.add(targetId)
     if (!waitingForDebugger && !other)
       return void l.cdp.session()('Target.detachFromTarget', { sessionId }).catch(() => {})
@@ -237,7 +237,6 @@ export async function attachBrowser(
   const links = new Set<Link>()
   async function automatic(l: Link, params: any) {
     l.turn++
-    l.pausing = params.waitForDebuggerOnStart
     links.add(l)
     const reply = await l.cdp.session()('Target.setAutoAttach', params)
     l.auto = true
@@ -246,7 +245,6 @@ export async function attachBrowser(
   // Nothing that starts is paused from here on, for any of these. Says whether the
   // browser answered. Before one ends, so that none is left with what only it knew of.
   async function ease(all = [...links]) {
-    const turns = all.map((l) => l.turn)
     const each = (work: (l: Link) => Promise<unknown>) =>
       Promise.allSettled(all.map(work)).then((done) => done.every((d, i) => d.status === 'fulfilled' || !links.has(all[i])))
     const eased = await each((l) =>
@@ -261,9 +259,6 @@ export async function attachBrowser(
     )
     // By then each has heard of all that was paused for another.
     const heard = await each((l) => l.cdp.session()('Browser.getVersion'))
-    all.forEach((l, i) => {
-      if (l.turn === turns[i]) l.pausing = false
-    })
     return eased && heard
   }
   // Settles once all that is paused for these now has been let go.
