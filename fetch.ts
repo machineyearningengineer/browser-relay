@@ -615,16 +615,22 @@ export async function guard(
         // It stays paused at its start: no other command can end one. One in a browser
         // Relay did not start may be a person's own, and always runs.
         if (worker) return void (runs = !browser.alone)
-        // Unseen requests would fail open: the target goes instead.
+        // Unseen requests would fail open: the target goes instead, and never runs.
+        runs = false
         // A frame goes with its page, which is what a borrowed browser lets Relay close.
         say(`fetch: closed a ${info.type} that could not be intercepted\n`)
+        // What it was loading ends first.
+        const { page } = sessions.get(sessionId)!.owner
+        const holder = [...sessions.values()].find((s) => s.target === page)
+        holder?.send('Page.stopLoading').catch(() => {})
         await browser
-          .root('Target.closeTarget', { targetId: sessions.get(sessionId)?.owner.page ?? info.targetId })
+          .root('Target.closeTarget', { targetId: page ?? info.targetId })
           .catch(() => {})
       }
     } finally {
       const own = sessions.get(sessionId)
-      if (own) own.starting = false
+      // One that is still paused answers no more than it did.
+      if (own && runs) own.starting = false
       if (waiting && runs)
         await send('Runtime.runIfWaitingForDebugger').catch(() => {})
     }

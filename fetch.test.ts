@@ -295,7 +295,7 @@ test('a worker that ends before it is attached to does not stop the start, one s
   }
 })
 
-test('a target that cannot be intercepted is closed, then let go', async (t) => {
+test('a target that cannot be intercepted is closed, and never let go', async (t) => {
   t.after(reset)
   reset()
   register({ name: 'pass', decide: () => undefined })
@@ -310,11 +310,38 @@ test('a target that cannot be intercepted is closed, then let go', async (t) => 
         s === undefined && m === 'Target.closeTarget' && p.targetId === 'b1',
     ),
   )
+  // What it was loading ends first.
+  const at = (method: string) => f.calls.findIndex(([, m]) => m === method)
+  assert.ok(at('Page.stopLoading') >= 0 && at('Page.stopLoading') < at('Target.closeTarget'))
   assert.ok(
-    f.calls.some(
+    !f.calls.some(
       ([s, m]) => s === 'broken' && m === 'Runtime.runIfWaitingForDebugger',
     ),
   )
+})
+
+test('a tab that could not be set up or closed does not hold up a change', async (t) => {
+  reset()
+  register({ name: 'pass', decide: () => undefined })
+  const f = fake()
+  const root = async (method: string, params?: any) => {
+    if (method === 'Target.closeTarget') throw Error('no')
+    return (f.browser.root as any)(method, params)
+  }
+  // As one that cannot reach its opener: it answers this only once it runs.
+  const session = (id: string) => async (method: string, params?: any) =>
+    method === 'Network.enable' ? new Promise(() => {}) : f.browser.session(id)(method, params)
+  let except = ['https://a.test']
+  const stop = await guard({ ...f.browser, root, session } as any, undefined, undefined, () => ({ except }))
+  t.after(async () => {
+    await stop()
+    reset()
+  })
+  f.attach('broken', 'b1')
+  await f.settle()
+  except = []
+  assert.equal(await Promise.race([stop.refresh().then(() => 'done'), new Promise((r) => setTimeout(r, 1000, 'held up'))]), 'done')
+  assert.ok(f.calls.some(([s, m]) => s === 'broken' && m === 'Network.emulateNetworkConditionsByRule'))
 })
 
 test('a full transport delays an answer but never drops one', async (t) => {
