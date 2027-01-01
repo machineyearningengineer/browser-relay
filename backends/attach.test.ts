@@ -699,6 +699,10 @@ for (const [lost, how, when] of ['before', 'after'].flatMap((when) => [['first',
     const others = seen(left, '/shared.js')
     let hear = () => {}
     const noticed = new Promise<void>((resolve) => (hear = resolve))
+    // What the other says to that is slow to arrive, and longer than the caller waits.
+    let slow: Promise<void> | undefined
+    if (when === 'after' && how === 'the policy goes off')
+      left.wait = (p) => (slow ??= others().includes(p.sessionId!) ? after(2500) : undefined)
     if (when === 'before') left.keep = (text) => (text.includes('/shared.js') ? noticed : undefined)
     await p.start()
     await until(async () => ids().length > 0 && others().length > 0, 'the worker', 5000)

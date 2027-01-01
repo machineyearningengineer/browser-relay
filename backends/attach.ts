@@ -586,8 +586,8 @@ export async function attachBrowser(
     second = undefined
     if (!l) return
     if (link) links.add(link)
-    await within(2000, ease()).catch(() => {})
-    l.close()
+    // Not before the first has answered, or is lost. Only the caller goes on.
+    await within(2000, ease().finally(l.close)).catch(() => {})
   }
   // Whether the first connection still answers. Requests held before a question
   // is sent share it, as a page can make more than the browser takes questions.
