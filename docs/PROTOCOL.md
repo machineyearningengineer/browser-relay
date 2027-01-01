@@ -754,7 +754,8 @@ What this does not stop:
 - In a browser Relay started, a service worker still runs if Chrome refuses to set it up
   or does not answer, so its WebSockets may go unchecked. Its other requests do not.
 - In a borrowed browser, a person's worker that starts just as every connection is lost at
-  once, as when Relay is killed, can stay paused.
+  once, as when Relay is killed, can stay paused. So can one that starts as Relay ends, if
+  its script takes more than 20 seconds to load.
 - In Relay's own context, a tab, popup or shared worker closes if Relay cannot set it up,
   and a tab also if Relay cannot set up a frame in it. That includes one a person opened
   there.
