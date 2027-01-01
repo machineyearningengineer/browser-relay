@@ -215,6 +215,30 @@ test('a browser with a window is not used under the policy, and nothing is left 
   assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
 })
 
+test('a provider whose browser keeps its back/forward cache is not used under the policy', { skip: !chrome, timeout: 30000 }, async (t) => {
+  const own = await borrowed(t, { cache: true })
+  let running = 0
+  const api = await web(t, (req, res) => {
+    const reply = (status: number, body?: object) => void res.writeHead(status).end(body && JSON.stringify(body))
+    if (req.method === 'POST') return running++, reply(200, { session_id: 's1', cdp_ws_url: own.url })
+    if (req.method === 'DELETE') return running--, reply(204)
+    reply(200, [])
+  })
+  const dir = mkdtempSync('/tmp/br-host-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const kept = store()
+  await setBackend(dir, 'shop', 'kernel', { ask: async () => KEY, say() {}, running: async () => false }, kept.ask, api)
+  const start = () => borrow(dir, 'kernel', () => {}, { ask: kept.ask, base: api })
+  const policy = (enforced: boolean) => writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced, level: 'default' }))
+  policy(true)
+  await assert.rejects(start(), /cache of this browser is on.*--disable-back-forward-cache/)
+  // It is not left running, and billed.
+  assert.equal(running, 0)
+  policy(false)
+  await (await start()).close()
+  assert.equal(running, 0)
+})
+
 test('a connection that goes silent under the policy ends the session', { skip: !chrome, timeout: 90000 }, async (t) => {
   const own = await borrowed(t)
   const far = await proxy(t, own.url)

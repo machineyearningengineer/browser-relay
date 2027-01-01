@@ -16,12 +16,14 @@ import { attachBrowser, type Memory, type Source } from './attach.js'
 
 export const TOKEN = 'secret-token'
 
-export async function borrowed(t: TestContext) {
+// The action policy needs the back/forward cache off.
+export async function borrowed(t: TestContext, { cache = false } = {}) {
   const profile = mkdtempSync('/tmp/br-borrowed-')
   const child = spawn(
     chrome,
     [
       '--headless',
+      ...(cache ? [] : ['--disable-back-forward-cache']),
       '--no-first-run',
       '--remote-debugging-port=0',
       process.platform === 'darwin'

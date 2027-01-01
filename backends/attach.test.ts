@@ -568,6 +568,44 @@ test("the source is released while a person's worker is still waited for", { tim
   assert.ok(Date.now() - start < 7000, `it took ${Date.now() - start} ms`)
 })
 
+for (const [what, cache, why] of [
+  ['is on', true, /cache of this browser is on.*--disable-back-forward-cache/],
+  ['cannot be tried', false, /could not tell.*--disable-back-forward-cache/],
+  ['does not say why a page was loaded again', true, /could not tell.*--disable-back-forward-cache/],
+] as const)
+  test(`the policy is refused where the back/forward cache ${what}`, { timeout: 60000 }, async (t) => {
+    const { url, owner, session } = await borrowed(t, { cache })
+    const tabs = async () => (await owner('Target.getTargets')).targetInfos.filter((x) => x.type === 'page').map((x) => x.targetId)
+    const before = await tabs()
+    const wire = await proxy(t, url)
+    if (what !== 'is on')
+      wire.answer = (p) => {
+        if (p.method !== 'Page.navigateToHistoryEntry') return
+        if (what === 'cannot be tried') return { error: { code: -32000, message: 'no' } }
+        void (async () => {
+          const { targetInfos } = await owner('Target.getTargets')
+          const { targetId } = targetInfos.find((x) => x.url === 'https://two.invalid/')!
+          const { sessionId } = await owner('Target.attachToTarget', { targetId, flatten: true })
+          await session(sessionId)('Page.reload')
+        })()
+        return { result: {} }
+      }
+    const from = source(wire.url)
+    await assert.rejects(attachBrowser(from, memory(), { policed: true, patience: 0 }), (e: Error) => e instanceof Refusal && why.test(e.message))
+    assert.equal(from.released, 1)
+    // Nothing of Relay's is left, and nothing else was touched.
+    assert.deepEqual((await owner('Target.getBrowserContexts')).browserContextIds, [])
+    assert.deepEqual(await tabs(), before)
+  })
+
+test('without the policy the back/forward cache is not looked at', { timeout: 60000 }, async (t) => {
+  const { url } = await borrowed(t, { cache: true })
+  const wire = await proxy(t, url)
+  const b = await attachBrowser(source(wire.url), memory(), { patience: 0 })
+  assert.equal(wire.count('Page.navigateToHistoryEntry'), 0)
+  await b.close()
+})
+
 test('with the first connection lost, the tabs of Relay go before anything starts without a pause', { timeout: 60000 }, async (t) => {
   const { url } = await borrowed(t)
   const { wire, other, lost } = await pair(t, url, [0, 0], async () => ({ continue: true }))
