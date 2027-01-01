@@ -173,24 +173,47 @@ test("someone else's tab held when Relay dies runs on by itself", { timeout: 300
   const { sessionId } = await owner('Target.attachToTarget', { targetId, flatten: true })
   await loaded(session(sessionId), '/host')
   const wire = await proxy(t, url)
+  const met = new Map<string, { type: string; url: string; openerId?: string }>()
+  wire.hear = (text) => {
+    const { method, params } = JSON.parse(text)
+    if (method === 'Target.attachedToTarget') met.set(params.sessionId, params.targetInfo)
+  }
   const b = await attachBrowser(source(wire.url), memory(), { patience: 0 })
   await b.root('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
   // Relay dies before its release gets out.
   wire.answer = (p) =>
     ['Runtime.runIfWaitingForDebugger', 'Target.detachFromTarget'].includes(p.method) ? 'hold' : undefined
   wire.sent.length = 0
+  // What was asked of each session, and of the browser about it.
+  const asked = () => {
+    const all = new Map<string, string[]>()
+    for (const { method, params, sessionId = params?.sessionId } of wire.sent)
+      if (sessionId) all.set(sessionId, [...(all.get(sessionId) ?? []), method])
+    return all
+  }
+  const theirs = () => [...met].find(([, info]) => info.openerId === targetId)?.[0] ?? ''
   const opened = value(session(sessionId), `void open('/theirs')`)
-  await until(async () => wire.count('Runtime.runIfWaitingForDebugger') === 1, 'hold', 5000)
+  await until(async () => asked().get(theirs())?.includes('Runtime.runIfWaitingForDebugger'), 'hold', 5000)
   await new Promise((resolve) => setTimeout(resolve, 500))
   assert.ok(!web.hits.includes('/theirs'), 'the tab was held')
   wire.down = true
   wire.cut()
   await until(async () => web.hits.includes('/theirs'), 'their tab to run on', 5000)
   await opened
-  // Nothing was asked of it but to go on.
-  assert.deepEqual(
-    wire.sent.filter((p) => p.sessionId).map((p) => p.method),
-    ['Runtime.runIfWaitingForDebugger'],
+  // Nothing was asked of it but to go on. The browser can start others of its own
+  // meanwhile, which are only let go.
+  const others = [...asked()].filter(([id]) => id !== theirs())
+  const named = others
+    .map(([id, methods]) => `${met.get(id)?.type} ${met.get(id)?.url.split(':')[0]}: ${methods}`)
+    .join('; ')
+  if (others.some(([, methods]) => methods.includes('Runtime.runIfWaitingForDebugger')))
+    t.diagnostic(`also held: ${named}`)
+  assert.deepEqual(asked().get(theirs()), ['Runtime.runIfWaitingForDebugger'], `others: ${named}`)
+  assert.ok(
+    others.every(([, methods]) =>
+      methods.every((m) => ['Runtime.runIfWaitingForDebugger', 'Target.detachFromTarget'].includes(m)),
+    ),
+    named,
   )
 })
 
