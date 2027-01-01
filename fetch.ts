@@ -609,11 +609,12 @@ export async function guard(
             flatten: true,
           })
         // What is allowed may have changed since, and telling it may have failed.
-        if (worker) await apply(sessionId)
+        if (worker && browser.alone) await apply(sessionId)
       } catch {
         if (!sessions.has(sessionId)) return
-        // It stays paused at its start: no other command can end one.
-        if (worker) return void (runs = false)
+        // It stays paused at its start: no other command can end one. One in a browser
+        // Relay did not start may be a person's own, and always runs.
+        if (worker) return void (runs = !browser.alone)
         // Unseen requests would fail open: the target goes instead.
         say(`fetch: closed a ${info.type} that could not be intercepted\n`)
         await browser
