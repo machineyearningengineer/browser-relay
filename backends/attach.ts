@@ -337,6 +337,84 @@ export async function attachBrowser(
       })
   }
 
+  // The policy cannot be guaranteed with the back/forward cache on. Goes to a page and
+  // back to see, with both answered here, so that nothing reaches the network. Chrome
+  // can also load one again for a reason of the moment, so only its word that the cache
+  // is off counts.
+  async function keeps(cdp: Client, sessionId: string) {
+    const send = cdp.session(sessionId)
+    let loaded = () => {}
+    let back: (type?: string) => void = () => {}
+    let off = false
+    let unclear = false
+    const seen = (method: string, work: (params: any) => void) => {
+      const listen = (params: any, source?: string) => {
+        if (source !== sessionId) return
+        try {
+          work(params)
+        } catch {
+          // Not as Chrome says it, so nothing it says counts.
+          unclear = true
+        }
+      }
+      events.on(method, listen)
+      return () => void events.off(method, listen)
+    }
+    const ends = [
+      seen('Fetch.requestPaused', ({ requestId }) =>
+        void send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+          // Its icon too, or Chrome would ask the site for one.
+          body: btoa('<link rel=icon href="data:,">'),
+        }).catch(() => {}),
+      ),
+      seen('Page.loadEventFired', () => loaded()),
+      seen('Page.frameNavigated', ({ type }) => back(type)),
+      seen('Page.backForwardCacheNotUsed', ({ notRestoredExplanations }) => {
+        off = notRestoredExplanations.some((x: { reason: string }) => x.reason === 'BackForwardCacheDisabled')
+      }),
+    ]
+    let kept: boolean | undefined
+    try {
+      await send('Page.enable')
+      await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] })
+      for (const url of ['http://one.localhost:1/', 'http://two.localhost:1/']) {
+        const done = new Promise<void>((resolve) => (loaded = resolve))
+        await send('Page.navigate', { url })
+        await within(5000, done)
+      }
+      const { entries, currentIndex } = await send('Page.getNavigationHistory')
+      const again = new Promise<void>((resolve) => (loaded = resolve))
+      const type = new Promise<string | undefined>((resolve) => (back = resolve))
+      await send('Page.navigateToHistoryEntry', { entryId: entries[currentIndex - 1].id })
+      if ((await within(5000, type)) === 'BackForwardCacheRestore') kept = true
+      else {
+        // The reason can come after the page.
+        await within(5000, again)
+        for (let i = 0; i < 40 && !off; i++) await pause(25)
+        if (off && !unclear) kept = false
+      }
+      await send('Fetch.disable')
+      await send('Page.disable')
+    } catch {
+      kept = undefined
+    } finally {
+      for (const end of ends) end()
+    }
+    if (kept === false) return
+    // No flag helps with a connection that went meanwhile.
+    if (kept === undefined)
+      await within(5000, cdp.session()('Browser.getVersion')).catch(() => {
+        throw Error('The connection to this browser was lost while Relay checked it.')
+      })
+    throw new Refusal(
+      (kept ? 'The back/forward cache of this browser is on' : 'Relay could not tell whether the back/forward cache of this browser is off') +
+        ', and this session’s action policy needs it off. Start that browser with --disable-back-forward-cache, choose another with browser-relay backend, or run browser-relay policy off first. A provider that cannot do that cannot be used with the policy on.',
+    )
+  }
+
   // Finds out what this browser allows, on a blank tab of its own. Nothing here
   // reaches the network.
   async function probe({ cdp }: Link): Promise<Supports> {
@@ -408,6 +486,7 @@ export async function attachBrowser(
           'This browser cannot hold requests for Relay to check, so its policy could not be enforced.',
         )
       }
+      if (policed) await keeps(cdp, sessionId)
       try {
         await send('Page.bringToFront')
         await run(

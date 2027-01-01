@@ -215,8 +215,40 @@ test('a browser with a window is not used under the policy, and nothing is left 
   assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
 })
 
-test('a connection that goes silent under the policy ends the session', { skip: !chrome, timeout: 90000 }, async (t) => {
+test('a provider whose browser keeps its back/forward cache is not used under the policy', { skip: !chrome, timeout: 30000 }, async (t) => {
   const own = await borrowed(t)
+  const odd = await proxy(t, (await borrowed(t, { cache: false })).url)
+  let url = own.url
+  let running = 0
+  const api = await web(t, (req, res) => {
+    const reply = (status: number, body?: object) => void res.writeHead(status).end(body && JSON.stringify(body))
+    if (req.method === 'POST') return running++, reply(200, { session_id: 's1', cdp_ws_url: url })
+    if (req.method === 'DELETE') return running--, reply(204)
+    reply(200, [])
+  })
+  const dir = mkdtempSync('/tmp/br-host-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const kept = store()
+  await setBackend(dir, 'shop', 'kernel', { ask: async () => KEY, say() {}, running: async () => false }, kept.ask, api)
+  const start = () => borrow(dir, 'kernel', () => {}, { ask: kept.ask, base: api })
+  const policy = (enforced: boolean) => writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced, level: 'default' }))
+  policy(true)
+  await assert.rejects(start(), /cache of this browser is on.*--disable-back-forward-cache/)
+  // It is not left running, and billed.
+  assert.equal(running, 0)
+  // Nor is one that says something else than Chrome does.
+  odd.hear = (text) => text.replace('"notRestoredExplanations"', '"other"')
+  url = odd.url
+  await assert.rejects(start(), /could not tell.*--disable-back-forward-cache/)
+  assert.equal(running, 0)
+  url = own.url
+  policy(false)
+  await (await start()).close()
+  assert.equal(running, 0)
+})
+
+test('a connection that goes silent under the policy ends the session', { skip: !chrome, timeout: 90000 }, async (t) => {
+  const own = await borrowed(t, { cache: false })
   const far = await proxy(t, own.url)
   const { dir, base, apart, agent } = account(t)
   const site = await web(t, (_, res) => {
@@ -378,7 +410,7 @@ test('a dialog in a borrowed browser with a window waits for a person', { skip: 
 test('a connection lost while a dialog is open leaves nothing waiting for it', { skip: !chrome, timeout: 60000 }, async (t) => {
   for (const policy of [true, false])
     await t.test(policy ? 'under the policy' : 'without it', async (t) => {
-      const own = await borrowed(t)
+      const own = await borrowed(t, { cache: !policy })
       const far = await proxy(t, own.url)
       // Under the policy Relay answers a dialog, but here that is never heard.
       far.answer = ({ method }) =>
@@ -426,7 +458,7 @@ test('a connection lost while a dialog is open leaves nothing waiting for it', {
 })
 
 test('a page cannot get past the policy by breaking the connection', { skip: !chrome, timeout: 60000 }, async (t) => {
-  const own = await borrowed(t)
+  const own = await borrowed(t, { cache: false })
   const far = await proxy(t, own.url)
   const { dir, base, apart, agent } = account(t)
   const sent: string[] = []
@@ -456,7 +488,7 @@ test('a page cannot get past the policy by breaking the connection', { skip: !ch
 })
 
 test('the second connection to a borrowed browser follows the policy', { skip: !chrome, timeout: 60000 }, async (t) => {
-  const own = await borrowed(t)
+  const own = await borrowed(t, { cache: false })
   const far = await proxy(t, own.url)
   const { dir, base, apart, agent } = account(t)
   let sockets = 0
@@ -495,7 +527,7 @@ test('the second connection to a borrowed browser follows the policy', { skip: !
 })
 
 test("a stop does not wait for a person's worker that never loads", { skip: !chrome, timeout: 60000 }, async (t) => {
-  const own = await borrowed(t)
+  const own = await borrowed(t, { cache: false })
   const far = await proxy(t, own.url)
   const { dir, apart } = account(t)
   const asked: string[] = []
