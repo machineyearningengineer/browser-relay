@@ -322,7 +322,8 @@ setInterval(async () => { const word = await (await fetch('/word')).text(); if (
     }
     hits.push(`${req.method} ${req.headers.host!.split(':')[0]}${path}`)
     if (path === '/worker.js') return `new WebSocket('ws://' + location.host + '/worker-socket').onerror = () => fetch('/worker-barred')`
-    if (path === '/framed') return `<script>new Worker('/worker.js')</script>`
+    // Chrome now and then never starts one that a frame asks for as it loads, also without Relay.
+    if (path === '/framed') return `<script>onload=()=>setTimeout(()=>new Worker('/worker.js'),500)</script>`
     return planted
   })
   // Answers with a redirect, to this site or the other, once let to.
