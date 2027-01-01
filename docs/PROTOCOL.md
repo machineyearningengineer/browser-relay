@@ -714,8 +714,9 @@ What to do with each request is the contract's own `page_outcome`
 A new WebSocket can carry anything, so it goes by the same rule as a POST: it
 connects only to the site of the action the agent was just allowed, from the tab
 it acted in, and never from a worker no single tab owns. That is set before the
-page tries, so none connects first and is cut after. A page that reconnects
-later than that is refused until the agent acts on its site again.
+page tries, so none connects first and is cut after. For service workers that was
+checked on Chrome 160; an older one may not hold them from their start. A page that
+reconnects later than that is refused until the agent acts on its site again.
 
 At `strict` there is no site an agent may use without asking, so a page gets what an
 allowed action covers, and each other request needs a yes of its own.
@@ -751,6 +752,8 @@ What this does not stop:
   borrowed browser, is not held.
 - In a borrowed browser, a worker that Relay could not set up still runs, and so do the
   workers it starts, so their WebSockets may go unchecked.
+- In a borrowed browser, requests a service worker makes just as a tab of its site closes
+  can go without being asked about.
 - In Relay's own context, a tab, popup or shared worker closes if Relay cannot set it up,
   and a tab also if Relay cannot set up a frame in it. That includes one a person opened
   there.
