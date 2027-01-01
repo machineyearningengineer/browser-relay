@@ -386,6 +386,31 @@ test('logs carry no URL; attribution needs the agent’s say for a main-frame do
   )
 })
 
+test('a worker whose rule cannot be set waits only in a browser Relay started', async (t) => {
+  for (const alone of [true, false, undefined])
+    for (const fails of ['', 'Network.enable', 'Network.emulateNetworkConditionsByRule', 'Target.setAutoAttach']) {
+      reset()
+      register({ name: 'test', decide: () => undefined })
+      const f = fake()
+      const session = (id: string) => async (method: string, params?: any) => {
+        const answer = await f.browser.session(id)(method, params)
+        if (id === 'worker' && method === fails) throw Error('no')
+        return method === 'Runtime.evaluate' ? { result: { objectId: 'gate' } } : answer
+      }
+      const stop = await guard({ ...f.browser, session, alone } as any, undefined, undefined, () => ({ except: [] }))
+      t.after(async () => {
+        await stop()
+        reset()
+      })
+      f.attach('page', 'p1')
+      await new Promise((r) => setTimeout(r, 10))
+      f.attach('worker', 'w1', 'worker', true, 'page')
+      await new Promise((r) => setTimeout(r, 10))
+      const sent = f.calls.filter(([id]) => id === 'worker').map(([, method]) => method)
+      assert.equal(sent.includes('Runtime.runIfWaitingForDebugger'), !alone || !fails, `${alone} ${fails}`)
+    }
+})
+
 test('a tab that is slow to start is sent the latest WebSocket rule last', async (t) => {
   reset()
   register({ name: 'test', decide: () => undefined })

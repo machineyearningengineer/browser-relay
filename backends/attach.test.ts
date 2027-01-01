@@ -389,6 +389,68 @@ test('a busy worker holds up the second connection no longer than the first', { 
   await b.close()
 })
 
+// A page with workers that start workers, and a second connection that cannot set up the
+// outer one: the browser refuses `method` for it there, or never answers.
+async function partial(t: TestContext, method: string, silent = false) {
+  const { url } = await borrowed(t)
+  const ran: string[] = []
+  const server = createServer((req, res) => {
+    const path = req.url!
+    if (path.startsWith('/ran-')) ran.push(path.slice(5))
+    const files: Record<string, string> = {
+      '/outer.js': `fetch('/ran-outer');const go=()=>new Worker('/inner.js');onmessage=go;new BroadcastChannel('go').onmessage=go`,
+      '/inner.js': `fetch('/ran-inner');new Worker('/innermost.js')`,
+      '/innermost.js': `fetch('/ran-innermost')`,
+    }
+    res.writeHead(200, { 'content-type': path.endsWith('.js') ? 'text/javascript' : 'text/html' })
+    res.end(files[path] ?? '<title>Starts</title>')
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => void server.close())
+  const go = async () => ({ continue: true }) as const
+  const { b, other, held, send } = await pair(t, url, [0, 0], go)
+  b.ready()
+  const failing = new Set<string>()
+  let refused = 0
+  other.hear = (text) => {
+    const { method, params } = JSON.parse(text)
+    if (method === 'Target.attachedToTarget' && params.targetInfo.url.endsWith('/outer.js')) failing.add(params.sessionId)
+  }
+  other.answer = (p) => {
+    if (p.method !== method || !failing.has(p.sessionId!)) return
+    refused++
+    return silent ? 'hold' : { error: { code: -32000, message: 'no' } }
+  }
+  const { port } = server.address() as AddressInfo
+  await send('Page.navigate', { url: `http://127.0.0.1:${port}/` })
+  await loaded(send, '/')
+  return { b, held, send, ran, go, refused: () => refused }
+}
+
+for (const [method, silent] of [['Network.enable', false], ['Target.setAutoAttach', false], ['Network.enable', true]] as const)
+  test(`what a worker starts runs, where the second connection ${silent ? 'got no answer to' : 'was refused'} ${method} for it`, { timeout: 60000 }, async (t) => {
+    const { b, send, ran, refused } = await partial(t, method, silent)
+    await value(send, `self.w=new Worker('/outer.js');w.postMessage(0);0`)
+    await until(async () => ran.includes('innermost'), 'the last worker', 12000)
+    assert.ok(refused())
+    await b.close()
+  })
+
+test('the policy is switched on over a worker that runs, where the second connection cannot set it up', { timeout: 60000 }, async (t) => {
+  const { b, held, send, ran, go, refused } = await partial(t, 'Network.enable')
+  await held()
+  b.unspare()
+  await value(send, `self.w=new Worker('/outer.js');0`)
+  await until(async () => ran.includes('outer'), 'the worker', 5000)
+  await b.spare(() => {}, () => ({ except: [] }))
+  const on = guard(b, undefined, undefined, () => ({ except: [] }), go)
+  assert.ok(await Promise.race([on, after(6000, undefined, { ref: false })]), 'switched on')
+  assert.ok(refused())
+  await value(send, `w.postMessage(0);0`)
+  await until(async () => ran.includes('innermost'), 'the last worker', 6000)
+  await b.close()
+})
+
 test('two hundred requests at once all go on', { timeout: 60000 }, async (t) => {
   const { url } = await borrowed(t)
   const server = createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Many</title>')).listen(0, '127.0.0.1')
