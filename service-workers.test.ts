@@ -35,14 +35,13 @@ async function site(t: Test) {
     '/own.js': tries(`'own'`),
     '/shared.js': tries(`'shared'`),
     '/framed.js': tries(`'framed'`),
-    '/tries.js': tries(`'page'`),
   }
   const server = createServer((req, res) => {
     const { pathname, search } = new URL(req.url!, 'http://x')
     if (pathname === '/refused') hits.push('refused')
     if (pathname === '/stopped') hits.push('stopped ' + search.slice(1))
     res.setHeader('content-type', pathname in code ? 'text/javascript' : 'text/html')
-    res.end(code[pathname] ?? (pathname === '/framed' ? `<script>onload = () => setTimeout(() => new Worker('/framed.js'), 500)</script>` : `<title>Page</title>${pathname === '/tries' ? '<script src="/tries.js"></script>' : ''}`))
+    res.end(code[pathname] ?? (pathname === '/framed' ? `<script>onload = () => setTimeout(() => new Worker('/framed.js'), 500)</script>` : `<title>Page</title>${pathname === '/inline' ? `<script>${tries(`'inline'`)}</script>` : ''}`))
   }).listen(0, '127.0.0.1')
   new WebSocketServer({ server }).on('connection', (_, req) => hits.push('socket ' + req.url!.slice(1)))
   await once(server, 'listening')
@@ -244,8 +243,28 @@ for (const how of ['its process ended', 'Chrome stopped it'])
     reset()
     register({ name: 'test', decide: (r) => (r.url.endsWith('/refused') ? { block: 'policy' } : undefined) })
     const ended = ends(browser.events, url)
+    // What it is sent from each start on.
+    const workers = new Set<string>()
+    let sent: string[] = []
+    browser.events.prependListener('Target.attachedToTarget', (e) => {
+      if (e.targetInfo.type === 'service_worker' && e.targetInfo.url.startsWith(url)) workers.add(e.sessionId)
+    })
+    browser.events.prependListener('Inspector.targetReloadedAfterCrash', (_, source) => {
+      if (workers.has(source)) sent = []
+    })
     let stop: Sockets = { except: [] }
-    const held = await guard(browser, undefined, undefined, () => stop)
+    const held = await guard(
+      {
+        ...browser,
+        session: (id: string) => (method: any, ...params: any[]) => {
+          if (workers.has(id)) sent.push(method)
+          return (browser.session(id) as any)(method, ...params)
+        },
+      },
+      undefined,
+      undefined,
+      () => stop,
+    )
     const tab = async () => {
       const { targetId } = await browser.root('Target.createTarget', { url: 'about:blank' })
       return browser.session(await browser.attach(targetId)) as Send
@@ -271,6 +290,9 @@ for (const how of ['its process ended', 'Chrome stopped it'])
     page = await tab()
     await visit(page, url)
     await seen('stopped start')
+    // Its rules are sent again, and before it is let go.
+    const [rule, runs] = ['Network.emulateNetworkConditionsByRule', 'Runtime.runIfWaitingForDebugger'].map((m) => sent.indexOf(m))
+    assert.ok(rule >= 0 && rule < runs, sent.join())
     await ask(page, 'again')
     await seen('stopped again')
     stop = { except: [url.slice(0, -1)] }
@@ -296,36 +318,88 @@ for (const how of ['its process ended', 'Chrome stopped it'])
     await seen('socket start')
   })
 
-test('a tab that crashed has what changed meanwhile as it loads again', { skip: !chrome, timeout: 60000 }, async (t) => {
-  const { hits, url, seen } = await site(t)
-  const profile = mkdtempSync(join(tmpdir(), 'relay-service-'))
-  const browser = await launch(chrome!, profile, false)
-  t.after(async () => {
-    await browser.close()
-    rmSync(profile, { recursive: true, force: true })
+// Each crash is of a tab whose own script opens a socket as it loads. The rules Relay
+// sends that tab once it is back are held up, so only those sent before can count.
+for (const when of ['before the change', 'during the change', 'twice', 'and is changed twice', 'and the policy goes off'])
+  test(`a tab that crashes ${when} has what holds as it loads again`, { skip: !chrome, timeout: 60000 }, async (t) => {
+    const { hits, url, seen } = await site(t)
+    const profile = mkdtempSync(join(tmpdir(), 'relay-service-'))
+    const browser = await launch(chrome!, profile, false)
+    t.after(async () => {
+      await browser.close()
+      rmSync(profile, { recursive: true, force: true })
+      reset()
+    })
     reset()
+    register({ name: 'test', decide: () => undefined })
+    const allowed = { except: [url.slice(0, -1)] }
+    const { targetId } = (await browser.root('Target.getTargets')).targetInfos.find((x) => x.type === 'page')!
+    const own = new Set<string>()
+    let crashes = 0
+    let back: Promise<void> | undefined
+    // Called once Relay has asked the tab for something.
+    let asked: (() => void) | undefined
+    browser.events.prependListener('Target.attachedToTarget', (e, source) => {
+      if (!source && e.targetInfo.targetId === targetId) own.add(e.sessionId)
+    })
+    browser.events.prependListener('Inspector.targetReloadedAfterCrash', (_, source) => {
+      if (own.has(source)) back = new Promise((r) => setTimeout(r, 400))
+    })
+    browser.events.on('Target.targetCrashed', (e) => e.targetId === targetId && crashes++)
+    await browser.root('Target.setDiscoverTargets', { discover: true })
+    let stop: Sockets = allowed
+    const held = await guard(
+      {
+        ...browser,
+        session: (id: string) => async (method: any, ...params: any[]) => {
+          if (own.has(id) && method.startsWith('Network.')) await back
+          const reply = (browser.session(id) as any)(method, ...params)
+          if (own.has(id) && method === 'Network.enable') asked?.()
+          return reply
+        },
+      },
+      undefined,
+      undefined,
+      () => stop,
+    )
+    const page = browser.session(await browser.attach(targetId)) as Send
+    await visit(page, url + 'inline')
+    await seen('socket inline')
+    const change = async (to: Sockets) => {
+      stop = to
+      await held.refresh()
+    }
+    const down = async (times: number) => {
+      await crash(browser.root as Send)
+      await until(() => crashes >= times)
+    }
+    if (when === 'during the change') {
+      // It answers nothing more, so the change is under way until it ends.
+      page('Runtime.evaluate', { expression: 'for (;;);' }).catch(() => {})
+      const sent = new Promise<void>((r) => (asked = r))
+      const changed = change({ except: [] })
+      await sent
+      await down(1)
+      await changed
+    } else {
+      await down(1)
+      if (when === 'and is changed twice') await change({ except: ['http://other.test'] })
+      await change({ except: [] })
+      if (when === 'and the policy goes off') await held()
+    }
+    hits.length = 0
+    await visit(page, url + 'inline')
+    await seen(when === 'and the policy goes off' ? 'socket inline' : 'stopped inline')
+    if (when === 'twice') {
+      await down(2)
+      hits.length = 0
+      await visit(page, url + 'inline')
+      await seen('stopped inline')
+    }
+    if (when === 'and the policy goes off') return
+    assert.ok(!hits.includes('socket inline'))
+    await held()
   })
-  reset()
-  register({ name: 'test', decide: () => undefined })
-  let stop: Sockets = { except: [url.slice(0, -1)] }
-  const held = await guard(browser, undefined, undefined, () => stop)
-  const { targetId } = (await browser.root('Target.getTargets')).targetInfos.find((x) => x.type === 'page')!
-  const page = browser.session(await browser.attach(targetId)) as Send
-  await visit(page, url + 'tries')
-  await seen('socket page')
-  let crashed = false
-  browser.events.on('Target.targetCrashed', (e) => (crashed ||= e.targetId === targetId))
-  await browser.root('Target.setDiscoverTargets', { discover: true })
-  await crash(browser.root as Send)
-  await until(() => crashed)
-  hits.length = 0
-  stop = { except: [] }
-  await held.refresh()
-  await visit(page, url + 'tries')
-  await seen('stopped page')
-  assert.ok(!hits.includes('socket page'))
-  await held()
-})
 
 test("in a borrowed browser Relay's service worker starts again under the policy, and a person's as ever", { skip: !chrome, timeout: 60000 }, async (t) => {
   const mine = await site(t)

@@ -702,6 +702,10 @@ export async function guard(
     if (!own) return
     own.dead = true
     own.died.resolve()
+    if (ended) return
+    // What was on its way is lost with it, and a tab is not paused as it comes back.
+    own.stopped = 'failed'
+    apply(source).catch(() => {})
   }
   const again = (_: unknown, source: string) => {
     const own = sessions.get(source)
