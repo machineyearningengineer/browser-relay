@@ -1,0 +1,209 @@
+// The WebSockets of service workers, in a browser Relay started and in a borrowed one.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { WebSocketServer } from 'ws'
+import { guard, register, reset, type Sockets } from './fetch.js'
+import { launch } from './pipe.js'
+import { chrome } from './probes.js'
+import { attachBrowser } from './backends/attach.js'
+import { borrowed, memory, proxy, type Packet } from './backends/testing.js'
+
+type Test = import('node:test').TestContext
+type Send = (method: any, params?: any) => Promise<any>
+async function until(ok: () => unknown, what: () => unknown = () => '') {
+  for (let i = 0; !(await ok()); i++) {
+    assert.ok(i < 800, 'timed out: ' + ok + JSON.stringify(what()))
+    await new Promise((r) => setTimeout(r, 25))
+  }
+}
+
+// A site whose service worker answers for its pages. It tries a socket as it starts, and
+// again when asked on the channel 'ask'. `hits` has each socket that reached the site,
+// and what each that did not says.
+async function site(t: Test) {
+  const hits: string[] = []
+  const tries = (name: string) =>
+    `{ const name = ${name}; const s = new WebSocket('ws://' + (self.home ?? location.host) + '/' + name); s.onopen = () => s.close(); s.onerror = () => fetch('/stopped?' + name) }`
+  const code: Record<string, string> = {
+    '/service.js': `${tries(`'start'`)}; new BroadcastChannel('ask').onmessage = (e) => ${tries('e.data')}
+      onfetch = (e) => e.respondWith(fetch(e.request)); oninstall = () => skipWaiting(); onactivate = (e) => e.waitUntil(clients.claim())`,
+    '/own.js': tries(`'own'`),
+    '/shared.js': tries(`'shared'`),
+    '/framed.js': tries(`'framed'`),
+  }
+  const server = createServer((req, res) => {
+    const { pathname, search } = new URL(req.url!, 'http://x')
+    if (pathname === '/stopped') hits.push('stopped ' + search.slice(1))
+    res.setHeader('content-type', pathname in code ? 'text/javascript' : 'text/html')
+    res.end(code[pathname] ?? (pathname === '/framed' ? `<script>onload = () => setTimeout(() => new Worker('/framed.js'), 500)</script>` : '<title>Page</title>'))
+  }).listen(0, '127.0.0.1')
+  new WebSocketServer({ server }).on('connection', (_, req) => hits.push('socket ' + req.url!.slice(1)))
+  await once(server, 'listening')
+  t.after(() => {
+    server.close()
+    server.closeAllConnections()
+  })
+  const { port } = server.address() as import('node:net').AddressInfo
+  return { hits, url: `http://127.0.0.1:${port}/`, other: `http://localhost:${port}/`, seen: (hit: string) => until(() => hits.includes(hit), () => hits) }
+}
+const run = (send: Send, expression: string) => send('Runtime.evaluate', { expression: expression + ';0' })
+const ask = (send: Send, name: string) => run(send, `new BroadcastChannel('ask').postMessage('${name}')`)
+async function visit(send: Send, url: string) {
+  await send('Page.navigate', { url })
+  const at = () =>
+    send('Runtime.evaluate', { expression: 'document.readyState + location.href', returnByValue: true })
+      .then(({ result }) => result.value === 'complete' + url)
+      .catch(() => false)
+  await until(at)
+}
+const serve = (send: Send) =>
+  send('Runtime.evaluate', {
+    expression: `navigator.serviceWorker.register('/service.js').then(() => navigator.serviceWorker.ready).then(() => 1)`,
+    awaitPromise: true,
+  })
+
+test('a service worker from an earlier visit is set up before it runs', { skip: !chrome, timeout: 60000 }, async (t) => {
+  const { hits, url, other, seen } = await site(t)
+  const profile = mkdtempSync(join(tmpdir(), 'relay-service-'))
+  let browser = await launch(chrome!, profile, false)
+  t.after(async () => {
+    await browser.close()
+    rmSync(profile, { recursive: true, force: true })
+    reset()
+  })
+  const tab = async (another = false) => {
+    const targetId = another
+      ? (await browser.root('Target.createTarget', { url: 'about:blank' })).targetId
+      : (await browser.root('Target.getTargets')).targetInfos.find((x) => x.type === 'page')!.targetId
+    return browser.session(await browser.attach(targetId)) as Send
+  }
+  let page = await tab()
+  await visit(page, url)
+  await serve(page)
+  await seen('socket start')
+  await browser.close()
+
+  browser = await launch(chrome!, profile, false)
+  hits.length = 0
+  reset()
+  register({ name: 'test', decide: () => undefined })
+  let stop: Sockets = { except: [] }
+  // What Relay sends each service worker of the site, over whichever session.
+  const sent = new Map<string, string[]>()
+  const sessions = new Map<string, string>()
+  const types = new Map<string, string[]>()
+  browser.events.prependListener('Target.attachedToTarget', ({ sessionId, targetInfo, waitingForDebugger }, source) => {
+    if (source && waitingForDebugger) types.set(targetInfo.type, [...(types.get(targetInfo.type) ?? []), sessionId])
+    if (targetInfo.type !== 'service_worker' || !targetInfo.url.startsWith(url)) return
+    sessions.set(sessionId, targetInfo.targetId)
+    if (!sent.has(targetInfo.targetId)) sent.set(targetInfo.targetId, [])
+  })
+  const start = () =>
+    guard(
+      {
+        ...browser,
+        session: (id: string) => (method: any, ...params: any[]) => {
+          sent.get(sessions.get(id)!)?.push(method)
+          return (browser.session(id) as any)(method, ...params)
+        },
+      },
+      undefined,
+      undefined,
+      () => stop,
+    )
+  let held = await start()
+  page = await tab()
+  await visit(page, url)
+  await until(() => hits.some((h) => h.endsWith(' start')), () => hits)
+  const [methods] = [...sent.values()]
+  const [rule, runs] = ['Network.emulateNetworkConditionsByRule', 'Runtime.runIfWaitingForDebugger'].map((m) => methods.indexOf(m))
+  assert.ok(rule >= 0 && rule < runs, methods.join())
+  assert.equal(methods.filter((m) => m === 'Runtime.runIfWaitingForDebugger').length, 1)
+
+  // Another tab has the same one. What else a page starts is still held through the page.
+  const second = await tab(true)
+  await visit(second, url)
+  await ask(second, 'two')
+  await seen('stopped two')
+  await run(page, `new Worker('/own.js'); new SharedWorker('/shared.js'); document.body.append(Object.assign(document.createElement('iframe'), { src: '${other}framed' }))`)
+  for (const name of ['own', 'shared', 'framed']) await seen('stopped ' + name)
+  for (const type of ['worker', 'iframe']) assert.ok(types.get(type)?.length, type)
+  assert.ok(!types.has('service_worker'))
+  assert.deepEqual(hits.filter((h) => h.startsWith('socket')), [])
+
+  // It follows each change as it runs.
+  for (const [name, except] of [['allowed', [url.slice(0, -1)]], ['refused', []], ['person', undefined], ['again', []]] as const) {
+    stop = except && { except: [...except] }
+    await held.refresh()
+    await ask(page, name)
+    await seen((name === 'allowed' || name === 'person' ? 'socket ' : 'stopped ') + name)
+  }
+  await held()
+  await ask(page, 'off')
+  await seen('socket off')
+  held = await start()
+  await ask(second, 'on')
+  await seen('stopped on')
+  assert.deepEqual(hits.filter((h) => h.startsWith('socket')), ['socket allowed', 'socket person', 'socket off'])
+  await held()
+})
+
+test("in a borrowed browser a person's own service worker is left alone, and Relay's is held", { skip: !chrome, timeout: 60000 }, async (t) => {
+  const mine = await site(t)
+  const theirs = await site(t)
+  const { url, owner, session } = await borrowed(t)
+  const wires = [await proxy(t, url), await proxy(t, url)]
+  const from = { url: async () => wires[0].url, release: async () => {} }
+  const b = await attachBrowser(from, memory(), { policed: true, patience: 0 })
+  from.url = async () => wires[1].url
+  const stops = (): Sockets => ({ except: [] })
+  await b.spare(() => {}, stops)
+  // Each connection's sessions on the person's service worker.
+  const left = wires.map((wire) => {
+    const ids = new Set<string>()
+    wire.hear = (text) => {
+      const { method, params } = JSON.parse(text)
+      if (method === 'Target.attachedToTarget' && params.targetInfo.url.startsWith(theirs.url)) ids.add(params.sessionId)
+    }
+    return { wire, ids }
+  })
+  const go = async () => ({ continue: true }) as const
+  const held = await guard(b, undefined, undefined, stops, go)
+  b.ready()
+
+  const { targetId } = await owner('Target.createTarget', { url: 'about:blank' })
+  const person = session((await owner('Target.attachToTarget', { targetId, flatten: true })).sessionId) as Send
+  await visit(person, theirs.url)
+  await serve(person)
+  await theirs.seen('socket start')
+
+  const [page] = (await b.root('Target.getTargets')).targetInfos.filter((x) => x.type === 'page')
+  const relay = b.session(await b.attach(page.targetId)) as Send
+  await visit(relay, mine.url)
+  await serve(relay)
+  await mine.seen('stopped start')
+  await ask(relay, 'mine')
+  await mine.seen('stopped mine')
+  await ask(person, 'theirs')
+  await theirs.seen('socket theirs')
+
+  await held()
+  b.unspare()
+  // The second connection's rule goes once the browser sees that it closed.
+  await until(async () => (await ask(relay, 'off'), mine.hits.includes('socket off')), () => mine.hits)
+  await ask(person, 'after')
+  await theirs.seen('socket after')
+  assert.deepEqual([...new Set(mine.hits.filter((h) => h.startsWith('socket')))], ['socket off'])
+  assert.ok(!theirs.hits.some((h) => h.startsWith('stopped')))
+  for (const { wire, ids } of left) {
+    assert.ok(ids.size)
+    const told = wire.sent.filter((p: Packet) => ids.has(p.sessionId!)).map((p) => p.method)
+    assert.deepEqual([...new Set(told)], ['Runtime.runIfWaitingForDebugger'])
+  }
+  await b.close()
+})
