@@ -295,7 +295,7 @@ test('a worker that ends before it is attached to does not stop the start, one s
   }
 })
 
-test('a target that cannot be intercepted is closed, then let go', async (t) => {
+test('a target that cannot be intercepted is closed, and never let go', async (t) => {
   t.after(reset)
   reset()
   register({ name: 'pass', decide: () => undefined })
@@ -311,7 +311,7 @@ test('a target that cannot be intercepted is closed, then let go', async (t) => 
     ),
   )
   assert.ok(
-    f.calls.some(
+    !f.calls.some(
       ([s, m]) => s === 'broken' && m === 'Runtime.runIfWaitingForDebugger',
     ),
   )

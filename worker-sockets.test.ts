@@ -83,7 +83,7 @@ async function bench(
     navigate(browser.events, send, session, `${url}/f?${encodeURIComponent(code)}`)
   await open('')
   const run = (expression: string) => send('Runtime.evaluate', { expression: expression + ';0' })
-  return { hits, held, start, ran, open, run, url, port, seen: (hit: string) => until(() => hits.includes(hit), () => hits) }
+  return { hits, events: browser.events, held, start, ran, open, run, url, port, seen: (hit: string) => until(() => hits.includes(hit), () => hits) }
 }
 
 // Code that starts a worker, and code that adds a frame which runs other code.
@@ -99,7 +99,11 @@ const tries = (name: string, url: string) =>
   `new WebSocket('${url}/${name}').onclose = () => fetch('${url.replace('ws', 'http')}/said/${name}', { mode: 'no-cors' })`
 
 test('a worker in any frame of a page has its WebSockets stopped', { skip: !chrome, timeout: 60000 }, async (t) => {
-  const { hits, open, run, seen, port } = await bench(t, () => ({ except: [] }))
+  // What Relay sends each worker, in order.
+  const told = new Map<string, string[]>()
+  const { hits, events, open, run, seen, port } = await bench(t, () => ({ except: [] }), true, async (method, id) => void told.get(id)?.push(method))
+  // Before the guard hears of it.
+  events.prependListener('Target.attachedToTarget', ({ sessionId, targetInfo }) => void (targetInfo.type === 'worker' && told.set(sessionId, [])))
   const ws = `ws://127.0.0.1:${port}`
   await open(
     `addEventListener('load', () => { const f = document.createElement('iframe'); f.srcdoc = '<p>'; document.body.append(f) });` +
@@ -119,6 +123,15 @@ test('a worker in any frame of a page has its WebSockets stopped', { skip: !chro
   // As many as a page likes, however fast.
   await run(`for (let i = 0; i < 12; i++) { ${frame(blob(tries('many', ws)))} }`)
   await until(() => hits.filter((h) => h === 'many').length === 12, () => hits)
+  // Nor does one that a frame starts as it loads, where Chrome starts it at all.
+  told.clear()
+  await run(`for (let i = 0; i < 12; i++) { ${frame(worker(tries('early', ws)))} }`)
+  await wait(1500)
+  for (const sent of told.values()) {
+    const gated = sent.indexOf('Runtime.evaluate')
+    assert.ok(gated >= 0 && gated < sent.indexOf('Runtime.runIfWaitingForDebugger'), sent.join())
+  }
+  t.diagnostic(`${told.size} of 12 started as their frame loaded`)
   assert.deepEqual(hits.filter((h) => h.startsWith('socket')), [])
 })
 

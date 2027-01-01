@@ -751,6 +751,8 @@ What this does not stop:
   borrowed browser, is not held.
 - In a borrowed browser, a worker that Relay could not set up still runs, and so do the
   workers it starts, so their WebSockets may go unchecked.
+- A tab in Relay's own context closes if Relay cannot set up a frame in it, also one a
+  person opened there.
 - Tabs on one site share storage and workers, so a tab the agent never used can
   still be affected by it.
 - WebRTC and WebTransport are stopped only in full Chromium that Relay started with
