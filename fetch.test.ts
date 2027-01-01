@@ -310,6 +310,9 @@ test('a target that cannot be intercepted is closed, and never let go', async (t
         s === undefined && m === 'Target.closeTarget' && p.targetId === 'b1',
     ),
   )
+  // What it was loading ends first.
+  const at = (method: string) => f.calls.findIndex(([, m]) => m === method)
+  assert.ok(at('Page.stopLoading') >= 0 && at('Page.stopLoading') < at('Target.closeTarget'))
   assert.ok(
     !f.calls.some(
       ([s, m]) => s === 'broken' && m === 'Runtime.runIfWaitingForDebugger',

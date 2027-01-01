@@ -464,8 +464,7 @@ for (const [method, more] of [['Fetch.enable'], ['Network.enable'], ['Target.set
     t.after(() => void server.close())
     const { port } = server.address() as AddressInfo
     const { targetId: theirs } = await owner('Target.createTarget', { url: `http://127.0.0.1:${port}/theirs` })
-    const judged: string[] = []
-    const { b, wire, send } = await pair(t, url, [0, 0], async (r) => (judged.push(new URL(r.url).pathname), { continue: true }))
+    const { b, wire, send } = await pair(t, url, [0, 0], async (r) => (r.url.endsWith('/from-frame') ? { block: 'policy' } : { continue: true }))
     b.ready()
     await send('Page.navigate', { url: `http://127.0.0.1:${port}/` })
     await loaded(send, '/')
@@ -490,7 +489,7 @@ for (const [method, more] of [['Fetch.enable'], ['Network.enable'], ['Target.set
     await after(300)
     // Relay never starts it.
     assert.ok(!wire.sent.some((p) => p.method === 'Runtime.runIfWaitingForDebugger' && frames.has(p.sessionId!)))
-    if (more !== 'nested') assert.ok(!hits.includes('/from-frame'), hits.join())
+    assert.ok(!hits.includes('/from-frame'), hits.join())
     assert.ok((await ids()).includes(theirs))
     await b.close()
   })
