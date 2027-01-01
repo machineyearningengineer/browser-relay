@@ -607,6 +607,14 @@ export async function guard(
             autoAttach: true,
             waitForDebuggerOnStart: true,
             flatten: true,
+            // Here one connection holds service workers, through the browser's own session.
+            // In a borrowed browser two do, and each has to hold them through the page too.
+            ...(browser.alone && {
+              filter: [
+                ...['browser', 'tab', 'service_worker'].map((type) => ({ type, exclude: true })),
+                {},
+              ],
+            }),
           })
         // What is allowed may have changed since, and telling it may have failed.
         if (worker && browser.alone) await apply(sessionId)
