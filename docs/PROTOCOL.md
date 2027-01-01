@@ -752,9 +752,7 @@ What this does not stop:
   borrowed browser, is not held.
 - The policy is not used in a borrowed browser whose back/forward cache is on, or where
   Relay cannot tell: the session does not start, and says to start that browser with
-  `--disable-back-forward-cache`. Relay checks at each start, on a tab of its own. In
-  a borrowed browser, WebSockets of a page that is being left are stopped on a best-effort
-  basis.
+  `--disable-back-forward-cache`. Relay checks at each start, on a tab of its own.
 - In a borrowed browser, a worker that Relay could not set up still runs, and so do the
   workers it starts, so their WebSockets may go unchecked.
 - In a browser Relay started, a service worker can still run if Chrome refuses to set it
@@ -766,6 +764,7 @@ What this does not stop:
   for those, and it does so too where the first of its two connections is lost as the
   policy goes off. If the first is lost just after the second has closed for that, nothing
   waits, and expect every shared worker whose script is still loading then to stay paused.
+- In a borrowed browser, the policy on WebSockets is best effort.
 - In a borrowed browser, requests a service worker makes just as a tab of its site closes
   can go without being asked about.
 - In Relay's own context, a tab, popup or shared worker closes if Relay cannot set it up,

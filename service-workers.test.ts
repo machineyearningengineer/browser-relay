@@ -157,7 +157,7 @@ test('a service worker from an earlier visit is set up before it runs', { skip: 
 test("in a borrowed browser a person's own service worker is left alone, and Relay's is held", { skip: !chrome, timeout: 60000 }, async (t) => {
   const mine = await site(t)
   const theirs = await site(t)
-  const { url, owner, session } = await borrowed(t)
+  const { url, owner, session } = await borrowed(t, { cache: false })
   const wires = [await proxy(t, url), await proxy(t, url)]
   const from = { url: async () => wires[0].url, release: async () => {} }
   const b = await attachBrowser(from, memory(), { policed: true, patience: 0 })
@@ -404,7 +404,7 @@ for (const when of ['before the change', 'during the change', 'twice', 'and is c
 test("in a borrowed browser Relay's service worker starts again under the policy, and a person's as ever", { skip: !chrome, timeout: 60000 }, async (t) => {
   const mine = await site(t)
   const theirs = await site(t)
-  const { url, owner, session } = await borrowed(t)
+  const { url, owner, session } = await borrowed(t, { cache: false })
   const wires = [await proxy(t, url), await proxy(t, url)]
   const from = { url: async () => wires[0].url, release: async () => {} }
   const b = await attachBrowser(from, memory(), { policed: true, patience: 0 })

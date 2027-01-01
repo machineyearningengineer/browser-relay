@@ -16,8 +16,8 @@ import { attachBrowser, type Memory, type Source } from './attach.js'
 
 export const TOKEN = 'secret-token'
 
-// The action policy needs the back/forward cache off.
-export async function borrowed(t: TestContext, { cache = false } = {}) {
+// As a person's is, with the back/forward cache on. The action policy needs it off.
+export async function borrowed(t: TestContext, { cache = true } = {}) {
   const profile = mkdtempSync('/tmp/br-borrowed-')
   const child = spawn(
     chrome,
@@ -73,8 +73,8 @@ export async function proxy(t: TestContext, target: string, delay = 0) {
     wait: (_: Packet): Promise<void> | undefined => undefined,
     // What to wait for before a message of the browser's goes on, and all after it.
     keep: (_: string): Promise<void> | undefined => undefined,
-    // Told each message of the browser's.
-    hear: (_: string) => {},
+    // Told each message of the browser's. What it returns goes on in its place.
+    hear: (_: string): string | void => {},
     open: () => links.size,
     // The URL of each connection, as it was asked for.
     urls: [] as string[],
@@ -124,8 +124,8 @@ export async function proxy(t: TestContext, target: string, delay = 0) {
     })
     far.on('open', () => early.splice(0).forEach((text) => far.send(text)))
     far.on('message', (data) => {
-      const text = data.toString()
-      state.hear(text)
+      let text = data.toString()
+      text = state.hear(text) ?? text
       const first = state.keep(text)
       if (first || kept) {
         const now = (kept = Promise.all([kept, first]).then(() => {
@@ -200,9 +200,9 @@ export async function pair(t: TestContext, url: string, [near, far]: number[], j
 // only with load() where that is Infinity, and what
 // has run there. `attached` is how many of the person's targets have more than the test's
 // own session, which is on the page.
-export async function person(t: TestContext, slow = 0) {
+export async function person(t: TestContext, slow = 0, { cache = false } = {}) {
   const waiting: (() => void)[] = []
-  const { url, owner, session } = await borrowed(t)
+  const { url, owner, session } = await borrowed(t, { cache })
   const ran: string[] = []
   const server = createServer((req, res) => {
     const path = req.url!

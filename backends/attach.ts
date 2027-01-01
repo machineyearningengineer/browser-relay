@@ -341,12 +341,22 @@ export async function attachBrowser(
   // back to see, with both answered here, so that nothing reaches the network. Chrome
   // can also load one again for a reason of the moment, so only its word that the cache
   // is off counts.
-  async function keeps(send: ReturnType<Client['session']>, sessionId: string) {
+  async function keeps(cdp: Client, sessionId: string) {
+    const send = cdp.session(sessionId)
     let loaded = () => {}
     let back: (type?: string) => void = () => {}
     let off = false
+    let unclear = false
     const seen = (method: string, work: (params: any) => void) => {
-      const listen = (params: any, source?: string) => void (source === sessionId && work(params))
+      const listen = (params: any, source?: string) => {
+        if (source !== sessionId) return
+        try {
+          work(params)
+        } catch {
+          // Not as Chrome says it, so nothing it says counts.
+          unclear = true
+        }
+      }
       events.on(method, listen)
       return () => void events.off(method, listen)
     }
@@ -356,7 +366,8 @@ export async function attachBrowser(
           requestId,
           responseCode: 200,
           responseHeaders: [{ name: 'content-type', value: 'text/html' }],
-          body: btoa('<title>Relay</title>'),
+          // Its icon too, or Chrome would ask the site for one.
+          body: btoa('<link rel=icon href="data:,">'),
         }).catch(() => {}),
       ),
       seen('Page.loadEventFired', () => loaded()),
@@ -369,7 +380,7 @@ export async function attachBrowser(
     try {
       await send('Page.enable')
       await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] })
-      for (const url of ['https://one.invalid/', 'https://two.invalid/']) {
+      for (const url of ['http://one.localhost:1/', 'http://two.localhost:1/']) {
         const done = new Promise<void>((resolve) => (loaded = resolve))
         await send('Page.navigate', { url })
         await within(5000, done)
@@ -383,7 +394,7 @@ export async function attachBrowser(
         // The reason can come after the page.
         await within(5000, again)
         for (let i = 0; i < 40 && !off; i++) await pause(25)
-        if (off) kept = false
+        if (off && !unclear) kept = false
       }
       await send('Fetch.disable')
       await send('Page.disable')
@@ -393,6 +404,11 @@ export async function attachBrowser(
       for (const end of ends) end()
     }
     if (kept === false) return
+    // No flag helps with a connection that went meanwhile.
+    if (kept === undefined)
+      await within(5000, cdp.session()('Browser.getVersion')).catch(() => {
+        throw Error('The connection to this browser was lost while Relay checked it.')
+      })
     throw new Refusal(
       (kept ? 'The back/forward cache of this browser is on' : 'Relay could not tell whether the back/forward cache of this browser is off') +
         ', and this session’s action policy needs it off. Start that browser with --disable-back-forward-cache, choose another with browser-relay backend, or run browser-relay policy off first. A provider that cannot do that cannot be used with the policy on.',
@@ -470,7 +486,7 @@ export async function attachBrowser(
           'This browser cannot hold requests for Relay to check, so its policy could not be enforced.',
         )
       }
-      if (policed) await keeps(send, sessionId)
+      if (policed) await keeps(cdp, sessionId)
       try {
         await send('Page.bringToFront')
         await run(

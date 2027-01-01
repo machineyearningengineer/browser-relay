@@ -199,7 +199,7 @@ test("someone else's tab held when Relay dies runs on by itself", { timeout: 300
 })
 
 test('under the policy the browser drops the tabs with the connection', { timeout: 45000 }, async (t) => {
-  const { url, owner } = await borrowed(t)
+  const { url, owner } = await borrowed(t, { cache: false })
   const wire = await proxy(t, url)
   // Tabs kept by an earlier start without it go too.
   const saved = memory()
@@ -235,7 +235,7 @@ test('under the policy the browser drops the tabs with the connection', { timeou
 })
 
 test('little gets out as the connection goes, with a second one', { timeout: 60000 }, async (t) => {
-  const { url, owner } = await borrowed(t)
+  const { url, owner } = await borrowed(t, { cache: false })
   const sent: string[] = []
   const server = createServer((req, res) => {
     if (req.method === 'POST') sent.push(req.url!)
@@ -275,7 +275,7 @@ test('little gets out as the connection goes, with a second one', { timeout: 600
 })
 
 test('no worker opens a socket before both connections hold it', { timeout: 60000 }, async (t) => {
-  const { url } = await borrowed(t)
+  const { url } = await borrowed(t, { cache: false })
   const opened: string[] = []
   const socket = (name: string) => `fetch('/ran-${name}').catch(()=>{});{const s=new WebSocket('ws://'+location.host+'/${name}');s.onerror=()=>fetch('/stopped-${name}').catch(()=>{})}`
   const stopped: string[] = []
@@ -323,7 +323,7 @@ test('no worker opens a socket before both connections hold it', { timeout: 6000
 
 for (const two of [false, true])
   test(`the policy can be switched off and on while workers come and go, with ${two ? 'two connections' : 'one'}`, { timeout: 60000 }, async (t) => {
-    const { url } = await borrowed(t)
+    const { url } = await borrowed(t, { cache: false })
     const server = createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Short</title>')).listen(0, '127.0.0.1')
     await once(server, 'listening')
     t.after(() => void server.close())
@@ -350,7 +350,7 @@ for (const two of [false, true])
   })
 
 test('a busy worker holds up the second connection no longer than the first', { timeout: 60000 }, async (t) => {
-  const { url } = await borrowed(t)
+  const { url } = await borrowed(t, { cache: false })
   let busy = false
   const server = createServer((req, res) => {
     const js = req.url!.endsWith('.js')
@@ -380,7 +380,7 @@ test('a busy worker holds up the second connection no longer than the first', { 
 // A page with workers that start workers, and a second connection that cannot set up the
 // outer one: the browser refuses `method` for it there, or never answers.
 async function partial(t: TestContext, method: string, silent = false) {
-  const { url } = await borrowed(t)
+  const { url } = await borrowed(t, { cache: false })
   const ran: string[] = []
   const server = createServer((req, res) => {
     const path = req.url!
@@ -441,7 +441,7 @@ test('the policy is switched on over a worker that runs, where the second connec
 
 for (const [method, more] of [['Fetch.enable'], ['Network.enable'], ['Target.setAutoAttach'], ['Fetch.enable', 'nested'], ['Fetch.enable', 'silent']] as const)
   test(`a tab of Relay's closes where the first connection ${more === 'silent' ? 'got no answer to' : 'was refused'} ${method} for a frame in ${more === 'nested' ? 'a frame of it' : 'it'}`, { timeout: 60000 }, async (t) => {
-    const { url, owner } = await borrowed(t)
+    const { url, owner } = await borrowed(t, { cache: false })
     const hits: string[] = []
     const server = createServer((req, res) => {
       hits.push(req.url!)
@@ -555,7 +555,7 @@ test("a person's worker that never loads keeps nothing of the policy, and no mor
 })
 
 test("the source is released while a person's worker is still waited for", { timeout: 60000 }, async (t) => {
-  const p = await person(t, Infinity)
+  const p = await person(t, Infinity, { cache: true })
   let released = 0
   const b = await attachBrowser({ ...source(p.url), release: async () => void (released = Date.now()) }, memory(), { patience: 0 })
   await b.root('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
@@ -568,46 +568,8 @@ test("the source is released while a person's worker is still waited for", { tim
   assert.ok(Date.now() - start < 7000, `it took ${Date.now() - start} ms`)
 })
 
-for (const [what, cache, why] of [
-  ['is on', true, /cache of this browser is on.*--disable-back-forward-cache/],
-  ['cannot be tried', false, /could not tell.*--disable-back-forward-cache/],
-  ['does not say why a page was loaded again', true, /could not tell.*--disable-back-forward-cache/],
-] as const)
-  test(`the policy is refused where the back/forward cache ${what}`, { timeout: 60000 }, async (t) => {
-    const { url, owner, session } = await borrowed(t, { cache })
-    const tabs = async () => (await owner('Target.getTargets')).targetInfos.filter((x) => x.type === 'page').map((x) => x.targetId)
-    const before = await tabs()
-    const wire = await proxy(t, url)
-    if (what !== 'is on')
-      wire.answer = (p) => {
-        if (p.method !== 'Page.navigateToHistoryEntry') return
-        if (what === 'cannot be tried') return { error: { code: -32000, message: 'no' } }
-        void (async () => {
-          const { targetInfos } = await owner('Target.getTargets')
-          const { targetId } = targetInfos.find((x) => x.url === 'https://two.invalid/')!
-          const { sessionId } = await owner('Target.attachToTarget', { targetId, flatten: true })
-          await session(sessionId)('Page.reload')
-        })()
-        return { result: {} }
-      }
-    const from = source(wire.url)
-    await assert.rejects(attachBrowser(from, memory(), { policed: true, patience: 0 }), (e: Error) => e instanceof Refusal && why.test(e.message))
-    assert.equal(from.released, 1)
-    // Nothing of Relay's is left, and nothing else was touched.
-    assert.deepEqual((await owner('Target.getBrowserContexts')).browserContextIds, [])
-    assert.deepEqual(await tabs(), before)
-  })
-
-test('without the policy the back/forward cache is not looked at', { timeout: 60000 }, async (t) => {
-  const { url } = await borrowed(t, { cache: true })
-  const wire = await proxy(t, url)
-  const b = await attachBrowser(source(wire.url), memory(), { patience: 0 })
-  assert.equal(wire.count('Page.navigateToHistoryEntry'), 0)
-  await b.close()
-})
-
 test('with the first connection lost, the tabs of Relay go before anything starts without a pause', { timeout: 60000 }, async (t) => {
-  const { url } = await borrowed(t)
+  const { url } = await borrowed(t, { cache: false })
   const { wire, other, lost } = await pair(t, url, [0, 0], async () => ({ continue: true }))
   let gone = false
   let early = false
@@ -726,7 +688,7 @@ test('a browser that does not answer does not hold up the end of a connection', 
 })
 
 test('two hundred requests at once all go on', { timeout: 60000 }, async (t) => {
-  const { url } = await borrowed(t)
+  const { url } = await borrowed(t, { cache: false })
   const server = createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Many</title>')).listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => void server.close())
@@ -745,7 +707,7 @@ test('two hundred requests at once all go on', { timeout: 60000 }, async (t) => 
 })
 
 test('the first connection is asked first in a popup too', { timeout: 60000 }, async (t) => {
-  const { url } = await borrowed(t)
+  const { url } = await borrowed(t, { cache: false })
   const server = createServer((req, res) => {
     const { port } = server.address() as AddressInfo
     const page: Record<string, string> = {
@@ -783,7 +745,7 @@ test('the first connection is asked first in a popup too', { timeout: 60000 }, a
 })
 
 test('without a second connection the first goes on alone', { timeout: 40000 }, async (t) => {
-  const { url } = await borrowed(t)
+  const { url } = await borrowed(t, { cache: false })
   const wire = await proxy(t, url)
   const lines: string[] = []
   const from = source(wire.url)
@@ -814,7 +776,7 @@ test('without a second connection the first goes on alone', { timeout: 40000 }, 
 })
 
 test('a second connection that goes silent is missed as soon as the first would be', { timeout: 40000 }, async (t) => {
-  const { url } = await borrowed(t)
+  const { url } = await borrowed(t, { cache: false })
   const wire = await proxy(t, url)
   const other = await proxy(t, url)
   const from = source(wire.url)

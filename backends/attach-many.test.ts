@@ -1,11 +1,11 @@
 // More workers and tabs than one connection takes commands for, and connections that
-// are slow or lost as the policy goes on and off.
+// are slow or lost as the policy goes on and off. Also what a start with it on refuses.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as after } from 'node:timers/promises'
 import { until } from '../probes.js'
 import { guard } from '../fetch.js'
-import { attachBrowser } from './attach.js'
+import { attachBrowser, Refusal } from './attach.js'
 import { borrowed, memory, pages, pair, person, proxy, seen, source, untouched, value } from './testing.js'
 
 // A connection takes 64 commands at once, and a person can have more workers than that.
@@ -77,7 +77,7 @@ for (const lost of [false, true])
   })
 
 test("none of a person's many tabs stays attached once the policy is on", { timeout: 60000 }, async (t) => {
-  const { url, owner } = await borrowed(t)
+  const { url, owner } = await borrowed(t, { cache: false })
   const opened = new Set<string>()
   for (let i = 0; i < 4; i++)
     for (const { targetId } of await Promise.all(Array.from({ length: 25 }, () => owner('Target.createTarget', { url: 'about:blank' })))) opened.add(targetId)
@@ -91,7 +91,7 @@ test("none of a person's many tabs stays attached once the policy is on", { time
 })
 
 test("each of Relay's many tabs is let go as the policy goes off", { timeout: 60000 }, async (t) => {
-  const { url, owner } = await borrowed(t)
+  const { url, owner } = await borrowed(t, { cache: false })
   const wire = await proxy(t, url)
   const b = await attachBrowser(source(wire.url), memory(), { policed: true, patience: 0 })
   b.ready()
@@ -124,5 +124,53 @@ test("a person's slow worker runs where the first connection is lost as the poli
   // It is not kept for longer than that.
   await until(async () => !other.open(), 'the second connection to go', 5000)
   untouched([wire, other], ids.flatMap((x) => x()))
+  await b.close()
+})
+
+// What Chrome says of why it did not use the cache, changed on its way here.
+const says = (change: (params: any) => void) => (text: string) => {
+  const packet = JSON.parse(text)
+  if (packet.method !== 'Page.backForwardCacheNotUsed') return
+  change(packet.params)
+  return JSON.stringify(packet)
+}
+const flag = /could not tell.*--disable-back-forward-cache/
+type Wire = Awaited<ReturnType<typeof proxy>>
+for (const [what, cache, why, set] of [
+  ['is on', true, /cache of this browser is on.*--disable-back-forward-cache/, () => {}],
+  ['cannot be tried', false, flag, (wire) => (wire.answer = (p) => (p.method === 'Page.navigateToHistoryEntry' ? { error: { code: -32000, message: 'no' } } : undefined))],
+  ['was not used for another reason', false, flag, (wire) => (wire.hear = says((params) => params.notRestoredExplanations.forEach((x: any) => (x.reason = 'Timeout'))))],
+  ['was not used for no reason given', false, flag, (wire) => (wire.hear = says((params) => delete params.notRestoredExplanations))],
+  ['was not used for a reason that is not one', false, flag, (wire) => (wire.hear = says((params) => params.notRestoredExplanations.unshift(null)))],
+] as [string, boolean, RegExp, (wire: Wire) => unknown][])
+  test(`the policy is refused where the back/forward cache ${what}`, { timeout: 60000 }, async (t) => {
+    const { url, owner } = await borrowed(t, { cache })
+    const tabs = async () => (await owner('Target.getTargets')).targetInfos.filter((x) => x.type === 'page').map((x) => x.targetId)
+    const before = await tabs()
+    const wire = await proxy(t, url)
+    set(wire)
+    const from = source(wire.url)
+    await assert.rejects(attachBrowser(from, memory(), { policed: true, patience: 0 }), (e: Error) => e instanceof Refusal && why.test(e.message))
+    assert.equal(from.released, 1)
+    // Nothing of Relay's is left, and nothing else was touched.
+    assert.deepEqual((await owner('Target.getBrowserContexts')).browserContextIds, [])
+    assert.deepEqual(await tabs(), before)
+  })
+
+test('a connection lost while the back/forward cache is checked is said to be that', { timeout: 60000 }, async (t) => {
+  const { url, owner } = await borrowed(t, { cache: false })
+  const wire = await proxy(t, url)
+  wire.answer = (p) => (p.method === 'Page.navigateToHistoryEntry' ? (wire.cut(), 'hold') : undefined)
+  const from = source(wire.url)
+  await assert.rejects(attachBrowser(from, memory(), { policed: true, patience: 0 }), (e: Error) => /connection to this browser was lost/.test(e.message) && !/--disable/.test(e.message))
+  assert.equal(from.released, 1)
+  await until(async () => !(await owner('Target.getBrowserContexts')).browserContextIds.length, "Relay's tabs to go", 5000)
+})
+
+test('without the policy the back/forward cache is not looked at', { timeout: 60000 }, async (t) => {
+  const { url } = await borrowed(t)
+  const wire = await proxy(t, url)
+  const b = await attachBrowser(source(wire.url), memory(), { patience: 0 })
+  assert.equal(wire.count('Page.navigateToHistoryEntry'), 0)
   await b.close()
 })
