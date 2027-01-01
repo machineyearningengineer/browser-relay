@@ -714,8 +714,9 @@ What to do with each request is the contract's own `page_outcome`
 A new WebSocket can carry anything, so it goes by the same rule as a POST: it
 connects only to the site of the action the agent was just allowed, from the tab
 it acted in, and never from a worker no single tab owns. That is set before the
-page tries, so none connects first and is cut after. A page that reconnects
-later than that is refused until the agent acts on its site again.
+page tries, so none connects first and is cut after. For service workers that was
+checked on Chrome 160; an older one may not hold them from their start. A page that
+reconnects later than that is refused until the agent acts on its site again.
 
 At `strict` there is no site an agent may use without asking, so a page gets what an
 allowed action covers, and each other request needs a yes of its own.

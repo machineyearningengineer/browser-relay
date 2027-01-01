@@ -281,6 +281,10 @@ export async function guard(
       stop?: Sockets
       // Paused at its start, still.
       starting: boolean
+      // Its process ended, or Chrome stopped it, and it is not back yet. `died` settles
+      // as it goes, as it answers nothing from then on.
+      dead: boolean
+      died: PromiseWithResolvers<void>
       // Settles once what `stopped` says is in force.
       applying?: Promise<void>
       // The gate in it (gate), where it has one, once that is there.
@@ -288,6 +292,9 @@ export async function guard(
     }
   >()
   const targets = new Set<string>()
+  // Further sessions on those, which take over where the first goes without the target:
+  // one that came through a tab goes with it, and a service worker stays.
+  const others = new Map<string, { info: Parameters<typeof adopt>[1]; dead: boolean }>()
   // Answers one paused request. A full transport is retried until the session
   // goes; any other error means the request or the target is already gone.
   async function answer(sessionId: string, method: string, params: object) {
@@ -477,7 +484,7 @@ export async function guard(
     if (!own || own.stopped === key) return own?.applying
     own.stopped = key
     own.stop = stop
-    const applying = (own.applying = enforce(own))
+    const applying = (own.applying = Promise.race([enforce(own), own.died.promise]))
     return applying.catch((e) => {
       // Tried again the next time.
       if (own.applying === applying) {
@@ -488,7 +495,7 @@ export async function guard(
     })
   }
   async function enforce(
-    own: { type: string; send: Send; starting: boolean; stop?: Sockets; gate?: Promise<string> },
+    own: { type: string; send: Send; starting: boolean; dead: boolean; stop?: Sockets; gate?: Promise<string> },
   ) {
     const { starting } = own
     // What holds as it is sent, which may be newer than what this was called for.
@@ -499,9 +506,10 @@ export async function guard(
       maxTotalBufferSize: 0,
       maxResourceBufferSize: 0,
     })
-    if (starting && own.type === 'service_worker') {
+    if (own.dead || (starting && own.type === 'service_worker')) {
       // Paused at its start, one answers only once it runs, so the rule is
-      // sent now and again when it has answered.
+      // sent now and again when it has answered. So with one that ended: Chrome
+      // keeps what it is sent until it is back.
       const both = [rule(), on.then(rule)]
       for (const sent of both) sent.catch(() => {})
       return
@@ -522,6 +530,7 @@ export async function guard(
     info: { targetId: string; type: string; url?: string; parentFrameId?: string },
     waiting: boolean,
     parent?: string,
+    dead = false,
   ) {
     const send = browser.session(sessionId)
     let runs = true
@@ -530,7 +539,7 @@ export async function guard(
       // but its WebSockets are its own.
       const worker = info.type === 'worker'
       // A second session on a target has nothing left to do.
-      if (targets.has(info.targetId)) return
+      if (targets.has(info.targetId)) return void others.set(sessionId, { info, dead })
       if (worker ? !stops : !INTERCEPTED.includes(info.type)) return
       // Who sees a shared worker's requests is settled once its script is there, and
       // this one's is there at once, perhaps before Fetch is on. Not run if not closed.
@@ -557,6 +566,8 @@ export async function guard(
         send,
         stopped: '',
         starting: waiting,
+        dead,
+        died: Promise.withResolvers<void>(),
         owner: {
           page:
             info.type === 'page'
@@ -670,11 +681,45 @@ export async function guard(
     void adoption.finally(() => adopting.delete(adoption))
   }
   const detached = (event: { sessionId: string; targetId?: string }) => {
+    others.delete(event.sessionId)
     const own = sessions.get(event.sessionId)
     if (!own) return
     sessions.delete(event.sessionId)
     targets.delete(own.target)
+    if (ended) return
+    for (const [sessionId, { info, dead }] of others)
+      if (info.targetId === own.target) {
+        others.delete(sessionId)
+        return void adopt(sessionId, info, false, undefined, dead)
+      }
   }
+  // A tab whose process ended keeps its session and what that holds, and so does a
+  // service worker that Chrome stopped. The worker is paused again as it starts again.
+  const died = (_: unknown, source: string) => {
+    const own = sessions.get(source)
+    const other = others.get(source)
+    if (other) other.dead = true
+    if (!own) return
+    own.dead = true
+    own.died.resolve()
+  }
+  const again = (_: unknown, source: string) => {
+    const own = sessions.get(source)
+    const other = others.get(source)
+    if (other) other.dead = false
+    if (!own) return
+    const worker = own.type === 'service_worker'
+    own.dead = false
+    own.died = Promise.withResolvers<void>()
+    own.starting = worker
+    own.stopped = 'failed'
+    // Sent before it is let go, and not answered until then.
+    apply(source).catch(() => {})
+    own.starting = false
+    if (worker) own.send('Runtime.runIfWaitingForDebugger').catch(() => {})
+  }
+  browser.events.on('Inspector.targetCrashed', died)
+  browser.events.on('Inspector.targetReloadedAfterCrash', again)
   browser.events.on('Fetch.requestPaused', paused)
   if (whole) browser.events.on('Fetch.requestPaused', last)
   browser.events.on('Fetch.authRequired', challenged)
@@ -682,6 +727,8 @@ export async function guard(
   browser.events.on('Target.detachedFromTarget', detached)
   const ignore = () => {
     over = true
+    browser.events.off('Inspector.targetCrashed', died)
+    browser.events.off('Inspector.targetReloadedAfterCrash', again)
     browser.events.off('Fetch.requestPaused', paused)
     browser.events.off('Fetch.requestPaused', last)
     browser.events.off('Fetch.authRequired', challenged)
@@ -738,11 +785,11 @@ export async function guard(
     // What is paused then goes on, and so does a target paused at its start.
     await Promise.allSettled(
       [...sessions].map(async ([sessionId, own]) => {
-        if (own.stopped)
-          await own.send(
-            'Network.emulateNetworkConditionsByRule',
-            sockets(undefined),
-          )
+        if (own.stopped && !own.dead)
+          await Promise.race([
+            own.send('Network.emulateNetworkConditionsByRule', sockets(undefined)),
+            own.died.promise,
+          ])
         await browser.root('Target.detachFromTarget', { sessionId })
       }),
     )
