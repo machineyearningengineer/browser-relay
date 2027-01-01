@@ -451,6 +451,45 @@ test('the policy is switched on over a worker that runs, where the second connec
   await b.close()
 })
 
+for (const method of ['Fetch.enable', 'Network.enable', 'Target.setAutoAttach'])
+  test(`a tab of Relay's closes where the first connection was refused ${method} for a frame in it`, { timeout: 60000 }, async (t) => {
+    const { url, owner } = await borrowed(t)
+    const hits: string[] = []
+    const server = createServer((req, res) => {
+      hits.push(req.url!)
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end(req.url === '/frame' ? `<script>for(let i=0;i<20;i++)fetch('/from-frame')</script>` : '<title>Page</title>')
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => void server.close())
+    const { port } = server.address() as AddressInfo
+    const { targetId: theirs } = await owner('Target.createTarget', { url: `http://127.0.0.1:${port}/theirs` })
+    const judged: string[] = []
+    const { b, wire, send } = await pair(t, url, [0, 0], async (r) => (judged.push(new URL(r.url).pathname), { continue: true }))
+    await send('Page.navigate', { url: `http://127.0.0.1:${port}/` })
+    await loaded(send, '/')
+    const [{ targetId }] = await pages(b)
+    const frames = new Set<string>()
+    let refused = 0
+    wire.hear = (text) => {
+      const { method, params } = JSON.parse(text)
+      if (method === 'Target.attachedToTarget' && params.targetInfo.type === 'iframe') frames.add(params.sessionId)
+    }
+    wire.answer = (p) => {
+      if (p.method !== method || !frames.has(p.sessionId!)) return
+      refused++
+      return { error: { code: -32000, message: 'no' } }
+    }
+    await value(send, `document.body.append(Object.assign(document.createElement('iframe'),{src:'http://localhost:${port}/frame'}));0`)
+    await until(async () => refused > 0, 'the frame', 5000)
+    const ids = async () => (await owner('Target.getTargets')).targetInfos.map((x: any) => x.targetId)
+    await until(async () => !(await ids()).includes(targetId), 'the tab to close', 5000)
+    await after(300)
+    assert.ok(!hits.includes('/from-frame'), hits.join())
+    assert.ok((await ids()).includes(theirs))
+    await b.close()
+  })
+
 test('two hundred requests at once all go on', { timeout: 60000 }, async (t) => {
   const { url } = await borrowed(t)
   const server = createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Many</title>')).listen(0, '127.0.0.1')

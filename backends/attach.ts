@@ -554,7 +554,7 @@ export async function attachBrowser(
     const set = new Set<string>()
     const unset = new Set<string>()
     const unheard = (target?: string) => {
-      while (target && !unset.has(target)) target = starters.get(target)
+      while (target && !unset.has(target)) target = set.has(target) ? undefined : starters.get(target)
       return !!target
     }
     const end = () => {
