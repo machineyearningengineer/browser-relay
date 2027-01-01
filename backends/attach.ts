@@ -66,12 +66,14 @@ type Link = {
   met: Set<string>
   // Those that are not Relay's, being let go.
   leaving: Set<Promise<void>>
+  // The detaches from those, one after another in each.
+  lanes: Promise<void>[]
   close(): void
 }
 
 type Attached = { sessionId: string; targetInfo: Info; waitingForDebugger: boolean }
 
-const idleLink = () => ({ live: false, turn: 0, met: new Set<string>(), leaving: new Set<Promise<void>>() })
+const idleLink = () => ({ live: false, turn: 0, met: new Set<string>(), leaving: new Set<Promise<void>>(), lanes: Array<Promise<void>>(16).fill(Promise.resolve()) })
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 function within<T>(ms: number, work: Promise<T>) {
   let timer: NodeJS.Timeout
@@ -210,9 +212,7 @@ export async function attachBrowser(
     // it go, or already have been. Nothing says so here.
     const may = type !== 'page' && !l.met.has(targetId)
     l.met.add(targetId)
-    if (!waitingForDebugger && !may)
-      return void l.cdp.session()('Target.detachFromTarget', { sessionId }).catch(() => {})
-    const left = letGo(l, sessionId).finally(() => l.leaving.delete(left))
+    const left = (waitingForDebugger || may ? letGo(l, sessionId) : detach(l, sessionId)).finally(() => l.leaving.delete(left))
     l.leaving.add(left)
   }
   // Detached before the browser has answered, one can stay paused for good, and it
@@ -229,7 +229,27 @@ export async function attachBrowser(
         // It ended, or the connection did.
         else if (!message.startsWith('CDP timeout')) break
       }
-    await cdp.session()('Target.detachFromTarget', { sessionId }).catch(() => {})
+    await detach(l, sessionId)
+  }
+  // A person can have more workers and tabs than a connection takes commands. So only a
+  // few go at a time, and the rest of what it has to say is not refused meanwhile.
+  function detach(l: Link, sessionId: string) {
+    const lane = l.lanes.shift()!.then(() =>
+      sure(l, () => l.cdp.session()('Target.detachFromTarget', { sessionId })).then(() => {}, () => {}),
+    )
+    l.lanes.push(lane)
+    return lane
+  }
+  // Sends again what a full queue refused, for as long as it still holds.
+  async function sure<T>(l: Link, send: () => Promise<T>, holds = () => true): Promise<T> {
+    for (;;)
+      try {
+        return await send()
+      } catch (error) {
+        if ((error as Error).message !== 'Unavailable' || l.cdp.closing) throw error
+        await pause(50)
+        if (!holds()) throw error
+      }
   }
   // The connections that attach to what starts, while they do or still let something go.
   const links = new Set<Link>()
@@ -242,8 +262,10 @@ export async function attachBrowser(
   // browser answered. Before one ends, so that none is left with what only it knew of.
   async function ease() {
     const all = [...links]
+    // Not sent late, when the policy may be on again.
+    const turns = all.map((l) => l.turn)
     const each = (work: (l: Link) => Promise<unknown>) =>
-      Promise.allSettled(all.map(work)).then((done) => done.every((d, i) => d.status === 'fulfilled' || !links.has(all[i])))
+      Promise.allSettled(all.map((l, i) => sure(l, () => work(l), () => l.turn === turns[i]))).then((done) => done.every((d, i) => d.status === 'fulfilled' || !links.has(all[i])))
     const eased = await each((l) =>
       l.cdp.session()('Target.setAutoAttach', {
         autoAttach: true,
@@ -586,8 +608,10 @@ export async function attachBrowser(
     second = undefined
     if (!l) return
     if (link) links.add(link)
-    // Not before the first has answered, or is lost. Only the caller goes on.
-    await within(2000, ease().finally(l.close)).catch(() => {})
+    // Not before the first has answered. With that lost, this is the last, and waits for
+    // what is slow as an end does. Only the caller goes on.
+    const last = ease().then(() => (link ? undefined : within(4000, idle())))
+    await within(2000, last.finally(l.close)).catch(() => {})
   }
   // Whether the first connection still answers. Requests held before a question
   // is sent share it, as a page can make more than the browser takes questions.
@@ -757,7 +781,11 @@ export async function attachBrowser(
         // Switched on again meanwhile.
         if (l.turn !== turn || !links.has(l)) return
         links.delete(l)
-        await l.cdp.session()('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true })
+        await sure(
+          l,
+          () => l.cdp.session()('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }),
+          () => l.turn === turn,
+        )
       })
       .catch(() => {})
     // The caller is not kept for what is slow.

@@ -298,15 +298,23 @@ export async function guard(
   // Answers one paused request. A full transport is retried until the session
   // goes; any other error means the request or the target is already gone.
   async function answer(sessionId: string, method: string, params: object) {
-    for (let wait = 10; sessions.has(sessionId); wait = Math.min(wait * 2, 500))
+    await insist(() => sessions.get(sessionId)!.send(method, params), () => sessions.has(sessionId))
+  }
+  async function insist(send: () => Promise<unknown>, wanted: () => boolean) {
+    for (let wait = 10; wanted(); wait = Math.min(wait * 2, 500))
       try {
-        await sessions.get(sessionId)!.send(method, params)
+        await send()
         return
       } catch (e) {
         if ((e as Error)?.message !== 'Unavailable') return
         await pause(wait)
       }
   }
+  // For the browser's own session, whose queue all targets share.
+  const root = ((method: any, params: any) => {
+    const end = Date.now() + 5000
+    return insist(() => browser.root(method, params), () => Date.now() < end)
+  }) as (...sent: Parameters<typeof browser.root>) => Promise<void>
   // Chrome lets go of what a session holds when its target ends, decided or not. The
   // browser's own session outlasts them all and sees each request after them, so where
   // everything is Relay's that one holds them too. It goes by what was decided before,
@@ -381,14 +389,7 @@ export async function guard(
       'block' in said
         ? ['Fetch.failRequest', { errorReason: refusal(event) }]
         : ['Fetch.continueRequest', {}]
-    for (let wait = 10; !over; wait = Math.min(wait * 2, 500))
-      try {
-        await browser.root(method, { requestId, ...more })
-        return
-      } catch (e) {
-        if ((e as Error)?.message !== 'Unavailable') return
-        await pause(wait)
-      }
+    await insist(() => browser.root(method, { requestId, ...more }), () => !over)
   }
   const paused = async (event: Paused, source: string) => {
     const own = sessions.get(source)
@@ -553,9 +554,7 @@ export async function guard(
         // Closed while paused, it can still run for a moment first. Once it has answered
         // this, it has nothing left to run.
         await send('Runtime.evaluate', { expression: 'self.close()' }).catch(() => {})
-        await browser
-          .root('Target.closeTarget', { targetId: info.targetId })
-          .catch(() => {})
+        await root('Target.closeTarget', { targetId: info.targetId })
         return
       }
       targets.add(info.targetId)
@@ -642,9 +641,7 @@ export async function guard(
         const { page } = sessions.get(sessionId)!.owner
         const holder = [...sessions.values()].find((s) => s.target === page)
         holder?.send('Page.stopLoading').catch(() => {})
-        await browser
-          .root('Target.closeTarget', { targetId: page ?? info.targetId })
-          .catch(() => {})
+        await root('Target.closeTarget', { targetId: page ?? info.targetId })
       }
     } finally {
       const own = sessions.get(sessionId)
@@ -774,7 +771,7 @@ export async function guard(
   } catch (error) {
     // The caller may try again, and two would each answer for a request.
     ignore()
-    if (whole) await browser.root('Fetch.disable').catch(() => {})
+    if (whole) await root('Fetch.disable')
     throw error
   }
   const stop = async () => {
@@ -794,18 +791,16 @@ export async function guard(
             own.send('Network.emulateNetworkConditionsByRule', sockets(undefined)),
             own.died.promise,
           ])
-        await browser.root('Target.detachFromTarget', { sessionId })
+        await root('Target.detachFromTarget', { sessionId })
       }),
     )
-    await browser
-      .root('Target.setAutoAttach', {
-        autoAttach: false,
-        waitForDebuggerOnStart: false,
-        flatten: true,
-      })
-      .catch(() => {})
+    await root('Target.setAutoAttach', {
+      autoAttach: false,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    })
     ignore()
-    if (whole) await browser.root('Fetch.disable').catch(() => {})
+    if (whole) await root('Fetch.disable')
   }
   return Object.assign(stop, {
     async refresh() {
