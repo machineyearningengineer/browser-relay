@@ -752,6 +752,15 @@ What this does not stop:
   borrowed browser, is not held.
 - In a borrowed browser, a worker that Relay could not set up still runs, and so do the
   workers it starts, so their WebSockets may go unchecked.
+- In a browser Relay started, a service worker can still run if Chrome refuses to set it
+  up or does not answer, so its WebSockets may go unchecked. Its other requests do not.
+- In a borrowed browser, a person's worker that starts just as every connection is lost at
+  once, as when Relay is killed, can stay paused. So can one that starts after a connection
+  is lost and before the browser notices, if the other ends by then, and one whose script
+  is still loading as the last connection goes. When Relay stops, it waits up to 4 seconds
+  for those, and it does so too where the first of its two connections is lost as the
+  policy goes off. If the first is lost just after the second has closed for that, nothing
+  waits, and a worker whose script is still loading then can stay paused.
 - In a borrowed browser, requests a service worker makes just as a tab of its site closes
   can go without being asked about.
 - In Relay's own context, a tab, popup or shared worker closes if Relay cannot set it up,

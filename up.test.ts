@@ -80,6 +80,8 @@ test('the systemd unit runs the stable command and restarts on the idle switch',
     assert.match(unit.text, /^# Made by browser-relay up/)
     assert.match(unit.text, /^Restart=on-failure$/m)
     assert.match(unit.text, /^KillMode=mixed$/m)
+    // The default can be set shorter than a browser takes to end.
+    assert.match(unit.text, /^TimeoutStopSec=90$/m)
     assert.doesNotMatch(unit.text, /versions\//)
   } finally {
     cleanup()

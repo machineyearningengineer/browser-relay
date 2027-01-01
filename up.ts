@@ -364,6 +364,7 @@ UnsetEnvironment=${TEST_ONLY}
 ${credential}Restart=on-failure
 RestartSec=2
 KillMode=mixed
+TimeoutStopSec=90
 
 [Install]
 WantedBy=default.target

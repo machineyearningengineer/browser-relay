@@ -81,7 +81,7 @@ function account(t: TestContext) {
         child.kill()
         await exited
       })
-      const service = { said: '', exited: exited.then(([code]) => code as number | null) }
+      const service = { said: '', stop: () => child.kill(), exited: exited.then(([code]) => code as number | null) }
       child.stderr.setEncoding('utf8').on('data', (text) => (service.said += text))
       await until(() => /Browser ready/.test(service.said) || child.exitCode !== null, 'a start', 20000)
       assert.equal(child.exitCode, null, service.said)
@@ -492,6 +492,31 @@ test('the second connection to a borrowed browser follows the policy', { skip: !
   await turned(() => far.open() === 2)
   assert.match((await a.inspect()).tree!, /Live/)
   a.close()
+})
+
+test("a stop does not wait for a person's worker that never loads", { skip: !chrome, timeout: 60000 }, async (t) => {
+  const own = await borrowed(t)
+  const far = await proxy(t, own.url)
+  const { dir, apart } = account(t)
+  const asked: string[] = []
+  const site = await web(t, (req, res) => {
+    asked.push(req.url!)
+    if (req.url === '/never.js') return
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end(`<title>Theirs</title><script>new SharedWorker('/never.js')</script>`)
+  })
+  await setBackend(dir, 'far', 'cdp', { ask: async () => far.url, say() {}, running: async () => false })
+  writeFileSync(join(dir, 'action-policy.json'), JSON.stringify({ enforced: true, level: 'default' }))
+  const service = await apart()
+  await own.owner('Target.createTarget', { url: site + '/' })
+  await until(() => asked.includes('/never.js'), 'the worker')
+  const start = Date.now()
+  service.stop()
+  await service.exited
+  // The core ends a driver that takes 18 seconds.
+  assert.ok(Date.now() - start < 9000, `it took ${Date.now() - start} ms`)
+  assert.equal(far.open(), 0)
+  assert.deepEqual((await own.owner('Target.getBrowserContexts')).browserContextIds, [])
 })
 
 test('the policy has to be on before a borrowed browser is used', { skip: !chrome, timeout: 60000 }, async (t) => {
