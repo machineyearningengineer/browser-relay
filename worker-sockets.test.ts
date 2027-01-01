@@ -91,6 +91,9 @@ const worker = (code: string) => `new Worker('/w.js?' + ${JSON.stringify(encodeU
 const blob = (code: string) => `new Worker(URL.createObjectURL(new Blob([${JSON.stringify(code)}])))`
 const frame = (code: string) =>
   `document.body.append(Object.assign(document.createElement('iframe'), { src: '/f?' + ${JSON.stringify(encodeURIComponent(code))} }))`
+// For a worker with a script of its own, in a frame: Chrome now and then never starts one
+// that a frame asks for as it loads, also without Relay.
+const later = (code: string) => `onload = () => setTimeout(() => { ${code} }, 500)`
 // Tries one socket, and says when it did not connect.
 const tries = (name: string, url: string) =>
   `new WebSocket('${url}/${name}').onclose = () => fetch('${url.replace('ws', 'http')}/said/${name}', { mode: 'no-cors' })`
@@ -100,16 +103,16 @@ test('a worker in any frame of a page has its WebSockets stopped', { skip: !chro
   const ws = `ws://127.0.0.1:${port}`
   await open(
     `addEventListener('load', () => { const f = document.createElement('iframe'); f.srcdoc = '<p>'; document.body.append(f) });` +
-      frame(worker(tries('markup', ws))),
+      frame(later(worker(tries('markup', ws)))),
   )
   const cases: Record<string, string> = {
     page: worker(tries('page', ws)),
-    late: frame(worker(tries('late', ws))),
-    nested: frame(frame(worker(tries('nested', ws)))),
+    late: frame(later(worker(tries('late', ws)))),
+    nested: frame(frame(later(worker(tries('nested', ws))))),
     blob: frame(blob(tries('blob', ws))),
-    inner: frame(worker(blob(tries('inner', ws)))),
-    module: frame(`new Worker('/w.js?' + ${JSON.stringify(encodeURIComponent(tries('module', ws)))}, { type: 'module' })`),
-    shared: frame(`new SharedWorker('/w.js?' + ${JSON.stringify(encodeURIComponent(tries('shared', ws)))})`),
+    inner: frame(later(worker(blob(tries('inner', ws))))),
+    module: frame(later(`new Worker('/w.js?' + ${JSON.stringify(encodeURIComponent(tries('module', ws)))}, { type: 'module' })`)),
+    shared: frame(later(`new SharedWorker('/w.js?' + ${JSON.stringify(encodeURIComponent(tries('shared', ws)))})`)),
   }
   for (const code of Object.values(cases)) await run(code)
   for (const name of ['markup', ...Object.keys(cases)]) await seen(name)
@@ -128,7 +131,7 @@ test('a worker in a frame reaches the allowed site alone, as that changes', { sk
   // Goes by a channel, so that one worker is asked more than once.
   await run(
     frame(
-      worker(`new BroadcastChannel('ask').onmessage = (e) => eval(e.data); fetch('/said/ready')`),
+      later(worker(`new BroadcastChannel('ask').onmessage = (e) => eval(e.data); fetch('/said/ready')`)),
     ),
   )
   await seen('ready')
@@ -183,7 +186,7 @@ test('a worker in a frame reaches the allowed site alone, as that changes', { sk
 
 test('nothing runs in a worker of a browser Relay did not start', { skip: !chrome, timeout: 60000 }, async (t) => {
   const { ran, run, seen, port } = await bench(t, () => ({ except: [] }), false)
-  await run(frame(worker(tries('late', `ws://127.0.0.1:${port}`))))
+  await run(frame(later(worker(tries('late', `ws://127.0.0.1:${port}`)))))
   await seen('socket /late')
   assert.deepEqual(ran, [])
 })
@@ -208,7 +211,7 @@ test('what a worker that already ran starts is still held', { skip: !chrome, tim
   const { hits, held, start, run, seen, port } = await bench(t, () => ({ except: [] }))
   await held()
   await run(
-    frame(worker(`self.URL = undefined; new BroadcastChannel('ask').onmessage = (e) => eval(e.data); fetch('/said/ready')`)),
+    frame(later(worker(`self.URL = undefined; new BroadcastChannel('ask').onmessage = (e) => eval(e.data); fetch('/said/ready')`))),
   )
   await seen('ready')
   const again = await start()
@@ -222,7 +225,7 @@ test('a busy worker does not hold up the end of the policy', { skip: !chrome, ti
   const { held, run, seen, port } = await bench(t, () => ({ except: [] }))
   // Told from outside when to start, once Relay is done with it.
   await run(
-    frame(worker(`new BroadcastChannel('ask').onmessage = () => { for (const end = Date.now() + 6000; Date.now() < end; ); ${tries('freed', `ws://127.0.0.1:${port}`)} }; fetch('/said/ready')`)),
+    frame(later(worker(`new BroadcastChannel('ask').onmessage = () => { for (const end = Date.now() + 6000; Date.now() < end; ); ${tries('freed', `ws://127.0.0.1:${port}`)} }; fetch('/said/ready')`))),
   )
   await seen('ready')
   await run(`new BroadcastChannel('ask').postMessage(0)`)
@@ -257,7 +260,7 @@ for (const fails of [false, true])
       else refreshed.catch(() => {})
     })
     stop = { except: [url] }
-    await run(frame(worker(tries('changed', `ws://127.0.0.1:${port}`))))
+    await run(frame(later(worker(tries('changed', `ws://127.0.0.1:${port}`)))))
     await until(() => hits.some((h) => h.includes('changed')), () => hits)
     await seen('changed')
     assert.ok(changed)
@@ -271,7 +274,7 @@ test('a change under way as the policy ends stops nothing after it', { skip: !ch
     if (late && method === 'Network.emulateNetworkConditionsByRule') await wait(150)
   })
   const listens = (name: string, code: string) =>
-    frame(worker(`new BroadcastChannel('${name}').onmessage = () => { ${code} }; fetch('/said/${name}')`))
+    frame(later(worker(`new BroadcastChannel('${name}').onmessage = () => { ${code} }; fetch('/said/${name}')`)))
   await run(listens('idle', tries('after', `ws://127.0.0.1:${port}`)))
   // One that is busy keeps the end waiting a moment, in which the change arrives.
   await run(listens('busy', `for (const end = Date.now() + 2000; Date.now() < end; );`))
